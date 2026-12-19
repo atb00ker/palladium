@@ -1,0 +1,83 @@
+# AppArmor for desktop users
+
+Suppose a photo viewer can open your Pictures folder but fails to save one caption. First check that its process is using the profile you plan to edit. Then allow just the caption file. A gallery that saves by writing a temporary file and renaming it may need a writable folder instead. Prefer a dedicated caption folder over granting write access to your whole home directory.
+
+## Find what made the decision
+
+1. Reproduce the problem once. Note the application, operation, time and exact path. Close unrelated applications if practical.
+2. Check `sudo aa-status` for the loaded profile, its mode and the process. For a known PID, read `/proc/PID/attr/apparmor/current` or the older `/proc/PID/attr/current`. The profile name can differ from the launcher, package or executable name. A helper process can run under another profile.
+3. Inspect a short interval locally. On systems with systemd, try `sudo journalctl -k --since "5 minutes ago" | grep 'apparmor='`. With auditd, look in the audit log. Match `profile`, `operation`, `name`, `requested_mask` and `denied_mask`. Logs can include private paths. Explicit denies can be quiet unless audited. A missing event alone proves little.
+4. Check ordinary permissions and parent directories. An AppArmor allow still leaves Unix ownership, ACLs, read-only mounts, namespaces and other security layers in place. A Flatpak portal, Snap policy or browser sandbox can impose its own limit.
+5. In Palladium, select the matching profile, add the smallest rule, review the change and approve the system prompt. Retry the exact action. Also check that an unrelated file remains protected. Remove the rule if it did not solve the problem.
+
+## What a profile controls
+
+The Linux kernel must have AppArmor enabled as an active security module. Userspace compiles text policy and loads it into the kernel. A file on disk is only evidence of configuration. The running kernel may have a different version. Programs usually acquire a profile via an executable attachment at launch. A named profile can instead be entered through a transition. Reloading a profile affects processes already in that profile. It does not automatically attach an unconfined process. Restart the application and verify its label if necessary.
+
+| State | Behavior | Palladium |
+| --- | --- | --- |
+| Enforce | A conventional enforcing profile restricts mediated operations to its grants. | Check the loaded name and enforce mode at Apply. |
+| Complain | Ordinary missing permissions are generally logged and allowed. Explicit denies can still block. | Keep read-only. Training output can contain accidental or malicious requests. |
+| Disabled or unloaded | The intended policy is absent, or the distribution loader skips it. | No automatic enablement. Inspect the service and boot configuration. |
+| Unconfined or default allow | Some distribution profiles exist chiefly to grant user namespace access or to label a process. Restrictions and reporting vary by kernel. | Exclude these flags even when the kernel reports enforce. |
+| Kill or prompt | Violations can terminate a task or require a userspace response, depending on support. | Leave these modes to the system administrator. |
+
+A profile can incorporate variables, abstractions shared by many profiles, aliases, conditional rules, nested profiles and hats. A feature ABI tells the parser which semantics the author expected. Kernel and parser support are separate. New syntax compiling successfully on one distribution does not establish enforcement on another.
+
+## What the controls mean
+
+| Selection | Generated policy | Practical effect |
+| --- | --- | --- |
+| File, Allow Read | `"/srv/caption.txt" r,` | Adds a read grant. Existing writes remain possible. |
+| File, Allow Read and Write | `"/srv/caption.txt" rw,` | Also grants writes, which can include truncation, creation or deletion under AppArmor. Other access checks still apply. |
+| Read Only | `"/srv/caption.txt" r,` and `audit deny "/srv/caption.txt" wlk,` | Adds read and explicitly denies writes (including append), links and locks. Existing execution permissions remain. |
+| Folder Only | `"/srv/photos/" r,` | Allows listing names, including the names of subfolders. Adds no grant for the files themselves. |
+| Folder and Direct Files | `"/srv/photos/" r,` and `"/srv/photos/*" r,` | Also covers files directly inside. A single star stops at a slash. |
+| Folder and All Subfolders | `"/srv/photos/" r,` and `"/srv/photos/**" r,` | Covers that directory and its entire tree, including future entries. |
+| Block a file or folder | `audit deny "/srv/private" rwklmx,` for a file | Denies read, write, lock, link, executable mapping and execution. Requests audit records. It does not guarantee metadata invisibility or revoke copies already made. |
+| Allow or block IP sockets | `network inet,` and `network inet6,` with optional `audit deny` | Covers both address families, including loopback, listeners and local-network traffic. Unix sockets, proxies, portals and existing connections require separate consideration. |
+
+Rules normally accumulate at equal priority. An explicit deny takes precedence over an overlapping allow at that priority, even if the allow appears later. Some newer policy versions support different priorities, which can change this result. An existing deny may therefore make a new allow ineffective. Removing a Palladium rule restores the other policy's decision. For a block, that may mean renewed access.
+
+AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. The editor does not add an `owner` qualifier.
+
+**Existing Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. Consult the source view for advanced syntax. The editor displays its own saved and pending rules separately.
+
+![Plain-language summary of existing rules for the example photo viewer](existing.png)
+
+A useful exception is allowing a photo library while blocking a private album. Add a recursive read grant on Pictures, then a recursive block on Pictures/Private. The album name may remain visible at the top level. A grant inside a broader explicit block cannot undo it. Narrow the broader rule instead. These folder choices generate AppArmor glob patterns automatically. No regular expression or wildcard input is needed.
+
+## Options outside the basic editor
+
+| Area | What an administrator can express | Why it needs separate decisions |
+| --- | --- | --- |
+| File details | Append `a`, executable mapping `m`, locking `k`, linking `l`, owner conditions and link subsets | Append and write are distinct. Mapping executable code and hard links change trust assumptions. |
+| Execution | Inherit with `ix`, transition to another profile with `px` or `Px`, enter a child with `cx` or `Cx`, or execute unconfined with `ux` or `Ux` | Uppercase transitions request environment scrubbing. Losing confinement or falling back to inherited policy is consequential. The editor grants no execution transitions. |
+| Communication | Unix sockets, signals, ptrace, D-Bus bus names, peers, paths and interfaces | Both endpoints and mediation support matter. D-Bus also depends on the bus implementation. |
+| Networking | Family, socket type, protocol and, on supporting stacks, address or port conditions | A broad IP socket rule cannot express a website allowlist. Check effective ABI before promising finer controls. |
+| Privilege and isolation | Linux capabilities, mounts, pivot_root, resource limits, user namespaces and io_uring where supported | Grants can affect the whole machine. AppArmor permission by itself cannot confer a missing Linux capability. |
+| Composition | Tunables, abstractions, aliases, includes, hats, change_profile, namespaces and stacked profiles | One include can affect more than one program. A stacked restriction may remain binding. |
+| Diagnostics | Audit flags, quiet denies, complain mode, learning with aa-genprof and aa-logprof | Review every suggestion against intended behavior. Never train on untrusted input or accept the whole log indiscriminately. |
+
+## When your app is missing or read-only
+
+Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. It does not invent a safe baseline for an unprofiled application. Many browser profiles shipped by Debian 13 use `flags=(unconfined)`. Those profiles are unsuitable for these controls. A package may also store policy outside the standard tree or generate it again at each update.
+
+Check for a maintained profile from the distribution or application first. On a disposable test machine, an administrator can use `aa-genprof` for an executable, exercise only expected behavior, review suggestions with `aa-logprof`, then test an enforcing profile with `aa-enforce` and verify it with `aa-status`. The ordinary desktop user should never have to run Palladium as root.
+
+For an administrator preparing a profile, this excerpt goes at the end of a single conventional profile in a file called `usr.bin.example`. The name must match the profile **file**, even when the kernel label has a different name.
+
+```text
+  include if exists <local/usr.bin.example>
+}
+```
+
+The local file belongs in the distribution's root-owned `local` directory. An unconditional include requires that file already to exist. Validate the complete profile with `sudo apparmor_parser -Q -K /etc/apparmor.d/usr.bin.example` before an intentional reload. Check the distribution's update policy before editing a packaged file. If the profile is complex, use the distribution's specialist tooling.
+
+## Sources and evidence
+
+- [Linux kernel AppArmor documentation](https://docs.kernel.org/admin-guide/LSM/apparmor.html) covers kernel selection and userspace policy.
+- [Ubuntu Server AppArmor guide](https://documentation.ubuntu.com/server/how-to/security/apparmor/) covers local additions, modes and troubleshooting.
+- [Debian AppArmor wiki](https://wiki.debian.org/AppArmor), [ArchWiki](https://wiki.archlinux.org/title/AppArmor) and [SUSE profile components](https://documentation.suse.com/sles/15-SP6/html/SLES-all/cha-apparmor-profiles.html) describe distribution setup and profile structure.
+- [AppArmor policy language](https://manpages.debian.org/trixie/apparmor/apparmor.d.5.en.html) and [parser options](https://manpages.debian.org/trixie/apparmor/apparmor_parser.8.en.html) describe grammar, ABI, execution modes, warning controls and compilation. Prefer the installed manual for the exact local version.
+- [Debian package archive](https://deb.debian.org/debian/pool/main/a/apparmor/) supplied the 3.0.8 and 4.1.0 parsers. The 4.1.0 package's `local/README`, `firefox`, `lsb_release` and `transmission` illustrate site additions, unconfined stubs, named policies and multi-profile files.

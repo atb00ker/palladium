@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Palladium
+GenericName=AppArmor Permissions
+Comment=Review and change AppArmor permissions for Linux apps
+Exec=/usr/local/bin/palladium
+Icon=security-high
+Terminal=false
+Categories=System;Security;
+Keywords=AppArmor;Permissions;Profiles;
