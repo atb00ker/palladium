@@ -328,6 +328,8 @@ class PermissionsTests(unittest.TestCase):
         window.profiles_list.select_row(read_only)
         self.assertFalse(window.add_button.get_sensitive())
         self.assertEqual(window.profile_problem.get_text(), disabled.problem)
+        self.assertNotIn("Use Add Rule", self.visible_text(window.rule_list))
+        self.assertIn("Practice Mode", self.visible_text(window.rule_list))
         window.profiles_list.select_row(available)
         window.rule_list.get_children()[0].get_children()[-1].clicked()
         self.respond_to(

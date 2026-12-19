@@ -490,7 +490,6 @@ def review(parent, profile, rules, practice):
 
 def existing_rules(parent, profile, practice):
     window = dialog(parent, "Existing Rules", width=660)
-    window.set_default_size(660, 465)
     body = style(column(14), "dialog-body")
     window.get_content_area().pack_start(body, True, True, 0)
     body.add(label("Existing Rules", "dialog-title"))
@@ -961,7 +960,10 @@ class PermissionsWindow(Gtk.Window):
             empty.add(label("No Palladium rules", "field-label"))
             empty.add(
                 label(
-                    "Use Add Rule to choose a file, folder, or network permission.",
+                    "Use Add Rule to choose a file, folder, or network permission."
+                    if self.practice
+                    or not (self.profile.problem or self.system_problem)
+                    else "Try Practice Mode to explore permissions without changing this profile.",
                     "muted",
                     wrap=True,
                 )
