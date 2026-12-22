@@ -1,6 +1,6 @@
 //! The unprivileged side. The helper rechecks every decision when a change is applied.
 
-use std::fs;
+use std::fs::{self, FileType};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -85,6 +85,19 @@ impl System {
         Ok(self.features()?.coverage())
     }
 
+    /// Names a rule can include, such as `fonts` or `ubuntu-browsers.d/java`.
+    pub fn abstractions(&self) -> Vec<String> {
+        let folder = self.profiles.join("abstractions");
+        let mut names = files_below(&folder, "");
+        let nested: Vec<String> = folders(&folder)
+            .iter()
+            .flat_map(|name| files_below(&folder.join(name), &format!("{name}/")))
+            .collect();
+        names.extend(nested);
+        names.sort();
+        names
+    }
+
     /// Compiles a request with the installed parser and changes nothing.
     pub fn check(&self, request: &Request) -> Result<(), Error> {
         self.prepare(request, Trust::Any).map(|_| ())
@@ -114,11 +127,7 @@ impl System {
         let output = child.wait_with_output()?;
         match output.status.code() {
             Some(0) => {}
-            Some(126) => {
-                return Err(Error::refused(
-                    "Authorization cancelled. No changes were made.",
-                ));
-            }
+            Some(126) => return Err(Error::Cancelled),
             Some(127) => {
                 return Err(Error::refused(
                     "Authorization failed. Check that a policy agent is running.",
@@ -151,7 +160,9 @@ impl System {
             revision: String::new(),
             problem: Some(match error {
                 Error::Refused(refusal) => refusal.to_string(),
-                Error::Busy | Error::Access(_) => "This profile cannot be read.".to_owned(),
+                Error::Cancelled | Error::Busy | Error::Access(_) => {
+                    "This profile cannot be read.".to_owned()
+                }
             }),
             existing: Vec::new(),
             sources: read_policy(&self.profiles.join(&filename), Trust::Any)
@@ -170,4 +181,24 @@ impl System {
         (!is_installed(&self.helper) || !is_installed(&self.pkexec))
             .then_some("Install Palladium and pkexec to apply changes.")
     }
+}
+
+fn files_below(folder: &Path, prefix: &str) -> Vec<String> {
+    names(folder, |kind| kind.is_file())
+        .map(|name| format!("{prefix}{name}"))
+        .collect()
+}
+
+fn folders(folder: &Path) -> Vec<String> {
+    names(folder, |kind| kind.is_dir()).collect()
+}
+
+fn names(folder: &Path, is_wanted: fn(&FileType) -> bool) -> impl Iterator<Item = String> {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |entry| entry.file_type().is_ok_and(|kind| is_wanted(&kind)))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
 }

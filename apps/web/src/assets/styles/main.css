@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+}
+
+@theme inline {
+  --color-line: var(--line);
+}
+
+:root {
+  --line: var(--color-slate-200);
+}
+
+body {
+  margin: 0;
+  color: #0f172a;
+  font-family: system-ui, sans-serif;
+  background-color: #f8fafc;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --line: var(--color-slate-700);
+  }
+
+  body {
+    color: #e2e8f0;
+    background-color: #172033;
+  }
+}
+
+/* A layer, so utilities on an element win over these. */
+@layer components {
+  .page-body {
+    @apply flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5;
+  }
+
+  .row-list {
+    @apply divide-y divide-line rounded-lg border border-line bg-white dark:bg-slate-800;
+  }
+
+  .dialog {
+    @apply m-auto max-h-[calc(100vh-3rem)] w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-xl border border-line bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/50 open:flex dark:bg-slate-800 dark:text-slate-200;
+  }
+
+  .field {
+    @apply w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-slate-900 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100;
+  }
+
+  .hint {
+    @apply text-slate-600 text-xs leading-relaxed dark:text-slate-400;
+  }
+
+  .error-text {
+    @apply text-red-700 text-sm dark:text-red-400;
+  }
+
+  .badge {
+    @apply rounded-full bg-slate-200 px-2 py-0.5 font-medium text-slate-700 text-xs dark:bg-slate-700 dark:text-slate-200;
+  }
+
+  .nav-link {
+    @apply flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-slate-800;
+  }
+
+  .nav-link-active {
+    @apply bg-blue-50 font-medium text-blue-800 hover:bg-blue-50 dark:bg-blue-950 dark:text-blue-100 dark:hover:bg-blue-950;
+  }
+
+  .icon-button {
+    @apply inline-flex size-8 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:pointer-events-none disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700;
+  }
+}

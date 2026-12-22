@@ -1,22 +1,18 @@
 # Palladium
 
-A Linux desktop editor for AppArmor permissions. Choose a profile, add a file, folder or IP socket rule, then review the exact policy before authorizing a reload.
+A Linux desktop editor for AppArmor permissions. Choose a profile, add a rule in plain language, then review the exact policy before authorizing a reload.
 
 ![Palladium in practice mode showing permissions for an example photo viewer](docs/practice.png)
 
 ## Try It Safely
 
-Use a normal Linux desktop account. [Install a package](#install) and start **Palladium** from the menu, or run it from this checkout with Rust, Python 3.10 or newer, PyGObject, GTK 3 and a symbolic icon theme such as Adwaita.
-
-```sh
-make run
-```
+Use a normal Linux desktop account. [Install a package](#install) and start **Palladium** from the menu, or [run it from this checkout](#development).
 
 1. Select **Practice Mode**. The example apps and changes exist only in this session.
-2. Select **Photo Viewer**. Open **Existing Rules** for permissions outside the editor. Look under **Permission Rules** for changes managed by Palladium.
-3. Choose **Add Rule**, select **Folder**, then **Browse Folders**. Pick a folder and decide how far the permission should reach.
-4. Open **Review Changes**. Compare the plain-language list with the generated AppArmor rules. Cancel to keep editing or apply to the example.
-5. Choose **Back to System Profiles** to see the installed policy files. A read-only explanation appears for unsupported profiles.
+2. Select **Photo Viewer**. **Your Rules** lists what Palladium manages. **Existing Rules** explains the rest of the profile, and **Source Text** shows it as written.
+3. Choose **Add Rule**, select **Folder**, then **Browse**. Pick a folder and decide how far the permission should reach. The form explains the effect as you fill it in.
+4. Choose **Review Changes**. Compare the list with the generated AppArmor rules. Keep editing or apply to the example.
+5. Choose **Leave Practice Mode** to see the installed policy files. A profile that cannot be edited says why. **AppArmor Support** shows what the running kernel enforces and what to do when something does not work.
 
 | If you want the app to… | Choose |
 | --- | --- |
@@ -35,13 +31,13 @@ make run
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
 
-Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums. Both hold static x86-64 binaries.
+Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums. The window uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
 
 | Linux setup | Install | What to know |
 | --- | --- | --- |
 | Debian 13, Ubuntu 24.04 and derivatives | `sudo apt install ./palladium_*_amd64.deb` | AppArmor is on by default. |
 | Fedora | `sudo dnf install ./palladium-*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
-| Arch, openSUSE and others | `make build && sudo make install` | Needs the dependencies above, AppArmor 3 or newer and polkit. openSUSE Tumbleweed starts new installations with SELinux. |
+| Arch, openSUSE and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. openSUSE Tumbleweed starts new installations with SELinux. |
 
 Real edits need AppArmor enabled in the kernel, mounted securityfs, readable profiles under `/etc/apparmor.d` and a root-owned `local` directory. Check `sudo aa-status`. Follow your distribution's instructions if AppArmor is inactive. Palladium leaves boot and service settings alone.
 
@@ -51,9 +47,9 @@ The editor handles one enforcing top-level profile per file with a matching fina
 
 Remove unwanted rules in the editor before uninstalling. Uninstalling removes the program and preserves policy.
 
-## Rules Beyond the Window
+## What a Rule Can Cover
 
-The window covers files, folders and network sockets. The engine also writes rules for running programs, Unix sockets, D-Bus, signals, process inspection, capabilities, mounts, user namespaces, io_uring, resource limits and shared abstractions. Use [`palladiumctl`](docs/palladiumctl.md) for those until the window supports them. The [coverage matrix](docs/coverage.md) lists what each kind needs and what is left out.
+Files, folders and network sockets come first. The window also guides running programs, shared rule files, D-Bus, Unix sockets, signals, process inspection, capabilities, mounts, user namespaces, io_uring and resource limits. A kind of rule that the running kernel would ignore cannot be picked. Rules that can undo much of a profile are marked **High Impact** and need a separate confirmation. The [coverage matrix](docs/coverage.md) lists what each kind needs and what is left out. [`palladiumctl`](docs/palladiumctl.md) does the same from scripts.
 
 ## Development
 
@@ -63,10 +59,11 @@ The window covers files, folders and network sockets. The engine also writes rul
 | `packages/native` | Profile files, the AppArmor parser, kernel features, applying and recovery |
 | `apps/helper` | The program that runs as root |
 | `apps/ctl` | `palladiumctl` |
-| `palladium` | The GTK window, a client of `palladiumctl` |
+| `apps/web` | The screens, in React |
+| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md) |
 | `tests/enforcement` | Checks each kind of rule against a real kernel |
 | `packaging` | `.deb` and `.rpm` |
 
-`make help` lists the commands. `make check` needs only Rust. `make test-desktop` needs GTK and a display, or `xvfb-run -a`. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
+Install the [system libraries](apps/dap/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
 
 The original [MIT license](LICENSE) applies.

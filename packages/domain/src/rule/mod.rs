@@ -12,5 +12,5 @@ pub use kinds::{
     Resource, Rule, Signal, SignalAction, SignalName, Transition, Transport, Unix, UnixAction,
     Unmount, Userns,
 };
-pub use render::{UNIX_SETUP, render};
+pub use render::{Preview, UNIX_SETUP, preview, render};
 pub use review::{Impact, Review};

@@ -17,7 +17,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Installed-Size: $(du -k -s "$root/usr" | cut -f1)
-Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, adwaita-icon-theme, apparmor (>= 3.0), pkexec | policykit-1
+Depends: libc6 (>= 2.39), libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, apparmor (>= 3.0), pkexec | policykit-1
 Maintainer: Palladium <noreply@github.com>
 Homepage: https://github.com/atb00ker/palladium
 Description: Desktop editor for AppArmor permissions

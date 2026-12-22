@@ -17,7 +17,7 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 | Capabilities | `capability chown,` | `caps/mask` | Only limits a process that already holds the capability | Change the owner of a test file as root |
 | Mounts | `mount fstype=tmpfs "tmpfs" -> "/srv/x/",` | `mount/mask` | Can change what other path rules cover. Also needs `sys_admin` | Mount a tmpfs in a disposable machine |
 | User namespaces | `userns create,` | `namespaces/mask` with `userns_create` | Needs a 4.0 feature ABI. Browsers use them for their own sandbox | `unshare` in a disposable machine |
-| io_uring | `io_uring sqpoll,` | `io_uring/mask` | Polling threads and stored credentials only. The installed 4.0 ABI predates it, so ordinary profiles refuse it | Set up a ring with a polling thread |
+| io_uring | `io_uring sqpoll,` | `io_uring/mask` | Polling threads and stored credentials only. The virtual machine test covers polling threads, not yet stored credentials. The installed 4.0 ABI predates it, so ordinary profiles refuse it | Set up a ring with a polling thread |
 | Resource limits | `set rlimit nofile <= 1024,` | `rlimit/mask` | A ceiling set on entering the profile. No allow or deny | Read the limit from a new process |
 | Abstractions | `include <abstractions/fonts>` | none | Adds a whole shared file, including later updates to it | Read a file that only the abstraction allows |
 
@@ -27,9 +27,9 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 
 Some allow rules can undo much of a profile. These are running a program unconfined, controlling other processes, broad capabilities such as `sys_admin` or `dac_override`, mounts, user namespaces, io_uring options and abstractions. They follow a longer path.
 
-1. `palladiumctl review` marks them `high` and explains the effect.
-2. `palladiumctl check` compiles the change with the installed parser and loads nothing.
-3. The root helper refuses a new high-impact rule unless the request confirms it with `accept_high_impact`. Rules already in place need no second confirmation.
+1. The form and the review mark them **High Impact** and explain the effect. `palladiumctl review` prints `high`.
+2. **Review Changes** or `palladiumctl check` compiles the change with the installed parser and loads nothing.
+3. The root helper refuses a new high-impact rule unless the request confirms it, with the checkbox in the review or with `accept_high_impact`. Rules already in place need no second confirmation.
 
 ## Distributions
 

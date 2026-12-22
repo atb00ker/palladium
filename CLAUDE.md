@@ -4,7 +4,7 @@ Before starting a substantial task, check the current [DotMCP development workin
 
 Start with the [DotMCP development working agreement](https://github.com/atb00ker/dotmcp/blob/main/development/CLAUDE.md). Follow its links for the current task, including planning, review and shipping. This file maps those steps to the workspace. When private DotMCP access is unavailable, use the owner's reviewed brief and the repository's own instructions.
 
-Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a root helper, and a GTK window that moves to the RustInit web and Tauri layout next.
+Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a root helper, and a web app in a Tauri window.
 
 ## Workspace
 
@@ -13,6 +13,8 @@ Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a
 | Layout | [Folder map](README.md#development) |
 | Rules and policy text | `packages/domain`, the [AppArmor guide](docs/apparmor.md) and the [coverage matrix](docs/coverage.md) |
 | Applying and recovery | `packages/native`, `apps/helper` and [verification and recovery](docs/verification.md) |
+| Screens | `apps/web`, [page titles](.claude/rules/document-titles.md), [shared styles](.claude/rules/shared-css-styles.md) and [import paths](.claude/rules/import-paths.md) |
+| Desktop window | [apps/dap](apps/dap/README.md) and [boundary checks](boundaries.config.mjs) |
 | Command line | `apps/ctl` and [palladiumctl](docs/palladiumctl.md) |
 | Maintenance | [Dependency updates](docs/dependency-updates.md) |
 
@@ -24,9 +26,9 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 
 | Change | Commands |
 | --- | --- |
-| Markdown or rules | `npx --yes markdownlint-cli@0.50.1 "**/*.md" ".claude/**/*.md"`. Verify changed links and examples. |
-| Rust | `make check` formats files, runs Clippy, the import path check and the tests |
-| The GTK window and its adapter | `xvfb-run -a make test-desktop` |
+| Markdown or rules | `pnpm check:markdown`. Verify changed links and examples. |
+| Rust or web | `make check` formats files, runs lint, type checks, tests and boundaries. The Rust part needs WebKitGTK ([apps/dap/README.md](apps/dap/README.md)) |
+| A field or choice in a rule form | `pnpm --filter @palladium/web test -u` rewrites `apps/web/tests/fixtures/rules.json`, which `cargo test -p palladium-dap` gives to the engine. Review the difference |
 | What a rule renders to or how one is applied | `make test-enforcement` tries every kind of rule against a real kernel in a virtual machine (`KERNEL=<image>` picks one) |
 | Packaging | `make deb rpm` builds into `target/packages` |
 | Dependencies | `make audit` checks advisories, licenses and sources against [`deny.toml`](deny.toml); the Security workflow runs it too |
@@ -37,7 +39,8 @@ Run `make check` before considering work done. If a check cannot run here, say s
 
 - The desktop never runs as root. Only `apps/helper` does, through polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
 - `packages/domain` does no IO. Every value a rule writes into policy text goes through `rule/literal.rs`.
-- A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `tests/enforcement` and a row in [docs/coverage.md](docs/coverage.md).
+- A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `tests/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
+- Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
 - Vendor files and administrator text in `local/` stay byte for byte as they were.
 - Before `1.0.0` there is no backward compatibility: no shims or fallbacks, delete old code when it is replaced.
 - No em-dashes in docs, comments or commit messages.
@@ -45,4 +48,4 @@ Run `make check` before considering work done. If a check cannot run here, say s
 ## Local Safeguards
 
 - [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make uninstall` or `scripts/tests/package.sh` on a person's machine, and do not load AppArmor profiles there.
-- `hooks/pre-push` refuses pushes that delete `main` or the remote's default branch. Turn it on once per clone with `git config --local core.hooksPath hooks`, and refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [DotMCP shipping](https://github.com/atb00ker/dotmcp/blob/main/development/skills/ship-change/SKILL.md) for rebased changes.
+- Husky runs [staged checks](.husky/pre-commit) and the [push guard](.husky/pre-push). Refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [DotMCP shipping](https://github.com/atb00ker/dotmcp/blob/main/development/skills/ship-change/SKILL.md) for rebased changes.

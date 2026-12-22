@@ -1,0 +1,770 @@
+{
+  "categories": [
+    "files",
+    "files",
+    "execution",
+    "network sockets",
+    "dbus",
+    "abstract unix sockets",
+    "signals",
+    "ptrace",
+    "capabilities",
+    "mounts",
+    "user namespaces",
+    "io_uring",
+    "resource limits"
+  ],
+  "rules": [
+    {
+      "kind": "file",
+      "path": "/srv/example",
+      "access": "read",
+      "owner": true
+    },
+    {
+      "kind": "file",
+      "path": "/srv/example",
+      "access": "readonly",
+      "owner": true
+    },
+    {
+      "kind": "file",
+      "path": "/srv/example",
+      "access": "write",
+      "owner": true
+    },
+    {
+      "kind": "file",
+      "path": "/srv/example",
+      "access": "block",
+      "owner": true
+    },
+    {
+      "kind": "folder",
+      "path": "/srv/example",
+      "access": "read",
+      "owner": true
+    },
+    {
+      "kind": "folder",
+      "path": "/srv/example",
+      "access": "readonly",
+      "owner": true
+    },
+    {
+      "kind": "folder",
+      "path": "/srv/example",
+      "access": "write",
+      "owner": true
+    },
+    {
+      "kind": "folder",
+      "path": "/srv/example",
+      "access": "block",
+      "owner": true
+    },
+    {
+      "kind": "children",
+      "path": "/srv/example",
+      "access": "read",
+      "owner": true
+    },
+    {
+      "kind": "children",
+      "path": "/srv/example",
+      "access": "readonly",
+      "owner": true
+    },
+    {
+      "kind": "children",
+      "path": "/srv/example",
+      "access": "write",
+      "owner": true
+    },
+    {
+      "kind": "children",
+      "path": "/srv/example",
+      "access": "block",
+      "owner": true
+    },
+    {
+      "kind": "directory",
+      "path": "/srv/example",
+      "access": "read",
+      "owner": true
+    },
+    {
+      "kind": "directory",
+      "path": "/srv/example",
+      "access": "readonly",
+      "owner": true
+    },
+    {
+      "kind": "directory",
+      "path": "/srv/example",
+      "access": "write",
+      "owner": true
+    },
+    {
+      "kind": "directory",
+      "path": "/srv/example",
+      "access": "block",
+      "owner": true
+    },
+    {
+      "kind": "execute",
+      "path": "/srv/example",
+      "transition": "inherit"
+    },
+    {
+      "kind": "execute",
+      "path": "/srv/example",
+      "transition": "profile",
+      "profile": "example"
+    },
+    {
+      "kind": "execute",
+      "path": "/srv/example",
+      "transition": "unconfined"
+    },
+    {
+      "kind": "execute",
+      "path": "/srv/example",
+      "transition": "block"
+    },
+    {
+      "kind": "network",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "family": "inet",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "family": "inet6",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "transport": "stream",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "transport": "dgram",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "transport": "raw",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "access": "allow"
+    },
+    {
+      "kind": "network",
+      "access": "block"
+    },
+    {
+      "kind": "unix",
+      "action": "connect",
+      "name": "org.example.Service"
+    },
+    {
+      "kind": "unix",
+      "action": "listen",
+      "name": "org.example.Service"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "call",
+      "name": "org.example.Service",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "system",
+      "action": "call",
+      "name": "org.example.Service",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "call",
+      "name": "org.example.Service",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "receive",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "own",
+      "name": "org.example.Service",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "call",
+      "name": "org.example.Service",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "allow"
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "call",
+      "name": "org.example.Service",
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example",
+      "access": "block"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "receive",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "term",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "kill",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "int",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "hup",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "quit",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "abrt",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "stop",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "stp",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "cont",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "chld",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "alrm",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "usr1",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "usr2",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "signal": "winch",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "signal",
+      "action": "send",
+      "peer": "unconfined",
+      "access": "block"
+    },
+    {
+      "kind": "ptrace",
+      "action": "read",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "ptrace",
+      "action": "trace",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "ptrace",
+      "action": "readby",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "ptrace",
+      "action": "tracedby",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "ptrace",
+      "action": "read",
+      "peer": "unconfined",
+      "access": "allow"
+    },
+    {
+      "kind": "ptrace",
+      "action": "read",
+      "peer": "unconfined",
+      "access": "block"
+    },
+    {
+      "kind": "capability",
+      "name": "audit_control",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "audit_read",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "audit_write",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "block_suspend",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "bpf",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "checkpoint_restore",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "chown",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "dac_override",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "dac_read_search",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "fowner",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "fsetid",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "ipc_lock",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "ipc_owner",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "kill",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "lease",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "linux_immutable",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "mac_admin",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "mac_override",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "mknod",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "net_admin",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "net_bind_service",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "net_broadcast",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "net_raw",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "perfmon",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "setfcap",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "setgid",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "setpcap",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "setuid",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_admin",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_boot",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_chroot",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_module",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_nice",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_pacct",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_ptrace",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_rawio",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_resource",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_time",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "sys_tty_config",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "syslog",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "wake_alarm",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "audit_control",
+      "access": "allow"
+    },
+    {
+      "kind": "capability",
+      "name": "audit_control",
+      "access": "block"
+    },
+    {
+      "kind": "mount",
+      "filesystem": "tmpfs",
+      "source": "/srv/source",
+      "target": "/srv/target",
+      "access": "allow"
+    },
+    {
+      "kind": "mount",
+      "filesystem": "tmpfs",
+      "source": "/srv/source",
+      "target": "/srv/target",
+      "access": "block"
+    },
+    {
+      "kind": "bind",
+      "source": "/srv/source",
+      "target": "/srv/target",
+      "access": "allow"
+    },
+    {
+      "kind": "bind",
+      "source": "/srv/source",
+      "target": "/srv/target",
+      "access": "block"
+    },
+    {
+      "kind": "unmount",
+      "target": "/srv/target",
+      "access": "allow"
+    },
+    {
+      "kind": "unmount",
+      "target": "/srv/target",
+      "access": "block"
+    },
+    {
+      "kind": "userns",
+      "access": "allow"
+    },
+    {
+      "kind": "userns",
+      "access": "block"
+    },
+    {
+      "kind": "io_uring",
+      "action": "sqpoll",
+      "access": "allow"
+    },
+    {
+      "kind": "io_uring",
+      "action": "override_creds",
+      "access": "allow"
+    },
+    {
+      "kind": "io_uring",
+      "action": "sqpoll",
+      "access": "allow"
+    },
+    {
+      "kind": "io_uring",
+      "action": "sqpoll",
+      "access": "block"
+    },
+    {
+      "kind": "limit",
+      "resource": "nofile",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "nproc",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "as",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "data",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "stack",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "rss",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "memlock",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "cpu",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "fsize",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "core",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "locks",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "msgqueue",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "rtprio",
+      "value": 99
+    },
+    {
+      "kind": "limit",
+      "resource": "sigpending",
+      "value": 99
+    },
+    {
+      "kind": "abstraction",
+      "name": "org.example.Service"
+    }
+  ]
+}

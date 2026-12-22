@@ -1,15 +1,33 @@
 use std::fmt::Write;
 
+use serde::Serialize;
+
 use crate::Refusal;
 use crate::rule::conflict::check_pair;
 use crate::rule::literal::{check_name, check_path, check_profile};
 use crate::rule::{
     Abstraction, Access, Bind, Dbus, DbusAction, Execute, Family, Limit, Mount, Network,
-    PathAccess, PathRule, Resource, Rule, Signal, Transition, Unix, UnixAction,
+    PathAccess, PathRule, Resource, Review, Rule, Signal, Transition, Unix, UnixAction,
 };
 
 const RULE_LIMIT: usize = 64;
 const POLICY_LIMIT: usize = 32_000;
+/// The largest number JavaScript holds exactly.
+const JSON_LIMIT: u64 = (1 << 53) - 1;
+
+/// The policy text of a list of rules, and what each one means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Preview {
+    pub policy: String,
+    pub rules: Vec<Review>,
+}
+
+pub fn preview(rules: &[Rule]) -> Result<Preview, Refusal> {
+    Ok(Preview {
+        policy: render(rules)?,
+        rules: rules.iter().map(Rule::review).collect(),
+    })
+}
 
 /// Checks the rules, alone and together, and writes them as AppArmor policy.
 pub fn render(rules: &[Rule]) -> Result<String, Refusal> {
@@ -329,8 +347,8 @@ fn check_limit(rule: &Limit) -> Result<(), Refusal> {
     if rule.resource == Resource::RealtimePriority && rule.value > 99 {
         return Err(Refusal::new("Choose a real-time priority up to 99."));
     }
-    // The parser reads larger numbers as negative or unlimited.
-    if rule.value > i64::MAX as u64 {
+    // Larger numbers lose digits in the desktop's JSON.
+    if rule.value > JSON_LIMIT {
         return Err(Refusal::new("Choose a smaller limit."));
     }
     Ok(())
