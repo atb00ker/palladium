@@ -39,7 +39,7 @@ Run `make check` before considering work done. If a check cannot run here, say s
 
 - The desktop never runs as root. Only `apps/helper` does, through polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
 - `packages/domain` does no IO. Every value a rule writes into policy text goes through `rule/literal.rs`.
-- A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `tests/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
+- A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `packages/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
 - Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
 - Vendor files and administrator text in `local/` stay byte for byte as they were.
 - Before `1.0.0` there is no backward compatibility: no shims or fallbacks, delete old code when it is replaced.

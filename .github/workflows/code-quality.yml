@@ -162,7 +162,7 @@ jobs:
         run: pnpm boundaries
 
       - name: Validate the menu entry
-        run: desktop-file-validate data/palladium.desktop
+        run: desktop-file-validate apps/dap/packaging/palladium.desktop
 
       - name: Enforce every kind of rule in a virtual machine
         run: |

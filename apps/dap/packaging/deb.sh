@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds target/packages/palladium_VERSION_amd64.deb from a finished release build.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 
 version="$1"
 root="target/packages/deb"

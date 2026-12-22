@@ -10,7 +10,7 @@ The Tauri 2 window for Linux, a small shell around the `apps/web` build. It runs
 | Tests | `tests/config.rs` (no remote origin, no extra permission) and `tests/rules.rs` (the engine accepts what the forms write) |
 | Icons | `icons/`, made from `icon.svg` |
 
-`make deb rpm` builds the packages with the scripts in [`packaging`](../../packaging), because they also install the root helper and its polkit action.
+`make deb rpm` builds the packages with the scripts in [`packaging`](packaging), because they also install the root helper and its polkit action.
 
 ## Linux Setup
 

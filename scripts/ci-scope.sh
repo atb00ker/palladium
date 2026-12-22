@@ -21,8 +21,8 @@ classify() (
       apps/web/tests/fixtures/*) rust=true web=true ;;
       apps/web/*) web=true ;;
       apps/dap/package.json) rust=true web=true ;;
-      apps/ctl/*|apps/dap/*|apps/helper/*|packages/domain/*|packages/native/*|tests/*|\
-      data/*|packaging/*|scripts/tests/*|\
+      apps/ctl/*|apps/dap/*|apps/helper/*|packages/domain/*|packages/enforcement/*|packages/native/*|\
+      scripts/tests/*|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|rustfmt.toml|Makefile)
         rust=true ;;
       *) return 1 ;;
