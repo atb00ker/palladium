@@ -16,6 +16,7 @@ Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a
 | Screens | `apps/web`, [page titles](.claude/rules/document-titles.md), [shared styles](.claude/rules/shared-css-styles.md) and [import paths](.claude/rules/import-paths.md) |
 | Desktop window | [apps/dap](apps/dap/README.md) and [boundary checks](boundaries.config.mjs) |
 | Command line | `apps/ctl` and [palladiumctl](docs/palladiumctl.md) |
+| AI | `packages/tools`, `packages/assistant`, [assistant](docs/assistant.md) and [MCP](docs/mcp.md) |
 | Maintenance | [Dependency updates](docs/dependency-updates.md) |
 
 Read applicable [path rules](.claude/rules/) for the files you touch.
@@ -41,6 +42,8 @@ Run `make check` before considering work done. If a check cannot run here, say s
 - `packages/domain` does no IO. Every value a rule writes into policy text goes through `rule/literal.rs`.
 - A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `packages/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
 - Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
+- An AI reads and proposes. No tool applies a change or confirms high-impact rules, only a person in the window does.
+- Network access stays in `packages/assistant`, and only after a person set a provider up. Keys never go to the web view, logs or files.
 - Vendor files and administrator text in `local/` stay byte for byte as they were.
 - Before `1.0.0` there is no backward compatibility: no shims or fallbacks, delete old code when it is replaced.
 - No em-dashes in docs, comments or commit messages.

@@ -1,6 +1,7 @@
 //! Palladium for Linux: the web app in a Tauri 2 window. It runs as the normal user. Changes go
 //! through the root helper, which checks everything again.
 
+mod assistant;
 mod commands;
 
 use tracing_subscriber::EnvFilter;
@@ -12,6 +13,9 @@ fn main() {
         .init();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(std::sync::Arc::new(
+            palladium_assistant::Assistant::default(),
+        ))
         .invoke_handler(tauri::generate_handler![
             commands::overview,
             commands::review,
@@ -23,6 +27,15 @@ fn main() {
             commands::pick,
             commands::path_kind,
             commands::resolve,
+            assistant::proposals,
+            assistant::dismiss_proposal,
+            assistant::assistant_status,
+            assistant::configure_assistant,
+            assistant::forget_assistant,
+            assistant::assistant_models,
+            assistant::ask_assistant,
+            assistant::stop_assistant,
+            assistant::reset_assistant,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

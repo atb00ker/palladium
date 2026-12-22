@@ -3,6 +3,7 @@ import { AppList } from "@web/components/Apps/AppList";
 import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
 import Button from "@web/components/Button/Button";
 import path from "@web/routes/path";
+import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useEffect, useRef, useState } from "react";
 import {
@@ -14,6 +15,7 @@ import {
   LuRefreshCw,
   LuSearch,
   LuShieldCheck,
+  LuSparkles,
   LuUndo2,
 } from "react-icons/lu";
 import { NavLink, useNavigate } from "react-router-dom";
@@ -21,12 +23,14 @@ import { NavLink, useNavigate } from "react-router-dom";
 const PAGES = [
   { to: path.home, label: "Overview", icon: LuHouse },
   { to: path.sets, label: "Rule Sets", icon: LuLayers },
+  { to: path.assistant, label: "Assistant", icon: LuSparkles },
   { to: path.system, label: "This Machine", icon: LuActivity },
 ];
 
 export const Sidebar: FC = () => {
   const { overview, isPractice, setPractice, isLoading, isApplying, refresh, drafts } =
     useProfiles();
+  const { proposals } = useAssistant();
   const [query, setQuery] = useState("");
   const [origin, setOrigin] = useState<OriginChoice>("all");
   const [isAdding, setAdding] = useState(false);
@@ -82,6 +86,12 @@ export const Sidebar: FC = () => {
           >
             <page.icon aria-hidden className="size-4 shrink-0" />
             {page.label}
+            {page.to === path.assistant && proposals.length > 0 && (
+              <span className="ml-auto rounded-full bg-blue-600 px-2 font-medium text-white text-xs">
+                {proposals.length}
+                <span className="sr-only"> waiting</span>
+              </span>
+            )}
           </NavLink>
         ))}
       </nav>

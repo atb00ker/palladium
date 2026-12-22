@@ -1,5 +1,6 @@
 import { Notice } from "@web/components/Layout/Notice";
 import AppPage from "@web/routes/app/page";
+import AssistantPage from "@web/routes/assistant/page";
 import HomePage from "@web/routes/home/page";
 import path from "@web/routes/path";
 import SetPage from "@web/routes/set/page";
@@ -24,6 +25,7 @@ export function AppRouter() {
         <Route path={path.app} element={<AppPage />} />
         <Route path={path.sets} element={<SetsPage />} />
         <Route path={path.set} element={<SetPage />} />
+        <Route path={path.assistant} element={<AssistantPage />} />
         <Route path={path.system} element={<SystemPage />} />
         <Route path={path.other} element={<Navigate to={path.home} replace />} />
       </Routes>

@@ -1,6 +1,6 @@
 // The window's commands (`apps/dap/src/commands.rs`). Every check runs again in the engine and,
 // for a change, in the root helper.
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 /** A rule as the engine reads it: its kind and the fields of that kind (`docs/palladiumctl.md`). */
 export type Rule = { kind: string; [field: string]: string | number | boolean };
@@ -67,9 +67,40 @@ export type SavedSet = { set: RuleSet; revision: string | null; accept_high_impa
 
 type Removal = { filename: string; revision: string };
 
-/** What the root helper can do besides changing the rules of a profile. */
+/** What the root helper can do. */
 export type Change =
-  { add: Addition } | { remove: Removal } | { save_set: SavedSet } | { remove_set: Removal };
+  | { edit: Request }
+  | { add: Addition }
+  | { remove: Removal }
+  | { save_set: SavedSet }
+  | { remove_set: Removal };
+
+export type ProposedRule = { rule: Rule; review: Review };
+
+/** A change that an AI asks for. It waits until a person applies or dismisses it. */
+export type Proposal = {
+  id: string;
+  /** The program that asked, by its own account. */
+  source: string;
+  reason: string;
+  change: Change;
+  title: string;
+  added: ProposedRule[];
+  removed: ProposedRule[];
+  /** Why it cannot be applied any more. */
+  problem: string | null;
+};
+
+export type ProviderId = "anthropic" | "openai" | "gemini" | "openrouter" | "ollama" | "custom";
+
+export type AssistantSettings = { provider: ProviderId; model: string; address?: string };
+
+export type AssistantStatus = {
+  settings: AssistantSettings | null;
+  has_key: boolean;
+  /** Whether the key outlives this window. */
+  is_key_saved: boolean;
+};
 
 export type PathKind = "file" | "folder";
 
@@ -96,6 +127,22 @@ export const api = {
   checkAddition: (addition: Addition) => invoke<void>("check_addition", { addition }),
   checkSet: (saved: SavedSet) => invoke<void>("check_set", { saved }),
   change: (change: Change) => invoke<void>("change", { change }),
+  proposals: () => invoke<Proposal[]>("proposals"),
+  dismissProposal: (id: string) => invoke<void>("dismiss_proposal", { id }),
+  assistantStatus: () => invoke<AssistantStatus>("assistant_status"),
+  configureAssistant: (settings: AssistantSettings, key: string | null) =>
+    invoke<AssistantStatus>("configure_assistant", { settings, key }),
+  forgetAssistant: () => invoke<AssistantStatus>("forget_assistant"),
+  assistantModels: (settings: AssistantSettings, key: string | null) =>
+    invoke<string[]>("assistant_models", { settings, key }),
+  /** Answers a question. `onStep` hears what the assistant looks at. */
+  askAssistant: (question: string, onStep: (step: string) => void) => {
+    const steps = new Channel<string>();
+    steps.onmessage = onStep;
+    return invoke<string>("ask_assistant", { question, steps });
+  },
+  stopAssistant: () => invoke<void>("stop_assistant"),
+  resetAssistant: () => invoke<void>("reset_assistant"),
   pick: (kind: PathKind) => invoke<string | null>("pick", { kind }),
   /** The path behind any links. Nothing when there is no file. */
   resolve: (path: string) => invoke<string | null>("resolve", { path }),

@@ -1,6 +1,6 @@
 //! Palladium without a window. Requests and results are JSON on standard input and output.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 
 use palladium_domain::Refusal;
@@ -8,6 +8,8 @@ use palladium_domain::rule::{Rule, preview};
 use palladium_native::change::Change;
 use palladium_native::commit::Request;
 use palladium_native::{Error, System};
+use palladium_tools::proposals::Proposals;
+use palladium_tools::rpc::Server;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -23,6 +25,7 @@ Usage: palladiumctl COMMAND
   apps             Applications without limits, and what each profile is for
   sets             The rule sets that apps can share
   change < CHANGE  Ask for authorization, then add or remove apps and rule sets
+  mcp              Serve an AI client on standard input and output (docs/mcp.md)
 
 A request is {\"filename\", \"revision\", \"rules\", \"accept_high_impact\"}. A change is described in
 docs/palladiumctl.md.
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
         ["apps"] => print(&system.applications()),
         ["sets"] => print(&system.sets()),
         ["change"] => read::<Change>().and_then(|change| system.authorize(&change)),
+        ["mcp"] => serve(system),
         ["check"] => read::<Request>().and_then(|request| system.check(&request)),
         ["apply"] => read()
             .and_then(|request| system.apply(&request))
@@ -56,6 +60,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Answers an MCP client, one message per line, until it closes the input.
+fn serve(system: System) -> Result<(), Error> {
+    let proposals = Proposals::of_user().ok_or_else(|| {
+        Error::refused("Your home folder is unknown, so proposals have no place.")
+    })?;
+    let mut server = Server::new(system, proposals);
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(answer) = server.answer(&line) {
+            print(&answer)?;
+        }
+    }
+    Ok(())
 }
 
 fn review() -> Result<(), Error> {

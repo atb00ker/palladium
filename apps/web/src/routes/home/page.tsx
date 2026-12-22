@@ -1,5 +1,6 @@
 import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
 import { AppChecklist } from "@web/components/Apps/AppChecklist";
+import { ProposalList } from "@web/components/Assistant/ProposalList";
 import Button from "@web/components/Button/Button";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import path, { newSetPath } from "@web/routes/path";
@@ -46,6 +47,7 @@ const HomePage: FC = () => {
           </Button>
         )}
       </Status>
+      <ProposalList />
       {(overview.profiles.length > 0 || !overview.problem) && (
         <div className="grid gap-4 sm:grid-cols-3">
           <Count value={yours} label="Your Apps With Rules" />

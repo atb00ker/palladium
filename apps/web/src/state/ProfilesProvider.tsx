@@ -42,6 +42,8 @@ type ProfilesContextValue = {
   removeApp: (profile: Profile) => Promise<void>;
   saveSet: (saved: SavedSet) => Promise<void>;
   removeSet: (set: StoredSet) => Promise<void>;
+  /** Makes a change on this machine that a person reviewed elsewhere. */
+  applyChange: (change: Change) => Promise<void>;
   /** Whether an installed profile has pending changes or a change is being applied. */
   hasPendingWork: boolean;
   isApplying: boolean;
@@ -146,6 +148,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
           ...current,
           sets: current.sets.filter((item) => item.filename !== set.filename),
         })),
+      applyChange: (request) => change(request, (current) => current),
       hasPendingWork: isApplying || Object.keys(systemDrafts).length > 0,
       isApplying,
     };

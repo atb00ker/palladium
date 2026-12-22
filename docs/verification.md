@@ -33,10 +33,11 @@ Retest both the intended operation and an operation that should remain blocked. 
 | --- | --- |
 | Virtual machine, Ubuntu kernels 6.8.0-155 and 7.0.0-44, AppArmor 4.0.1 | 29 cases through the installed root helper. Every kind of rule, tried before, with and after the rule, against a real kernel. A program added by path, with a rule set, inherited by the program it starts, changed and removed again. Two refusals of rules that an older feature ABI would ignore. CI repeats this on each change. |
 | Rust tests with a temporary policy tree | Stale and concurrent edits, preserved bytes and permissions, untrusted files, malformed requests, failed compilation, failed reload, incomplete recovery, missing features, high-impact confirmation, added and removed apps, rule sets that several apps use, rollback of all of them and authorization outcomes. |
+| Rust tests of the assistant and MCP server | Proposals never carry a high-impact confirmation, stale and invalid ones are refused, private file modes, conversations with a fake provider in both formats, addresses that need `https`. |
 | Web tests in Node | Every option of every rule form, compared with a file that the Rust tests give to the engine. Pending changes, undo and profiles that changed on disk. |
 | Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
 
-The graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.
+A real provider key, the desktop password store, the graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.
 
 Run the virtual machine test with `make test-enforcement`. It has no network and shares nothing with your system. Pass `KERNEL=/path/to/vmlinuz` to try another kernel with AppArmor built in.
 

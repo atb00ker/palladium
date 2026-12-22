@@ -6,7 +6,7 @@
 // dependencies; dev-dependencies are only compiled for tests and are not checked).
 
 const DESKTOP = ["palladium-dap", "tauri", "tauri-plugin-dialog"];
-const NETWORK = ["axum", "hyper", "reqwest", "ureq"];
+const NETWORK = ["axum", "hyper", "keyring", "reqwest", "ureq"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
 export default {
@@ -23,19 +23,26 @@ export default {
       severity: "error",
       comment: "packages/native is part of the root helper, so no window code may reach it",
       from: "palladium-native",
-      to: [...DESKTOP, ...NETWORK],
+      to: ["palladium-assistant", "palladium-tools", ...DESKTOP, ...NETWORK],
     },
     {
       name: "helper-no-desktop",
       severity: "error",
       comment: "apps/helper runs as root: no window or network code",
       from: "palladium-helper",
-      to: [...DESKTOP, ...NETWORK],
+      to: ["palladium-assistant", "palladium-tools", ...DESKTOP, ...NETWORK],
     },
     {
-      name: "desktop-local-only",
+      name: "tools-no-network",
       severity: "error",
-      comment: "The desktop changes this machine only and never talks to a network",
+      comment: "packages/tools serves MCP on standard input and output only",
+      from: "palladium-tools",
+      to: ["palladium-assistant", ...DESKTOP, ...NETWORK],
+    },
+    {
+      name: "network-in-assistant-only",
+      severity: "error",
+      comment: "Only packages/assistant talks to a network, with the provider a person set up",
       from: "palladium-dap",
       to: NETWORK,
     },

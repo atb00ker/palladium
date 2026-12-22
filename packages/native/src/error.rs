@@ -17,7 +17,7 @@ pub enum Error {
 }
 
 impl Error {
-    pub(crate) fn refused(message: &'static str) -> Self {
+    pub fn refused(message: &'static str) -> Self {
         Self::Refused(Refusal::new(message))
     }
 }
