@@ -123,6 +123,13 @@ impl Settings {
     }
 }
 
+/// Whether an address from `Settings::base` leads to this machine.
+pub(crate) fn is_loopback(address: &str) -> bool {
+    address
+        .parse::<Uri>()
+        .is_ok_and(|uri| uri.host().is_some_and(is_own_machine))
+}
+
 fn is_own_machine(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"

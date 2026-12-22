@@ -12,6 +12,6 @@ pub use kinds::{
     Resource, Rule, Set, Signal, SignalAction, SignalName, Transition, Transport, Unix, UnixAction,
     Unmount, Userns,
 };
-pub use literal::check_path;
+pub use literal::{check_path, is_hidden};
 pub use render::{Preview, UNIX_SETUP, preview, render, set_file, set_include};
 pub use review::{Impact, Review};

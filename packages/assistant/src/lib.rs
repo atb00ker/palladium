@@ -59,11 +59,18 @@ impl Assistant {
         }
     }
 
-    /// Saves the provider, and the key unless it stays the same. Starts a new conversation.
+    /// Saves the provider, and the key unless it stays the same. Forgets the key of another
+    /// address. Starts a new conversation.
     pub fn configure(&self, settings: &Settings, key: Option<&str>) -> Result<Status, Error> {
         settings.check()?;
         if let Some(key) = given(key) {
             self.keys.set(settings, key);
+        }
+        // Turning the assistant off later only knows the last address.
+        if let Some(previous) = Settings::load()
+            && previous.base()? != settings.base()?
+        {
+            self.keys.remove(&previous)?;
         }
         settings.save()?;
         self.reset();
@@ -135,6 +142,9 @@ impl Assistant {
         let instructions = format!("{INSTRUCTIONS}{STYLE}");
         messages.push(endpoint::question(question));
         for _ in 0..MAX_STEPS {
+            if self.is_stopped.load(Ordering::Relaxed) {
+                return Err(Error::Stopped);
+            }
             let Reply {
                 message,
                 text,

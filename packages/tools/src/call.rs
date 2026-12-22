@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::proposals::Proposals;
+use crate::proposals::{Proposals, uses_set};
 
 /// The kinds of rules as documented for people, so there is one description to keep right.
 const GUIDE: &str = include_str!("../../../docs/palladiumctl.md");
@@ -175,7 +175,7 @@ impl Desk<'_> {
             "allows_everything_else": profile.app.is_some(),
             "can_remove": profile.app.is_some(),
             "rules": profile.rules,
-            "rules_in_words": reviews(&profile.rules),
+            "rules_in_words": self.reviews(&profile.rules),
             "rules_it_came_with": profile.existing,
         }))
     }
@@ -189,14 +189,14 @@ impl Desk<'_> {
             .map(|StoredSet { set, .. }| {
                 let users: Vec<&str> = profiles
                     .iter()
-                    .filter(|profile| uses(&profile.rules, &set.name))
+                    .filter(|profile| uses_set(&profile.rules, &set.name))
                     .map(|profile| profile.filename.as_str())
                     .collect();
                 json!({
                     "name": set.name,
                     "is_default": set.is_default,
                     "rules": set.rules,
-                    "rules_in_words": reviews(&set.rules),
+                    "rules_in_words": self.reviews(&set.rules),
                     "used_by": users,
                 })
             })
@@ -354,7 +354,10 @@ impl Desk<'_> {
             .find_set(&input.name)
             .ok_or_else(|| Error::refused("There is no rule set with this name."))?;
         let profiles = self.system.discover().profiles;
-        if profiles.iter().any(|item| uses(&item.rules, &input.name)) {
+        if profiles
+            .iter()
+            .any(|item| uses_set(&item.rules, &input.name))
+        {
             return Err(Error::refused(
                 "Apps still use this rule set. Take it out of them first.",
             ));
@@ -380,6 +383,7 @@ impl Desk<'_> {
             "title": described.as_ref().map(|item| &item.title),
             "adds": described.as_ref().map(|item| &item.added),
             "removes": described.as_ref().map(|item| &item.removed),
+            "reaches": described.as_ref().map(|item| &item.reaches),
         }))
     }
 
@@ -399,22 +403,16 @@ impl Desk<'_> {
         self.system.show(app)
     }
 
+    fn reviews(&self, rules: &[Rule]) -> Vec<Review> {
+        rules.iter().map(|rule| self.system.review(rule)).collect()
+    }
+
     fn find_set(&self, name: &str) -> Option<StoredSet> {
         self.system
             .sets()
             .into_iter()
             .find(|stored| stored.set.name == name)
     }
-}
-
-fn uses(rules: &[Rule], set: &str) -> bool {
-    rules
-        .iter()
-        .any(|rule| matches!(rule, Rule::Set(rule) if rule.name == set))
-}
-
-fn reviews(rules: &[Rule]) -> Vec<Review> {
-    rules.iter().map(Rule::review).collect()
 }
 
 /// The program behind any links, because AppArmor sees only that.

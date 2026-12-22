@@ -9,6 +9,7 @@ pub mod sets;
 mod error;
 mod features;
 mod files;
+mod impact;
 mod packages;
 mod parser;
 mod plan;

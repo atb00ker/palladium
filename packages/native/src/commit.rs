@@ -7,7 +7,7 @@ use palladium_domain::policy::{Policy, Source};
 use palladium_domain::rule::{Rule, Transition, UNIX_SETUP, render, set_file};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{check_impact, check_revision};
+use crate::change::check_revision;
 use crate::files::Trust;
 use crate::plan::{FileChange, Plan};
 use crate::{Error, System};
@@ -28,7 +28,7 @@ impl System {
     pub(crate) fn commit(&self, request: &Request) -> Result<(), Error> {
         // Both binaries exist before anything touches the disk. Loading either skips all caches.
         let (policy, plan) = self.plan_edit(request, Trust::Administrator)?;
-        check_impact(&policy.rules, &request.rules, request.accept_high_impact)?;
+        self.check_impact(&policy.rules, &request.rules, request.accept_high_impact)?;
         self.check_loaded(&policy.source.name)?;
         self.check_targets(&request.rules)?;
         if policy != self.inspect(&request.filename, Trust::Administrator)? {
@@ -85,7 +85,16 @@ impl System {
         for rule in rules {
             match rule {
                 Rule::Set(rule) => {
-                    all.extend(self.read_set(&set_file(&rule.name)?, trust)?.set.rules);
+                    let stored = self.read_set(&set_file(&rule.name)?, trust)?;
+                    // Another spelling reads the same file, but hides who uses the set.
+                    if stored.set.name != rule.name {
+                        return Err(Refusal::new(format!(
+                            "The rule set is called {}.",
+                            stored.set.name
+                        ))
+                        .into());
+                    }
+                    all.extend(stored.set.rules);
                 }
                 Rule::Abstraction(rule) => self.check_abstraction(&rule.name, trust)?,
                 _ => {}
@@ -103,13 +112,17 @@ impl System {
     }
 
     pub(crate) fn check_loaded(&self, name: &str) -> Result<(), Error> {
-        let expected = format!("{name} (enforce)");
-        if !self.loaded()?.lines().any(|line| line == expected) {
+        if !self.is_enforced(name)? {
             return Err(Error::refused(
                 "This profile is not loaded in enforce mode. Check it with aa-status.",
             ));
         }
         Ok(())
+    }
+
+    fn is_enforced(&self, name: &str) -> Result<bool, Error> {
+        let expected = format!("{name} (enforce)");
+        Ok(self.loaded()?.lines().any(|line| line == expected))
     }
 
     pub(crate) fn is_loaded(&self, name: &str) -> Result<bool, Error> {
@@ -119,18 +132,56 @@ impl System {
         }))
     }
 
-    /// A program sent to a profile that is not loaded cannot start.
+    /// A program sent to a profile that is not loaded cannot start. One that is loaded without
+    /// being enforced would let the program do anything, which `Transition::Unconfined` is for.
     pub(crate) fn check_targets(&self, rules: &[Rule]) -> Result<(), Error> {
         for rule in rules {
             if let Rule::Execute(rule) = rule
                 && rule.transition == Transition::Profile
-                && let Some(profile) = &rule.profile
-                && !self.is_loaded(profile)?
             {
-                return Err(Refusal::new(format!("The profile {profile} is not loaded.")).into());
+                match &rule.profile {
+                    Some(profile) => self.check_target(profile)?,
+                    None => self.check_own_target(&rule.path)?,
+                }
             }
         }
         Ok(())
+    }
+
+    fn check_target(&self, profile: &str) -> Result<(), Error> {
+        if !self.is_loaded(profile)? {
+            return Err(Refusal::new(format!("The profile {profile} is not loaded.")).into());
+        }
+        if !self.is_enforced(profile)? {
+            return Err(Refusal::new(format!(
+                "The profile {profile} is loaded but limits nothing. Choose an enforced one."
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The kernel picks the profile here, so one of those for `program` must be enforced.
+    fn check_own_target(&self, program: &str) -> Result<(), Error> {
+        let names: Vec<String> = self
+            .attachments()
+            .into_iter()
+            .flat_map(|(_, attachments)| attachments)
+            .filter(|attachment| attachment.covers(program))
+            .map(|attachment| attachment.name)
+            .collect();
+        for name in &names {
+            if self.is_enforced(name)? {
+                return Ok(());
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(Refusal::new(format!(
+            "{program} has a profile that limits nothing. Add rules to that program first."
+        ))
+        .into())
     }
 
     fn loaded(&self) -> Result<String, Error> {

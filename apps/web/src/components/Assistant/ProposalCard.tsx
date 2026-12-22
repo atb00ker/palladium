@@ -45,6 +45,12 @@ export const ProposalCard: FC<{ proposal: Proposal }> = ({ proposal }) => {
           ))}
         </ul>
       )}
+      {proposal.removed.length > 0 && <p className="hint">Removing a block can restore access.</p>}
+      {proposal.reaches.length > 0 && (
+        <p className="text-sm [overflow-wrap:anywhere]">
+          {`Also changes ${proposal.reaches.join(", ")}.`}
+        </p>
+      )}
       {highImpact > 0 && !proposal.problem && (
         <ImpactConfirmation
           count={highImpact}

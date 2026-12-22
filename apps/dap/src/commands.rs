@@ -88,7 +88,7 @@ pub async fn overview() -> Result<Overview, Failure> {
 
 #[tauri::command]
 pub async fn review(rules: Vec<Rule>) -> Result<Preview, Failure> {
-    palladium_domain::rule::preview(&rules).map_err(|refusal| Error::from(refusal).into())
+    run(move || Ok(System::default().preview(&rules).map_err(Error::from)?)).await
 }
 
 #[tauri::command]

@@ -1,6 +1,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+use palladium_domain::policy::{Policy, Source};
+use palladium_domain::rule::{Rule, Set};
+use palladium_domain::set::RuleSet;
 use palladium_native::System;
 use palladium_native::change::Change;
 use palladium_tools::proposals::Proposals;
@@ -53,7 +56,7 @@ fn proposals_are_private_and_never_confirm_a_risk() {
         proposals,
     } = fixture();
     let proposal = proposals
-        .add("Client\u{1b}[2J", "One\nTwo\u{7}", addition(true))
+        .add("Client\u{1b}[2J", "One\nTwo\u{7}\u{202e}", addition(true))
         .unwrap();
     let data = folder.path().join("data/proposals");
     let file = data.join(format!("{}.json", proposal.id));
@@ -109,6 +112,52 @@ fn a_proposal_for_changed_rules_is_stale() {
     assert_eq!(described.problem, None);
     fs::write(system.profiles.join("local/example"), "# note\n").unwrap();
     assert!(proposals.describe(&system)[0].problem.is_some());
+}
+
+#[test]
+fn a_rule_set_proposal_names_what_it_changes() {
+    let Fixture {
+        folder: _folder,
+        system,
+        proposals,
+    } = fixture();
+    let set = |is_default: bool, access: &str| {
+        json!({"name": "Shared", "is_default": is_default, "rules": [
+            {"kind": "network", "access": access},
+        ]})
+    };
+    let stored: RuleSet = serde_json::from_value(set(true, "block")).unwrap();
+    let sets = system.profiles.join("abstractions/palladium");
+    fs::create_dir(&sets).unwrap();
+    fs::write(sets.join("shared"), stored.text().unwrap()).unwrap();
+    let uses = [Rule::Set(Set {
+        name: "Shared".to_owned(),
+    })];
+    let source = Source::parse(
+        "example",
+        fs::read(system.profiles.join("example")).unwrap(),
+    );
+    let local = Policy::parse(source.unwrap(), None).unwrap().updated(&uses);
+    fs::write(
+        system.profiles.join("local/example"),
+        local.unwrap().unwrap(),
+    )
+    .unwrap();
+
+    let change = json!({"save_set": {
+        "set": set(false, "allow"),
+        "revision": system.sets()[0].revision,
+    }});
+    proposals
+        .add("Client", "", serde_json::from_value(change).unwrap())
+        .unwrap();
+    let described = &proposals.describe(&system)[0];
+    assert_eq!(
+        described.title,
+        "Change the rule set Shared and stop starting new apps with it"
+    );
+    assert_eq!(described.reaches, ["example"]);
+    assert_eq!((described.added.len(), described.removed.len()), (1, 1));
 }
 
 #[test]
