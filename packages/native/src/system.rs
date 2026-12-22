@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Where AppArmor and Palladium live. Tests point it at a temporary folder.
 #[derive(Debug, Clone)]
@@ -52,14 +53,30 @@ impl Default for System {
     }
 }
 
+/// Starts one of the system's own programs. An AppImage points variables at the libraries it carries,
+/// and those must not reach them.
+pub(crate) fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C");
+    command
+}
+
 fn application_folders() -> Vec<PathBuf> {
     let folder = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let own = folder("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| folder("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let shared = folder("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    // An AppImage adds its own folder, which only holds Palladium, and can leave an empty name.
+    let image = folder("APPDIR");
+    let is_shared = |path: &PathBuf| {
+        path.is_absolute() && !image.as_ref().is_some_and(|image| path.starts_with(image))
+    };
     own.into_iter()
-        .chain(std::env::split_paths(&shared))
+        .chain(std::env::split_paths(&shared).filter(is_shared))
         .map(|folder| folder.join("applications"))
         .collect()
 }

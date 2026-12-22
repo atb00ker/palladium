@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Serialize;
 
 use crate::System;
+use crate::system::command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,9 +92,8 @@ impl System {
 
     /// Paths without an owner make dpkg fail, and it still prints the others.
     fn query(&self, arguments: &[String]) -> String {
-        Command::new(&self.package_query)
+        command(&self.package_query)
             .args(arguments)
-            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()

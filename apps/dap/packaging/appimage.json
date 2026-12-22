@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "active": true,
+    "linux": {
+      "deb": { "desktopTemplate": "packaging/palladium.desktop" }
+    }
+  }
+}

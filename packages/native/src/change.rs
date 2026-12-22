@@ -109,7 +109,9 @@ impl System {
             return Err(Error::refused("Request too large."));
         }
         let change: Change =
-            serde_json::from_slice(payload).map_err(|_| Error::refused("Invalid request."))?;
+            serde_json::from_slice(payload).map_err(|_| Error::refused(
+                "The installed Palladium helper does not know this change. Install the helper of the same version as this app.",
+            ))?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let lock = rustix::fs::open(&self.lock, flags, FileMode::RUSR | FileMode::WUSR)?;
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {

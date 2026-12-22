@@ -1,7 +1,7 @@
 //! What AppArmor stopped lately, from the system log, with the change that would allow it.
 
 use std::collections::HashSet;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use palladium_domain::denial::{Attempt, Denial};
 use palladium_domain::rule::{PathAccess, Rule, check_pair};
@@ -12,6 +12,7 @@ use crate::System;
 use crate::desktop::Profile;
 use crate::impact::Line;
 use crate::sets::StoredSet;
+use crate::system::command;
 
 /// Enough for a day of a chatty app. Older messages are left out first.
 const LINE_LIMIT: &str = "--lines=20000";
@@ -237,7 +238,7 @@ impl System {
     }
 
     fn journal(&self, arguments: &[&str]) -> String {
-        Command::new(&self.journal)
+        command(&self.journal)
             .args(["--quiet", "--no-pager", "--output=json"])
             .arg("--output-fields=MESSAGE,_SOURCE_REALTIME_TIMESTAMP,_AUDIT_ID")
             .args(arguments)

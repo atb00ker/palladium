@@ -35,7 +35,8 @@ Retest both the intended operation and an operation that should remain blocked. 
 | Rust tests with a temporary policy tree | Stale and concurrent edits, preserved bytes and permissions, untrusted files, malformed requests, failed compilation, failed reload, incomplete recovery, missing features, high-impact confirmation, added and removed apps, rule sets that several apps use, rollback of all of them and authorization outcomes. Log messages of every kind, hidden characters in them, profiles that cannot be told apart, and limits that go back to where they were when a load fails. |
 | Rust tests of the assistant and MCP server | Proposals never carry a high-impact confirmation, stale and invalid ones are refused, private file modes, conversations with a fake provider in both formats, addresses that need `https`. |
 | Web tests in Node | Every option of every rule form, compared with a file that the Rust tests give to the engine. Pending changes, undo and profiles that changed on disk. |
-| Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
+| Containers in CI: Debian 13, Ubuntu 22.04, Fedora 43 | The AppImage shows its window as a normal user, mounted through FUSE and unpacked without it, before and after the separate helper package is installed. |
+| Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install in place of the helper package, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
 
 A real provider key, the desktop password store, the graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.
 

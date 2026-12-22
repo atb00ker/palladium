@@ -3,7 +3,7 @@
 use std::fs::{self, FileType};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use palladium_domain::Refusal;
 use palladium_domain::app::App;
@@ -16,6 +16,7 @@ use crate::change::{Addition, Change, SavedSet};
 use crate::commit::Request;
 use crate::files::{Trust, read_policy};
 use crate::mode::{Running, Status};
+use crate::system::command;
 use crate::{Error, System};
 
 /// A profile file as shown to a person.
@@ -147,7 +148,7 @@ impl System {
     /// Asks for authorization and has the root helper make a change.
     pub fn authorize(&self, change: &Change) -> Result<(), Error> {
         let payload = serde_json::to_vec(change).map_err(|_| Error::refused("Invalid request."))?;
-        let mut child = Command::new(&self.pkexec)
+        let mut child = command(&self.pkexec)
             .arg("--disable-internal-agent")
             .arg(&self.helper)
             .stdin(Stdio::piped())
@@ -211,7 +212,8 @@ impl System {
         if !self.is_enabled() {
             return Some("Cannot confirm AppArmor is enabled. Check your Linux security settings.");
         }
-        (!self.can_authorize()).then_some("Install Palladium and pkexec to apply changes.")
+        (!self.can_authorize())
+            .then_some("Install the Palladium helper and polkit to apply changes.")
     }
 
     pub(crate) fn is_enabled(&self) -> bool {

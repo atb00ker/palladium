@@ -2,11 +2,12 @@
 //! change to the boot or service settings.
 
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Serialize;
 
 use crate::System;
+use crate::system::command;
 
 const SERVICE: &str = "apparmor.service";
 
@@ -71,9 +72,8 @@ impl System {
 
     /// Nothing without systemd or without this service, where something else loads the rules.
     fn is_service_enabled(&self) -> Option<bool> {
-        let output = Command::new(&self.service_query)
+        let output = command(&self.service_query)
             .args(["is-enabled", SERVICE])
-            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
