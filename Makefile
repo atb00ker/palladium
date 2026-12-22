@@ -1,4 +1,4 @@
-.PHONY: help build run check test test-desktop test-enforcement install uninstall deb rpm test-package
+.PHONY: help build run check test audit test-desktop test-enforcement install uninstall deb rpm test-package
 
 .DEFAULT_GOAL := help
 
@@ -14,6 +14,8 @@ help:
 	@echo "Targets:"
 	@echo "  build             Release binaries (needs: rustup target add $(TARGET))"
 	@echo "  run               Start the desktop from this checkout"
+	@echo "  test              Rust unit and integration tests"
+	@echo "  audit             Dependency advisories, licenses, and sources (needs cargo-deny and the network)"
 	@echo "  check             Format, lint and test, without root or a virtual machine"
 	@echo "  test-desktop      GTK tests (needs a display, or run under xvfb-run -a)"
 	@echo "  test-enforcement  Every kind of rule against a real kernel in a virtual machine"
@@ -28,13 +30,19 @@ run:
 	cargo build -p palladiumctl
 	PALLADIUMCTL="$(CURDIR)/target/debug/palladiumctl" $(PYTHON) -m palladium
 
+test:
+	cargo test --workspace
+
 check:
-	cargo fmt --all --check
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+	cargo fmt --all
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	bash scripts/lint-rust-imports.sh
 	$(MAKE) --no-print-directory test
 
-test:
-	cargo test --workspace --locked
+# The Security workflow runs the same checks; `deny.toml` holds the rules.
+audit:
+	@command -v cargo-deny >/dev/null || (echo "Install cargo-deny first: cargo install --locked cargo-deny" && false)
+	cargo deny --all-features check
 
 test-desktop:
 	cargo build -p palladiumctl
