@@ -2,7 +2,7 @@
 
 ## What Apply Does
 
-The UI reads profile files as the desktop user. An installed file is a candidate. The root helper checks live state only after authorization. The desktop sends a filename, a revision of the two source files, a bounded list of typed rules and whether new high-impact rules were confirmed to a fixed helper. The helper accepts no user-provided command, directory or raw policy. Use normal system administration permissions for installation. All parents of the installation must be trusted.
+The UI reads profile files as the desktop user. An installed file is a candidate. The root helper checks live state only after authorization. The window compiles a change with the installed parser as the normal user before it offers to apply it. The desktop sends a filename, a revision of the two source files, a bounded list of typed rules and whether new high-impact rules were confirmed to a fixed helper. The helper accepts no user-provided command, directory or raw policy. Use normal system administration permissions for installation. All parents of the installation must be trusted.
 
 1. Lock changes by this helper. Check ownership, links, modes, the exact include, the existing generated section and the revision. Refuse unsupported metadata on existing local files. Check for the exact label in enforce mode. Check securityfs for every kernel feature the rules need, and that named target profiles are loaded and included abstractions are root-owned.
 2. Ask the parser for the names in the original and proposed policies. Require the same single profile in both, with its own hats and child profiles. Compile both with cache access and loading disabled, treating warnings about unenforced and downgraded rules as errors. The preview substitutes the proposed local contents at the final include.
@@ -32,7 +32,7 @@ Retest both the intended operation and an operation that should remain blocked. 
 | --- | --- |
 | Virtual machine, Ubuntu kernels 6.8.0-155 and 7.0.0-44, AppArmor 4.0.1 | 28 cases through the installed root helper. Every kind of rule, tried before, with and after the rule, against a real kernel. Two refusals of rules that an older feature ABI would ignore. CI repeats this on each change. |
 | Rust tests with a temporary policy tree | Stale and concurrent edits, preserved bytes and permissions, untrusted files, malformed requests, failed compilation, failed reload, incomplete recovery, missing features, high-impact confirmation and authorization outcomes. |
-| Xvfb, GTK 3 | Navigation, edit, review, cancellation and practice. |
+| Web tests in Node | Every option of every rule form, compared with a file that the Rust tests give to the engine. Pending changes, undo and profiles that changed on disk. |
 | Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
 
 The graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.

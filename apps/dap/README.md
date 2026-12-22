@@ -1,0 +1,28 @@
+# Palladium: Desktop
+
+The Tauri 2 window for Linux, a small shell around the `apps/web` build. It runs as the normal user and never as root.
+
+| Part | Where |
+| --- | --- |
+| Entry point | `src/main.rs` |
+| Commands for the web app | `src/commands.rs`: profiles, review, check, apply and the desktop's file pickers |
+| Configuration | `tauri.conf.json` (window, Content Security Policy) and permissions in `capabilities/` |
+| Tests | `tests/config.rs` (no remote origin, no extra permission) and `tests/rules.rs` (the engine accepts what the forms write) |
+| Icons | `icons/`, made from `icon.svg` |
+
+`make deb rpm` builds the packages with the scripts in [`packaging`](../../packaging), because they also install the root helper and its polkit action.
+
+## Linux Setup
+
+Install the system libraries once on Debian or Ubuntu. The [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) list other distributions.
+
+```sh
+sudo apt-get install libwebkit2gtk-4.1-dev
+```
+
+| Command | Does |
+| --- | --- |
+| `make dev` | Runs the web dev server (:4000) and the window around it, with hot reload |
+| `make build` | Builds the window, the root helper and `palladiumctl` |
+
+`make dev` shows the installed profiles. Applying a change needs the installed helper, so it stays unavailable until a package is installed.

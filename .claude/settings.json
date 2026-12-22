@@ -14,6 +14,17 @@
       "Bash(make check)",
       "Bash(make build)",
       "Bash(bash scripts/lint-rust-imports.sh)",
+      "Bash(pnpm type-check)",
+      "Bash(pnpm test)",
+      "Bash(pnpm check *)",
+      "Bash(pnpm check:*)",
+      "Bash(pnpm boundaries)",
+      "Bash(pnpm biome *)",
+      "Bash(pnpm exec biome *)",
+      "Bash(pnpm exec markdownlint *)",
+      "Bash(pnpm --filter * type-check)",
+      "Bash(pnpm --filter * build)",
+      "Bash(node scripts/boundaries.mjs)",
       "Bash(git status *)",
       "Bash(git diff *)",
       "Bash(git log *)",
@@ -31,7 +42,14 @@
       "Bash(sudo *)",
       "Bash(docker *)",
       "Bash(cargo update *)",
-      "Bash(cargo add *)"
+      "Bash(cargo add *)",
+      "Bash(make dev)",
+      "Bash(make dev-web)",
+      "Bash(make install-deps)",
+      "Bash(pnpm install *)",
+      "Bash(pnpm install)",
+      "Bash(pnpm up *)",
+      "Bash(pnpm update *)"
     ]
   }
 }

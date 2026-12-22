@@ -6,6 +6,8 @@ use palladium_domain::Refusal;
 pub enum Error {
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error("Authorization cancelled. No changes were made.")]
+    Cancelled,
     #[error("Another change is in progress. Refresh and try again.")]
     Busy,
     #[error(

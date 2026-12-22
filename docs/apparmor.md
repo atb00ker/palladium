@@ -8,7 +8,7 @@ Suppose a photo viewer can open your Pictures folder but fails to save one capti
 2. Check `sudo aa-status` for the loaded profile, its mode and the process. For a known PID, read `/proc/PID/attr/apparmor/current` or the older `/proc/PID/attr/current`. The profile name can differ from the launcher, package or executable name. A helper process can run under another profile.
 3. Inspect a short interval locally. On systems with systemd, try `sudo journalctl -k --since "5 minutes ago" | grep 'apparmor='`. With auditd, look in the audit log. Match `profile`, `operation`, `name`, `requested_mask` and `denied_mask`. Logs can include private paths. Explicit denies can be quiet unless audited. A missing event alone proves little.
 4. Check ordinary permissions and parent directories. An AppArmor allow still leaves Unix ownership, ACLs, read-only mounts, namespaces and other security layers in place. A Flatpak portal, Snap policy or browser sandbox can impose its own limit.
-5. In Palladium, select the matching profile, add the smallest rule, review the change and approve the system prompt. Retry the exact action. Also check that an unrelated file remains protected. Remove the rule if it did not solve the problem.
+5. In Palladium, select the matching profile, add the smallest rule, choose **Review Changes** and approve the system prompt. Retry the exact action. Also check that an unrelated file remains protected. Remove the rule if it did not solve the problem.
 
 ## What a Profile Controls
 
@@ -39,20 +39,20 @@ A profile can incorporate variables, abstractions shared by many profiles, alias
 
 Rules normally accumulate at equal priority. An explicit deny takes precedence over an overlapping allow at that priority, even if the allow appears later. Some newer policy versions support different priorities, which can change this result. An existing deny may therefore make a new allow ineffective. Removing a Palladium rule restores the other policy's decision. For a block, that may mean renewed access.
 
-AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. The window does not add an `owner` qualifier. [`palladiumctl`](palladiumctl.md) can limit a rule to files owned by the user running the program.
+AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. **Only Files Owned by the User Running the App** adds the `owner` qualifier.
 
-**Existing Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. Consult the source view for advanced syntax. The editor displays its own saved and pending rules separately.
+**Existing Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. **Source Text** shows advanced syntax as written. **Your Rules** holds the rules Palladium manages, saved and pending.
 
 ![Plain-language summary of existing rules for the example photo viewer](existing.png)
 
 A useful exception is allowing a photo library while blocking a private album. Add a recursive read grant on Pictures, then a recursive block on Pictures/Private. The album name may remain visible at the top level. A grant inside a broader explicit block cannot undo it. Narrow the broader rule instead. These folder choices generate AppArmor glob patterns automatically. No regular expression or wildcard input is needed.
 
-## Options Outside the Basic Editor
+## Areas of AppArmor Policy
 
 | Area | What an administrator can express | Why it needs separate decisions |
 | --- | --- | --- |
 | File details | Append `a`, executable mapping `m`, locking `k`, linking `l`, owner conditions and link subsets | Append and write are distinct. Mapping executable code and hard links change trust assumptions. |
-| Execution | Inherit with `ix`, transition to another profile with `px` or `Px`, enter a child with `cx` or `Cx`, or execute unconfined with `ux` or `Ux` | Uppercase transitions request environment scrubbing. Losing confinement or falling back to inherited policy is consequential. The editor grants no execution transitions. |
+| Execution | Inherit with `ix`, transition to another profile with `px` or `Px`, enter a child with `cx` or `Cx`, or execute unconfined with `ux` or `Ux` | Uppercase transitions request environment scrubbing. Losing confinement or falling back to inherited policy is consequential. **Program** offers `ix`, `Px` and `Ux`, and marks the last as high impact. |
 | Communication | Unix sockets, signals, ptrace, D-Bus bus names, peers, paths and interfaces | Both endpoints and mediation support matter. D-Bus also depends on the bus implementation. |
 | Networking | Family, socket type, protocol and, on supporting stacks, address or port conditions | A broad IP socket rule cannot express a website allowlist. Check effective ABI before promising finer controls. |
 | Privilege and isolation | Linux capabilities, mounts, pivot_root, resource limits, user namespaces and io_uring where supported | Grants can affect the whole machine. AppArmor permission by itself cannot confer a missing Linux capability. |

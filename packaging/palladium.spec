@@ -8,10 +8,9 @@ BuildArch: x86_64
 
 # AppArmor itself is only recommended: Fedora has no package for it, and practice mode works
 # without one.
-Requires: python3 >= 3.10
-Requires: python3-gobject
+Requires: glibc >= 2.39
 Requires: gtk3
-Requires: adwaita-icon-theme
+Requires: webkit2gtk4.1
 Requires: /usr/bin/pkexec
 Recommends: apparmor-parser
 AutoReqProv: no
@@ -35,5 +34,6 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 /usr/bin/palladiumctl
 /usr/lib/palladium
 /usr/share/applications/palladium.desktop
+/usr/share/icons/hicolor/*/apps/palladium.*
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 %license /usr/share/licenses/palladium/LICENSE

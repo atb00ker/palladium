@@ -1,8 +1,10 @@
 /target/
-__pycache__/
-.ruff_cache/
-*.pyc
 
 # Claude Code personal overrides
 CLAUDE.local.md
 .claude/settings.local.json
+
+# Web and desktop
+node_modules/
+dist/
+/apps/dap/gen/schemas/

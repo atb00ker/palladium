@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use palladium_domain::Refusal;
-use palladium_domain::rule::{Review, Rule, render};
+use palladium_domain::rule::{Rule, preview};
 use palladium_native::commit::Request;
 use palladium_native::{Error, System};
 use serde::Serialize;
@@ -22,13 +22,6 @@ Usage: palladiumctl COMMAND
 
 A request is {\"filename\", \"revision\", \"rules\", \"accept_high_impact\"}.
 ";
-
-/// The policy text of a list of rules, and what each one means.
-#[derive(Serialize)]
-struct Preview {
-    policy: String,
-    rules: Vec<Review>,
-}
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -59,10 +52,7 @@ fn main() -> ExitCode {
 
 fn review() -> Result<(), Error> {
     let rules: Vec<Rule> = read()?;
-    print(&Preview {
-        policy: render(&rules)?,
-        rules: rules.iter().map(Rule::review).collect(),
-    })
+    print(&preview(&rules)?)
 }
 
 fn read<T: DeserializeOwned>() -> Result<T, Error> {
