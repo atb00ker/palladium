@@ -1,0 +1,133 @@
+import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
+import { AppList } from "@web/components/Apps/AppList";
+import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
+import Button from "@web/components/Button/Button";
+import path from "@web/routes/path";
+import { useProfiles } from "@web/state/ProfilesProvider";
+import { type FC, useEffect, useRef, useState } from "react";
+import {
+  LuActivity,
+  LuGraduationCap,
+  LuHouse,
+  LuLayers,
+  LuPlus,
+  LuRefreshCw,
+  LuSearch,
+  LuShieldCheck,
+  LuUndo2,
+} from "react-icons/lu";
+import { NavLink, useNavigate } from "react-router-dom";
+
+const PAGES = [
+  { to: path.home, label: "Overview", icon: LuHouse },
+  { to: path.sets, label: "Rule Sets", icon: LuLayers },
+  { to: path.system, label: "This Machine", icon: LuActivity },
+];
+
+export const Sidebar: FC = () => {
+  const { overview, isPractice, setPractice, isLoading, isApplying, refresh, drafts } =
+    useProfiles();
+  const [query, setQuery] = useState("");
+  const [origin, setOrigin] = useState<OriginChoice>("all");
+  const [isAdding, setAdding] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || document.querySelector("dialog[open]")) return;
+      if (event.key === "f") {
+        event.preventDefault();
+        search.current?.focus();
+      } else if (event.key === "r") {
+        // Without this the web view reloads the page and loses the pending changes.
+        event.preventDefault();
+        if (!isPractice && !isLoading && !isApplying) refresh();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isPractice, isLoading, isApplying, refresh]);
+
+  const switchMode = () => {
+    setPractice(!isPractice);
+    setQuery("");
+    navigate(path.home);
+  };
+
+  return (
+    <aside className="flex w-60 shrink-0 flex-col gap-3 border-line border-r bg-white py-4 lg:w-72 dark:bg-slate-900">
+      <header className="flex items-center gap-2 px-4">
+        <LuShieldCheck aria-hidden className="size-5 text-blue-600 dark:text-blue-400" />
+        <span className="flex-1 font-semibold text-lg">Palladium</span>
+        {!isPractice && (
+          <button
+            type="button"
+            className="icon-button"
+            onClick={refresh}
+            disabled={isLoading || isApplying}
+            aria-label="Refresh"
+            title="Refresh (Ctrl+R)"
+          >
+            <LuRefreshCw aria-hidden className={isLoading ? "animate-spin" : ""} />
+          </button>
+        )}
+      </header>
+      <nav aria-label="Pages" className="px-2">
+        {PAGES.map((page) => (
+          <NavLink
+            key={page.to}
+            to={page.to}
+            className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
+          >
+            <page.icon aria-hidden className="size-4 shrink-0" />
+            {page.label}
+          </NavLink>
+        ))}
+      </nav>
+      <div className="flex flex-col gap-2 border-line border-t px-4 pt-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold text-sm">Apps</h2>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Add App"
+            title="Add App"
+            disabled={!overview || Boolean(overview.problem)}
+            onClick={() => setAdding(true)}
+          >
+            <LuPlus aria-hidden />
+          </button>
+        </div>
+        <div className="relative">
+          <LuSearch aria-hidden className="absolute top-2.5 left-3 size-4 text-slate-400" />
+          <input
+            ref={search}
+            type="search"
+            className="field pl-9"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Find an App"
+            aria-label="Find an App"
+            title="Find an App (Ctrl+F)"
+          />
+        </div>
+        <OriginFilter value={origin} onChange={setOrigin} />
+      </div>
+      {overview ? (
+        <AppList overview={overview} drafts={drafts} origin={origin} query={query} />
+      ) : (
+        <div className="flex-1" />
+      )}
+      <footer className="border-line border-t px-4 pt-3">
+        <Button variant="white" onClick={switchMode} disabled={isApplying} className="w-full gap-2">
+          {isPractice ? <LuUndo2 aria-hidden /> : <LuGraduationCap aria-hidden />}
+          {isPractice ? "Leave Practice Mode" : "Practice Mode"}
+        </Button>
+      </footer>
+      {isAdding && overview && (
+        <AddAppsDialog overview={overview} chosen={[]} onClose={() => setAdding(false)} />
+      )}
+    </aside>
+  );
+};

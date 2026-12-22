@@ -1,36 +1,63 @@
+import { failureText, isCancelled } from "@web/api";
+import Button from "@web/components/Button/Button";
+import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
-import { PolicyText } from "@web/components/Profiles/PolicyText";
+import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import path from "@web/routes/path";
+import { profileTitle } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
 import { Navigate, useParams } from "react-router-dom";
 
-const TABS = ["Your Rules", "Existing Rules", "Source Text"] as const;
+const TABS = ["Your Rules", "Built-In Rules", "Source Text"] as const;
 
-const ProfilePage: FC = () => {
+const AppPage: FC = () => {
   const { filename } = useParams();
-  const { overview, isPractice } = useProfiles();
+  const { overview, isPractice, removeApp, isApplying } = useProfiles();
+  const [isRemoving, setRemoving] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
   const [tab, setTab] = useState<(typeof TABS)[number]>("Your Rules");
 
   if (!overview) return null;
   const profile = overview.profiles.find((item) => item.filename === filename);
   if (!profile) return <Navigate to={path.home} replace />;
   const problem = profile.problem ?? overview.problem;
+  const title = profileTitle(overview, profile);
+
+  const remove = async () => {
+    setRemoving(false);
+    setFailure(null);
+    try {
+      await removeApp(profile);
+    } catch (error) {
+      if (!isCancelled(error)) setFailure(failureText(error));
+    }
+  };
 
   return (
     <>
-      <PageTitle page={profile.name} />
+      <PageTitle page={title} />
       <header className="border-line border-b bg-white px-6 pt-5 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <h1 className="font-semibold text-xl [overflow-wrap:anywhere]">{profile.name}</h1>
+          <h1 className="font-semibold text-xl [overflow-wrap:anywhere]">{title}</h1>
           {problem && <span className="badge">Read Only</span>}
+          {profile.app && !problem && (
+            <Button
+              variant="white"
+              className="ml-auto"
+              disabled={isApplying}
+              onClick={() => setRemoving(true)}
+            >
+              Remove All Limits
+            </Button>
+          )}
         </div>
         <p className="hint mt-1 [overflow-wrap:anywhere]">
-          {isPractice ? "Example profile" : `/etc/apparmor.d/${profile.filename}`}
+          {profile.app ?? `/etc/apparmor.d/${profile.filename}`}
         </p>
-        <nav aria-label="Profile" className="-mb-px mt-3 flex gap-5">
+        <nav aria-label="Rules" className="-mb-px mt-3 flex gap-5">
           {TABS.map((name) => (
             <button
               key={name}
@@ -48,6 +75,23 @@ const ProfilePage: FC = () => {
           ))}
         </nav>
       </header>
+      {failure && (
+        <div className="px-6 pt-5">
+          <Notice kind="error" title="The App Was Not Removed">
+            <p>{failure}</p>
+          </Notice>
+        </div>
+      )}
+      {isRemoving && (
+        <ConfirmDialog
+          title={`Remove All Limits From ${title}?`}
+          description="Palladium forgets this app and its rules, and it can do everything again. The app itself stays installed."
+          action="Remove All Limits"
+          cancel="Keep Limits"
+          onClose={() => setRemoving(false)}
+          onConfirm={remove}
+        />
+      )}
       {tab === "Your Rules" && (
         <RulesEditor
           key={`${isPractice}-${profile.filename}`}
@@ -56,11 +100,11 @@ const ProfilePage: FC = () => {
           problem={problem}
         />
       )}
-      {tab === "Existing Rules" && (
+      {tab === "Built-In Rules" && (
         <div className="page-body">
           <Notice kind="info">
-            These rules are on disk outside Palladium. Includes, conditions and other security
-            checks can change what works.
+            These rules came with the app or your system. Palladium shows them and leaves them
+            alone.
           </Notice>
           {profile.existing.length > 0 ? (
             <ul className="row-list">
@@ -79,8 +123,8 @@ const ProfilePage: FC = () => {
       {tab === "Source Text" && (
         <div className="page-body">
           <p className="hint">
-            The profile and the administrator's local file as written. Palladium keeps this text
-            unchanged, including anything it cannot explain.
+            What AppArmor reads for this app, as written. Palladium keeps this text unchanged,
+            including anything it cannot explain.
           </p>
           <PolicyText
             label="Source Text"
@@ -92,4 +136,4 @@ const ProfilePage: FC = () => {
   );
 };
 
-export default ProfilePage;
+export default AppPage;

@@ -41,9 +41,7 @@ Rules normally accumulate at equal priority. An explicit deny takes precedence o
 
 AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. **Only Files Owned by the User Running the App** adds the `owner` qualifier.
 
-**Existing Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. **Source Text** shows advanced syntax as written. **Your Rules** holds the rules Palladium manages, saved and pending.
-
-![Plain-language summary of existing rules for the example photo viewer](existing.png)
+**Built-In Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. **Source Text** shows advanced syntax as written. **Your Rules** holds the rules Palladium manages, saved and pending.
 
 A useful exception is allowing a photo library while blocking a private album. Add a recursive read grant on Pictures, then a recursive block on Pictures/Private. The album name may remain visible at the top level. A grant inside a broader explicit block cannot undo it. Narrow the broader rule instead. These folder choices generate AppArmor glob patterns automatically. No regular expression or wildcard input is needed.
 
@@ -59,9 +57,24 @@ A useful exception is allowing a photo library while blocking a private album. A
 | Composition | Tunables, abstractions, aliases, includes, hats, change_profile, namespaces and stacked profiles | One include can affect more than one program. A stacked restriction may remain binding. |
 | Diagnostics | Audit flags, quiet denies, complain mode, learning with aa-genprof and aa-logprof | Review every suggestion against intended behavior. Never train on untrusted input or accept the whole log indiscriminately. |
 
-## When Your App Is Missing or Read-Only
+## Apps That Palladium Adds
 
-Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. It does not invent a safe baseline for an unprofiled application. Many browser profiles shipped by Debian 13 use `flags=(unconfined)`. Those profiles are unsuitable for these controls. A package may also store policy outside the standard tree or generate it again at each update.
+Most desktop apps have no profile, or one with `flags=(unconfined)` that limits nothing. **Add App** gives such a program a profile named after its exact path, in a file of its own such as `/etc/apparmor.d/palladium.notes.1a2b3c4d`. An exact path wins over a wildcard, and over the unconfined profiles of Ubuntu.
+
+The profile starts by allowing everything, because a safe list of what an unknown app needs cannot be guessed. Your blocks take things away from there. This keeps the app working and protects what you name. It does not contain a hostile program as tightly as a profile written for it.
+
+- Programs the app starts follow its rules too. For that reason an added app cannot start Snap apps, whose launcher needs a profile of its own.
+- The app can still ask a service that is already running to do something for it, for example over D-Bus. Block that service as well when it matters.
+- The path counts. Updating a program in place keeps the rules. A new AppImage with another file name is a new app.
+- Programs that run with extra privileges (setuid), `apparmor_parser` and the helper of Palladium are refused.
+- Snap and Flatpak apps have a sandbox of their own and are not listed.
+- Restart the app after adding it. A running copy keeps running without limits.
+
+A rule set is an AppArmor abstraction in `/etc/apparmor.d/abstractions/palladium`. The first line of the file records its rules, and saving it reloads every app that includes it. It cannot be deleted while an app uses it.
+
+## When an App Is Read-Only
+
+Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. Profiles from a package that only log, are turned off or do not end with a local include stay as they are. A package may also store policy outside the standard tree or generate it again at each update.
 
 Check for a maintained profile from the distribution or application first. On a disposable test machine, an administrator can use `aa-genprof` for an executable, exercise only expected behavior, review suggestions with `aa-logprof`, then test an enforcing profile with `aa-enforce` and verify it with `aa-status`. The ordinary desktop user should never have to run Palladium as root.
 

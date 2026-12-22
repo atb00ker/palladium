@@ -1,6 +1,6 @@
 import { api, failureText } from "@web/api";
 import Button from "@web/components/Button/Button";
-import type { Field } from "@web/rules/fields";
+import type { Field, Option } from "@web/rules/fields";
 import { type FC, useId, useState } from "react";
 
 type RuleFieldProps = {
@@ -10,6 +10,15 @@ type RuleFieldProps = {
   suggestions: string[];
   onChange: (value: string | boolean) => void;
 };
+
+function choicesOf(field: Field, sets: string[]): Option[] | null {
+  if (field.type === "select") return field.options;
+  if (field.type !== "set") return null;
+  return [
+    { value: "", label: "Choose a Rule Set" },
+    ...sets.map((name) => ({ value: name, label: name })),
+  ];
+}
 
 export const RuleField: FC<RuleFieldProps> = ({ field, value, suggestions, onChange }) => {
   const id = useId();
@@ -29,6 +38,7 @@ export const RuleField: FC<RuleFieldProps> = ({ field, value, suggestions, onCha
     );
   }
 
+  const options = choicesOf(field, suggestions);
   const text = String(value);
   const shared = {
     id,
@@ -55,9 +65,9 @@ export const RuleField: FC<RuleFieldProps> = ({ field, value, suggestions, onCha
           <span className="hint font-normal"> (optional)</span>
         )}
       </label>
-      {field.type === "select" && (
+      {options && (
         <select {...shared} onChange={(event) => onChange(event.target.value)}>
-          {field.options.map((option) => (
+          {options.map((option) => (
             <option key={option.value} value={option.value}>
               {option.label}
             </option>

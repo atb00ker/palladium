@@ -1,5 +1,6 @@
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
+import { InfoButton } from "@web/components/Learn/InfoButton";
 import { CHOICES } from "@web/rules/choices";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import type { FC } from "react";
@@ -13,12 +14,12 @@ const HELP = [
   },
   {
     title: "An App Is Not Listed",
-    text: "An app without a profile runs without AppArmor limits. Look for a profile from your distribution or the app's developers first. Read the label of a running program to see which profile it uses.",
+    text: "Choose the plus next to Apps and pick it, or give the path of its program. Snap and Flatpak apps have a sandbox of their own and are not listed. To see which rules a running program follows, read its label.",
     command: "cat /proc/PID/attr/apparmor/current",
   },
   {
-    title: "A Profile Is Read Only",
-    text: "Palladium edits profiles that are enforced and end with an include of their own local file. Profiles that are disabled, only log violations or leave the app unconfined need an administrator.",
+    title: "An App Is Read Only",
+    text: "Its rules came from your system in a form Palladium does not change: turned off, only logging, or without a place for your own rules.",
     command: "sudo aa-status",
   },
   {
@@ -35,8 +36,8 @@ const SystemPage: FC = () => {
 
   return (
     <div className="page-body">
-      <PageTitle page="AppArmor Support" />
-      <h1 className="font-semibold text-xl">AppArmor Support</h1>
+      <PageTitle page="This Machine" />
+      <h1 className="font-semibold text-xl">This Machine</h1>
       {overview?.problem && (
         <Notice kind="warning" title="Changes Cannot Be Applied">
           <p>{overview.problem}</p>
@@ -47,11 +48,11 @@ const SystemPage: FC = () => {
       )}
       <section aria-labelledby="coverage" className="flex flex-col gap-3">
         <h2 id="coverage" className="font-semibold">
-          What This Kernel Enforces
+          What Your System Can Enforce
         </h2>
         {isPractice && <p className="hint">Practice Mode shows every kind of rule.</p>}
         {overview?.coverage ? (
-          <ul className="grid gap-x-8 gap-y-2 sm:grid-cols-2 xl:grid-cols-3">
+          <ul className="grid gap-x-8 gap-y-1 sm:grid-cols-2 xl:grid-cols-3">
             {CHOICES.filter((choice) => choice.category !== null).map((choice) => {
               const isEnforced = isSupported(choice.category ?? "");
               const Icon = isEnforced ? LuCheck : LuMinus;
@@ -62,6 +63,7 @@ const SystemPage: FC = () => {
                     className={`size-4 ${isEnforced ? "text-green-600 dark:text-green-400" : "text-slate-400"}`}
                   />
                   {choice.label}
+                  <InfoButton topic={choice.label} />
                   {!isEnforced && <span className="hint">Not enforced</span>}
                 </li>
               );

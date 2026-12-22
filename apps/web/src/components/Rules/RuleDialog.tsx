@@ -2,13 +2,14 @@ import { api, failureText, type Overview, type Rule } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { InfoButton } from "@web/components/Learn/InfoButton";
 import { ChoicePicker } from "@web/components/Rules/ChoicePicker";
 import { KindField } from "@web/components/Rules/KindField";
 import { RuleEffect } from "@web/components/Rules/RuleEffect";
 import { RuleField } from "@web/components/Rules/RuleField";
 import { type Choice, findChoice } from "@web/rules/choices";
-import type { Field } from "@web/rules/fields";
-import { buildRule, ruleValues, startValues, visibleFields } from "@web/rules/form";
+import type { Field, Values } from "@web/rules/fields";
+import { BLOCKING, buildRule, ruleValues, startValues, visibleFields } from "@web/rules/form";
 import { usePreview } from "@web/state/usePreview";
 import { type FC, type SyntheticEvent, useId, useState } from "react";
 
@@ -18,6 +19,10 @@ type RuleDialogProps = {
   original: Rule | null;
   /** The other rules of the profile. */
   others: Rule[];
+  /** Whether everything is allowed without rules, so a new rule starts as a block. */
+  isOpen: boolean;
+  /** Whether the rules belong to a rule set, which cannot hold another. */
+  isSet?: boolean;
   onSave: (rule: Rule) => void;
   onClose: () => void;
 };
@@ -26,12 +31,14 @@ export const RuleDialog: FC<RuleDialogProps> = ({
   overview,
   original,
   others,
+  isOpen,
+  isSet = false,
   onSave,
   onClose,
 }) => {
   const [choice, setChoice] = useState(original ? (findChoice(original.kind) ?? null) : null);
   const [kind, setKind] = useState(original?.kind ?? "");
-  const [values, setValues] = useState(original ? ruleValues(original) : {});
+  const [values, setValues] = useState(() => firstValues(original, isOpen));
   const [problem, setProblem] = useState<string | null>(null);
   const formId = useId();
 
@@ -48,15 +55,6 @@ export const RuleDialog: FC<RuleDialogProps> = ({
   const pick = (picked: Choice) => {
     setChoice(picked);
     changeKind(picked.kinds[0].value);
-  };
-
-  const suggestions = (field: Field): string[] => {
-    if (field.type !== "text") return [];
-    if (field.suggests === "abstractions") return overview.abstractions;
-    if (field.suggests === "profiles") {
-      return ["unconfined", ...overview.profiles.map((profile) => profile.name)];
-    }
-    return [];
   };
 
   const save = async (event: SyntheticEvent) => {
@@ -88,7 +86,11 @@ export const RuleDialog: FC<RuleDialogProps> = ({
           </Button>
         }
       >
-        <ChoicePicker coverage={overview.coverage} onPick={pick} />
+        <ChoicePicker
+          coverage={overview.coverage}
+          hasSets={isSet ? null : overview.sets.length > 0}
+          onPick={pick}
+        />
       </Dialog>
     );
   }
@@ -115,7 +117,10 @@ export const RuleDialog: FC<RuleDialogProps> = ({
         </>
       }
     >
-      <p className="hint">{choice.description}</p>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-sm">{choice.description}</p>
+        <InfoButton topic={choice.label} className="shrink-0" />
+      </div>
       <form id={formId} onSubmit={save} noValidate className="flex flex-col gap-4">
         <KindField choice={choice} kind={kind} onChange={changeKind} />
         {visibleFields(kind, values).map((field) => (
@@ -123,7 +128,7 @@ export const RuleDialog: FC<RuleDialogProps> = ({
             key={`${kind}-${field.name}`}
             field={field}
             value={values[field.name] ?? ""}
-            suggestions={suggestions(field)}
+            suggestions={suggest(field, overview)}
             onChange={(value) => {
               setValues((current) => ({ ...current, [field.name]: value }));
               setProblem(null);
@@ -136,6 +141,22 @@ export const RuleDialog: FC<RuleDialogProps> = ({
     </Dialog>
   );
 };
+
+function firstValues(original: Rule | null, isOpen: boolean): Values {
+  if (original) return ruleValues(original);
+  return isOpen ? BLOCKING : {};
+}
+
+/** What this machine has to offer for a field. */
+function suggest(field: Field, overview: Overview): string[] {
+  if (field.type === "set") return overview.sets.map((set) => set.name);
+  if (field.type !== "text") return [];
+  if (field.suggests === "abstractions") return overview.abstractions;
+  if (field.suggests === "profiles") {
+    return ["unconfined", ...overview.profiles.map((profile) => profile.name)];
+  }
+  return [];
+}
 
 /** A folder rule on a file, or the other way around, would match nothing. */
 async function checkPaths(rule: Rule): Promise<void> {

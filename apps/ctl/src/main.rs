@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use palladium_domain::Refusal;
 use palladium_domain::rule::{Rule, preview};
+use palladium_native::change::Change;
 use palladium_native::commit::Request;
 use palladium_native::{Error, System};
 use serde::Serialize;
@@ -19,8 +20,12 @@ Usage: palladiumctl COMMAND
   review < RULES   The policy text and plain-language effect of a list of rules
   check < REQUEST  Compile a change with the installed parser, without applying it
   apply < REQUEST  Ask for authorization and apply a change
+  apps             Applications without limits, and what each profile is for
+  sets             The rule sets that apps can share
+  change < CHANGE  Ask for authorization, then add or remove apps and rule sets
 
-A request is {\"filename\", \"revision\", \"rules\", \"accept_high_impact\"}.
+A request is {\"filename\", \"revision\", \"rules\", \"accept_high_impact\"}. A change is described in
+docs/palladiumctl.md.
 ";
 
 fn main() -> ExitCode {
@@ -32,6 +37,9 @@ fn main() -> ExitCode {
         ["show", filename] => system.show(filename).and_then(|profile| print(&profile)),
         ["features"] => system.coverage().and_then(|coverage| print(&coverage)),
         ["review"] => review(),
+        ["apps"] => print(&system.applications()),
+        ["sets"] => print(&system.sets()),
+        ["change"] => read::<Change>().and_then(|change| system.authorize(&change)),
         ["check"] => read::<Request>().and_then(|request| system.check(&request)),
         ["apply"] => read()
             .and_then(|request| system.apply(&request))

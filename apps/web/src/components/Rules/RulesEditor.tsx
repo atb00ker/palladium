@@ -2,16 +2,18 @@ import type { Overview, Profile, Rule } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { EditableRule } from "@web/components/Rules/EditableRule";
 import { EditorNotices } from "@web/components/Rules/EditorNotices";
 import { ReviewDialog } from "@web/components/Rules/ReviewDialog";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { countChanges, findChanges } from "@web/rules/changes";
+import { profileTitle } from "@web/rules/names";
 import { isStale } from "@web/state/drafts";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { usePreview } from "@web/state/usePreview";
 import { type FC, useRef, useState } from "react";
-import { LuPencil, LuPlus, LuTrash2, LuUndo2 } from "react-icons/lu";
+import { LuPlus, LuUndo2 } from "react-icons/lu";
 
 type RulesEditorProps = {
   overview: Overview;
@@ -59,8 +61,9 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="hint max-w-xl">
-            Rules you add on top of this profile. They apply to every user, and a block from another
-            rule still wins over an allow.
+            {profile.app
+              ? "This app can do everything except what you block here. Blocks also cover the programs it starts, for every user of this machine."
+              : "Rules you add on top of the ones this app came with. They apply to every user, and a block always wins over an allow."}
           </p>
           <Button
             ref={addButton}
@@ -73,39 +76,17 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
         </div>
         {refusal && <Notice kind="error">{refusal}</Notice>}
         <ul className="row-list" aria-label="Your Rules">
-          {rules.map((rule, index) => {
-            const review = preview?.rules[index];
-            const name = review?.title ?? "Rule";
-            return (
-              <RuleRow
-                key={JSON.stringify(rule)}
-                rule={rule}
-                review={review}
-                change={changes.added.includes(rule) ? "added" : undefined}
-              >
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={`Edit ${name}`}
-                  title="Edit"
-                  disabled={!isEditable}
-                  onClick={() => setOpen({ dialog: "rule", index })}
-                >
-                  <LuPencil aria-hidden />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={`Remove ${name}`}
-                  title="Remove"
-                  disabled={!isEditable}
-                  onClick={() => remove(index)}
-                >
-                  <LuTrash2 aria-hidden />
-                </button>
-              </RuleRow>
-            );
-          })}
+          {rules.map((rule, index) => (
+            <EditableRule
+              key={JSON.stringify(rule)}
+              rule={rule}
+              review={preview?.rules[index]}
+              isNew={changes.added.includes(rule)}
+              isDisabled={!isEditable}
+              onEdit={() => setOpen({ dialog: "rule", index })}
+              onRemove={() => remove(index)}
+            />
+          ))}
           {changes.removed.map((rule) => {
             const review = saved?.rules[profile.rules.indexOf(rule)];
             return (
@@ -129,7 +110,9 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
               <p className="hint mt-1">
                 {problem
                   ? "Practice Mode shows how rules work without changing this machine."
-                  : "Add a rule to allow or block a file, a program, the network and more."}
+                  : profile.app
+                    ? "Nothing is blocked yet. Add a rule to block a folder, the internet and more."
+                    : "Add a rule to allow or block a folder, the internet and more."}
               </p>
             </li>
           )}
@@ -153,6 +136,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
           overview={overview}
           original={open.index === null ? null : (rules[open.index] ?? null)}
           others={rules.filter((_, index) => index !== open.index)}
+          isOpen={profile.app !== null}
           onClose={() => setOpen(null)}
           onSave={(rule) => {
             save(
@@ -167,6 +151,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
       {open?.dialog === "review" && draft && (
         <ReviewDialog
           profile={profile}
+          title={profileTitle(overview, profile)}
           draft={draft}
           onClose={() => setOpen(null)}
           onApplied={() => {
@@ -178,7 +163,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
       {open?.dialog === "discard" && (
         <ConfirmDialog
           title="Discard Pending Changes?"
-          description="This brings back the rules saved for this profile."
+          description="This brings back the rules saved for this app."
           action="Discard Changes"
           onClose={() => setOpen(null)}
           onConfirm={() => {

@@ -1,0 +1,37 @@
+import type { Application } from "@web/api";
+import { AppInitial } from "@web/components/Apps/AppLink";
+import type { FC } from "react";
+
+type AppChecklistProps = {
+  label: string;
+  applications: Application[];
+  chosen: string[];
+  onChange: (chosen: string[]) => void;
+};
+
+/** Apps to pick from, by the path of their program. */
+export const AppChecklist: FC<AppChecklistProps> = ({ label, applications, chosen, onChange }) => (
+  <ul aria-label={label} className="row-list">
+    {applications.map(({ name, path }) => (
+      <li key={path}>
+        <label className="flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-700/50">
+          <input
+            type="checkbox"
+            className="size-4 shrink-0 accent-blue-600"
+            checked={chosen.includes(path)}
+            onChange={(event) =>
+              onChange(
+                event.target.checked ? [...chosen, path] : chosen.filter((item) => item !== path)
+              )
+            }
+          />
+          <AppInitial title={name} />
+          <span className="min-w-0">
+            <span className="block truncate font-medium text-sm">{name}</span>
+            <span className="hint block truncate">{path}</span>
+          </span>
+        </label>
+      </li>
+    ))}
+  </ul>
+);

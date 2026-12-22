@@ -17,7 +17,7 @@ export const ImpactConfirmation: FC<ImpactConfirmationProps> = ({
   onChange,
 }) => (
   <Notice kind="warning" title="High-Impact Change">
-    <p>These permissions can undo much of the protection this profile gives.</p>
+    <p>These permissions can undo much of the protection the other rules give.</p>
     <label className="mt-1 flex items-start gap-2 font-medium">
       <input
         type="checkbox"

@@ -1,12 +1,15 @@
 //! What the window can ask for. Each command works on a thread that may block: the parser takes
 //! a moment and an authorization prompt waits for a person.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use palladium_domain::features::Coverage;
 use palladium_domain::rule::{Preview, Rule};
+use palladium_native::applications::Applications;
+use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::desktop::{Discovery, Profile};
+use palladium_native::sets::StoredSet;
 use palladium_native::{Error, System};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
@@ -21,6 +24,10 @@ pub struct Overview {
     /// Nothing when the kernel does not say what it enforces.
     coverage: Option<Vec<Coverage>>,
     abstractions: Vec<String>,
+    applications: Applications,
+    sets: Vec<StoredSet>,
+    /// The person's own folder, for rules about private files.
+    home: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +69,9 @@ pub async fn overview() -> Result<Overview, Failure> {
             discovery: system.discover(),
             coverage: system.coverage().ok(),
             abstractions: system.abstractions(),
+            applications: system.applications(),
+            sets: system.sets(),
+            home: std::env::home_dir(),
         })
     })
     .await
@@ -80,6 +90,22 @@ pub async fn check(request: Request) -> Result<(), Failure> {
 #[tauri::command]
 pub async fn apply(request: Request) -> Result<Profile, Failure> {
     run(move || Ok(System::default().apply(&request)?)).await
+}
+
+#[tauri::command]
+pub async fn check_addition(addition: Addition) -> Result<(), Failure> {
+    run(move || Ok(System::default().check_addition(&addition)?)).await
+}
+
+#[tauri::command]
+pub async fn check_set(saved: SavedSet) -> Result<(), Failure> {
+    run(move || Ok(System::default().check_set(&saved)?)).await
+}
+
+/// Asks for authorization, then adds or removes programs and rule sets.
+#[tauri::command]
+pub async fn change(change: Change) -> Result<(), Failure> {
+    run(move || Ok(System::default().authorize(&change)?)).await
 }
 
 /// Shows the desktop's own file or folder picker. Nothing when the person cancelled.
@@ -108,6 +134,19 @@ pub async fn pick(app: AppHandle, kind: PathKind) -> Result<Option<String>, Fail
                     })
             })
             .transpose()
+    })
+    .await
+}
+
+/// The path of a file behind any links. Nothing when there is none.
+#[tauri::command]
+pub async fn resolve(path: String) -> Result<Option<String>, Failure> {
+    run(move || {
+        Ok(Path::new(&path)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_file())
+            .and_then(|path| path.into_os_string().into_string().ok()))
     })
     .await
 }

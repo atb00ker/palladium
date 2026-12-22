@@ -6,11 +6,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use palladium_domain::Refusal;
+use palladium_domain::app::App;
 use palladium_domain::features::Coverage;
 use palladium_domain::policy::is_profile_filename;
 use palladium_domain::rule::Rule;
 use serde::Serialize;
 
+use crate::change::{Addition, Change, SavedSet};
 use crate::commit::Request;
 use crate::files::{Trust, read_policy};
 use crate::{Error, System};
@@ -27,6 +29,8 @@ pub struct Profile {
     /// Rules outside Palladium, in plain language.
     pub existing: Vec<String>,
     pub sources: String,
+    /// The program, when Palladium added this profile.
+    pub app: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,7 +42,7 @@ pub struct Discovery {
 
 impl System {
     pub fn discover(&self) -> Discovery {
-        let Ok(entries) = fs::read_dir(&self.profiles) else {
+        if !self.profiles.is_dir() {
             return Discovery {
                 profiles: Vec::new(),
                 problem: Some(
@@ -46,12 +50,10 @@ impl System {
                         .to_owned(),
                 ),
             };
-        };
-        let mut profiles: Vec<Profile> = entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|filename| is_profile_filename(filename))
+        }
+        let mut profiles: Vec<Profile> = self
+            .profile_names()
+            .into_iter()
             .map(|filename| self.describe(filename))
             .collect();
         profiles.sort_by_cached_key(|profile| {
@@ -67,10 +69,17 @@ impl System {
         }
     }
 
+    pub(crate) fn profile_names(&self) -> Vec<String> {
+        names(&self.profiles, |kind| kind.is_file())
+            .filter(|filename| is_profile_filename(filename))
+            .collect()
+    }
+
     pub fn show(&self, filename: &str) -> Result<Profile, Error> {
         let policy = self.inspect(filename, Trust::Any)?;
         let explanation = policy.explain(filename);
         Ok(Profile {
+            app: App::parse(filename, &policy.source.text).map(|app| app.path().to_owned()),
             filename: filename.to_owned(),
             name: policy.source.name.clone(),
             revision: policy.revision(),
@@ -100,13 +109,35 @@ impl System {
 
     /// Compiles a request with the installed parser and changes nothing.
     pub fn check(&self, request: &Request) -> Result<(), Error> {
-        self.prepare(request, Trust::Any).map(|_| ())
+        self.plan_edit(request, Trust::Any).map(|_| ())
     }
 
-    /// Asks for authorization, applies a request and reads the result back.
+    /// Compiles new profiles and changes nothing.
+    pub fn check_addition(&self, addition: &Addition) -> Result<(), Error> {
+        self.plan_addition(addition, Trust::Any).map(|_| ())
+    }
+
+    pub fn check_set(&self, saved: &SavedSet) -> Result<(), Error> {
+        self.plan_set(saved, Trust::Any).map(|_| ())
+    }
+
+    /// Applies a request and reads the result back.
     pub fn apply(&self, request: &Request) -> Result<Profile, Error> {
-        let payload =
-            serde_json::to_vec(request).map_err(|_| Error::refused("Invalid request."))?;
+        self.authorize(&Change::Edit(request.clone()))?;
+        let profile = self.show(&request.filename).map_err(|_| {
+            Error::refused("Applied, but the file cannot be read back. Refresh before editing.")
+        })?;
+        if profile.rules != request.rules {
+            return Err(Error::refused(
+                "The file changed after applying. Refresh before editing.",
+            ));
+        }
+        Ok(profile)
+    }
+
+    /// Asks for authorization and has the root helper make a change.
+    pub fn authorize(&self, change: &Change) -> Result<(), Error> {
+        let payload = serde_json::to_vec(change).map_err(|_| Error::refused("Invalid request."))?;
         let mut child = Command::new(&self.pkexec)
             .arg("--disable-internal-agent")
             .arg(&self.helper)
@@ -142,15 +173,7 @@ impl System {
                 });
             }
         }
-        let profile = self.show(&request.filename).map_err(|_| {
-            Error::refused("Applied, but the file cannot be read back. Refresh before editing.")
-        })?;
-        if profile.rules != request.rules {
-            return Err(Error::refused(
-                "The file changed after applying. Refresh before editing.",
-            ));
-        }
-        Ok(profile)
+        Ok(())
     }
 
     fn describe(&self, filename: String) -> Profile {
@@ -165,6 +188,7 @@ impl System {
                 }
             }),
             existing: Vec::new(),
+            app: None,
             sources: read_policy(&self.profiles.join(&filename), Trust::Any)
                 .map(|source| String::from_utf8_lossy(&source).into_owned())
                 .unwrap_or_default(),

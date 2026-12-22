@@ -2,9 +2,9 @@ import { api, failureText, isCancelled, type Profile, type Rule } from "@web/api
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { PolicyText } from "@web/components/Profiles/PolicyText";
 import { CheckNotice, type CheckState } from "@web/components/Rules/CheckNotice";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
+import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { findChanges, missingRules } from "@web/rules/changes";
 import type { Draft } from "@web/state/drafts";
@@ -14,12 +14,20 @@ import { type FC, useCallback, useEffect, useState } from "react";
 
 type ReviewDialogProps = {
   profile: Profile;
+  /** What a person calls the app. */
+  title: string;
   draft: Draft;
   onApplied: () => void;
   onClose: () => void;
 };
 
-export const ReviewDialog: FC<ReviewDialogProps> = ({ profile, draft, onApplied, onClose }) => {
+export const ReviewDialog: FC<ReviewDialogProps> = ({
+  profile,
+  title,
+  draft,
+  onApplied,
+  onClose,
+}) => {
   const { isPractice, applyDraft, isApplying } = useProfiles();
   const { added, removed } = findChanges(profile.rules, draft.rules);
   const { preview, problem } = usePreview(draft.rules);
@@ -88,8 +96,8 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({ profile, draft, onApplied,
     >
       <p className="text-sm">
         {isPractice
-          ? `Updates the example ${profile.name} until you close Palladium.`
-          : `Changes ${profile.name} for every user and every app that runs under this profile. Vendor and administrator rules still apply.`}
+          ? `Updates the example ${title} until you close Palladium.`
+          : `Changes what ${title} can do, for every user of this machine. Other rules it came with still apply.`}
       </p>
       <ul className="row-list shrink-0" aria-label="Changes">
         {added.map((rule) => (
@@ -128,7 +136,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({ profile, draft, onApplied,
         <div className="mt-2 flex flex-col">
           <PolicyText
             label="Generated AppArmor Rules"
-            text={preview?.policy || "# This profile will have no Palladium rules."}
+            text={preview?.policy || "# This app will have no Palladium rules."}
           />
           {missingRules(draft.rules, added).length > 0 && (
             <p className="hint mt-2">Includes the rules that stay as they are.</p>

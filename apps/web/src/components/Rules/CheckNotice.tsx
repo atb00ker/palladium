@@ -12,17 +12,12 @@ type CheckNoticeProps = {
 /** What the installed parser says about a change that is not loaded yet. */
 export const CheckNotice: FC<CheckNoticeProps> = ({ check, onRetry }) => {
   if (check.state === "running") {
-    return (
-      <Notice kind="info">Checking the change with the AppArmor parser. Nothing is loaded.</Notice>
-    );
+    return <Notice kind="info">Checking the change with AppArmor. Nothing is applied yet.</Notice>;
   }
   if (check.state === "passed") {
     return (
-      <Notice kind="success" title="The AppArmor Parser Accepts This Change">
-        <p>
-          Applying asks for an administrator password and reloads the profile from disk, including
-          other administrator edits.
-        </p>
+      <Notice kind="success" title="AppArmor Accepts This Change">
+        <p>Applying asks for an administrator password. The rules then take effect at once.</p>
       </Notice>
     );
   }
