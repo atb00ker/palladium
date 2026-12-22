@@ -60,12 +60,11 @@ Files, folders and network sockets come first. The window also guides running pr
 | --- | --- |
 | `packages/domain` | Rules, rule sets, policy text, conflicts and explanations. No IO |
 | `packages/native` | Installed apps, profile files, the AppArmor parser, kernel features, applying and recovery |
+| `packages/enforcement` | Checks each kind of rule against a real kernel |
 | `apps/helper` | The program that runs as root |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |
-| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md) |
-| `tests/enforcement` | Checks each kind of rule against a real kernel |
-| `packaging` | `.deb` and `.rpm` |
+| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md), and the `.deb` and `.rpm` packages |
 
 Install the [system libraries](apps/dap/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
 

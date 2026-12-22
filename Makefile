@@ -76,10 +76,10 @@ install:
 	install -D -m 755 $(RELEASE)/palladium-helper $(APP)/apply
 	install -D -m 755 $(RELEASE)/palladiumctl $(DESTDIR)/usr/bin/palladiumctl
 	install -D -m 755 $(DESKTOP) $(DESTDIR)/usr/bin/palladium
-	install -D -m 644 data/palladium.desktop $(SHARE)/applications/palladium.desktop
+	install -D -m 644 apps/dap/packaging/palladium.desktop $(SHARE)/applications/palladium.desktop
 	install -D -m 644 apps/dap/icon.svg $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
 	for size in $(SIZES); do install -D -m 644 apps/dap/icons/$$size.png $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
-	install -D -m 644 data/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
+	install -D -m 644 apps/dap/packaging/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 uninstall:
 	rm -rf $(APP)
@@ -89,10 +89,10 @@ uninstall:
 	rm -f $(SHARE)/applications/palladium.desktop $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 deb: build
-	packaging/deb.sh $(VERSION)
+	apps/dap/packaging/deb.sh $(VERSION)
 
 rpm: build
-	packaging/rpm.sh $(VERSION)
+	apps/dap/packaging/rpm.sh $(VERSION)
 
 test-package:
 	scripts/tests/package.sh $(PACKAGE)
