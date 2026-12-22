@@ -3,6 +3,7 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use palladium_domain::app::App;
 use palladium_native::applications::Origin;
@@ -132,8 +133,15 @@ impl Machine {
 }
 
 fn write_script(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    // Another test may start a process at any moment. It would inherit a file this process has open
+    // for writing, and Linux refuses to run such a file. So a separate process writes the script.
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 fn report() -> Value {
