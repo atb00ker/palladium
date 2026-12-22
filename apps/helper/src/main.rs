@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
-use palladium_native::commit::REQUEST_LIMIT;
+use palladium_native::change::REQUEST_LIMIT;
 use palladium_native::{Error, System};
 
 fn main() -> ExitCode {

@@ -123,6 +123,7 @@ impl Rule {
             ),
             Self::Limit(rule) => Scope::new("limit", [Some(rule.resource.word())], false),
             Self::Abstraction(rule) => Scope::new("abstraction", [Some(&*rule.name)], false),
+            Self::Set(rule) => Scope::new("set", [Some(&*rule.name)], false),
         }
     }
 }

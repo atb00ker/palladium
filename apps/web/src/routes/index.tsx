@@ -1,7 +1,9 @@
 import { Notice } from "@web/components/Layout/Notice";
+import AppPage from "@web/routes/app/page";
 import HomePage from "@web/routes/home/page";
 import path from "@web/routes/path";
-import ProfilePage from "@web/routes/profile/page";
+import SetPage from "@web/routes/set/page";
+import SetsPage from "@web/routes/sets/page";
 import SystemPage from "@web/routes/system/page";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { Navigate, Route, Routes } from "react-router-dom";
@@ -12,14 +14,16 @@ export function AppRouter() {
     <>
       {failure && (
         <div className="p-4 pb-0">
-          <Notice kind="error" title="Profiles Could Not Be Refreshed">
+          <Notice kind="error" title="Your Apps Could Not Be Refreshed">
             <p>{failure}</p>
           </Notice>
         </div>
       )}
       <Routes>
         <Route path={path.home} element={<HomePage />} />
-        <Route path={path.profile} element={<ProfilePage />} />
+        <Route path={path.app} element={<AppPage />} />
+        <Route path={path.sets} element={<SetsPage />} />
+        <Route path={path.set} element={<SetPage />} />
         <Route path={path.system} element={<SystemPage />} />
         <Route path={path.other} element={<Navigate to={path.home} replace />} />
       </Routes>

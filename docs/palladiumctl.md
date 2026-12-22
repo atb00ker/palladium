@@ -1,6 +1,6 @@
 # palladiumctl
 
-The engine without a window. It reads and writes JSON, so the desktop and scripts use the same checks. It runs as your normal user. Only `apply` asks for authorization.
+The engine without a window. It reads and writes JSON, so the desktop and scripts use the same checks. It runs as your normal user. Only `apply` and `change` ask for authorization.
 
 | Command | Input | Output |
 | --- | --- | --- |
@@ -10,6 +10,9 @@ The engine without a window. It reads and writes JSON, so the desktop and script
 | `review` | A list of rules | The policy text, and each rule's title, effect and impact |
 | `check` | A request | Nothing when the change compiles. Loads nothing |
 | `apply` | A request | The profile as it is after the change |
+| `apps` | | Menu applications without limits, and the name and origin (`user` or `system`) of each profile's program |
+| `sets` | | The rule sets that apps can share |
+| `change` | A change | Nothing |
 
 A refused command prints the reason to standard error and exits with 1.
 
@@ -41,6 +44,19 @@ A refused command prints the reason to standard error and exits with 1.
    palladiumctl apply < change.json
    ```
 
+## Add Apps and Share Rules
+
+`change` takes one of these. `rules` are the same as in a request, and `accept_high_impact` works the same way.
+
+| Change | Effect |
+| --- | --- |
+| `{"add": {"paths": ["/home/alex/Editor.AppImage"], "rules": []}}` | Gives up to 50 programs a profile that allows everything except what the rules block |
+| `{"remove": {"filename": "", "revision": ""}}` | Removes a profile that Palladium added |
+| `{"save_set": {"set": {"name": "No Internet", "is_default": true, "rules": []}, "revision": null}}` | Creates a rule set, or changes the one with that name when `revision` names what you read. Every app that uses it is reloaded |
+| `{"remove_set": {"filename": "no-internet", "revision": ""}}` | Removes a rule set that no app uses |
+
+An app uses a rule set through the rule `{"kind": "set", "name": "No Internet"}`.
+
 ## Rules
 
 `access` is `allow` or `block` unless the table says otherwise. Values are literal. Wildcards, quotes and variables are refused.
@@ -62,5 +78,6 @@ A refused command prints the reason to standard error and exits with 1.
 | `io_uring` | `action` (`sqpoll`, `override_creds`), `access` |
 | `limit` | `resource` such as `nofile`, `value` in seconds for `cpu`, bytes for sizes or a count |
 | `abstraction` | `name` such as `fonts` |
+| `set` | `name` of a rule set |
 
 The [coverage matrix](coverage.md) explains the effect and the support each kind needs.

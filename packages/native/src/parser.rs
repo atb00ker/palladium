@@ -9,8 +9,8 @@ use crate::{Error, System};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Compiles without loading, and fails on any rule the kernel or feature ABI would ignore.
-const COMPILE: [&str; 6] = [
+/// Fails on any rule the kernel or feature ABI would ignore. Loads nothing.
+const VERIFY: [&str; 6] = [
     "-Q",
     "-S",
     "--warn=rule-not-enforced",
@@ -22,15 +22,16 @@ const COMPILE: [&str; 6] = [
 impl System {
     /// The labels a policy text defines: its profile, then its hats and child profiles.
     pub(crate) fn names(&self, policy: &[u8]) -> Result<Vec<String>, Error> {
-        let names = self.run(&["-Q", "-N"], policy)?;
+        let names = self.parse(&["-Q", "-N"], policy)?;
         Ok(String::from_utf8_lossy(&names)
             .lines()
             .map(str::to_owned)
             .collect())
     }
 
+    /// Compiles a complete profile without loading it.
     pub(crate) fn compile(&self, policy: &[u8]) -> Result<Vec<u8>, Error> {
-        let binary = self.run(&COMPILE, policy)?;
+        let binary = self.parse(&["-Q", "-S"], policy)?;
         if binary.is_empty() {
             return Err(Error::refused(
                 "AppArmor did not compile a complete profile.",
@@ -39,9 +40,18 @@ impl System {
         Ok(binary)
     }
 
+    pub(crate) fn verify(&self, policy: &[u8]) -> Result<(), Error> {
+        self.parse(&VERIFY, policy).map(|_| ())
+    }
+
     /// Replaces the running profile with one from `compile`.
     pub(crate) fn load(&self, binary: &[u8]) -> Result<(), Error> {
-        self.run(&["-r", "-B"], binary).map(|_| ())
+        self.parse(&["-r", "-B"], binary).map(|_| ())
+    }
+
+    /// Programs that run under the profile continue without one.
+    pub(crate) fn unload(&self, policy: &[u8]) -> Result<(), Error> {
+        self.parse(&["-R"], policy).map(|_| ())
     }
 
     fn parser(&self) -> Result<&PathBuf, Error> {
@@ -51,7 +61,7 @@ impl System {
             .ok_or_else(|| Error::refused("Install the AppArmor parser to apply changes."))
     }
 
-    fn run(&self, options: &[&str], input: &[u8]) -> Result<Vec<u8>, Error> {
+    fn parse(&self, options: &[&str], input: &[u8]) -> Result<Vec<u8>, Error> {
         let mut child = Command::new(self.parser()?)
             .arg("-K")
             .args(options)

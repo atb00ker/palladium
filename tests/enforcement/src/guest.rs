@@ -16,6 +16,7 @@ use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
 use palladium_domain::rule::Rule;
 use palladium_native::System;
+use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
 use serde_json::{Value, json};
 
@@ -35,6 +36,14 @@ profile palladium-probe /srv/probe {
     /srv/hat r,
   }
   include if exists <local/palladium.probe>
+}
+"#;
+
+/// A program with an awkward path. Ubuntu ships profiles like this one for many apps.
+const APP: &str = "/srv/My é Apps (2)/probe";
+const LABEL: &str = r#"abi <abi/4.0>,
+profile palladium-label "/srv/My é Apps (2)/probe" flags=(unconfined) {
+  userns,
 }
 "#;
 
@@ -454,11 +463,14 @@ fn check() -> Outcome<usize> {
         failures += usize::from(!problems.is_empty());
     }
     failures += usize::from(!check_unsupported(&system)?);
+    let problems = check_program(&system, peer.id())?;
+    writeln!(io::stdout(), "added program: {problems:?}")?;
+    failures += usize::from(!problems.is_empty());
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 1)
+    Ok(cases.len() + 2)
 }
 
 fn start_bus() -> Outcome {
@@ -537,7 +549,7 @@ fn compare(
     Ok(())
 }
 
-/// Sends a request to the installed helper. Returns its refusal, if any.
+/// Gives the test profile these rules. Returns the refusal, if any.
 fn apply(system: &System, rules: &Value) -> Outcome<Option<String>> {
     let request = Request {
         filename: FILENAME.to_owned(),
@@ -545,16 +557,118 @@ fn apply(system: &System, rules: &Value) -> Outcome<Option<String>> {
         rules: serde_json::from_value::<Vec<Rule>>(rules.clone())?,
         accept_high_impact: true,
     };
+    send(&Change::Edit(request))
+}
+
+/// Has the installed helper make a change. Returns its refusal, if any.
+fn send(change: &Change) -> Outcome<Option<String>> {
     let mut child = Command::new(HELPER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&serde_json::to_vec(&request)?)?;
+        stdin.write_all(&serde_json::to_vec(change)?)?;
     }
     let output = child.wait_with_output()?;
     let refusal = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     Ok((!output.status.success()).then_some(refusal))
+}
+
+/// Adds a program, limits it through a shared rule set and takes it out again.
+fn check_program(system: &System, peer: u32) -> Outcome<Vec<String>> {
+    fs::create_dir_all(Path::new(APP).parent().ok_or("no folder")?)?;
+    fs::copy(PROBE, APP)?;
+    fs::write("/etc/apparmor.d/palladium-label", LABEL)?;
+    load("/etc/apparmor.d/palladium-label")?;
+    let mut problems = Vec::new();
+    let mut expect = |stage: &str, arguments: &[&str], is_expected: bool| -> Outcome {
+        let is_allowed = Command::new(APP)
+            .args(arguments)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success();
+        if is_allowed != is_expected {
+            problems.push(format!("{stage}: {arguments:?} was {is_allowed}"));
+        }
+        Ok(())
+    };
+    let set = |rules: Value, revision| -> Outcome<Change> {
+        Ok(Change::SaveSet(SavedSet {
+            set: serde_json::from_value(
+                json!({"name": "Default Rules", "is_default": true, "rules": rules}),
+            )?,
+            revision,
+            accept_high_impact: false,
+        }))
+    };
+    let accept = |change: &Change| -> Outcome {
+        send(change)?.map_or(Ok(()), |refusal| Err(refusal.into()))
+    };
+    let photos = json!({"kind": "folder", "path": "/srv/photos", "access": "block"});
+    let network = json!({"kind": "network", "access": "block"});
+    let (peer, label) = (peer.to_string(), format!("{APP} (enforce)"));
+
+    expect("before", &["label", "palladium-label (unconfined)"], true)?;
+    accept(&set(json!([photos, network]), None)?)?;
+    accept(&Change::Add(Addition {
+        paths: vec![APP.to_owned()],
+        rules: serde_json::from_value(json!([{"kind": "set", "name": "Default Rules"}]))?,
+        accept_high_impact: false,
+    }))?;
+    for (arguments, is_allowed) in [
+        (&["label", &label][..], true),
+        (&["run", "/srv/tool", "label", &label], true),
+        (&["read", "/srv/photos/one"], false),
+        (&["run", "/srv/tool", "read", "/srv/photos/one"], false),
+        (&["socket", "inet", "stream"], false),
+        (&["run", "/srv/tool", "socket", "inet6", "dgram"], false),
+        (&["write", "/srv/other/three"], true),
+        (&["connect", "palladium"], true),
+        (&["listen", "offer"], true),
+        (&["signal", &peer, "SIGCONT"], true),
+        (&["trace", &peer], true),
+        (&["userns"], true),
+        (&["polling"], true),
+        (&["own", "/srv/owned"], true),
+        (&["mount", "/srv/mounted"], true),
+        (&["unmount", "/srv/mounted"], true),
+        (&["bind", "/srv/other", "/srv/mounted"], true),
+        (&["unmount", "/srv/mounted"], true),
+        (
+            &[
+                "run",
+                "/usr/bin/dbus-send",
+                "--bus=unix:path=/run/bus",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.ListNames",
+            ],
+            true,
+        ),
+    ] {
+        expect("added", arguments, is_allowed)?;
+    }
+
+    let revision = system.sets().first().map(|stored| stored.revision.clone());
+    accept(&set(json!([photos]), revision)?)?;
+    expect("set changed", &["socket", "inet", "stream"], true)?;
+    expect("set changed", &["read", "/srv/photos/one"], false)?;
+
+    let profile = system
+        .discover()
+        .profiles
+        .into_iter()
+        .find(|profile| profile.app.as_deref() == Some(APP))
+        .ok_or("the added program is not listed")?;
+    accept(&Change::Remove(Removal {
+        filename: profile.filename,
+        revision: profile.revision,
+    }))?;
+    expect("removed", &["read", "/srv/photos/one"], true)?;
+    expect("removed", &["label", "palladium-label (unconfined)"], true)?;
+    Ok(problems)
 }
 
 /// A profile written for an older feature ABI must refuse rules that would only look active.

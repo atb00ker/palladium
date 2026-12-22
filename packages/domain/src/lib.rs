@@ -1,9 +1,12 @@
 //! AppArmor rules, policy text and explanations. No IO: callers pass file contents in.
 
+pub mod app;
+pub mod attachment;
 pub mod explain;
 pub mod features;
 pub mod policy;
 pub mod rule;
+pub mod set;
 
 mod refusal;
 

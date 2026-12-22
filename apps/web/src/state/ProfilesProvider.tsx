@@ -1,6 +1,16 @@
-import { api, failureText, type Overview, type Profile, type Rule } from "@web/api";
+import {
+  type Addition,
+  api,
+  type Change,
+  failureText,
+  type Overview,
+  type Profile,
+  type Rule,
+  type SavedSet,
+  type StoredSet,
+} from "@web/api";
 import { log } from "@web/logging";
-import { PRACTICE } from "@web/rules/practice";
+import { PRACTICE, protectApps, releaseApp, storeSet } from "@web/rules/practice";
 import { type Drafts, removeDraft, replaceProfile, updateDraft } from "@web/state/drafts";
 import {
   createContext,
@@ -27,6 +37,11 @@ type ProfilesContextValue = {
   discardDraft: (filename: string) => void;
   /** Applies the draft of a profile. Rejects with the engine's reason. */
   applyDraft: (profile: Profile, acceptHighImpact: boolean) => Promise<void>;
+  /** Gives apps a profile with these rules. Rejects with the engine's reason, as do the others. */
+  addApps: (addition: Addition) => Promise<void>;
+  removeApp: (profile: Profile) => Promise<void>;
+  saveSet: (saved: SavedSet) => Promise<void>;
+  removeSet: (set: StoredSet) => Promise<void>;
   /** Whether an installed profile has pending changes or a change is being applied. */
   hasPendingWork: boolean;
   isApplying: boolean;
@@ -90,6 +105,19 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
         setApplying(false);
       }
     };
+    const change = async (request: Change, rehearse: (current: Overview) => Overview) => {
+      setApplying(true);
+      try {
+        if (isPractice) {
+          setPracticeOverview(rehearse);
+        } else {
+          await api.change(request);
+          await refresh();
+        }
+      } finally {
+        setApplying(false);
+      }
+    };
     return {
       isPractice,
       setPractice,
@@ -101,6 +129,23 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
       saveDraft: (profile, rules) => setDrafts((current) => updateDraft(current, profile, rules)),
       discardDraft: (filename) => setDrafts((current) => removeDraft(current, filename)),
       applyDraft,
+      addApps: (addition) =>
+        change({ add: addition }, (current) =>
+          protectApps(current, addition.paths, addition.rules)
+        ),
+      removeApp: async (profile) => {
+        await change(
+          { remove: { filename: profile.filename, revision: profile.revision } },
+          (current) => releaseApp(current, profile)
+        );
+        setDrafts((current) => removeDraft(current, profile.filename));
+      },
+      saveSet: (saved) => change({ save_set: saved }, (current) => storeSet(current, saved.set)),
+      removeSet: (set) =>
+        change({ remove_set: { filename: set.filename, revision: set.revision } }, (current) => ({
+          ...current,
+          sets: current.sets.filter((item) => item.filename !== set.filename),
+        })),
       hasPendingWork: isApplying || Object.keys(systemDrafts).length > 0,
       isApplying,
     };

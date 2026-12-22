@@ -28,7 +28,7 @@ export const EditorNotices: FC<EditorNoticesProps> = ({
       </Notice>
     )}
     {hasMoved && (
-      <Notice kind="warning" title="This Profile Changed on Disk">
+      <Notice kind="warning" title="These Rules Changed Elsewhere">
         <p>
           Another edit was made after you started. Discard your pending changes to continue from the
           current rules.
@@ -40,7 +40,7 @@ export const EditorNotices: FC<EditorNoticesProps> = ({
         <p>
           {isPractice
             ? "The example was updated. Nothing on this machine changed."
-            : "AppArmor reloaded the profile. Restart the app if it still behaves as before."}
+            : "Restart the app if it still behaves as before."}
         </p>
       </Notice>
     )}

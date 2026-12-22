@@ -9,8 +9,9 @@ mod review;
 pub use kinds::{
     Abstraction, Access, Bind, Bus, Capability, Dbus, DbusAction, Execute, Family, IoUring,
     IoUringAction, Limit, Mount, Network, PathAccess, PathRule, Privilege, Ptrace, PtraceAction,
-    Resource, Rule, Signal, SignalAction, SignalName, Transition, Transport, Unix, UnixAction,
+    Resource, Rule, Set, Signal, SignalAction, SignalName, Transition, Transport, Unix, UnixAction,
     Unmount, Userns,
 };
-pub use render::{Preview, UNIX_SETUP, preview, render};
+pub use literal::check_path;
+pub use render::{Preview, UNIX_SETUP, preview, render, set_file, set_include};
 pub use review::{Impact, Review};

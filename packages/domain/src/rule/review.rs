@@ -51,7 +51,9 @@ impl Rule {
             | Self::Unix(_)
             | Self::Dbus(_)
             | Self::Signal(_)
-            | Self::Limit(_) => false,
+            | Self::Limit(_)
+            // Saving the set asked for confirmation.
+            | Self::Set(_) => false,
         };
         if is_high {
             Impact::High
@@ -69,12 +71,14 @@ impl Rule {
             Self::Execute(rule) => {
                 let path = &rule.path;
                 match (rule.transition, &rule.profile) {
-                    (Transition::Inherit, _) => format!("Run {path} under this profile"),
-                    (Transition::Profile, Some(profile)) => {
-                        format!("Run {path} under the profile {profile}")
+                    (Transition::Inherit, _) => {
+                        format!("Run {path} with the same rules as this app")
                     }
-                    (Transition::Profile, None) => format!("Run {path} under its own profile"),
-                    (Transition::Unconfined, _) => format!("Run {path} without confinement"),
+                    (Transition::Profile, Some(profile)) => {
+                        format!("Run {path} with the rules of {profile}")
+                    }
+                    (Transition::Profile, None) => format!("Run {path} with its own rules"),
+                    (Transition::Unconfined, _) => format!("Run {path} without any limits"),
                     (Transition::Block, _) => format!("Block running {path}"),
                 }
             }
@@ -90,7 +94,10 @@ impl Rule {
                     Some(Transport::Raw) => " raw",
                     None => "",
                 };
-                format!("{} {family}{transport} sockets", rule.access.verb())
+                if rule.family.is_none() && rule.transport.is_none() {
+                    return format!("{} internet and network access", rule.access.verb());
+                }
+                format!("{} {family}{transport} connections", rule.access.verb())
             }
             Self::Unix(rule) => {
                 let action = match rule.action {
@@ -144,7 +151,7 @@ impl Rule {
                 format!("{} {action} processes of {}", rule.access.verb(), rule.peer)
             }
             Self::Capability(rule) => {
-                format!("{} the capability {}", rule.access.verb(), rule.name.word())
+                format!("{} the privilege {}", rule.access.verb(), rule.name.word())
             }
             Self::Mount(rule) => format!(
                 "{} mounting {} ({}) on {}",
@@ -162,7 +169,10 @@ impl Rule {
                 )
             }
             Self::Unmount(rule) => format!("{} unmounting {}", rule.access.verb(), rule.target),
-            Self::Userns(rule) => format!("{} creating user namespaces", rule.access.verb()),
+            Self::Userns(rule) => format!(
+                "{} creating sandboxes (user namespaces)",
+                rule.access.verb()
+            ),
             Self::IoUring(rule) => {
                 let action = match rule.action {
                     IoUringAction::Polling => "kernel polling threads",
@@ -190,6 +200,7 @@ impl Rule {
                 format!("Limit {} to {}{unit}", rule.resource.word(), rule.value)
             }
             Self::Abstraction(rule) => format!("Include the shared rules {}", rule.name),
+            Self::Set(rule) => format!("Use the rule set {}", rule.name),
         }
     }
 
@@ -200,24 +211,20 @@ impl Rule {
             | Self::Children(rule)
             | Self::Folder(rule) => match rule.access {
                 PathAccess::Read => {
-                    "Adds read permission. Existing write permission still applies."
+                    "The app can open and copy it. If the app could already change it, it still can."
                 }
                 PathAccess::Readonly => {
-                    "Grants reading and denies writes, appends, links and locks. Existing execution permission still applies."
+                    "The app can open and copy it, but cannot change, rename or delete it."
                 }
-                PathAccess::Write => {
-                    "Grants reading and writing, which can include creating, truncating and deleting."
-                }
-                PathAccess::Block => {
-                    "Denies reads, writes, execution, executable memory mapping, links and locks."
-                }
+                PathAccess::Write => "The app can open it, change it and delete it.",
+                PathAccess::Block => "The app cannot open, change, delete or run it.",
             },
             Self::Execute(rule) => match rule.transition {
                 Transition::Inherit => {
-                    "The program gets the same permissions as this app, and can also be read and mapped."
+                    "The program gets the same permissions as this app, and the app can also read its file."
                 }
                 Transition::Profile => {
-                    "The program runs with the permissions of the other profile. Starting it fails if that profile is not loaded."
+                    "The program follows the other rules instead of the ones of this app. It cannot start if they are not loaded."
                 }
                 Transition::Unconfined => {
                     "The program runs with no AppArmor limits, so this app can use it to reach anything your account can."
@@ -225,7 +232,7 @@ impl Rule {
                 Transition::Block => "Starting the program fails, even if another rule allows it.",
             },
             Self::Network(_) => {
-                "Covers loopback, local network and internet traffic. Other programs, proxies and Unix sockets can still reach the network."
+                "Covers the internet, your home network and this machine itself. Another program that is already running can still go online for the app."
             }
             Self::Unix(rule) => match rule.action {
                 UnixAction::Connect => {
@@ -237,7 +244,7 @@ impl Rule {
             },
             Self::Dbus(rule) => match rule.action {
                 DbusAction::Call => {
-                    "Covers messages to one service. The profile also needs access to the bus itself. The service decides what a call may do."
+                    "Covers messages to one service. The app also needs access to the bus itself. The service decides what a call may do."
                 }
                 DbusAction::Receive => "Covers messages from one interface, such as notifications.",
                 DbusAction::Own => {
@@ -245,11 +252,11 @@ impl Rule {
                 }
             },
             Self::Signal(_) => {
-                "Signals can stop or end a program. Both profiles must agree when both are confined."
+                "Signals can stop or end a program. If the other program has rules too, both sides must allow it."
             }
             Self::Ptrace(rule) => match rule.action {
                 PtraceAction::Read | PtraceAction::ReadBy => {
-                    "Inspection reveals memory layout, open files and environment. Both profiles must agree when both are confined."
+                    "Inspection reveals memory layout, open files and environment. If the other program has rules too, both sides must allow it."
                 }
                 PtraceAction::Trace | PtraceAction::TracedBy => {
                     "Control means reading and changing everything the other process does, including its secrets."
@@ -263,10 +270,10 @@ impl Rule {
                 }
             }
             Self::Mount(_) | Self::Bind(_) => {
-                "Mounts change which files a path leads to, so path rules can end up covering other files. The sys_admin capability is also needed."
+                "Mounts change which files a path leads to, so path rules can end up covering other files. The sys_admin privilege is also needed."
             }
             Self::Unmount(_) => {
-                "Unmounting can reveal files hidden under the mount. The sys_admin capability is also needed."
+                "Unmounting can reveal files hidden under the mount. The sys_admin privilege is also needed."
             }
             Self::Userns(_) => {
                 "Browsers use user namespaces for their own sandbox. They also expose more of the kernel to attack."
@@ -280,11 +287,12 @@ impl Rule {
                 }
             },
             Self::Limit(_) => {
-                "Lowers the ceiling for each process that enters this profile. Running processes keep their limits until they restart."
+                "Lowers the ceiling for each process of this app. Running processes keep their limits until they restart."
             }
             Self::Abstraction(_) => {
                 "Adds every rule in the shared file, including what later system updates put there. Read the file first."
             }
+            Self::Set(_) => "Follows every rule in the set, including later changes to it.",
         }
     }
 }

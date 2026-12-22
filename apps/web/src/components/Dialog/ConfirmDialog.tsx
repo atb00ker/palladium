@@ -6,6 +6,8 @@ type ConfirmDialogProps = {
   title: string;
   description: string;
   action: string;
+  /** What closing without the action is called. */
+  cancel?: string;
   onConfirm: () => void;
   onClose: () => void;
 };
@@ -14,6 +16,7 @@ export const ConfirmDialog: FC<ConfirmDialogProps> = ({
   title,
   description,
   action,
+  cancel = "Keep Editing",
   onConfirm,
   onClose,
 }) => (
@@ -24,7 +27,7 @@ export const ConfirmDialog: FC<ConfirmDialogProps> = ({
     footer={
       <>
         <Button variant="white" onClick={onClose}>
-          Keep Editing
+          {cancel}
         </Button>
         <Button variant="red" onClick={onConfirm}>
           {action}

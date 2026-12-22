@@ -25,7 +25,7 @@ const BACKUP_SUFFIXES: [&str; 7] = [
 
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     compile(
-        r"^[ \t]*(?:profile[ \t]+([\w./+-]+)|(/[\w./+-]+))(?:[ \t]+[^\n]*)?[ \t]+\{[ \t]*(?:#[^\n]*)?$",
+        r#"^[ \t]*(?:profile[ \t]+(?:"([^"\n]+)"|([\w./+-]+))|(/[\w./+-]+))(?:[ \t]+[^\n]*)?[ \t]+\{[ \t]*(?:#[^\n]*)?$"#,
     )
 });
 static BLOCK_START: LazyLock<Regex> = LazyLock::new(|| compile(r"[ \t]\{[ \t]*(?:#[^\n]*)?$"));
@@ -69,6 +69,8 @@ pub struct Source {
     pub text: Vec<u8>,
     /// Whether the profile still loads without its local file.
     pub is_local_optional: bool,
+    /// Where the profile starts, after the feature ABI and variables.
+    start: usize,
     include: Range<usize>,
 }
 
@@ -106,6 +108,7 @@ impl Source {
         }
         Ok(Self {
             name: header.name,
+            start: header.range.start,
             is_local_optional: include.get(1).is_some(),
             include: include.get_match().range(),
             text,
@@ -116,6 +119,12 @@ impl Source {
     fn substitute(&self, local: &[u8]) -> Vec<u8> {
         let (head, tail) = self.split();
         [head, local, b"\n", tail].concat()
+    }
+
+    /// A profile of only `rules`, under the feature ABI and variables of this one.
+    pub fn alone(&self, rules: &str) -> Vec<u8> {
+        let profile = format!("profile palladium-check {{\n{rules}\n}}\n");
+        [&self.text[..self.start], profile.as_bytes()].concat()
     }
 
     /// The vendor text around the local include.
@@ -157,6 +166,7 @@ fn find_header(text: &[u8]) -> Result<Header, Refusal> {
                 let name = header
                     .get(1)
                     .or_else(|| header.get(2))
+                    .or_else(|| header.get(3))
                     .ok_or_else(unsupported)?;
                 let header = Header {
                     name: String::from_utf8_lossy(name.as_bytes()).into_owned(),
@@ -174,10 +184,12 @@ fn find_header(text: &[u8]) -> Result<Header, Refusal> {
 
 fn check_flags(header: &[u8]) -> Result<(), Refusal> {
     let header = String::from_utf8_lossy(header);
+    // Flags come last. Quoted paths before them can hold parentheses too.
     let flags: Vec<&str> = header
-        .split_once('(')
-        .and_then(|(_, flags)| flags.split_once(')'))
-        .map(|(flags, _)| flags.split([',', ' ', '\t']).collect())
+        .rsplit_once('{')
+        .and_then(|(header, _)| header.trim_end().strip_suffix(')'))
+        .and_then(|header| header.rsplit_once('('))
+        .map(|(_, flags)| flags.split([',', ' ', '\t']).collect())
         .unwrap_or_default();
     for flag in flags {
         match flag {
@@ -302,7 +314,7 @@ fn find(text: &[u8], pattern: &[u8]) -> Option<usize> {
         .position(|window| window == pattern)
 }
 
-fn digest(content: &[u8]) -> String {
+pub fn digest(content: &[u8]) -> String {
     use std::fmt::Write;
 
     Sha256::digest(content)

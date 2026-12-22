@@ -22,6 +22,7 @@ function fill(kind: string, chosen: Values): Rule {
   let values = startValues(kind, chosen);
   for (const field of visibleFields(kind, values)) {
     if (field.type === "check") values = { ...values, [field.name]: true };
+    else if (field.type === "set") values = { ...values, [field.name]: "Default Rules" };
     else if (field.type !== "select") values = { ...values, [field.name]: TYPED[field.name] ?? "" };
   }
   const { rule, missing } = buildRule(kind, values);

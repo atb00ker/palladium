@@ -1,0 +1,175 @@
+import { type Application, api, failureText, isCancelled, type Overview } from "@web/api";
+import { AppChecklist } from "@web/components/Apps/AppChecklist";
+import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
+import { StartingRules } from "@web/components/Apps/StartingRules";
+import Button from "@web/components/Button/Button";
+import { Dialog } from "@web/components/Dialog/Dialog";
+import { Notice } from "@web/components/Layout/Notice";
+import { appPath } from "@web/routes/path";
+import { baseName } from "@web/rules/names";
+import { practiceProfile } from "@web/rules/practice";
+import { useProfiles } from "@web/state/ProfilesProvider";
+import { type FC, type SyntheticEvent, useId, useState } from "react";
+import { useNavigate } from "react-router-dom";
+
+type AddAppsDialogProps = {
+  overview: Overview;
+  /** The programs picked before the dialog opened. */
+  chosen: string[];
+  onClose: () => void;
+};
+
+/** Picks programs from the menu or by path, and the rule sets they start with. */
+export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initial, onClose }) => {
+  const { addApps, isApplying, isPractice } = useProfiles();
+  const [chosen, setChosen] = useState(initial);
+  const [extra, setExtra] = useState<Application[]>([]);
+  const [path, setPath] = useState("");
+  const [origin, setOrigin] = useState<OriginChoice>("user");
+  const [sets, setSets] = useState(
+    overview.sets.filter((set) => set.is_default).map((set) => set.name)
+  );
+  const [problem, setProblem] = useState<{ isCancelled: boolean; text: string } | null>(null);
+  const navigate = useNavigate();
+  const id = useId();
+
+  const known = [...extra, ...overview.applications.unprotected];
+  const shown = known.filter(
+    (item) => extra.includes(item) || origin === "all" || item.origin === origin
+  );
+  const fail = (error: unknown) =>
+    setProblem({ isCancelled: isCancelled(error), text: failureText(error) });
+
+  const include = (program: string) => {
+    setProblem(null);
+    if (!known.some((item) => item.path === program)) {
+      setExtra([{ name: baseName(program), path: program, origin: "user" }, ...extra]);
+    }
+    if (!chosen.includes(program)) setChosen([...chosen, program]);
+    setPath("");
+  };
+
+  const addPath = async (event: SyntheticEvent) => {
+    event.preventDefault();
+    const typed = path.trim();
+    if (!typed) return;
+    try {
+      const program = isPractice ? typed : await api.resolve(typed);
+      if (program === null) {
+        setProblem({ isCancelled: false, text: `There is no program at ${typed}.` });
+      } else {
+        include(program);
+      }
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const browse = async () => {
+    try {
+      const picked = await api.pick("file");
+      if (picked !== null) include(picked);
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  const save = async () => {
+    setProblem(null);
+    const addition = {
+      paths: chosen,
+      rules: sets.map((name) => ({ kind: "set", name })),
+      accept_high_impact: false,
+    };
+    try {
+      if (!isPractice) await api.checkAddition(addition);
+      await addApps(addition);
+      onClose();
+      const [only] = chosen;
+      if (chosen.length === 1 && only && isPractice) {
+        navigate(appPath(practiceProfile(only, []).filename));
+      }
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  return (
+    <Dialog
+      title="Add Apps"
+      isLocked={isApplying}
+      onClose={onClose}
+      className="max-w-2xl"
+      footer={
+        <>
+          <p role="status" className="hint mr-auto">
+            {isApplying ? "Waiting for administrator authorization." : `${chosen.length} chosen`}
+          </p>
+          <Button variant="white" onClick={onClose} disabled={isApplying}>
+            Cancel
+          </Button>
+          <Button onClick={save} disabled={chosen.length === 0 || isApplying}>
+            {chosen.length > 1 ? `Add ${chosen.length} Apps` : "Add App"}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-sm">
+        An added app keeps working as before. Your rules then take things away from it. You can undo
+        this at any time.
+      </p>
+      <form onSubmit={addPath} className="flex flex-col gap-1.5">
+        <label htmlFor={id} className="font-medium text-sm">
+          Any Program or AppImage
+        </label>
+        <div className="flex gap-2">
+          <input
+            id={id}
+            type="text"
+            className="field"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="/home/you/Apps/Example.AppImage"
+            value={path}
+            onChange={(event) => setPath(event.target.value)}
+          />
+          {path.trim() ? (
+            <Button type="submit" variant="white" className="shrink-0">
+              Choose
+            </Button>
+          ) : (
+            <Button variant="white" className="shrink-0" onClick={browse}>
+              Browse
+            </Button>
+          )}
+        </div>
+      </form>
+      <section aria-label="Installed Apps" className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="font-medium text-sm">Installed Apps</h3>
+          <div className="w-52">
+            <OriginFilter value={origin} onChange={setOrigin} />
+          </div>
+        </div>
+        {shown.length > 0 ? (
+          <div className="max-h-56 overflow-y-auto">
+            <AppChecklist
+              label="Installed Apps"
+              applications={shown}
+              chosen={chosen}
+              onChange={setChosen}
+            />
+          </div>
+        ) : (
+          <p className="hint">Every app here already has rules.</p>
+        )}
+      </section>
+      <StartingRules sets={overview.sets} chosen={sets} onChange={setSets} onLeave={onClose} />
+      {problem && (
+        <Notice kind={problem.isCancelled ? "info" : "error"}>
+          <p>{problem.text}</p>
+        </Notice>
+      )}
+    </Dialog>
+  );
+};

@@ -19,6 +19,8 @@ export type Field =
   | (Shared & { type: "path"; picks: PathKind })
   | (Shared & { type: "text"; placeholder?: string; suggests?: "abstractions" | "profiles" })
   | (Shared & { type: "select"; options: Option[] })
+  /** One of the rule sets on this machine. */
+  | (Shared & { type: "set" })
   | (Shared & { type: "number" })
   | (Shared & { type: "check" });
 
@@ -160,9 +162,9 @@ export const FIELDS: Record<string, Field[]> = {
       name: "transition",
       label: "How It Runs",
       options: [
-        { value: "inherit", label: "Under This Profile" },
-        { value: "profile", label: "Under Its Own Profile" },
-        { value: "unconfined", label: "Without Confinement" },
+        { value: "inherit", label: "With the Same Rules as This App" },
+        { value: "profile", label: "With Its Own Rules" },
+        { value: "unconfined", label: "Without Any Limits" },
         { value: "block", label: "Blocked" },
       ],
     },
@@ -353,6 +355,7 @@ export const FIELDS: Record<string, Field[]> = {
     { type: "select", name: "resource", label: "Resource", options: LIMITS },
     { type: "number", name: "value", label: "Highest Value" },
   ],
+  set: [{ type: "set", name: "name", label: "Rule Set" }],
   abstraction: [
     {
       type: "text",

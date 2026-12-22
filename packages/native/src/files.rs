@@ -21,11 +21,8 @@ pub enum Trust {
 impl System {
     pub(crate) fn inspect(&self, filename: &str, trust: Trust) -> Result<Policy, Error> {
         check_filename(filename)?;
+        self.check_folders(trust)?;
         let local = self.profiles.join("local");
-        if trust == Trust::Administrator {
-            check_folder(&self.profiles)?;
-            check_folder(&local)?;
-        }
         let source = Source::parse(filename, read_policy(&self.profiles.join(filename), trust)?)?;
         for marker in ["disable", "force-complain"] {
             if fs::symlink_metadata(self.profiles.join(marker).join(filename)).is_ok() {
@@ -39,6 +36,14 @@ impl System {
             local => Some(local?),
         };
         Ok(Policy::parse(source, local)?)
+    }
+
+    pub(crate) fn check_folders(&self, trust: Trust) -> Result<(), Error> {
+        if trust == Trust::Administrator {
+            check_folder(&self.profiles)?;
+            check_folder(&self.profiles.join("local"))?;
+        }
+        Ok(())
     }
 
     /// An abstraction is policy that a rule pulls in by name, so it needs the same trust.
@@ -59,7 +64,7 @@ impl System {
     }
 }
 
-fn check_folder(path: &Path) -> Result<(), Error> {
+pub fn check_folder(path: &Path) -> Result<(), Error> {
     let folder = fs::symlink_metadata(path)?;
     if !folder.is_dir() {
         return Err(Error::refused(

@@ -763,6 +763,10 @@
       "value": 99
     },
     {
+      "kind": "set",
+      "name": "Default Rules"
+    },
+    {
       "kind": "abstraction",
       "name": "org.example.Service"
     }

@@ -13,6 +13,7 @@ const PROFILE: Profile = {
   problem: null,
   existing: [],
   sources: "",
+  app: null,
 };
 
 test("undoing every change removes the draft", () => {

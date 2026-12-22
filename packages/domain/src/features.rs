@@ -76,7 +76,8 @@ impl Features {
             | Rule::Children(_)
             | Rule::Folder(_)
             | Rule::Execute(_)
-            | Rule::Abstraction(_) => (true, "file"),
+            | Rule::Abstraction(_)
+            | Rule::Set(_) => (true, "file"),
             Rule::Network(rule) => {
                 let is_supported = match rule.family {
                     Some(family) => self.has_family(family.word()),

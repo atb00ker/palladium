@@ -73,6 +73,7 @@ impl Rule {
             Self::Unmount(rule) => check_path(&rule.target),
             Self::Limit(rule) => check_limit(rule),
             Self::Abstraction(rule) => check_abstraction(rule),
+            Self::Set(rule) => set_file(&rule.name).map(|_| ()),
             Self::Network(_) | Self::Capability(_) | Self::Userns(_) | Self::IoUring(_) => Ok(()),
         }
     }
@@ -135,6 +136,9 @@ impl Rule {
             }
             Self::Limit(rule) => vec![rule.line()],
             Self::Abstraction(rule) => vec![format!("include <abstractions/{}>", rule.name)],
+            Self::Set(rule) => {
+                set_file(&rule.name).map_or_else(|_| Vec::new(), |file| vec![set_include(&file)])
+            }
         }
     }
 }
@@ -354,12 +358,35 @@ fn check_limit(rule: &Limit) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The file of a rule set under `abstractions/palladium`. Names that differ only in case or
+/// punctuation share it.
+pub fn set_file(name: &str) -> Result<String, Refusal> {
+    let is_literal = |letter: char| letter.is_ascii_alphanumeric() || " -".contains(letter);
+    let words: Vec<String> = name
+        .split([' ', '-'])
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() || name.len() > 60 || !name.chars().all(is_literal) {
+        return Err(Refusal::new(
+            "Name a rule set with up to 60 letters, digits, spaces and hyphens.",
+        ));
+    }
+    Ok(words.join("-"))
+}
+
+/// The line that pulls a rule set into a profile.
+pub fn set_include(file: &str) -> String {
+    format!("include <abstractions/palladium/{file}>")
+}
+
 fn check_abstraction(rule: &Abstraction) -> Result<(), Refusal> {
     check_name(&rule.name, "/_.+-", "abstraction name")?;
     if rule
         .name
         .split('/')
         .any(|part| part.is_empty() || part.starts_with('.'))
+        || rule.name.starts_with("palladium/")
     {
         return Err(Refusal::new("Choose an installed abstraction."));
     }

@@ -1,4 +1,5 @@
 import type { Review, Rule } from "@web/api";
+import { InfoButton } from "@web/components/Learn/InfoButton";
 import { ImpactBadge } from "@web/components/Rules/ImpactBadge";
 import { findChoice } from "@web/rules/choices";
 import type { FC, ReactNode } from "react";
@@ -19,7 +20,8 @@ const CHANGE_CLASSES = {
 
 /** One rule in plain language, with its actions as children. */
 export const RuleRow: FC<RuleRowProps> = ({ rule, review, change, children }) => {
-  const Icon = findChoice(rule.kind)?.icon ?? LuFileQuestion;
+  const choice = findChoice(rule.kind);
+  const Icon = choice?.icon ?? LuFileQuestion;
   return (
     <li className="flex items-start gap-3 px-4 py-3">
       <Icon aria-hidden className="mt-0.5 size-4 shrink-0 text-slate-500 dark:text-slate-400" />
@@ -43,7 +45,10 @@ export const RuleRow: FC<RuleRowProps> = ({ rule, review, change, children }) =>
         </div>
         {review && change !== "removed" && <p className="hint mt-1">{review.effect}</p>}
       </div>
-      {children && <div className="flex shrink-0 items-center gap-1">{children}</div>}
+      <div className="flex shrink-0 items-center gap-1">
+        {choice && <InfoButton topic={choice.label} />}
+        {children}
+      </div>
     </li>
   );
 };

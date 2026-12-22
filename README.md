@@ -1,31 +1,34 @@
 # Palladium
 
-A Linux desktop editor for AppArmor permissions. Choose a profile, add a rule in plain language, then review the exact policy before authorizing a reload.
+Decide what each app on your Linux desktop may touch: your files, the internet and the rest of the system. Palladium writes and loads the AppArmor rules, so you do not have to know its language. An info button next to every permission explains what it is and what allowing or blocking it does.
 
-![Palladium in practice mode showing permissions for an example photo viewer](docs/practice.png)
+![The overview in Practice Mode with counts, Default Rules and the apps that have no rules yet](docs/overview.png)
 
 ## Try It Safely
 
 Use a normal Linux desktop account. [Install a package](#install) and start **Palladium** from the menu, or [run it from this checkout](#development).
 
 1. Select **Practice Mode**. The example apps and changes exist only in this session.
-2. Select **Photo Viewer**. **Your Rules** lists what Palladium manages. **Existing Rules** explains the rest of the profile, and **Source Text** shows it as written.
-3. Choose **Add Rule**, select **Folder**, then **Browse**. Pick a folder and decide how far the permission should reach. The form explains the effect as you fill it in.
-4. Choose **Review Changes**. Compare the list with the generated AppArmor rules. Keep editing or apply to the example.
-5. Choose **Leave Practice Mode** to see the installed policy files. A profile that cannot be edited says why. **AppArmor Support** shows what the running kernel enforces and what to do when something does not work.
+2. Tick an app under **Your Apps Without Rules** and choose **Add App**. It starts with your **Default Rules** and can still do everything else.
+3. Open the app and choose **Add Rule**. Pick **Folder**, then **Browse**. The form explains the effect as you fill it in.
+4. Choose **Review Changes**, compare the list and apply it to the example.
+5. Choose **Leave Practice Mode** to see your own apps.
 
-| If you want the app to… | Choose |
-| --- | --- |
-| List the names in a folder | **Folder Only** and **Allow Read** |
-| Read files in that folder without adding access inside subfolders | **Folder and Direct Files** and **Allow Read** |
-| Read an entire tree and prevent writes | **Folder and All Subfolders** and **Read Only** |
-| Keep one subfolder private within an allowed tree | Add **Block Access** for that subfolder and all its subfolders |
+![A photo viewer with Default Rules, no internet and read-only pictures](docs/app.png)
 
-![Folder chooser controls with a plain-language explanation of the selected scope](docs/folder.png)
+## Your Apps and System Apps
 
-**Allow Read** adds read permission and keeps existing write grants. **Read Only** also blocks writing. Folder names can still appear in the parent listing. The [guide](docs/apparmor.md) explains the other choices.
+**Yours** are the apps you installed. **System** apps came with the distribution or were pulled in by something else. On Debian and Ubuntu this follows the package records. Elsewhere it follows where the program is stored, so a package from the distribution counts as a system app.
 
-![Palladium change review with a plain-language summary and generated AppArmor policy](docs/review.png)
+Choose the plus next to **Apps** to add an app from the list or any program by its path, such as an AppImage in your home folder. An added app is allowed everything except what your rules block. The blocks also reach the programs it starts. **Remove All Limits** takes it out again. If an app came with rules of its own, yours are added to them.
+
+Palladium lists new apps and waits for you. It runs no background service, so an app you install later has no rules until you add it.
+
+## Rule Sets
+
+A rule set holds rules once for many apps. Changing the set changes every app that follows it. Mark a set as default and each app you add starts with it. **Default Rules** suggests blocking the folders with your SSH keys, GPG keys and saved passwords. **No Internet** and **Protected Documents** are ready to use too.
+
+![The explanation of user namespaces, with what happens when they are allowed or blocked](docs/lesson.png)
 
 ## Install
 
@@ -41,22 +44,22 @@ Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/
 
 Real edits need AppArmor enabled in the kernel, mounted securityfs, readable profiles under `/etc/apparmor.d` and a root-owned `local` directory. Check `sudo aa-status`. Follow your distribution's instructions if AppArmor is inactive. Palladium leaves boot and service settings alone.
 
-Select a profile that already confines your app. Apply the smallest change and retry the operation. **Changes affect all users of that profile.** An allow adds a grant. Existing denies, file permissions and other restrictions may still prevent access. A block can break an app. Prefer a specific file over an entire folder. Remove a rule and apply again to undo that addition.
+Apply the smallest change, restart the app and retry the operation. **Changes affect every user of the machine.** An allow adds a grant. Existing denies, file permissions and other restrictions may still prevent access. A block can break an app. Prefer a specific file over an entire folder. Remove a rule and apply again to undo that addition.
 
-The editor handles one enforcing top-level profile per file with a matching final local include. Hats and child profiles inside it are shown and left alone. It leaves vendor files intact. It does not create profiles for unconfined apps or show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
+The editor handles one enforcing top-level profile per file with a matching final local include. Hats and child profiles inside it are shown and left alone. It leaves vendor files intact. It does not show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
 
-Remove unwanted rules in the editor before uninstalling. Uninstalling removes the program and preserves policy.
+Choose **Remove All Limits** for added apps and remove unwanted rules before uninstalling. Uninstalling removes Palladium and keeps every rule in force.
 
 ## What a Rule Can Cover
 
-Files, folders and network sockets come first. The window also guides running programs, shared rule files, D-Bus, Unix sockets, signals, process inspection, capabilities, mounts, user namespaces, io_uring and resource limits. A kind of rule that the running kernel would ignore cannot be picked. Rules that can undo much of a profile are marked **High Impact** and need a separate confirmation. The [coverage matrix](docs/coverage.md) lists what each kind needs and what is left out. [`palladiumctl`](docs/palladiumctl.md) does the same from scripts.
+Files, folders and network sockets come first. The window also guides running programs, rule sets, shared rule files, D-Bus, Unix sockets, signals, process inspection, capabilities, mounts, user namespaces, io_uring and resource limits. A kind of rule that the running kernel would ignore cannot be picked. Rules that can undo much of a profile are marked **High Impact** and need a separate confirmation. The [coverage matrix](docs/coverage.md) lists what each kind needs and what is left out. [`palladiumctl`](docs/palladiumctl.md) does the same from scripts.
 
 ## Development
 
 | Path | Job |
 | --- | --- |
-| `packages/domain` | Rules, policy text, conflicts and explanations. No IO |
-| `packages/native` | Profile files, the AppArmor parser, kernel features, applying and recovery |
+| `packages/domain` | Rules, rule sets, policy text, conflicts and explanations. No IO |
+| `packages/native` | Installed apps, profile files, the AppArmor parser, kernel features, applying and recovery |
 | `apps/helper` | The program that runs as root |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |

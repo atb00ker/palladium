@@ -5,6 +5,9 @@ export function visibleFields(kind: string, values: Values): Field[] {
   return (FIELDS[kind] ?? []).filter((field) => field.when?.(values) ?? true);
 }
 
+/** What a new rule starts with in an app that is allowed everything: only a block changes it. */
+export const BLOCKING: Values = { access: "block", transition: "block" };
+
 /** Fills in what `kind` needs and keeps the values it shares with the previous kind. */
 export function startValues(kind: string, previous: Values = {}): Values {
   const values = { ...previous };

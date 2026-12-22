@@ -11,6 +11,11 @@ pub struct System {
     pub lock: PathBuf,
     pub pkexec: PathBuf,
     pub helper: PathBuf,
+    /// Folders of desktop entries, the most important first.
+    pub applications: Vec<PathBuf>,
+    pub package_query: PathBuf,
+    /// Where apt remembers which packages came along with another one.
+    pub package_states: PathBuf,
 }
 
 impl Default for System {
@@ -29,6 +34,21 @@ impl Default for System {
             lock: "/run/palladium.lock".into(),
             pkexec: "/usr/bin/pkexec".into(),
             helper: "/usr/lib/palladium/apply".into(),
+            applications: application_folders(),
+            package_query: "/usr/bin/dpkg-query".into(),
+            package_states: "/var/lib/apt/extended_states".into(),
         }
     }
+}
+
+fn application_folders() -> Vec<PathBuf> {
+    let folder = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let own = folder("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| folder("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    let shared = folder("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    own.into_iter()
+        .chain(std::env::split_paths(&shared))
+        .map(|folder| folder.join("applications"))
+        .collect()
 }

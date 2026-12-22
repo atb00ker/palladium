@@ -17,8 +17,12 @@ fn main() {
             commands::review,
             commands::check,
             commands::apply,
+            commands::check_addition,
+            commands::check_set,
+            commands::change,
             commands::pick,
             commands::path_kind,
+            commands::resolve,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

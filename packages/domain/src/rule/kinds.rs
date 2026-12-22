@@ -44,6 +44,7 @@ pub enum Rule {
     IoUring(IoUring),
     Limit(Limit),
     Abstraction(Abstraction),
+    Set(Set),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,5 +335,12 @@ words!(Resource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Abstraction {
+    pub name: String,
+}
+
+/// One of Palladium's own rule sets, by the name a person gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Set {
     pub name: String,
 }

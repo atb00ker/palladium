@@ -1,0 +1,54 @@
+import { appPath } from "@web/routes/path";
+import type { FC } from "react";
+import { LuEye } from "react-icons/lu";
+import { NavLink } from "react-router-dom";
+
+type AppLinkProps = {
+  filename: string;
+  title: string;
+  isReadOnly: boolean;
+  hasChanges: boolean;
+};
+
+export const AppLink: FC<AppLinkProps> = ({ filename, title, isReadOnly, hasChanges }) => (
+  <NavLink
+    to={appPath(filename)}
+    title={title}
+    className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
+  >
+    <AppInitial title={title} />
+    <span className="min-w-0 flex-1 truncate">{title}</span>
+    {isReadOnly && (
+      <span title="Read Only">
+        <LuEye aria-hidden className="size-3.5 text-slate-400" />
+        <span className="sr-only">Read Only</span>
+      </span>
+    )}
+    {hasChanges && (
+      <span className="size-2 shrink-0 rounded-full bg-amber-500" title="Pending Changes">
+        <span className="sr-only">Pending Changes</span>
+      </span>
+    )}
+  </NavLink>
+);
+
+const COLORS = [
+  "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-100",
+  "bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-100",
+  "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100",
+  "bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100",
+  "bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-100",
+];
+
+/** The first letter of an app on a color of its own. */
+export const AppInitial: FC<{ title: string }> = ({ title }) => {
+  const sum = [...title].reduce((total, letter) => total + (letter.codePointAt(0) ?? 0), 0);
+  return (
+    <span
+      aria-hidden
+      className={`flex size-6 shrink-0 items-center justify-center rounded-md font-semibold text-xs ${COLORS[sum % COLORS.length]}`}
+    >
+      {title.charAt(0).toUpperCase()}
+    </span>
+  );
+};

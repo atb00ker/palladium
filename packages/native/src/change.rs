@@ -1,0 +1,220 @@
+//! What a person can ask the root helper to do. No request names a policy file by path, a parser,
+//! a command or raw policy.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use palladium_domain::Refusal;
+use palladium_domain::app::App;
+use palladium_domain::policy::{Policy, Source};
+use palladium_domain::rule::{Impact, Rule};
+use palladium_domain::set::RuleSet;
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+
+use crate::commit::Request;
+use crate::files::Trust;
+use crate::plan::{FileChange, Plan};
+use crate::{Error, System};
+
+/// The largest request the helper reads.
+pub const REQUEST_LIMIT: usize = 128 * 1024;
+const ADDITION_LIMIT: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Edit(Request),
+    Add(Addition),
+    Remove(Removal),
+    SaveSet(SavedSet),
+    RemoveSet(Removal),
+}
+
+/// Programs to give a profile of their own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Addition {
+    pub paths: Vec<String>,
+    /// The rules each of them starts with.
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub accept_high_impact: bool,
+}
+
+/// A profile that Palladium added, or a rule set, by the name of its file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removal {
+    pub filename: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedSet {
+    pub set: RuleSet,
+    /// The revision the person edited, or nothing for a new set.
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub accept_high_impact: bool,
+}
+
+impl System {
+    /// Makes a change read from the desktop. Only the root helper calls this.
+    pub fn apply_request(&self, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() > REQUEST_LIMIT {
+            return Err(Error::refused("Request too large."));
+        }
+        let change: Change =
+            serde_json::from_slice(payload).map_err(|_| Error::refused("Invalid request."))?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let lock = rustix::fs::open(&self.lock, flags, Mode::RUSR | Mode::WUSR)?;
+        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::Busy),
+            result => result?,
+        }
+        let result = match &change {
+            Change::Edit(request) => self.commit(request),
+            Change::Add(addition) => self.add_programs(addition),
+            Change::Remove(removal) => self.remove_program(removal),
+            Change::SaveSet(saved) => self.write_set(saved),
+            Change::RemoveSet(removal) => self.delete_set(removal),
+        };
+        // Closing alone would keep the lock while any process still shares the descriptor.
+        rustix::fs::flock(&lock, FlockOperation::Unlock)?;
+        result
+    }
+
+    fn add_programs(&self, addition: &Addition) -> Result<(), Error> {
+        let plan = self.plan_addition(addition, Trust::Administrator)?;
+        check_impact(&[], &addition.rules, addition.accept_high_impact)?;
+        self.check_targets(&addition.rules)?;
+        self.run(&plan)
+    }
+
+    /// Checks and compiles new profiles without writing or loading them.
+    pub(crate) fn plan_addition(&self, addition: &Addition, trust: Trust) -> Result<Plan, Error> {
+        if addition.paths.is_empty() || addition.paths.len() > ADDITION_LIMIT {
+            return Err(Error::refused("Add between 1 and 50 programs at a time."));
+        }
+        self.check_folders(trust)?;
+        let mut plan = Plan::default();
+        for path in &addition.paths {
+            self.check_program(path)?;
+            let app = App::new(path)?;
+            let filename = app.filename();
+            if plan.load.iter().any(|(name, _)| name == path) {
+                return Err(Error::refused("Add each program once."));
+            }
+            let source = Source::parse(&filename, app.profile().into_bytes())?;
+            let policy = Policy::parse(source, None)?;
+            let local = policy.updated(&addition.rules)?;
+            self.check_rules(&policy.source, &addition.rules, trust)?;
+            let text = policy.preview(local.as_deref());
+            if self.names(&text)? != [path.clone()] {
+                return Err(Error::refused(
+                    "The parser found an unexpected profile. No changes were made.",
+                ));
+            }
+            plan.load.push((path.clone(), self.compile(&text)?));
+            plan.undo_unload
+                .push((path.clone(), policy.source.text.clone()));
+            plan.files.push(FileChange::create(
+                self.profiles.join("local").join(&filename),
+                local,
+            )?);
+            plan.files.push(FileChange::create(
+                self.profiles.join(&filename),
+                Some(policy.source.text),
+            )?);
+        }
+        Ok(plan)
+    }
+
+    fn remove_program(&self, removal: &Removal) -> Result<(), Error> {
+        let policy = self.inspect(&removal.filename, Trust::Administrator)?;
+        check_revision(&policy.revision(), &removal.revision)?;
+        if App::parse(&removal.filename, &policy.source.text).is_none() {
+            return Err(Error::refused(
+                "Palladium did not add this profile, so it cannot remove it.",
+            ));
+        }
+        if !policy.prefix.is_empty() {
+            return Err(Error::refused(
+                "An administrator added other rules to this app. Ask them to remove it.",
+            ));
+        }
+        let name = policy.source.name.clone();
+        let original = self.compile(&policy.source.text)?;
+        let local = self.profiles.join("local").join(&removal.filename);
+        self.run(&Plan {
+            files: vec![
+                FileChange::replace(
+                    self.profiles.join(&removal.filename),
+                    Some(policy.source.text.clone()),
+                    None,
+                )?,
+                FileChange::replace(local, policy.local.clone(), None)?,
+            ],
+            unload: vec![(name.clone(), policy.source.text)],
+            undo_load: vec![(name, original)],
+            ..Plan::default()
+        })
+    }
+
+    /// The program must be what the path says. A link would leave the profile without effect.
+    pub(crate) fn check_program(&self, path: &str) -> Result<(), Error> {
+        let program = Path::new(path);
+        let is_direct = fs::canonicalize(program).is_ok_and(|target| target == program);
+        if !is_direct || !program.is_file() {
+            return Err(Refusal::new(format!("{path} is not a program on this machine.")).into());
+        }
+        // Rules on these could lock an administrator out or stop Palladium from undoing them.
+        let is_own = program == self.helper || self.parsers.iter().any(|parser| parser == program);
+        if is_own || program.metadata()?.mode() & 0o6000 != 0 {
+            return Err(Refusal::new(format!(
+                "{path} runs with special privileges. Limiting it could lock you out of this machine."
+            ))
+            .into());
+        }
+        for (filename, attachments) in self.attachments() {
+            if attachments
+                .iter()
+                .any(|item| !item.is_unconfined && item.covers(path))
+            {
+                return Err(
+                    Refusal::new(format!("{path} is already covered by {filename}.")).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_revision(current: &str, reviewed: &str) -> Result<(), Error> {
+    if current != reviewed {
+        return Err(Error::refused(
+            "Another edit changed these rules. Refresh and review them again.",
+        ));
+    }
+    Ok(())
+}
+
+/// Rules already in place were confirmed when they were added.
+pub(crate) fn check_impact(
+    current: &[Rule],
+    rules: &[Rule],
+    is_accepted: bool,
+) -> Result<(), Error> {
+    let is_new_risk = |rule: &&Rule| rule.impact() == Impact::High && !current.contains(rule);
+    match rules.iter().find(is_new_risk) {
+        Some(rule) if !is_accepted => Err(Refusal::new(format!(
+            "Confirm the high-impact change first. {}.",
+            rule.review().title
+        ))
+        .into()),
+        _ => Ok(()),
+    }
+}

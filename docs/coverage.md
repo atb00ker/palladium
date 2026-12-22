@@ -20,6 +20,7 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 | io_uring | `io_uring sqpoll,` | `io_uring/mask` | Polling threads and stored credentials only. The virtual machine test covers polling threads, not yet stored credentials. The installed 4.0 ABI predates it, so ordinary profiles refuse it | Set up a ring with a polling thread |
 | Resource limits | `set rlimit nofile <= 1024,` | `rlimit/mask` | A ceiling set on entering the profile. No allow or deny | Read the limit from a new process |
 | Abstractions | `include <abstractions/fonts>` | none | Adds a whole shared file, including later updates to it | Read a file that only the abstraction allows |
+| Rule sets | `include <abstractions/palladium/default-rules>` | as the rules in the set | Applies to every app that follows the set. A set cannot hold another set | Block a sample file in a set that two test programs use |
 
 `palladiumctl features` shows what the running kernel reports.
 
@@ -36,7 +37,7 @@ Some allow rules can undo much of a profile. These are running a program unconfi
 | Distribution | Setup | What follows |
 | --- | --- | --- |
 | Ubuntu 24.04 | AppArmor on. Kernel 6.8 and 7.0 report every feature above | All rules, except io_uring in profiles pinned to the 4.0 ABI |
-| Debian 13 | AppArmor on, mainline kernel | No Unix socket or D-Bus rules before Linux 6.17. From 6.17 the kernel reports them, but the AppArmor 4 parser cannot turn on the new Unix socket interface, and Palladium refuses both |
+| Debian 13 | AppArmor on, mainline kernel | No Unix socket or D-Bus rules before Linux 6.17. From 6.17 the kernel reports them, but the AppArmor 4 parser cannot turn on the new Unix socket interface, and Palladium refuses both. The parser also warns about its own base abstraction there, so only the rules you add are checked for warnings |
 | Fedora | SELinux, no AppArmor packages | Practice mode. System edits only on a kernel started with AppArmor |
 | openSUSE | Leap 15 uses AppArmor. Tumbleweed has started new installations with SELinux since February 2025 | Check `palladiumctl list` for the reason when edits are unavailable |
 | Arch | AppArmor is optional and must be on the kernel's LSM list | Follow the distribution's setup, then as on Debian |
@@ -51,6 +52,8 @@ Ubuntu's column comes from the virtual machine test. The others come from docume
 | Addresses and ports in network rules | Not offered yet. They need `af_inet` in the kernel's network features, which many kernels lack |
 | Message queues, `pivot_root`, `remount`, `change_profile`, link rules, mount flags beyond a bind | Shown in the source text. Need an expert editor |
 | Hats and child profiles | Shown and preserved. Editing applies to the parent profile only |
+| A list of everything an unknown app needs | Added apps start with everything allowed, see [the guide](apparmor.md#apps-that-palladium-adds) |
+| Snap and Flatpak apps | They have a sandbox of their own, which Palladium does not change |
 | Profile flags | They live in the vendor file, which Palladium never changes. Unconfined, complain, kill and prompt profiles stay read-only |
 | Rule priorities, `all`, conditionals, variables in paths | Unfamiliar declarations are listed as needing expert review and stay as they are |
 
