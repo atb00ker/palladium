@@ -10,7 +10,9 @@ The Tauri 2 window for Linux, a small shell around the `apps/web` build. It runs
 | Tests | `tests/config.rs` (no remote origin, no extra permission) and `tests/rules.rs` (the engine accepts what the forms write) |
 | Icons | `icons/`, made from `icon.svg` |
 
-`make deb rpm` builds the packages with the scripts in [`packaging`](packaging), because they also install the root helper and its polkit action.
+`make deb rpm` builds the packages with the scripts in [`packaging`](packaging), because they also install the root helper and its polkit action. Each comes a second time as `palladium-helper`, without the window.
+
+`make appimage` builds the portable window with Tauri's bundler. It carries the WebKitGTK of the machine it is built on and needs that glibc or a newer one, so CI builds it on Ubuntu 22.04. It holds no helper. The engine starts the system's programs with a clean environment, because the AppImage points `LD_LIBRARY_PATH` and other variables at its own files.
 
 ## Linux Setup
 

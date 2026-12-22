@@ -13,6 +13,7 @@ Requires: gtk3
 Requires: webkit2gtk4.1
 Requires: /usr/bin/pkexec
 Recommends: apparmor-parser
+Conflicts: palladium-helper
 AutoReqProv: no
 
 # The binaries come finished and stripped from `make build`.
@@ -23,6 +24,17 @@ AutoReqProv: no
 %description
 Shows AppArmor profiles in plain language and adds reviewed rules to them.
 Changes need administrator authorization and go through a small root helper.
+
+%package -n palladium-helper
+Summary: Root helper of Palladium without its window
+Requires: /usr/bin/pkexec
+Recommends: apparmor-parser
+Conflicts: palladium
+AutoReqProv: no
+
+%description -n palladium-helper
+Lets the Palladium AppImage change AppArmor rules after administrator
+authorization. The palladium package already contains this helper.
 
 %install
 make -C %{checkout} --no-print-directory install DESTDIR=%{buildroot}
@@ -35,5 +47,12 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 /usr/lib/palladium
 /usr/share/applications/palladium.desktop
 /usr/share/icons/hicolor/*/apps/palladium.*
+/usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
+%license /usr/share/licenses/palladium/LICENSE
+
+%files -n palladium-helper
+%defattr(-,root,root)
+/usr/bin/palladiumctl
+/usr/lib/palladium
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 %license /usr/share/licenses/palladium/LICENSE

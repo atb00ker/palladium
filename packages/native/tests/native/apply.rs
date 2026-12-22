@@ -303,6 +303,11 @@ fn reports_authorization_results() {
             "Reload failed.",
         ),
         ("exit 1", "Refresh and check"),
+        // Cargo sets this one, as an AppImage sets the path of its libraries.
+        (
+            r#"[ -z "$CARGO_MANIFEST_DIR" ] && echo 'Clean.'; exit 1"#,
+            "Clean.",
+        ),
         ("cat > /dev/null", "changed after applying"),
     ] {
         write_script(&machine.system.pkexec, &format!("#!/bin/sh\n{script}\n"));

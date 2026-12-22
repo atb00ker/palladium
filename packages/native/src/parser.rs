@@ -1,11 +1,12 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use crate::mode::Mode;
+use crate::system::command;
 use crate::{Error, System};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,13 +68,10 @@ impl System {
     }
 
     fn parse(&self, options: &[&str], input: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut child = Command::new(self.parser()?)
+        let mut child = command(self.parser()?)
             .arg("-K")
             .args(options)
             .current_dir(&self.profiles)
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

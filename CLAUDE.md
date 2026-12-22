@@ -31,7 +31,7 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 | Rust or web | `make check` formats files, runs lint, type checks, tests and boundaries. The Rust part needs WebKitGTK ([apps/dap/README.md](apps/dap/README.md)) |
 | A field or choice in a rule form | `pnpm --filter @palladium/web test -u` rewrites `apps/web/tests/fixtures/rules.json`, which `cargo test -p palladium-dap` gives to the engine. Review the difference |
 | What a rule renders to or how one is applied | `make test-enforcement` tries every kind of rule against a real kernel in a virtual machine (`KERNEL=<image>` picks one) |
-| Packaging | `make deb rpm` builds into `target/packages` |
+| Packaging | `make deb rpm appimage` builds into `target/packages` |
 | Dependencies | `make audit` checks advisories, licenses and sources against [`deny.toml`](deny.toml); the Security workflow runs it too |
 
 Run `make check` before considering work done. If a check cannot run here, say so instead of skipping it silently.
@@ -52,5 +52,5 @@ Run `make check` before considering work done. If a check cannot run here, say s
 
 ## Local Safeguards
 
-- [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make uninstall` or `scripts/tests/package.sh` on a person's machine, and do not load AppArmor profiles there.
+- [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make install-helper`, `make uninstall`, `scripts/tests/package.sh` or `scripts/tests/appimage.sh` on a person's machine, and do not load AppArmor profiles there.
 - Husky runs [staged checks](.husky/pre-commit) and the [push guard](.husky/pre-push). Refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [DotMCP shipping](https://github.com/atb00ker/dotmcp/blob/main/development/skills/ship-change/SKILL.md) for rebased changes.

@@ -52,13 +52,31 @@ AI apps you already use can do the same through [MCP](docs/mcp.md).
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
 
-Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums. The window uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
+Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums, and `palladium-appimage` with the [portable AppImage](#appimage). The window of the packages uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
 
 | Linux setup | Install | What to know |
 | --- | --- | --- |
-| Debian 13, Ubuntu 24.04 and derivatives | `sudo apt install ./palladium_*_amd64.deb` | AppArmor is on by default. |
-| Fedora | `sudo dnf install ./palladium-*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
+| Debian 13, Ubuntu 24.04 and derivatives | `sudo apt install ./palladium_[0-9]*_amd64.deb` | AppArmor is on by default. |
+| Fedora | `sudo dnf install ./palladium-[0-9]*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
 | Arch, openSUSE and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. openSUSE Tumbleweed starts new installations with SELinux. |
+
+### AppImage
+
+The AppImage brings its own WebKitGTK and runs on systems with glibc 2.35 or newer, such as Ubuntu 22.04. Make it executable and start it as your normal user, never with `sudo`.
+
+On its own it shows your rules and has Practice Mode. An AppImage is a file that you own, so Palladium never gives it administrator rights. To change rules, install the root helper once. It is a small package without a window, in `palladium-packages`.
+
+| Linux setup | Helper |
+| --- | --- |
+| Debian, Ubuntu and derivatives | `sudo apt install ./palladium-helper_*_amd64.deb` |
+| Fedora | `sudo dnf install ./palladium-helper-*.x86_64.rpm` |
+| Arch and others | `make build-helper && sudo make install-helper` in this checkout |
+
+Install the helper of the same version as the AppImage, and update both together. The `palladium` package already contains it and takes its place.
+
+If the AppImage says that it cannot mount itself, install `fuse3` or start it with `--appimage-extract-and-run`.
+
+### Before You Change Rules
 
 Real edits need AppArmor enabled in the kernel, mounted securityfs, readable profiles under `/etc/apparmor.d` and a root-owned `local` directory. Check `sudo aa-status`. **This Machine** names what is missing. Palladium leaves boot and service settings alone.
 
@@ -84,7 +102,7 @@ Files, folders and network sockets come first. The window also guides running pr
 | `apps/helper` | The program that runs as root |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |
-| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md), and the `.deb` and `.rpm` packages |
+| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md), and the packages |
 
 Install the [system libraries](apps/dap/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
 

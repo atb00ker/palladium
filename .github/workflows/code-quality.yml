@@ -213,4 +213,91 @@ jobs:
           PACKAGE: ${{ matrix.package }}
         run: |
           docker run --rm --network host -v "$PWD:/checkout:ro" -w /checkout "$IMAGE" \
-            bash -c "scripts/tests/package.sh packages/*.$PACKAGE"
+            bash -c "scripts/tests/package.sh packages/palladium[-_][0-9]*.$PACKAGE packages/palladium-helper*.$PACKAGE"
+
+  appimage:
+    name: AppImage
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true' || needs.scope.outputs.web == 'true') }}
+    # The oldest supported Ubuntu: the AppImage runs on systems with this glibc or newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Require a successful scope check
+        if: needs.scope.result != 'success'
+        run: exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends file libwebkit2gtk-4.1-dev librsvg2-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Build
+        run: |
+          pnpm install --frozen-lockfile
+          make appimage
+          cd target/packages
+          sha256sum ./*.AppImage > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: palladium-appimage
+          path: |
+            target/packages/*.AppImage
+            target/packages/SHA256SUMS
+          if-no-files-found: error
+
+  appimage-start:
+    name: Start the AppImage on ${{ matrix.image }}
+    needs: [rust, appimage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:13
+            package: deb
+          - image: ubuntu:22.04
+            package: deb
+          - image: fedora:43
+            package: rpm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: palladium-*
+          path: artifacts
+      # The container may mount the image through FUSE, as a desktop does.
+      - name: Start without and with the helper
+        env:
+          IMAGE: ${{ matrix.image }}
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          docker run --rm --network host --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+            -v "$PWD:/checkout:ro" -w /checkout "$IMAGE" \
+            bash -c "scripts/tests/appimage.sh artifacts/palladium-appimage/*.AppImage artifacts/palladium-packages/palladium-helper*.$PACKAGE"
