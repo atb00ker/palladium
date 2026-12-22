@@ -235,6 +235,18 @@ fn marks_rules_that_undo_confinement() {
             Impact::Standard,
         ),
         (json!({"kind": "userns", "access": "allow"}), Impact::High),
+        (
+            json!({"kind": "dbus", "bus": "session", "action": "call", "name": "org.freedesktop.systemd1", "access": "allow"}),
+            Impact::High,
+        ),
+        (
+            json!({"kind": "dbus", "bus": "session", "action": "call", "name": "org.freedesktop.systemd1", "access": "block"}),
+            Impact::Standard,
+        ),
+        (
+            json!({"kind": "dbus", "bus": "session", "action": "call", "name": "org.freedesktop.Notifications", "access": "allow"}),
+            Impact::Standard,
+        ),
         (json!({"kind": "abstraction", "name": "base"}), Impact::High),
     ] {
         assert_eq!(rules(json!([rule]))[0].impact(), impact, "{rule}");

@@ -8,7 +8,7 @@ use std::path::Path;
 use palladium_domain::Refusal;
 use palladium_domain::app::App;
 use palladium_domain::policy::{Policy, Source};
-use palladium_domain::rule::{Impact, Rule};
+use palladium_domain::rule::Rule;
 use palladium_domain::set::RuleSet;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,45 @@ use crate::{Error, System};
 /// The largest request the helper reads.
 pub const REQUEST_LIMIT: usize = 128 * 1024;
 const ADDITION_LIMIT: usize = 50;
+
+/// Programs that sign people in, start everything else or change the rules. What they start stays
+/// under their profile, so one block could reach the whole session and the way to undo it.
+const ESSENTIAL: [&str; 34] = [
+    "agetty",
+    "bash",
+    "busybox",
+    "dash",
+    "dbus-broker",
+    "dbus-broker-launch",
+    "dbus-daemon",
+    "fish",
+    "gdm",
+    "gdm-session-worker",
+    "gdm-wayland-session",
+    "gdm-x-session",
+    "gdm3",
+    "gnome-session",
+    "gnome-session-binary",
+    "gnome-shell",
+    "ksh",
+    "lightdm",
+    "login",
+    "palladium",
+    "palladiumctl",
+    "plasmashell",
+    "polkit-agent-helper-1",
+    "polkitd",
+    "sddm",
+    "sddm-helper",
+    "sh",
+    "sshd",
+    "sshd-session",
+    "startplasma-wayland",
+    "startplasma-x11",
+    "systemd",
+    "systemd-executor",
+    "zsh",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,7 +128,7 @@ impl System {
 
     fn add_programs(&self, addition: &Addition) -> Result<(), Error> {
         let plan = self.plan_addition(addition, Trust::Administrator)?;
-        check_impact(&[], &addition.rules, addition.accept_high_impact)?;
+        self.check_impact(&[], &addition.rules, addition.accept_high_impact)?;
         self.check_targets(&addition.rules)?;
         self.run(&plan)
     }
@@ -179,6 +218,12 @@ impl System {
             ))
             .into());
         }
+        if is_essential(program) {
+            return Err(Refusal::new(format!(
+                "{path} starts or protects other programs. Limiting it could lock you out of this machine."
+            ))
+            .into());
+        }
         for (filename, attachments) in self.attachments() {
             if attachments
                 .iter()
@@ -202,19 +247,11 @@ pub(crate) fn check_revision(current: &str, reviewed: &str) -> Result<(), Error>
     Ok(())
 }
 
-/// Rules already in place were confirmed when they were added.
-pub(crate) fn check_impact(
-    current: &[Rule],
-    rules: &[Rule],
-    is_accepted: bool,
-) -> Result<(), Error> {
-    let is_new_risk = |rule: &&Rule| rule.impact() == Impact::High && !current.contains(rule);
-    match rules.iter().find(is_new_risk) {
-        Some(rule) if !is_accepted => Err(Refusal::new(format!(
-            "Confirm the high-impact change first. {}.",
-            rule.review().title
-        ))
-        .into()),
-        _ => Ok(()),
-    }
+/// Only for programs of the system. A game may be called the same.
+fn is_essential(program: &Path) -> bool {
+    let is_installed = ["/usr", "/bin", "/sbin", "/lib"]
+        .iter()
+        .any(|folder| program.starts_with(folder));
+    let name = program.file_name().and_then(|name| name.to_str());
+    is_installed && name.is_some_and(|name| ESSENTIAL.contains(&name))
 }

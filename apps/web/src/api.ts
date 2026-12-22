@@ -87,6 +87,8 @@ export type Proposal = {
   title: string;
   added: ProposedRule[];
   removed: ProposedRule[];
+  /** The apps that follow a changed rule set. */
+  reaches: string[];
   /** Why it cannot be applied any more. */
   problem: string | null;
 };

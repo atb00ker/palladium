@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use crate::rule::{
-    Access, DbusAction, Family, IoUringAction, PathAccess, PathRule, Privilege, PtraceAction,
+    Access, Dbus, DbusAction, Family, IoUringAction, PathAccess, PathRule, Privilege, PtraceAction,
     Resource, Rule, SignalAction, Transition, Transport, UnixAction,
 };
 
@@ -33,6 +33,7 @@ impl Rule {
     pub fn impact(&self) -> Impact {
         let is_high = match self {
             Self::Execute(rule) => rule.transition == Transition::Unconfined,
+            Self::Dbus(rule) => rule.starts_programs(),
             Self::Ptrace(rule) => {
                 rule.access == Access::Allow && rule.action == PtraceAction::Trace
             }
@@ -49,10 +50,9 @@ impl Rule {
             | Self::Folder(_)
             | Self::Network(_)
             | Self::Unix(_)
-            | Self::Dbus(_)
             | Self::Signal(_)
             | Self::Limit(_)
-            // Saving the set asked for confirmation.
+            // Depends on the rules in the set, which only the machine knows.
             | Self::Set(_) => false,
         };
         if is_high {
@@ -242,6 +242,9 @@ impl Rule {
                     "Covers offering one abstract socket. Any local program may then try to connect."
                 }
             },
+            Self::Dbus(rule) if rule.starts_programs() => {
+                "This service starts programs outside the rules of this app, so the app can use it to reach anything your account can."
+            }
             Self::Dbus(rule) => match rule.action {
                 DbusAction::Call => {
                     "Covers messages to one service. The app also needs access to the bus itself. The service decides what a call may do."
@@ -303,6 +306,17 @@ impl Access {
             Self::Allow => "Allow",
             Self::Block => "Block",
         }
+    }
+}
+
+impl Dbus {
+    /// Whether it opens a service that runs any command for its callers, without their rules.
+    fn starts_programs(&self) -> bool {
+        self.access == Access::Allow
+            && self.action == DbusAction::Call
+            && self.name.as_deref().is_some_and(|name| {
+                ["org.freedesktop.systemd1", "org.freedesktop.Flatpak"].contains(&name)
+            })
     }
 }
 

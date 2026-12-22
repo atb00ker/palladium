@@ -3,7 +3,7 @@
 use palladium_native::System;
 use serde_json::{Value, json};
 
-use crate::proposals::Proposals;
+use crate::proposals::{Proposals, one_line};
 use crate::{INSTRUCTIONS, Output, call, tools};
 
 /// Protocol versions the server speaks, newest first.
@@ -13,6 +13,9 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const NO_METHOD: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+
+/// Leaves room for the words after it.
+const NAME_LENGTH: usize = 45;
 
 /// One MCP connection.
 pub struct Server {
@@ -60,7 +63,8 @@ impl Server {
     fn initialize(&mut self, params: &Value) -> Value {
         let client = &params["clientInfo"];
         if let Some(name) = client["title"].as_str().or(client["name"].as_str()) {
-            self.client = name.to_owned();
+            // Says where it came from, because a client can call itself anything.
+            self.client = format!("{} over MCP", one_line(name, NAME_LENGTH));
         }
         let version = params["protocolVersion"]
             .as_str()

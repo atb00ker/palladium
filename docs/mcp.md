@@ -41,6 +41,6 @@ An app in a Flatpak or Snap may not be able to start `palladiumctl`.
 
 No tool changes anything. A proposal is checked by the installed AppArmor parser and stored in `~/.local/share/palladium/proposals`, readable only by you. Open Palladium to see it on **Overview** and **Assistant**, then apply or dismiss it. Up to 20 can wait. A proposal cannot confirm high-impact rules for you.
 
-The name next to **Proposed by** is what the app calls itself. Trust the listed rules, not the name.
+The name next to **Proposed by** is what the app calls itself, followed by "over MCP". Trust the listed rules, not the name. A changed rule set also lists the apps that follow it.
 
 An app that runs as your user can also write to that folder directly or run `palladiumctl apply`. The administrator password is what stops it, so read what you are authorizing. The app sends what it reads to its own AI provider.

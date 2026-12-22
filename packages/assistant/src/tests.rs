@@ -6,6 +6,7 @@ use std::thread::{JoinHandle, spawn};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::settings::is_loopback;
 
 /// A provider that gives these answers in turn and returns what it was asked.
 fn provider(answers: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<(String, Value)>>) {
@@ -176,6 +177,8 @@ fn keys_only_travel_encrypted_or_on_this_machine() {
     ] {
         assert!(base(Provider::Custom, Some(bad)).is_err(), "{bad}");
     }
+    assert!(is_loopback("http://[::1]:1/v1") && is_loopback("http://localhost:11434/v1"));
+    assert!(!is_loopback("https://ai.example.com/v1"));
     // Only a person's own server can move.
     assert_eq!(
         base(Provider::Anthropic, Some("https://example.com")).unwrap(),

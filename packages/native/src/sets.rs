@@ -11,7 +11,7 @@ use palladium_domain::rule::{render, set_file, set_include};
 use palladium_domain::set::RuleSet;
 use serde::Serialize;
 
-use crate::change::{Removal, SavedSet, check_impact, check_revision};
+use crate::change::{Removal, SavedSet, check_revision};
 use crate::files::{Trust, check_folder, read_policy};
 use crate::plan::{FileChange, Plan};
 use crate::{Error, System};
@@ -61,9 +61,11 @@ impl System {
             Err(error) => return Err(error),
         };
         match (&current, &saved.revision) {
-            (Some(current), Some(revision)) => check_revision(&current.revision, revision)?,
+            (Some(current), Some(revision)) if current.set.name == saved.set.name => {
+                check_revision(&current.revision, revision)?
+            }
             (None, None) => {}
-            (Some(_), None) => {
+            (Some(_), _) => {
                 return Err(Error::refused("A rule set with this name already exists."));
             }
             (None, Some(_)) => {
@@ -104,7 +106,7 @@ impl System {
             }
             None => Vec::new(),
         };
-        check_impact(&current, &saved.set.rules, saved.accept_high_impact)?;
+        self.check_impact(&current, &saved.set.rules, saved.accept_high_impact)?;
         self.check_targets(&saved.set.rules)?;
         for (name, _) in &plan.load {
             self.check_loaded(name)?;
@@ -156,7 +158,6 @@ impl System {
             });
             if is_user {
                 let policy = self.inspect(&filename, trust)?;
-
                 users.push((filename, policy));
             }
         }

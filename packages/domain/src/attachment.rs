@@ -17,6 +17,8 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
 /// The programs of one profile.
 #[derive(Debug, Clone)]
 pub struct Attachment {
+    /// The name the kernel lists the profile under.
+    pub name: String,
     /// Each path it names. Wildcards and variables stay in them.
     pub paths: Vec<String>,
     /// Whether the profile only labels the program and limits nothing.
@@ -33,6 +35,7 @@ impl Attachment {
                 let pattern = header.get(2).or_else(|| header.get(1))?.as_str();
                 let pattern = pattern.trim_matches('"');
                 pattern.starts_with(['/', '@', '{']).then(|| Self {
+                    name: header[1].trim_matches('"').to_owned(),
                     paths: expand(pattern),
                     is_unconfined: header
                         .get(3)

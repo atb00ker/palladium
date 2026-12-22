@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 
 use palladium_domain::Refusal;
-use palladium_domain::rule::{Rule, preview};
+use palladium_domain::rule::Rule;
 use palladium_native::change::Change;
 use palladium_native::commit::Request;
 use palladium_native::{Error, System};
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         ["list"] => print(&system.discover()),
         ["show", filename] => system.show(filename).and_then(|profile| print(&profile)),
         ["features"] => system.coverage().and_then(|coverage| print(&coverage)),
-        ["review"] => review(),
+        ["review"] => review(&system),
         ["apps"] => print(&system.applications()),
         ["sets"] => print(&system.sets()),
         ["change"] => read::<Change>().and_then(|change| system.authorize(&change)),
@@ -68,8 +68,9 @@ fn serve(system: System) -> Result<(), Error> {
         Error::refused("Your home folder is unknown, so proposals have no place.")
     })?;
     let mut server = Server::new(system, proposals);
-    for line in io::stdin().lock().lines() {
-        let line = line?;
+    for line in io::stdin().lock().split(b'\n') {
+        // Text that is not UTF-8 must not end the connection.
+        let line = String::from_utf8_lossy(&line?).into_owned();
         if line.trim().is_empty() {
             continue;
         }
@@ -80,9 +81,9 @@ fn serve(system: System) -> Result<(), Error> {
     Ok(())
 }
 
-fn review() -> Result<(), Error> {
+fn review(system: &System) -> Result<(), Error> {
     let rules: Vec<Rule> = read()?;
-    print(&preview(&rules)?)
+    print(&system.preview(&rules)?)
 }
 
 fn read<T: DeserializeOwned>() -> Result<T, Error> {

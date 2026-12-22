@@ -5,7 +5,7 @@ use ureq::Agent;
 use ureq::http::Response;
 use ureq::{Body, RequestBuilder};
 
-use crate::settings::{Provider, Settings};
+use crate::settings::{Provider, Settings, is_loopback};
 use crate::{Error, anthropic, openai};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -72,7 +72,12 @@ impl Endpoint {
     }
 
     fn at(protocol: Protocol, base: String, model: &str, key: Option<String>) -> Self {
-        let agent = Agent::config_builder()
+        let mut config = Agent::config_builder();
+        if is_loopback(&base) {
+            // A proxy from the environment would get the key and the question without encryption.
+            config = config.proxy(None);
+        }
+        let agent = config
             .http_status_as_error(false)
             // A redirect would carry the key and the question to another address.
             .max_redirects(0)

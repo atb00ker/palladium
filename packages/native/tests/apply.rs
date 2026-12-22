@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use palladium_domain::app::App;
+use palladium_domain::rule::Impact;
 use palladium_native::applications::Origin;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
@@ -338,9 +339,29 @@ fn checks_named_profiles_and_abstractions() {
             .unwrap_err()
             .contains("not loaded")
     );
-    let loaded = "/usr/bin/notes (enforce)\nshell (complain)\n";
-    fs::write(machine.system.security.join("profiles"), loaded).unwrap();
+    let load = |shell: &str| {
+        let loaded = format!("/usr/bin/notes (enforce)\nshell ({shell})\n");
+        fs::write(machine.system.security.join("profiles"), loaded).unwrap();
+    };
+    for mode in ["complain", "unconfined"] {
+        load(mode);
+        let refusal = machine.change(run.clone()).unwrap_err();
+        assert!(refusal.contains("limits nothing"));
+    }
+    load("enforce");
     machine.change(run).unwrap();
+
+    // Without a name the kernel picks the profile of the program.
+    let own = json!([{"kind": "execute", "path": "/srv/tool", "transition": "profile"}]);
+    machine.change(own.clone()).unwrap();
+    machine.change(json!([])).unwrap();
+    let vendor = "profile shell /srv/tool flags=(unconfined) {\n}\n";
+    fs::write(machine.system.profiles.join("vendor"), vendor).unwrap();
+    load("unconfined");
+    let refusal = machine.change(own.clone()).unwrap_err();
+    assert!(refusal.contains("limits nothing"));
+    load("enforce");
+    machine.change(own).unwrap();
 
     let abstractions = machine.system.profiles.join("abstractions");
     let mut request = machine.request(json!([{"kind": "abstraction", "name": "fonts"}]));
@@ -556,6 +577,10 @@ fn refuses_programs_it_should_not_limit() {
     fs::set_permissions(&program, Permissions::from_mode(0o4755)).unwrap();
     assert!(refusal(&program).contains("lock you out"));
     fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+    let shell = fs::canonicalize("/bin/sh").unwrap();
+    assert!(refusal(shell.to_str().unwrap()).contains("lock you out"));
+    let namesake = machine.program("games/fish");
+    machine.add(&[&namesake], json!([])).unwrap();
 
     let vendor = machine.system.profiles.join("vendor");
     fs::write(
@@ -570,6 +595,57 @@ fn refuses_programs_it_should_not_limit() {
     )
     .unwrap();
     machine.add(&[&program], json!([])).unwrap();
+}
+
+#[test]
+fn asks_again_when_a_risky_rule_set_reaches_another_app() {
+    let machine = Machine::new();
+    let set = json!({"name": "Risky", "rules": [
+        {"kind": "execute", "path": "/srv/tool", "transition": "unconfined"}
+    ]});
+    machine
+        .send(&Change::SaveSet(SavedSet {
+            set: serde_json::from_value(set).unwrap(),
+            revision: None,
+            accept_high_impact: true,
+        }))
+        .unwrap();
+    let uses = json!([{"kind": "set", "name": "Risky"}]);
+    let program = machine.program("tool");
+    assert!(
+        machine
+            .add(&[&program], uses.clone())
+            .unwrap_err()
+            .contains("Confirm")
+    );
+    let mut request = machine.request(uses);
+    assert!(machine.submit(&request).unwrap_err().contains("Confirm"));
+    assert_eq!(
+        machine.system.review(&request.rules[0]).impact,
+        Impact::High
+    );
+    request.accept_high_impact = true;
+    machine.submit(&request).unwrap();
+}
+
+#[test]
+fn knows_a_rule_set_by_one_name() {
+    let machine = Machine::new();
+    let set = |name: &str| json!({"name": name, "rules": report()});
+    machine.save(set("Private Files"), None).unwrap();
+    assert!(
+        machine
+            .change(json!([{"kind": "set", "name": "private-files"}]))
+            .unwrap_err()
+            .contains("called Private Files")
+    );
+    let revision = machine.system.sets()[0].revision.clone();
+    assert!(
+        machine
+            .save(set("private files"), Some(revision))
+            .unwrap_err()
+            .contains("already exists")
+    );
 }
 
 #[test]

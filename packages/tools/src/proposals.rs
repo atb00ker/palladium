@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use palladium_domain::Refusal;
-use palladium_domain::rule::{Review, Rule};
+use palladium_domain::rule::{Review, Rule, is_hidden};
 use palladium_native::change::Change;
 use palladium_native::desktop::Profile;
 use palladium_native::sets::StoredSet;
@@ -42,6 +42,8 @@ pub struct Described {
     pub title: String,
     pub added: Vec<Line>,
     pub removed: Vec<Line>,
+    /// The apps that follow a changed rule set, so the change reaches them too.
+    pub reaches: Vec<String>,
     /// Why it cannot be applied any more.
     pub problem: Option<String>,
 }
@@ -183,10 +185,11 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
             } else {
                 "Create"
             };
-            let suffix = if saved.set.is_default {
-                " and start new apps with it"
-            } else {
-                ""
+            let was_default = current.is_some_and(|set| set.set.is_default);
+            let suffix = match (was_default, saved.set.is_default) {
+                (false, true) => " and start new apps with it",
+                (true, false) => " and stop starting new apps with it",
+                _ => "",
             };
             (
                 format!("{verb} the rule set {}{suffix}", saved.set.name),
@@ -207,8 +210,9 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
     };
     Described {
         title,
-        added: missing(&after, &before),
-        removed: missing(&before, &after),
+        added: missing(system, &after, &before),
+        removed: missing(system, &before, &after),
+        reaches: reaches(system, &proposal.change),
         problem: problem.map(|refusal| refusal.to_string()),
         proposal,
     }
@@ -219,13 +223,31 @@ fn gone(title: String) -> (String, Vec<Rule>, Vec<Rule>, Option<Refusal>) {
     (title, Vec::new(), Vec::new(), Some(problem))
 }
 
-fn missing(rules: &[Rule], from: &[Rule]) -> Vec<Line> {
+fn reaches(system: &System, change: &Change) -> Vec<String> {
+    let Change::SaveSet(saved) = change else {
+        return Vec::new();
+    };
+    let profiles = system.discover().profiles;
+    profiles
+        .iter()
+        .filter(|profile| uses_set(&profile.rules, &saved.set.name))
+        .map(|profile| app_name(profile).to_owned())
+        .collect()
+}
+
+pub(crate) fn uses_set(rules: &[Rule], set: &str) -> bool {
+    rules
+        .iter()
+        .any(|rule| matches!(rule, Rule::Set(rule) if rule.name == set))
+}
+
+fn missing(system: &System, rules: &[Rule], from: &[Rule]) -> Vec<Line> {
     rules
         .iter()
         .filter(|rule| !from.contains(rule))
         .map(|rule| Line {
             rule: rule.clone(),
-            review: rule.review(),
+            review: system.review(rule),
         })
         .collect()
 }
@@ -234,10 +256,10 @@ fn app_name(profile: &Profile) -> &str {
     profile.app.as_deref().unwrap_or(&profile.name)
 }
 
-/// Text from an AI or its client, without control characters or line breaks.
-fn one_line(text: &str, limit: usize) -> String {
+/// Text from an AI or its client, without hidden characters or line breaks.
+pub(crate) fn one_line(text: &str, limit: usize) -> String {
     let words: Vec<&str> = text
-        .split(|letter: char| letter.is_whitespace() || letter.is_control())
+        .split(|letter: char| letter.is_whitespace() || is_hidden(letter))
         .filter(|word| !word.is_empty())
         .collect();
     words.join(" ").chars().take(limit).collect()

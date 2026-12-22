@@ -4,6 +4,11 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::Refusal;
 
+/// Whether a letter is invisible or changes how the text around it reads.
+pub fn is_hidden(letter: char) -> bool {
+    letter.general_category_group() == GeneralCategoryGroup::Other
+}
+
 pub fn check_path(path: &str) -> Result<(), Refusal> {
     let Some(relative) = path.strip_prefix('/') else {
         return Err(Refusal::new("Choose an absolute path below /."));
@@ -16,10 +21,7 @@ pub fn check_path(path: &str) -> Result<(), Refusal> {
             "Choose an absolute path below / without dots or empty segments.",
         ));
     }
-    let is_unsafe = |letter: char| {
-        "*?[]{}\"\\".contains(letter)
-            || letter.general_category_group() == GeneralCategoryGroup::Other
-    };
+    let is_unsafe = |letter: char| "*?[]{}\"\\".contains(letter) || is_hidden(letter);
     if path.contains(is_unsafe) {
         return Err(Refusal::new(
             "Choose a literal path without wildcards, quotes, backslashes or hidden characters.",

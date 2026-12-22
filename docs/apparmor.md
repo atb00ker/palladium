@@ -50,7 +50,7 @@ A useful exception is allowing a photo library while blocking a private album. A
 | Area | What an administrator can express | Why it needs separate decisions |
 | --- | --- | --- |
 | File details | Append `a`, executable mapping `m`, locking `k`, linking `l`, owner conditions and link subsets | Append and write are distinct. Mapping executable code and hard links change trust assumptions. |
-| Execution | Inherit with `ix`, transition to another profile with `px` or `Px`, enter a child with `cx` or `Cx`, or execute unconfined with `ux` or `Ux` | Uppercase transitions request environment scrubbing. Losing confinement or falling back to inherited policy is consequential. **Program** offers `ix`, `Px` and `Ux`, and marks the last as high impact. |
+| Execution | Inherit with `ix`, transition to another profile with `px` or `Px`, enter a child with `cx` or `Cx`, or execute unconfined with `ux` or `Ux` | Uppercase transitions request environment scrubbing. Losing confinement or falling back to inherited policy is consequential. **Program** offers `ix`, `Px` and `Ux`, and marks the last as high impact. `Px` to a profile that is not enforced is refused, because it would limit nothing. |
 | Communication | Unix sockets, signals, ptrace, D-Bus bus names, peers, paths and interfaces | Both endpoints and mediation support matter. D-Bus also depends on the bus implementation. |
 | Networking | Family, socket type, protocol and, on supporting stacks, address or port conditions | A broad IP socket rule cannot express a website allowlist. Check effective ABI before promising finer controls. |
 | Privilege and isolation | Linux capabilities, mounts, pivot_root, resource limits, user namespaces and io_uring where supported | Grants can affect the whole machine. AppArmor permission by itself cannot confer a missing Linux capability. |
@@ -70,7 +70,7 @@ The profile starts by allowing everything, because a safe list of what an unknow
 - Snap and Flatpak apps have a sandbox of their own and are not listed.
 - Restart the app after adding it. A running copy keeps running without limits.
 
-A rule set is an AppArmor abstraction in `/etc/apparmor.d/abstractions/palladium`. The first line of the file records its rules, and saving it reloads every app that includes it. It cannot be deleted while an app uses it.
+A rule set is an AppArmor abstraction in `/etc/apparmor.d/abstractions/palladium`. The first line of the file records its rules, and saving it reloads every app that includes it. It cannot be deleted while an app uses it. A set with high-impact rules needs their confirmation again for each app that starts to use it.
 
 ## When an App Is Read-Only
 

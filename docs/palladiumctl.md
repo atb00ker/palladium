@@ -51,7 +51,7 @@ A refused command prints the reason to standard error and exits with 1.
 
 | Change | Effect |
 | --- | --- |
-| `{"add": {"paths": ["/home/alex/Editor.AppImage"], "rules": []}}` | Gives up to 50 programs a profile that allows everything except what the rules block |
+| `{"add": {"paths": ["/home/alex/Editor.AppImage"], "rules": []}}` | Gives up to 50 programs a profile that allows everything except what the rules block. Shells, sign-in and session programs and Palladium itself are refused |
 | `{"remove": {"filename": "", "revision": ""}}` | Removes a profile that Palladium added |
 | `{"save_set": {"set": {"name": "No Internet", "is_default": true, "rules": []}, "revision": null}}` | Creates a rule set, or changes the one with that name when `revision` names what you read. Every app that uses it is reloaded |
 | `{"remove_set": {"filename": "no-internet", "revision": ""}}` | Removes a rule set that no app uses |

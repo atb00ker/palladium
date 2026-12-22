@@ -5,10 +5,12 @@ import { StartingRules } from "@web/components/Apps/StartingRules";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { appPath } from "@web/routes/path";
 import { baseName } from "@web/rules/names";
 import { practiceProfile } from "@web/rules/practice";
 import { useProfiles } from "@web/state/ProfilesProvider";
+import { usePreview } from "@web/state/usePreview";
 import { type FC, type SyntheticEvent, useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -29,9 +31,15 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
   const [sets, setSets] = useState(
     overview.sets.filter((set) => set.is_default).map((set) => set.name)
   );
+  const [isAccepted, setAccepted] = useState(false);
   const [problem, setProblem] = useState<{ isCancelled: boolean; text: string } | null>(null);
   const navigate = useNavigate();
   const id = useId();
+
+  const rules = sets.map((name) => ({ kind: "set", name }));
+  const { preview } = usePreview(rules);
+  const highImpact = preview?.rules.filter((review) => review.impact === "high").length ?? 0;
+  const isReady = chosen.length > 0 && !isApplying && (highImpact === 0 || isAccepted);
 
   const known = [...extra, ...overview.applications.unprotected];
   const shown = known.filter(
@@ -47,6 +55,11 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
     }
     if (!chosen.includes(program)) setChosen([...chosen, program]);
     setPath("");
+  };
+
+  const chooseSets = (names: string[]) => {
+    setSets(names);
+    setAccepted(false);
   };
 
   const addPath = async (event: SyntheticEvent) => {
@@ -78,8 +91,8 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
     setProblem(null);
     const addition = {
       paths: chosen,
-      rules: sets.map((name) => ({ kind: "set", name })),
-      accept_high_impact: false,
+      rules,
+      accept_high_impact: isAccepted,
     };
     try {
       if (!isPractice) await api.checkAddition(addition);
@@ -108,7 +121,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
           <Button variant="white" onClick={onClose} disabled={isApplying}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={chosen.length === 0 || isApplying}>
+          <Button onClick={save} disabled={!isReady}>
             {chosen.length > 1 ? `Add ${chosen.length} Apps` : "Add App"}
           </Button>
         </>
@@ -164,7 +177,15 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
           <p className="hint">Every app here already has rules.</p>
         )}
       </section>
-      <StartingRules sets={overview.sets} chosen={sets} onChange={setSets} onLeave={onClose} />
+      <StartingRules sets={overview.sets} chosen={sets} onChange={chooseSets} onLeave={onClose} />
+      {highImpact > 0 && (
+        <ImpactConfirmation
+          count={highImpact}
+          isAccepted={isAccepted}
+          isDisabled={isApplying}
+          onChange={setAccepted}
+        />
+      )}
       {problem && (
         <Notice kind={problem.isCancelled ? "info" : "error"}>
           <p>{problem.text}</p>
