@@ -5,6 +5,12 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 /** A rule as the engine reads it: its kind and the fields of that kind (`docs/palladiumctl.md`). */
 export type Rule = { kind: string; [field: string]: string | number | boolean };
 
+/** Whether the limits of an app count: `watch` only logs what they would block. */
+export type Mode = "enforce" | "watch" | "off";
+
+/** `inactive` when the kernel does something else than what is saved. */
+export type Status = "on" | "watching" | "off" | "inactive";
+
 export type Profile = {
   filename: string;
   name: string;
@@ -17,6 +23,8 @@ export type Profile = {
   sources: string;
   /** The program, when Palladium added this profile. */
   app: string | null;
+  /** Missing when the profile cannot be edited. */
+  status: Status | null;
 };
 
 export type Origin = "user" | "system";
@@ -38,6 +46,15 @@ export type StoredSet = RuleSet & { filename: string; revision: string };
 
 export type Coverage = { category: string; is_supported: boolean };
 
+export type SetupStep = "kernel" | "tools" | "service" | "helper";
+
+/** What has to be in place before rules have an effect, in the order to go through it. */
+export type Setup = {
+  checks: { step: SetupStep; is_done: boolean }[];
+  family: "debian" | "arch" | "suse" | "other";
+  has_selinux: boolean;
+};
+
 export type Overview = {
   profiles: Profile[];
   /** Why no change can be applied on this machine. */
@@ -48,6 +65,7 @@ export type Overview = {
   applications: { unprotected: Application[]; subjects: Record<string, Subject> };
   sets: StoredSet[];
   home: string | null;
+  setup: Setup;
 };
 
 export type Review = { title: string; effect: string; impact: "standard" | "high" };
@@ -65,6 +83,13 @@ export type Addition = { paths: string[]; rules: Rule[]; accept_high_impact: boo
 
 export type SavedSet = { set: RuleSet; revision: string | null; accept_high_impact: boolean };
 
+export type Switch = {
+  filename: string;
+  revision: string;
+  mode: Mode;
+  accept_high_impact: boolean;
+};
+
 type Removal = { filename: string; revision: string };
 
 /** What the root helper can do. */
@@ -73,9 +98,42 @@ export type Change =
   | { add: Addition }
   | { remove: Removal }
   | { save_set: SavedSet }
-  | { remove_set: Removal };
+  | { remove_set: Removal }
+  | { switch: Switch };
 
-export type ProposedRule = { rule: Rule; review: Review };
+export type ReviewedRule = { rule: Rule; review: Review };
+
+/** Rules to add and to take out together. */
+export type Fix = { add: ReviewedRule[]; remove: ReviewedRule[] };
+
+/** One kind of attempt of one app, however often it happened. */
+export type Blocked = {
+  /** Missing when Palladium knows no file for the profile. */
+  filename: string | null;
+  profile: string;
+  /** What the program calls itself. */
+  program: string;
+  kind: string;
+  /** Follows "tried to". */
+  title: string;
+  count: number;
+  /** Milliseconds since 1970. */
+  last: number;
+  /** Whether it happened anyway, because the app was only watched. */
+  was_allowed: boolean;
+  /** What decided against it: the rules the app came with, an own rule or a rule set. */
+  cause: { by: "profile" } | { by: "rule" } | { by: "set"; name: string; filename: string };
+  /** Changes that would allow it, the smallest first. */
+  fixes: Fix[];
+  note: string | null;
+};
+
+export type Activity = {
+  /** The attempts of the last day. Missing when this user may not read the system log. */
+  blocked: Blocked[] | null;
+  /** The profile files of apps that started before their rules did. */
+  restart: string[];
+};
 
 /** A change that an AI asks for. It waits until a person applies or dismisses it. */
 export type Proposal = {
@@ -85,8 +143,8 @@ export type Proposal = {
   reason: string;
   change: Change;
   title: string;
-  added: ProposedRule[];
-  removed: ProposedRule[];
+  added: ReviewedRule[];
+  removed: ReviewedRule[];
   /** The apps that follow a changed rule set. */
   reaches: string[];
   /** Why it cannot be applied any more. */
@@ -123,11 +181,13 @@ export function isCancelled(error: unknown): boolean {
 
 export const api = {
   overview: () => invoke<Overview>("overview"),
+  activity: () => invoke<Activity>("activity"),
   review: (rules: Rule[]) => invoke<Preview>("review", { rules }),
   check: (request: Request) => invoke<void>("check", { request }),
   apply: (request: Request) => invoke<Profile>("apply", { request }),
   checkAddition: (addition: Addition) => invoke<void>("check_addition", { addition }),
   checkSet: (saved: SavedSet) => invoke<void>("check_set", { saved }),
+  checkSwitch: (request: Switch) => invoke<void>("check_switch", { switch: request }),
   change: (change: Change) => invoke<void>("change", { change }),
   proposals: () => invoke<Proposal[]>("proposals"),
   dismissProposal: (id: string) => invoke<void>("dismiss_proposal", { id }),

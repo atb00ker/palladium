@@ -1,6 +1,7 @@
 const path = {
   home: "/",
   app: "/apps/:filename",
+  blocked: "/blocked",
   sets: "/rule-sets",
   set: "/rule-sets/:filename",
   assistant: "/assistant",

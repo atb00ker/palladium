@@ -1,19 +1,22 @@
 import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
 import { AppChecklist } from "@web/components/Apps/AppChecklist";
 import { ProposalList } from "@web/components/Assistant/ProposalList";
+import { BlockedCard } from "@web/components/Blocked/BlockedCard";
 import Button from "@web/components/Button/Button";
 import { PageTitle } from "@web/components/Layout/PageTitle";
+import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { AppLoading } from "@web/components/Suspense/AppLoading";
 import path, { newSetPath } from "@web/routes/path";
 import { isLimiting, profileOrigin } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, type ReactNode, useState } from "react";
 import { LuLayers, LuPlus, LuShieldAlert, LuShieldCheck, LuShieldQuestion } from "react-icons/lu";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 const HomePage: FC = () => {
   const { overview, isPractice, isLoading, setPractice, refresh } = useProfiles();
   const [chosen, setChosen] = useState<string[]>([]);
+  const navigate = useNavigate();
   const [isAdding, setAdding] = useState(false);
 
   if (!overview && isLoading) {
@@ -46,16 +49,23 @@ const HomePage: FC = () => {
       <PageTitle />
       <Status problem={overview.problem} isPractice={isPractice}>
         {overview.problem ? (
-          <Button variant="white" onClick={() => setPractice(true)}>
-            Try Practice Mode
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="white" onClick={() => navigate(path.system)}>
+              See What Is Missing
+            </Button>
+            <Button variant="white" onClick={() => setPractice(true)}>
+              Try Practice Mode
+            </Button>
+          </div>
         ) : (
           <Button variant="white" className="gap-1.5" onClick={() => setAdding(true)}>
             <LuPlus aria-hidden /> Add Any App
           </Button>
         )}
       </Status>
+      <RestartNotice />
       <ProposalList />
+      <BlockedCard />
       {(overview.profiles.length > 0 || !overview.problem) && (
         <div className="grid gap-4 sm:grid-cols-3">
           <Count value={yours} label="Your Apps With Rules" />

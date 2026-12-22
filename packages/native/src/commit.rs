@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::change::check_revision;
 use crate::files::Trust;
-use crate::plan::{FileChange, Plan};
+use crate::mode::Mode;
+use crate::plan::{FileChange, Load, Plan};
 use crate::{Error, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +30,10 @@ impl System {
         // Both binaries exist before anything touches the disk. Loading either skips all caches.
         let (policy, plan) = self.plan_edit(request, Trust::Administrator)?;
         self.check_impact(&policy.rules, &request.rules, request.accept_high_impact)?;
-        self.check_loaded(&policy.source.name)?;
+        let mode = self.mode(&request.filename, &policy.source);
+        if mode != Mode::Off {
+            self.check_loaded(&policy.source.name, mode)?;
+        }
         self.check_targets(&request.rules)?;
         if policy != self.inspect(&request.filename, Trust::Administrator)? {
             return Err(Error::refused(
@@ -50,27 +54,41 @@ impl System {
         let local = policy.updated(&request.rules)?;
         self.check_rules(&policy.source, &request.rules, trust)?;
         let candidate = policy.preview(local.as_deref());
-        let names = self.names(&policy.source.text)?;
-        let name = policy.source.name.clone();
-        let child = format!("{name}//");
-        if !names.contains(&name)
-            || !names
-                .iter()
-                .all(|item| *item == name || item.starts_with(&child))
-            || self.names(&candidate)? != names
-        {
-            return Err(Error::refused(
-                "The parser found an unexpected profile. No changes were made.",
-            ));
+        if self.names(&candidate)? != self.own_names(&policy.source)? {
+            return Err(unexpected_profile());
         }
+        let name = policy.source.name.clone();
+        let mode = self.mode(&request.filename, &policy.source);
+        let compile = |text: &[u8]| -> Result<Load, Error> {
+            Ok(Load {
+                name: name.clone(),
+                binary: self.compile(text, mode)?,
+                mode,
+            })
+        };
+        let (before, after) = (compile(&policy.source.text)?, compile(&candidate)?);
         let path = self.profiles.join("local").join(&request.filename);
-        let plan = Plan {
-            undo_load: vec![(name.clone(), self.compile(&policy.source.text)?)],
-            load: vec![(name, self.compile(&candidate)?)],
+        let mut plan = Plan {
             files: vec![FileChange::replace(path, policy.local.clone(), local)?],
             ..Plan::default()
         };
+        // Rules of an app whose limits are off wait on disk until a person turns them on.
+        if mode != Mode::Off {
+            plan.undo_load.push(before);
+            plan.load.push(after);
+        }
         Ok((policy, plan))
+    }
+
+    /// The labels in a vendor file: its one profile, with its own hats and child profiles.
+    pub(crate) fn own_names(&self, source: &Source) -> Result<Vec<String>, Error> {
+        let names = self.names(&source.text)?;
+        let child = format!("{}//", source.name);
+        let is_own = |name: &String| *name == source.name || name.starts_with(&child);
+        if !names.contains(&source.name) || !names.iter().all(is_own) {
+            return Err(unexpected_profile());
+        }
+        Ok(names)
     }
 
     /// Refuses rules that the kernel or the feature ABI of this profile would ignore. Only the new
@@ -111,24 +129,29 @@ impl System {
         self.verify(&source.alone(&text))
     }
 
-    pub(crate) fn check_loaded(&self, name: &str) -> Result<(), Error> {
-        if !self.is_enforced(name)? {
+    pub(crate) fn check_loaded(&self, name: &str, mode: Mode) -> Result<(), Error> {
+        if self.loaded_mode(name)?.as_deref() != Some(mode.kernel_word()) {
             return Err(Error::refused(
-                "This profile is not loaded in enforce mode. Check it with aa-status.",
+                "The limits of this app are not active the way they are saved. Set them again on its page first.",
             ));
         }
         Ok(())
     }
 
     fn is_enforced(&self, name: &str) -> Result<bool, Error> {
-        let expected = format!("{name} (enforce)");
-        Ok(self.loaded()?.lines().any(|line| line == expected))
+        Ok(self.loaded_mode(name)?.as_deref() == Some(Mode::Enforce.kernel_word()))
     }
 
     pub(crate) fn is_loaded(&self, name: &str) -> Result<bool, Error> {
-        Ok(self.loaded()?.lines().any(|line| {
-            line.rsplit_once(" (")
-                .is_some_and(|(loaded, _)| loaded == name)
+        Ok(self.loaded_mode(name)?.is_some())
+    }
+
+    /// The kernel's word for how it applies a profile. Only root can read this list.
+    pub(crate) fn loaded_mode(&self, name: &str) -> Result<Option<String>, Error> {
+        let profiles = fs::read(self.security.join("profiles"))?;
+        Ok(String::from_utf8_lossy(&profiles).lines().find_map(|line| {
+            let (loaded, mode) = line.strip_suffix(')')?.rsplit_once(" (")?;
+            (loaded == name).then(|| mode.to_owned())
         }))
     }
 
@@ -183,9 +206,8 @@ impl System {
         ))
         .into())
     }
+}
 
-    fn loaded(&self) -> Result<String, Error> {
-        let profiles = fs::read(self.security.join("profiles"))?;
-        Ok(String::from_utf8_lossy(&profiles).into_owned())
-    }
+fn unexpected_profile() -> Error {
+    Error::refused("The parser found an unexpected profile. No changes were made.")
 }

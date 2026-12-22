@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 
 use palladium_domain::features::Coverage;
 use palladium_domain::rule::{Preview, Rule};
+use palladium_native::activity::Activity;
 use palladium_native::applications::Applications;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::desktop::{Discovery, Profile};
+use palladium_native::mode::Switch;
 use palladium_native::sets::StoredSet;
+use palladium_native::setup::Setup;
 use palladium_native::{Error, System};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
@@ -26,6 +29,7 @@ pub struct Overview {
     abstractions: Vec<String>,
     applications: Applications,
     sets: Vec<StoredSet>,
+    setup: Setup,
     /// The person's own folder, for rules about private files.
     home: Option<PathBuf>,
 }
@@ -80,10 +84,17 @@ pub async fn overview() -> Result<Overview, Failure> {
             abstractions: system.abstractions(),
             applications: system.applications(),
             sets: system.sets(),
+            setup: system.setup(),
             home: std::env::home_dir(),
         })
     })
     .await
+}
+
+/// What happens now, which changes without any change to the rules.
+#[tauri::command]
+pub async fn activity() -> Result<Activity, Failure> {
+    run(|| Ok(System::default().activity())).await
 }
 
 #[tauri::command]
@@ -111,7 +122,12 @@ pub async fn check_set(saved: SavedSet) -> Result<(), Failure> {
     run(move || Ok(System::default().check_set(&saved)?)).await
 }
 
-/// Asks for authorization, then adds or removes programs and rule sets.
+#[tauri::command]
+pub async fn check_switch(switch: Switch) -> Result<(), Failure> {
+    run(move || Ok(System::default().check_switch(&switch)?)).await
+}
+
+/// Asks for authorization, then changes programs or rule sets.
 #[tauri::command]
 pub async fn change(change: Change) -> Result<(), Failure> {
     run(move || Ok(System::default().authorize(&change)?)).await

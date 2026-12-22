@@ -8,14 +8,15 @@ type EditorNoticesProps = {
   problem: string | null;
   /** Someone else changed the profile after the pending changes were started. */
   hasMoved: boolean;
-  isApplied: boolean;
+  /** Brings back the rules from before the change that was just applied. */
+  onUndo: (() => void) | null;
   isPractice: boolean;
 };
 
 export const EditorNotices: FC<EditorNoticesProps> = ({
   problem,
   hasMoved,
-  isApplied,
+  onUndo,
   isPractice,
 }) => (
   <>
@@ -35,13 +36,16 @@ export const EditorNotices: FC<EditorNoticesProps> = ({
         </p>
       </Notice>
     )}
-    {isApplied && (
+    {onUndo && (
       <Notice kind="success" title={isPractice ? "Practice Changes Applied" : "Changes Applied"}>
         <p>
           {isPractice
             ? "The example was updated. Nothing on this machine changed."
             : "Restart the app if it still behaves as before."}
         </p>
+        <button type="button" className="font-medium underline" onClick={onUndo}>
+          Undo This Change
+        </button>
       </Notice>
     )}
   </>

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use palladium_domain::Refusal;
-use palladium_domain::rule::{Review, Rule, is_hidden};
+use palladium_domain::rule::{Rule, is_hidden};
 use palladium_native::change::Change;
 use palladium_native::desktop::Profile;
+use palladium_native::impact::Line;
 use palladium_native::sets::StoredSet;
 use palladium_native::{Error, System};
 use serde::{Deserialize, Serialize};
@@ -25,13 +26,6 @@ pub struct Proposal {
     pub source: String,
     pub reason: String,
     pub change: Change,
-}
-
-/// A rule with its meaning.
-#[derive(Debug, Clone, Serialize)]
-pub struct Line {
-    pub rule: Rule,
-    pub review: Review,
 }
 
 /// A proposal in plain language, compared with the machine as it is now.
@@ -145,6 +139,7 @@ fn unconfirmed(mut change: Change) -> Change {
         Change::Edit(request) => request.accept_high_impact = false,
         Change::Add(addition) => addition.accept_high_impact = false,
         Change::SaveSet(saved) => saved.accept_high_impact = false,
+        Change::Switch(switch) => switch.accept_high_impact = false,
         Change::Remove(_) | Change::RemoveSet(_) => {}
     }
     change
@@ -171,12 +166,12 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
         ),
         Change::Remove(removal) => match system.show(&removal.filename) {
             Ok(profile) => (
-                format!("Remove all limits from {}", app_name(&profile)),
+                format!("Remove {} from Palladium", app_name(&profile)),
                 profile.rules,
                 Vec::new(),
                 (profile.revision != removal.revision).then(stale),
             ),
-            Err(_) => gone(format!("Remove all limits from {}", removal.filename)),
+            Err(_) => gone(format!("Remove {} from Palladium", removal.filename)),
         },
         Change::SaveSet(saved) => {
             let current = sets.iter().find(|set| set.set.name == saved.set.name);
@@ -207,6 +202,15 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
             ),
             None => gone(format!("Delete the rule set {}", removal.filename)),
         },
+        // No tool asks for this, so only an edited file can.
+        Change::Switch(switch) => (
+            format!("Turn the limits of {} on or off", switch.filename),
+            Vec::new(),
+            Vec::new(),
+            Some(Refusal::new(
+                "Only you can do this, on the page of the app.",
+            )),
+        ),
     };
     Described {
         title,
@@ -245,10 +249,7 @@ fn missing(system: &System, rules: &[Rule], from: &[Rule]) -> Vec<Line> {
     rules
         .iter()
         .filter(|rule| !from.contains(rule))
-        .map(|rule| Line {
-            rule: rule.clone(),
-            review: system.review(rule),
-        })
+        .map(|rule| system.line(rule))
         .collect()
 }
 

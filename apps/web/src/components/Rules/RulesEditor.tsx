@@ -4,6 +4,7 @@ import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
 import { EditableRule } from "@web/components/Rules/EditableRule";
 import { EditorNotices } from "@web/components/Rules/EditorNotices";
+import { EmptyRules } from "@web/components/Rules/EmptyRules";
 import { ReviewDialog } from "@web/components/Rules/ReviewDialog";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
@@ -12,7 +13,7 @@ import { profileTitle } from "@web/rules/names";
 import { isStale } from "@web/state/drafts";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { usePreview } from "@web/state/usePreview";
-import { type FC, useRef, useState } from "react";
+import { type FC, type ReactNode, useRef, useState } from "react";
 import { LuPlus, LuUndo2 } from "react-icons/lu";
 
 type RulesEditorProps = {
@@ -20,14 +21,25 @@ type RulesEditorProps = {
   profile: Profile;
   /** Why the rules cannot be changed. */
   problem: string | null;
+  /** Whether a fix was just picked, so the review comes next. */
+  isReviewing: boolean;
+  /** Notices about the app. */
+  children: ReactNode;
 };
 
 type Open = { dialog: "rule"; index: number | null } | { dialog: "review" | "discard" };
 
-export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }) => {
+export const RulesEditor: FC<RulesEditorProps> = ({
+  overview,
+  profile,
+  problem,
+  isReviewing,
+  children,
+}) => {
   const { drafts, saveDraft, discardDraft, isPractice } = useProfiles();
-  const [open, setOpen] = useState<Open | null>(null);
-  const [isApplied, setApplied] = useState(false);
+  const [open, setOpen] = useState<Open | null>(isReviewing ? { dialog: "review" } : null);
+  /** The rules before the last change here, once it is applied. */
+  const [before, setBefore] = useState<Rule[] | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
 
   const draft = drafts[profile.filename];
@@ -40,7 +52,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
   const isEditable = !problem && !hasMoved;
 
   const save = (next: Rule[]) => {
-    setApplied(false);
+    setBefore(null);
     saveDraft(profile, next);
   };
 
@@ -53,10 +65,17 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
   return (
     <>
       <div className="page-body">
+        {children}
         <EditorNotices
           problem={problem}
           hasMoved={hasMoved}
-          isApplied={isApplied}
+          onUndo={
+            before &&
+            (() => {
+              save(before);
+              setOpen({ dialog: "review" });
+            })
+          }
           isPractice={isPractice}
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -105,16 +124,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
             );
           })}
           {rules.length + changes.removed.length === 0 && (
-            <li className="px-4 py-10 text-center">
-              <p className="font-medium text-sm">No Rules Yet</p>
-              <p className="hint mt-1">
-                {problem
-                  ? "Practice Mode shows how rules work without changing this machine."
-                  : profile.app
-                    ? "Nothing is blocked yet. Add a rule to block a folder, the internet and more."
-                    : "Add a rule to allow or block a folder, the internet and more."}
-              </p>
-            </li>
+            <EmptyRules isReadOnly={problem !== null} isOpen={profile.app !== null} />
           )}
         </ul>
       </div>
@@ -156,7 +166,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({ overview, profile, problem }
           onClose={() => setOpen(null)}
           onApplied={() => {
             setOpen(null);
-            setApplied(true);
+            setBefore(profile.rules);
           }}
         />
       )}

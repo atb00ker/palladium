@@ -14,6 +14,7 @@ const PROFILE: Profile = {
   existing: [],
   sources: "",
   app: null,
+  status: "on",
 };
 
 test("undoing every change removes the draft", () => {

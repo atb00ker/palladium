@@ -24,7 +24,7 @@ fn quotes_paths_and_covers_folders() {
             {"kind": "folder", "path": "/srv/public", "access": "write"},
             {"kind": "file", "path": "/srv/own", "access": "write", "owner": true},
         ])),
-        "\"/home/alex/My Notes\" r,\n\"/srv/public/\" rw,\n\"/srv/public/**\" rw,\nowner \"/srv/own\" rw,\n"
+        "\"/home/alex/My Notes\" r,\n\"/srv/public/\" rwk,\n\"/srv/public/**\" rwk,\nowner \"/srv/own\" rwk,\n"
     );
 }
 
@@ -107,7 +107,7 @@ fn refuses_policy_syntax_in_every_field() {
         "/{a,b}",
         "/x\\n",
         "/@{HOME}",
-        "/raw\" rw,",
+        "/raw\" rwk,",
         "/a\nb",
         "/a\0",
         "/x\u{202e}",

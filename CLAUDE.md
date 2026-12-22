@@ -43,6 +43,8 @@ Run `make check` before considering work done. If a check cannot run here, say s
 - A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `packages/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
 - Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
 - An AI reads and proposes. No tool applies a change or confirms high-impact rules, only a person in the window does.
+- What was blocked can hold private paths. It is read as the normal user, stays in memory, and no AI tool or log line gets it. Only the question a person sends names one action.
+- Palladium never changes boot or service settings. It shows the command.
 - Network access stays in `packages/assistant`, and only after a person set a provider up. Keys never go to the web view, logs or files.
 - Vendor files and administrator text in `local/` stay byte for byte as they were.
 - Before `1.0.0` there is no backward compatibility: no shims or fallbacks, delete old code when it is replaced.

@@ -1,6 +1,7 @@
 import { Notice } from "@web/components/Layout/Notice";
 import AppPage from "@web/routes/app/page";
 import AssistantPage from "@web/routes/assistant/page";
+import BlockedPage from "@web/routes/blocked/page";
 import HomePage from "@web/routes/home/page";
 import path from "@web/routes/path";
 import SetPage from "@web/routes/set/page";
@@ -23,6 +24,7 @@ export function AppRouter() {
       <Routes>
         <Route path={path.home} element={<HomePage />} />
         <Route path={path.app} element={<AppPage />} />
+        <Route path={path.blocked} element={<BlockedPage />} />
         <Route path={path.sets} element={<SetsPage />} />
         <Route path={path.set} element={<SetPage />} />
         <Route path={path.assistant} element={<AssistantPage />} />

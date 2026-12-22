@@ -3,6 +3,7 @@ import {
   api,
   type Change,
   failureText,
+  type Mode,
   type Overview,
   type Profile,
   type Rule,
@@ -10,7 +11,8 @@ import {
   type StoredSet,
 } from "@web/api";
 import { log } from "@web/logging";
-import { PRACTICE, protectApps, releaseApp, storeSet } from "@web/rules/practice";
+import { switchRequest } from "@web/rules/limits";
+import { PRACTICE, protectApps, releaseApp, storeSet, switchLimits } from "@web/rules/practice";
 import { type Drafts, removeDraft, replaceProfile, updateDraft } from "@web/state/drafts";
 import {
   createContext,
@@ -40,6 +42,8 @@ type ProfilesContextValue = {
   /** Gives apps a profile with these rules. Rejects with the engine's reason, as do the others. */
   addApps: (addition: Addition) => Promise<void>;
   removeApp: (profile: Profile) => Promise<void>;
+  /** Turns the limits of an app on or off, or only watches it. */
+  switchApp: (profile: Profile, mode: Mode) => Promise<void>;
   saveSet: (saved: SavedSet) => Promise<void>;
   removeSet: (set: StoredSet) => Promise<void>;
   /** Makes a change on this machine that a person reviewed elsewhere. */
@@ -142,6 +146,10 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
         );
         setDrafts((current) => removeDraft(current, profile.filename));
       },
+      switchApp: (profile, mode) =>
+        change({ switch: switchRequest(profile, mode) }, (current) =>
+          switchLimits(current, profile, mode)
+        ),
       saveSet: (saved) => change({ save_set: saved }, (current) => storeSet(current, saved.set)),
       removeSet: (set) =>
         change({ remove_set: { filename: set.filename, revision: set.revision } }, (current) => ({

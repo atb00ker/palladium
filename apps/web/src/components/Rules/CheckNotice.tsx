@@ -17,7 +17,7 @@ export const CheckNotice: FC<CheckNoticeProps> = ({ check, onRetry }) => {
   if (check.state === "passed") {
     return (
       <Notice kind="success" title="AppArmor Accepts This Change">
-        <p>Applying asks for an administrator password. The rules then take effect at once.</p>
+        <p>Applying asks for an administrator password. The change then takes effect at once.</p>
       </Notice>
     );
   }

@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::change::{Addition, Change, SavedSet};
 use crate::commit::Request;
 use crate::files::{Trust, read_policy};
+use crate::mode::{Running, Status};
 use crate::{Error, System};
 
 /// A profile file as shown to a person.
@@ -24,6 +25,8 @@ pub struct Profile {
     pub name: String,
     pub rules: Vec<Rule>,
     pub revision: String,
+    /// Nothing when the profile cannot be edited.
+    pub status: Option<Status>,
     /// Why the profile cannot be edited, or nothing when it can.
     pub problem: Option<String>,
     /// Rules outside Palladium, in plain language.
@@ -51,10 +54,11 @@ impl System {
                 ),
             };
         }
+        let running = self.running();
         let mut profiles: Vec<Profile> = self
             .profile_names()
             .into_iter()
-            .map(|filename| self.describe(filename))
+            .map(|filename| self.describe(filename, running.as_ref()))
             .collect();
         profiles.sort_by_cached_key(|profile| {
             (
@@ -76,9 +80,14 @@ impl System {
     }
 
     pub fn show(&self, filename: &str) -> Result<Profile, Error> {
+        self.read(filename, self.running().as_ref())
+    }
+
+    fn read(&self, filename: &str, running: Option<&Running>) -> Result<Profile, Error> {
         let policy = self.inspect(filename, Trust::Any)?;
         let explanation = policy.explain(filename);
         Ok(Profile {
+            status: Some(self.status(filename, &policy.source, running)),
             app: App::parse(filename, &policy.source.text).map(|app| app.path().to_owned()),
             filename: filename.to_owned(),
             name: policy.source.name.clone(),
@@ -176,34 +185,41 @@ impl System {
         Ok(())
     }
 
-    fn describe(&self, filename: String) -> Profile {
-        self.show(&filename).unwrap_or_else(|error| Profile {
-            name: filename.clone(),
-            rules: Vec::new(),
-            revision: String::new(),
-            problem: Some(match error {
-                Error::Refused(refusal) => refusal.to_string(),
-                Error::Cancelled | Error::Busy | Error::Access(_) => {
-                    "This profile cannot be read.".to_owned()
-                }
-            }),
-            existing: Vec::new(),
-            app: None,
-            sources: read_policy(&self.profiles.join(&filename), Trust::Any)
-                .map(|source| String::from_utf8_lossy(&source).into_owned())
-                .unwrap_or_default(),
-            filename,
-        })
+    fn describe(&self, filename: String, running: Option<&Running>) -> Profile {
+        self.read(&filename, running)
+            .unwrap_or_else(|error| Profile {
+                name: filename.clone(),
+                rules: Vec::new(),
+                revision: String::new(),
+                status: None,
+                problem: Some(match error {
+                    Error::Refused(refusal) => refusal.to_string(),
+                    Error::Cancelled | Error::Busy | Error::Access(_) => {
+                        "This profile cannot be read.".to_owned()
+                    }
+                }),
+                existing: Vec::new(),
+                app: None,
+                sources: read_policy(&self.profiles.join(&filename), Trust::Any)
+                    .map(|source| String::from_utf8_lossy(&source).into_owned())
+                    .unwrap_or_default(),
+                filename,
+            })
     }
 
     fn problem(&self) -> Option<&'static str> {
-        let is_enabled = fs::read_to_string(&self.enabled).is_ok_and(|state| state.trim() == "Y");
-        if !is_enabled {
+        if !self.is_enabled() {
             return Some("Cannot confirm AppArmor is enabled. Check your Linux security settings.");
         }
-        let is_installed = |path: &Path| path.is_file();
-        (!is_installed(&self.helper) || !is_installed(&self.pkexec))
-            .then_some("Install Palladium and pkexec to apply changes.")
+        (!self.can_authorize()).then_some("Install Palladium and pkexec to apply changes.")
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        fs::read_to_string(&self.enabled).is_ok_and(|state| state.trim() == "Y")
+    }
+
+    pub(crate) fn can_authorize(&self) -> bool {
+        self.helper.is_file() && self.pkexec.is_file()
     }
 }
 

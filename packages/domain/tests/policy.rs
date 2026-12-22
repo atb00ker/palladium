@@ -87,7 +87,6 @@ fn refuses_ambiguous_profiles() {
     for text in [
         BASE.repeat(2),
         BASE.replace(" {", " flags=(unconfined) {"),
-        BASE.replace(" {", " flags=(audit, complain) {"),
         BASE.replace(" {", " (kill) {"),
         BASE.replace("local/", "abstractions/"),
         BASE.replace("  #include", "  ^hat {\n  #include")
@@ -99,6 +98,8 @@ fn refuses_ambiguous_profiles() {
     ] {
         assert!(source(&text).is_err(), "{text}");
     }
+    let watched = source(&BASE.replace(" {", " flags=(audit, complain) {")).unwrap();
+    assert!(watched.is_complain && !source(BASE).unwrap().is_complain);
     let required = source(&BASE.replace(" if exists", "")).unwrap();
     assert!(Policy::parse(required, None).is_err());
     for filename in [

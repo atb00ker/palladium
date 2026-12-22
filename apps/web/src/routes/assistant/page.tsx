@@ -10,12 +10,15 @@ import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, type SyntheticEvent, useState } from "react";
 import { LuSendHorizontal, LuSettings2, LuSquare } from "react-icons/lu";
+import { useLocation } from "react-router-dom";
 
 const AssistantPage: FC = () => {
   const { isPractice } = useProfiles();
   const { status, entries, isBusy, startOver } = useAssistant();
   const [isSettingUp, setSettingUp] = useState(false);
-  const [question, setQuestion] = useState("");
+  const location = useLocation();
+  // Another page can suggest a question. The person sends it.
+  const [question, setQuestion] = useState<string>(location.state?.question ?? "");
   const settings = status?.settings;
 
   if (isPractice) {

@@ -7,7 +7,7 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 | Kind | Example | Kernel feature | Effect to keep in mind | Safe way to try it |
 | --- | --- | --- | --- | --- |
 | Files and folders | `"/srv/photos/**" r,` | `file/mask` | Follows the path the program sees. A block also covers running and mapping | Read a sample file |
-| Owned files only | `owner "/srv/photos/**" rw,` | `file/mask` | Limits the rule to files of the user running the program | Read a file of another user |
+| Owned files only | `owner "/srv/photos/**" rwk,` | `file/mask` | Limits the rule to files of the user running the program | Read a file of another user |
 | Running programs | `"/usr/bin/convert" Px -> "convert",` | `file/mask` with `exec` | Same profile, another profile, unconfined, or blocked | Run a copy of a small tool |
 | IP sockets | `network inet6 stream,` | `af_mask` in `network`, `network_v8` or `network_v9` | By address family and type. No addresses or ports | Create a socket without connecting |
 | Abstract Unix sockets | `unix (connect, send, receive) peer=(addr="@name"),` | `af_unix` in the same folders | Allow only. Sockets with a file path follow file rules | Connect to a test listener |
@@ -54,7 +54,7 @@ Ubuntu's column comes from the virtual machine test. The others come from docume
 | Hats and child profiles | Shown and preserved. Editing applies to the parent profile only |
 | A list of everything an unknown app needs | Added apps start with everything allowed, see [the guide](apparmor.md#apps-that-palladium-adds) |
 | Snap and Flatpak apps | They have a sandbox of their own, which Palladium does not change |
-| Profile flags | They live in the vendor file, which Palladium never changes. Unconfined, complain, kill and prompt profiles stay read-only |
+| Profile flags | They live in the vendor file, which Palladium never changes. Limits On, Watch Only and Off use the links that AppArmor reads instead. Unconfined, kill and prompt profiles stay read-only |
 | Rule priorities, `all`, conditionals, variables in paths | Unfamiliar declarations are listed as needing expert review and stay as they are |
 
 ## Sources

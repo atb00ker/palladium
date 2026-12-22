@@ -24,13 +24,6 @@ impl System {
         self.check_folders(trust)?;
         let local = self.profiles.join("local");
         let source = Source::parse(filename, read_policy(&self.profiles.join(filename), trust)?)?;
-        for marker in ["disable", "force-complain"] {
-            if fs::symlink_metadata(self.profiles.join(marker).join(filename)).is_ok() {
-                return Err(Error::refused(
-                    "This profile is disabled or set to log violations. Choose an enforcing profile.",
-                ));
-            }
-        }
         let local = match read_policy(&local.join(filename), trust) {
             Err(Error::Access(error)) if error.kind() == ErrorKind::NotFound => None,
             local => Some(local?),
