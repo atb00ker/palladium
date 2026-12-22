@@ -1,0 +1,66 @@
+# palladiumctl
+
+The engine without a window. It reads and writes JSON, so the desktop and scripts use the same checks. It runs as your normal user. Only `apply` asks for authorization.
+
+| Command | Input | Output |
+| --- | --- | --- |
+| `list` | | Every profile, and why this machine cannot apply changes, if so |
+| `show FILENAME` | | One profile with its rules, revision, explanation and source text |
+| `features` | | What the running kernel can enforce |
+| `review` | A list of rules | The policy text, and each rule's title, effect and impact |
+| `check` | A request | Nothing when the change compiles. Loads nothing |
+| `apply` | A request | The profile as it is after the change |
+
+A refused command prints the reason to standard error and exits with 1.
+
+## Apply a Rule
+
+1. Read the profile's `revision` and current `rules`.
+
+   ```sh
+   palladiumctl show usr.bin.example
+   ```
+
+2. Write `change.json` with every rule the profile should have. Rules you leave out are removed.
+
+   ```json
+   {
+     "filename": "usr.bin.example",
+     "revision": "the revision from step 1",
+     "rules": [
+       {"kind": "file", "path": "/srv/report", "access": "read"},
+       {"kind": "execute", "path": "/usr/bin/convert", "transition": "inherit"}
+     ]
+   }
+   ```
+
+3. Check it, then apply it. Add `"accept_high_impact": true` only after reading what `review` says about a rule marked `high`.
+
+   ```sh
+   palladiumctl check < change.json
+   palladiumctl apply < change.json
+   ```
+
+## Rules
+
+`access` is `allow` or `block` unless the table says otherwise. Values are literal. Wildcards, quotes and variables are refused.
+
+| `kind` | Fields |
+| --- | --- |
+| `file`, `directory`, `children`, `folder` | `path`, `access` (`read`, `readonly`, `write`, `block`), optional `owner` |
+| `execute` | `path`, `transition` (`inherit`, `profile`, `unconfined`, `block`), optional `profile` with `profile` |
+| `network` | Optional `family` (`inet`, `inet6`), optional `transport` (`stream`, `dgram`, `raw`), `access` |
+| `unix` | `action` (`connect`, `listen`), `name` without `@`. Always an allow |
+| `dbus` | `bus` (`system`, `session`), `action` (`call`, `receive`, `own`), `name`, `path`, `interface`, `member`, `access`. A call and a name to own need `name`, receiving needs `interface` |
+| `signal` | `action` (`send`, `receive`), optional `signal` such as `term`, `peer`, `access` |
+| `ptrace` | `action` (`read`, `trace`, `readby`, `tracedby`), `peer`, `access` |
+| `capability` | `name` such as `net_bind_service`, `access` |
+| `mount` | `filesystem`, `source`, `target`, `access` |
+| `bind` | `source`, `target`, `access` |
+| `unmount` | `target`, `access` |
+| `userns` | `access` |
+| `io_uring` | `action` (`sqpoll`, `override_creds`), `access` |
+| `limit` | `resource` such as `nofile`, `value` in seconds for `cpu`, bytes for sizes or a count |
+| `abstraction` | `name` such as `fonts` |
+
+The [coverage matrix](coverage.md) explains the effect and the support each kind needs.

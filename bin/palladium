@@ -2,5 +2,5 @@
 import runpy
 import sys
 
-sys.path.insert(0, "/usr/local/lib/palladium")
+sys.path.insert(0, "/usr/lib/palladium")
 runpy.run_module("palladium", run_name="__main__")

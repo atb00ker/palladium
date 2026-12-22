@@ -12,8 +12,8 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Atk, Gdk, GLib, Gtk, Pango
 
-from . import system
-from .model import Profile, Rule, render
+from . import engine
+from .engine import Profile, Rule, render
 
 KINDS = {
     "file": "File",
@@ -537,8 +537,8 @@ def existing_rules(parent, profile, practice):
 class PermissionsWindow(Gtk.Window):
     def __init__(
         self,
-        discover_profiles=system.discover,
-        apply_rules=system.apply,
+        discover_profiles=engine.discover,
+        apply_rules=engine.apply,
         *,
         start_in_practice=False,
     ):

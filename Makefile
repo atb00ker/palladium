@@ -1,21 +1,68 @@
-PYTHON ?= /usr/bin/python3
-PREFIX = $(DESTDIR)/usr/local
-APP = $(PREFIX)/lib/palladium
-MODULES = $(wildcard palladium/*.py) palladium/style.css
+.PHONY: help build run check test test-desktop test-enforcement install uninstall deb rpm test-package
 
-.PHONY: test install uninstall
+.DEFAULT_GOAL := help
+
+# Static binaries: the packages work on any distribution, and the root helper loads no libraries.
+TARGET := x86_64-unknown-linux-musl
+RELEASE := target/$(TARGET)/release
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+PYTHON := /usr/bin/python3
+APP := $(DESTDIR)/usr/lib/palladium
+SHARE := $(DESTDIR)/usr/share
+
+help:
+	@echo "Targets:"
+	@echo "  build             Release binaries (needs: rustup target add $(TARGET))"
+	@echo "  run               Start the desktop from this checkout"
+	@echo "  check             Format, lint and test, without root or a virtual machine"
+	@echo "  test-desktop      GTK tests (needs a display, or run under xvfb-run -a)"
+	@echo "  test-enforcement  Every kind of rule against a real kernel in a virtual machine"
+	@echo "  deb, rpm          Packages in target/packages"
+	@echo "  test-package      Install, start and remove PACKAGE. Only in a disposable container"
+	@echo "  install           Copy a finished build into DESTDIR (default /)"
+
+build:
+	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper
+
+run:
+	cargo build -p palladiumctl
+	PALLADIUMCTL="$(CURDIR)/target/debug/palladiumctl" $(PYTHON) -m palladium
+
+check:
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets --locked -- -D warnings
+	$(MAKE) --no-print-directory test
 
 test:
-	$(PYTHON) -m unittest discover -v
+	cargo test --workspace --locked
+
+test-desktop:
+	cargo build -p palladiumctl
+	PALLADIUMCTL="$(CURDIR)/target/debug/palladiumctl" $(PYTHON) -m unittest discover -v -t . -s tests/desktop
 	desktop-file-validate data/palladium.desktop
 
+test-enforcement:
+	scripts/tests/enforcement.sh $(KERNEL)
+
 install:
-	install -d -m 755 $(PREFIX)/bin $(APP)/palladium $(PREFIX)/share/applications
-	install -m 644 $(MODULES) $(APP)/palladium/
-	install -m 755 bin/apply $(APP)/apply
-	install -m 755 bin/palladium $(PREFIX)/bin/palladium
-	install -m 644 data/palladium.desktop $(PREFIX)/share/applications/
+	install -d -m 755 $(APP)/palladium
+	install -m 644 palladium/*.py palladium/style.css $(APP)/palladium/
+	install -m 755 $(RELEASE)/palladium-helper $(APP)/apply
+	install -D -m 755 $(RELEASE)/palladiumctl $(DESTDIR)/usr/bin/palladiumctl
+	install -D -m 755 bin/palladium $(DESTDIR)/usr/bin/palladium
+	install -D -m 644 data/palladium.desktop $(SHARE)/applications/palladium.desktop
+	install -D -m 644 data/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 uninstall:
-	$(RM) $(PREFIX)/bin/palladium $(APP)/apply $(PREFIX)/share/applications/palladium.desktop
-	$(RM) $(addprefix $(APP)/,$(MODULES))
+	rm -rf $(APP)
+	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl
+	rm -f $(SHARE)/applications/palladium.desktop $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
+
+deb: build
+	packaging/deb.sh $(VERSION)
+
+rpm: build
+	packaging/rpm.sh $(VERSION)
+
+test-package:
+	scripts/tests/package.sh $(PACKAGE)
