@@ -35,7 +35,7 @@ make run
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
 
-Every [Linux workflow run](https://github.com/atb00ker/palladium/actions/workflows/linux.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums. Both hold static x86-64 binaries.
+Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums. Both hold static x86-64 binaries.
 
 | Linux setup | Install | What to know |
 | --- | --- | --- |
