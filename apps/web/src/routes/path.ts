@@ -3,6 +3,7 @@ const path = {
   app: "/apps/:filename",
   sets: "/rule-sets",
   set: "/rule-sets/:filename",
+  assistant: "/assistant",
   system: "/system",
   other: "*",
 };

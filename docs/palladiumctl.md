@@ -13,6 +13,7 @@ The engine without a window. It reads and writes JSON, so the desktop and script
 | `apps` | | Menu applications without limits, and the name and origin (`user` or `system`) of each profile's program |
 | `sets` | | The rule sets that apps can share |
 | `change` | A change | Nothing |
+| `mcp` | MCP messages | MCP messages. Lets [AI apps](mcp.md) read rules and propose changes |
 
 A refused command prints the reason to standard error and exits with 1.
 

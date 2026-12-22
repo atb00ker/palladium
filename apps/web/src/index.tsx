@@ -2,6 +2,7 @@ import "@web/assets/styles/main.css";
 import { ErrorBoundary } from "@web/components/Error/ErrorBoundary";
 import { Layout } from "@web/components/Layout/Base";
 import { AppRouter } from "@web/routes";
+import { AssistantProvider } from "@web/state/AssistantProvider";
 import { ProfilesProvider } from "@web/state/ProfilesProvider";
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -14,9 +15,11 @@ if (container) {
       <BrowserRouter>
         <ErrorBoundary>
           <ProfilesProvider>
-            <Layout>
-              <AppRouter />
-            </Layout>
+            <AssistantProvider>
+              <Layout>
+                <AppRouter />
+              </Layout>
+            </AssistantProvider>
           </ProfilesProvider>
         </ErrorBoundary>
       </BrowserRouter>

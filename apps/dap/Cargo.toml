@@ -14,8 +14,10 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [dependencies]
+palladium-assistant.workspace = true
 palladium-domain.workspace = true
 palladium-native.workspace = true
+palladium-tools.workspace = true
 serde.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true

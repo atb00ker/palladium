@@ -37,7 +37,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(message: &str) -> Self {
+    pub fn new(message: &str) -> Self {
         Self {
             is_cancelled: false,
             message: message.to_owned(),
@@ -49,6 +49,15 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self {
             is_cancelled: matches!(error, Error::Cancelled),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<palladium_assistant::Error> for Failure {
+    fn from(error: palladium_assistant::Error) -> Self {
+        Self {
+            is_cancelled: matches!(error, palladium_assistant::Error::Stopped),
             message: error.to_string(),
         }
     }
@@ -166,7 +175,7 @@ pub async fn path_kind(path: String) -> Result<Option<PathKind>, Failure> {
     .await
 }
 
-async fn run<Output: Send + 'static>(
+pub async fn run<Output: Send + 'static>(
     work: impl FnOnce() -> Result<Output, Failure> + Send + 'static,
 ) -> Result<Output, Failure> {
     spawn_blocking(work).await.unwrap_or_else(|error| {

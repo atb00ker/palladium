@@ -30,6 +30,14 @@ A rule set holds rules once for many apps. Changing the set changes every app th
 
 ![The explanation of user namespaces, with what happens when they are allowed or blocked](docs/lesson.png)
 
+## Ask an AI
+
+Open **Assistant**, connect your own AI provider and say what you want, such as "keep my photo viewer off the internet". It can read your rules and propose changes, never apply them. You see each rule in plain language and decide. Read [what the provider sees](docs/assistant.md#what-your-provider-sees) first. Without a provider Palladium makes no network request.
+
+AI apps you already use can do the same through [MCP](docs/mcp.md).
+
+![A question to the assistant and its proposal, with buttons to apply or dismiss it](docs/assistant.png)
+
 ## Install
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
@@ -61,6 +69,8 @@ Files, folders and network sockets come first. The window also guides running pr
 | `packages/domain` | Rules, rule sets, policy text, conflicts and explanations. No IO |
 | `packages/native` | Installed apps, profile files, the AppArmor parser, kernel features, applying and recovery |
 | `packages/enforcement` | Checks each kind of rule against a real kernel |
+| `packages/tools` | What an AI may read and propose, and the MCP server |
+| `packages/assistant` | The conversation with the AI provider. The only code that uses the network |
 | `apps/helper` | The program that runs as root |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |
