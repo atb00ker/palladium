@@ -2,10 +2,10 @@
 
 ## What Apply does
 
-The UI reads profile files as the desktop user. An installed file is a candidate. The root helper checks live state only after authorization. The desktop sends a filename, a revision of the two source files and a bounded list of choices to a fixed helper. The helper accepts no user-provided command, directory or raw policy. Use normal system administration permissions for installation. All parents of the installation must be trusted.
+The UI reads profile files as the desktop user. An installed file is a candidate. The root helper checks live state only after authorization. The desktop sends a filename, a revision of the two source files, a bounded list of typed rules and whether new high-impact rules were confirmed to a fixed helper. The helper accepts no user-provided command, directory or raw policy. Use normal system administration permissions for installation. All parents of the installation must be trusted.
 
-1. Lock changes by this helper. Check ownership, links, modes, the exact include, the existing generated section and the revision. Refuse unsupported metadata on existing local files. Check for the exact label in enforce mode. For IP rules, check for both socket families in securityfs.
-2. Ask the parser for the names in the original and proposed policies. Require a single matching label. Compile both with cache access and loading disabled, treating warnings about unenforced and downgraded rules as errors. The preview substitutes the proposed local contents at the final include.
+1. Lock changes by this helper. Check ownership, links, modes, the exact include, the existing generated section and the revision. Refuse unsupported metadata on existing local files. Check for the exact label in enforce mode. Check securityfs for every kernel feature the rules need, and that named target profiles are loaded and included abstractions are root-owned.
+2. Ask the parser for the names in the original and proposed policies. Require the same single profile in both, with its own hats and child profiles. Compile both with cache access and loading disabled, treating warnings about unenforced and downgraded rules as errors. The preview substitutes the proposed local contents at the final include.
 3. Recheck the sources and loaded mode. Atomically replace the local file or remove the file if Palladium created it and all its rules were removed. Preserve the existing administrator prefix and ordinary permissions. Sync the containing directory.
 4. Load the compiled replacement and check the label and mode. If reload fails, restore the earlier local contents and reload the compiled original disk policy. The UI reads back the local rules on success.
 
@@ -26,18 +26,20 @@ sudo aa-status
 
 Retest both the intended operation and an operation that should remain blocked. Avoid disabling AppArmor globally to troubleshoot one application.
 
-## Verification record for the first implementation
+## Verification Record
 
 | Environment | Scope |
 | --- | --- |
-| Debian 13, GTK 3, Xvfb | Desktop entry point, navigation, edit, review, cancellation and practice. The interaction tests inject a system adapter. |
-| Debian AppArmor 3.0.8 and 4.1.0 | Real offline compilation using the packaged 3.0 feature ABI. |
-| Disposable QEMU guest, Linux 6.12.117, Debian AppArmor 4.1.0 | Installed helper, real parser and securityfs, file grants and denials, stale revision rejection, removal, preservation of existing bytes and IP socket decisions. |
-| Automated failure tests | Unsupported modes, missing network features, malformed input, unsafe paths, changed files, failed compilation, failed reload, incomplete recovery and authorization outcomes. |
+| Virtual machine, Ubuntu kernels 6.8.0-155 and 7.0.0-44, AppArmor 4.0.1 | 28 cases through the installed root helper. Every kind of rule, tried before, with and after the rule, against a real kernel. Two refusals of rules that an older feature ABI would ignore. CI repeats this on each change. |
+| Rust tests with a temporary policy tree | Stale and concurrent edits, preserved bytes and permissions, untrusted files, malformed requests, failed compilation, failed reload, incomplete recovery, missing features, high-impact confirmation and authorization outcomes. |
+| Xvfb, GTK 3 | Navigation, edit, review, cancellation and practice. |
+| Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
 
-The host lacked active AppArmor. Kernel checks used a separate guest with no external network. The graphical polkit prompt and additional distributions still need direct desktop testing. A successful compile alone does not prove a rule's effect.
+The graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.
 
-## Repeat the privileged checks in a disposable VM
+Run the virtual machine test with `make test-enforcement`. It has no network and shares nothing with your system. Pass `KERNEL=/path/to/vmlinuz` to try another kernel with AppArmor built in.
+
+## Repeat the Checks by Hand in a Disposable VM
 
 Use an isolated AppArmor-enabled Linux guest with a fresh snapshot and no user data. Never replace a system utility's profile on a working machine. Use a dedicated copy of a small test program with its own path and profile.
 

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["apps/*", "packages/*", "tests/enforcement"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+palladium-domain = { path = "packages/domain" }
+palladium-native = { path = "packages/native" }
+
+# External crates
+regex = "1.12.2"
+rustix = { version = "1.1.2", features = ["fs", "process"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+tempfile = "3.23.0"
+thiserror = "2.0.17"
+unicode-properties = "0.1.4"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+cognitive_complexity = "warn"
+dbg_macro = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

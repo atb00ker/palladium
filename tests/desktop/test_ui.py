@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
-from palladium.model import Profile, Rule, render
+from palladium.engine import Profile, Rule, render
 from palladium.ui import Gdk, GLib, Gtk, PermissionsWindow, RuleDialog
 
 DISPLAY_AVAILABLE, _ = Gtk.init_check()
