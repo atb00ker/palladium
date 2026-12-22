@@ -2,6 +2,7 @@
 # Installs, starts and removes a package. Run as root in a disposable container only.
 # Usage: scripts/tests/package.sh PACKAGE
 set -euo pipefail
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 package="$(realpath "$1")"
 if [[ "$package" == *.deb ]]; then
@@ -29,7 +30,7 @@ test -f /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 useradd --create-home palladium-test 2>/dev/null || true
 as_user() { runuser -u palladium-test -- "$@"; }
-[[ "$(as_user palladiumctl list)" == *'"problem":"'* ]]
+[[ "$(as_user palladiumctl list)" == '{"profiles":['* ]]
 [[ "$(as_user palladiumctl review <<<'[{"kind": "network", "access": "block"}]')" == *'audit deny network inet,'* ]]
 if /usr/lib/palladium/apply </dev/null; then
   echo "The helper accepted an empty request" >&2
