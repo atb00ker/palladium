@@ -1,153 +1,18 @@
-//! Applies changes to a temporary policy tree, with shell scripts in place of the parser and pkexec.
+//! Changes to rules, apps and rule sets.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use palladium_domain::app::App;
 use palladium_domain::rule::Impact;
+use palladium_native::Error;
 use palladium_native::applications::Origin;
-use palladium_native::change::{Addition, Change, Removal, SavedSet};
+use palladium_native::change::{Change, Removal, SavedSet};
 use palladium_native::commit::Request;
-use palladium_native::{Error, System};
 use rustix::fs::{FlockOperation, Mode, OFlags};
-use serde_json::{Value, json};
-use tempfile::TempDir;
+use serde_json::json;
 
-const FILENAME: &str = "usr.bin.notes";
-const BASE: &str = "/usr/bin/notes {\n  #include if exists <local/usr.bin.notes>\n}\n";
-
-/// Answers like the parser. `parser-hook` in the profile folder can act on each step first.
-const PARSER: &str = r#"#!/bin/sh
-added() { sed -n 's/^profile "\([^"]*\)".*/\1/p' .input; }
-step=load
-for option in "$@"; do
-  case $option in -N) step=names ;; -S) step=compile ;; -R) step=unload ;; --Werror=*) step=verify ;; esac
-done
-cat > .input
-if [ -x ./parser-hook ]; then ./parser-hook "$step" || exit 1; fi
-case $step in
-  names) if grep -q '^profile "' .input; then added; else echo /usr/bin/notes; fi ;;
-  compile) cat .input ;;
-  load) cat .input >> loaded; added | sed 's/$/ (enforce)/' >> ../kernel/profiles ;;
-  unload) grep -vxF "$(added) (enforce)" ../kernel/profiles > .rest; cat .rest > ../kernel/profiles ;;
-esac
-"#;
-
-struct Machine {
-    folder: TempDir,
-    system: System,
-}
-
-impl Machine {
-    fn new() -> Self {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        let system = System {
-            profiles: root.join("profiles"),
-            security: root.join("kernel"),
-            enabled: root.join("enabled"),
-            parsers: vec![root.join("parser")],
-            lock: root.join("lock"),
-            pkexec: root.join("pkexec"),
-            helper: root.join("apply"),
-            applications: vec![root.join("applications")],
-            package_query: root.join("dpkg-query"),
-            package_states: root.join("extended_states"),
-        };
-        fs::create_dir_all(system.profiles.join("local")).unwrap();
-        fs::create_dir(system.profiles.join("abstractions")).unwrap();
-        fs::create_dir_all(system.security.join("features/file")).unwrap();
-        fs::write(
-            system.security.join("profiles"),
-            "/usr/bin/notes (enforce)\n",
-        )
-        .unwrap();
-        fs::write(system.profiles.join(FILENAME), BASE).unwrap();
-        write_script(&system.parsers[0], PARSER);
-        Self { folder, system }
-    }
-
-    fn local(&self) -> PathBuf {
-        self.system.profiles.join("local").join(FILENAME)
-    }
-
-    fn hook(&self, script: &str) {
-        write_script(&self.system.profiles.join("parser-hook"), script);
-    }
-
-    fn loaded(&self) -> String {
-        fs::read_to_string(self.system.profiles.join("loaded")).unwrap_or_default()
-    }
-
-    fn request(&self, rules: Value) -> Request {
-        Request {
-            filename: FILENAME.to_owned(),
-            revision: self
-                .system
-                .show(FILENAME)
-                .map(|profile| profile.revision)
-                .unwrap_or_default(),
-            rules: serde_json::from_value(rules).unwrap(),
-            accept_high_impact: false,
-        }
-    }
-
-    fn submit(&self, request: &Request) -> Result<(), String> {
-        self.send(&Change::Edit(request.clone()))
-    }
-
-    fn send(&self, change: &Change) -> Result<(), String> {
-        self.system
-            .apply_request(&serde_json::to_vec(change).unwrap())
-            .map_err(|error| error.to_string())
-    }
-
-    /// Puts a program in the temporary folder and returns its path.
-    fn program(&self, name: &str) -> String {
-        let path = self.folder.path().canonicalize().unwrap().join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_script(&path, "#!/bin/sh\n");
-        path.to_str().unwrap().to_owned()
-    }
-
-    fn add(&self, paths: &[&str], rules: Value) -> Result<(), String> {
-        self.send(&Change::Add(Addition {
-            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-            rules: serde_json::from_value(rules).unwrap(),
-            accept_high_impact: false,
-        }))
-    }
-
-    fn save(&self, set: Value, revision: Option<String>) -> Result<(), String> {
-        self.send(&Change::SaveSet(SavedSet {
-            set: serde_json::from_value(set).unwrap(),
-            revision,
-            accept_high_impact: false,
-        }))
-    }
-
-    fn change(&self, rules: Value) -> Result<(), String> {
-        self.submit(&self.request(rules))
-    }
-}
-
-fn write_script(path: &Path, script: &str) {
-    // Another test may start a process at any moment. It would inherit a file this process has open
-    // for writing, and Linux refuses to run such a file. So a separate process writes the script.
-    let status = Command::new("/bin/sh")
-        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(path)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
-fn report() -> Value {
-    json!([{"kind": "file", "path": "/srv/report", "access": "read"}])
-}
+use crate::machine::{BASE, FILENAME, Machine, PARSER, report, write_script};
 
 #[test]
 fn applies_and_removes_a_rule() {
@@ -286,7 +151,7 @@ fn follows_kernel_mode_and_features() {
         machine
             .change(json!([]))
             .unwrap_err()
-            .contains("enforce mode")
+            .contains("not active")
     );
 }
 

@@ -16,6 +16,13 @@ pub struct System {
     pub package_query: PathBuf,
     /// Where apt remembers which packages came along with another one.
     pub package_states: PathBuf,
+    /// Prints the system log.
+    pub journal: PathBuf,
+    /// Tells whether AppArmor starts with the system.
+    pub service_query: PathBuf,
+    /// Names the distribution.
+    pub release: PathBuf,
+    pub processes: PathBuf,
 }
 
 impl Default for System {
@@ -37,6 +44,10 @@ impl Default for System {
             applications: application_folders(),
             package_query: "/usr/bin/dpkg-query".into(),
             package_states: "/var/lib/apt/extended_states".into(),
+            journal: "/usr/bin/journalctl".into(),
+            service_query: "/usr/bin/systemctl".into(),
+            release: "/etc/os-release".into(),
+            processes: "/proc".into(),
         }
     }
 }

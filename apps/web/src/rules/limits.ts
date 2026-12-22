@@ -1,0 +1,25 @@
+import type { Mode, Profile, Status, Switch } from "@web/api";
+
+export const STATUS_LABELS: Record<Status, string> = {
+  on: "Limits On",
+  watching: "Watching",
+  off: "Limits Off",
+  inactive: "Not Active",
+};
+
+export const STATUS_OF: Record<Mode, Status> = { enforce: "on", watch: "watching", off: "off" };
+
+export const MODES: { mode: Mode; label: string; hint: string }[] = [
+  { mode: "enforce", label: "On", hint: "The app can only do what its rules allow." },
+  {
+    mode: "watch",
+    label: "Watch Only",
+    hint: "Nothing is blocked. Palladium shows what the rules would have blocked.",
+  },
+  { mode: "off", label: "Off", hint: "The rules are kept, but the app does not follow them." },
+];
+
+/** The person confirmed the switch before this is sent. */
+export function switchRequest({ filename, revision }: Profile, mode: Mode): Switch {
+  return { filename, revision, mode, accept_high_impact: mode !== "enforce" };
+}

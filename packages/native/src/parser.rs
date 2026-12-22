@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::mode::Mode;
 use crate::{Error, System};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -30,8 +31,12 @@ impl System {
     }
 
     /// Compiles a complete profile without loading it.
-    pub(crate) fn compile(&self, policy: &[u8]) -> Result<Vec<u8>, Error> {
-        let binary = self.parse(&["-Q", "-S"], policy)?;
+    pub(crate) fn compile(&self, policy: &[u8], mode: Mode) -> Result<Vec<u8>, Error> {
+        let options: &[&str] = match mode {
+            Mode::Watch => &["-Q", "-S", "-C"],
+            Mode::Enforce | Mode::Off => &["-Q", "-S"],
+        };
+        let binary = self.parse(options, policy)?;
         if binary.is_empty() {
             return Err(Error::refused(
                 "AppArmor did not compile a complete profile.",

@@ -69,6 +69,8 @@ pub struct Source {
     pub text: Vec<u8>,
     /// Whether the profile still loads without its local file.
     pub is_local_optional: bool,
+    /// Whether the file itself says to log what the profile does not allow, and to allow it.
+    pub is_complain: bool,
     /// Where the profile starts, after the feature ABI and variables.
     start: usize,
     include: Range<usize>,
@@ -89,7 +91,7 @@ pub struct Policy {
 impl Source {
     pub fn parse(filename: &str, text: Vec<u8>) -> Result<Self, Refusal> {
         let header = find_header(&text)?;
-        check_flags(&text[header.range.clone()])?;
+        let is_complain = read_flags(&text[header.range.clone()])?;
         let mut includes = LOCAL_INCLUDE
             .captures_iter(&text)
             .filter(|found| found[2] == *filename.as_bytes());
@@ -109,6 +111,7 @@ impl Source {
         Ok(Self {
             name: header.name,
             start: header.range.start,
+            is_complain,
             is_local_optional: include.get(1).is_some(),
             include: include.get_match().range(),
             text,
@@ -182,7 +185,8 @@ fn find_header(text: &[u8]) -> Result<Header, Refusal> {
     found.filter(|_| depth == 0).ok_or_else(unsupported)
 }
 
-fn check_flags(header: &[u8]) -> Result<(), Refusal> {
+/// Refuses modes that Palladium leaves alone. Returns whether the profile only logs.
+fn read_flags(header: &[u8]) -> Result<bool, Refusal> {
     let header = String::from_utf8_lossy(header);
     // Flags come last. Quoted paths before them can hold parentheses too.
     let flags: Vec<&str> = header
@@ -191,16 +195,11 @@ fn check_flags(header: &[u8]) -> Result<(), Refusal> {
         .and_then(|header| header.rsplit_once('('))
         .map(|(_, flags)| flags.split([',', ' ', '\t']).collect())
         .unwrap_or_default();
-    for flag in flags {
-        match flag {
+    for flag in &flags {
+        match *flag {
             "unconfined" | "default_allow" => {
                 return Err(Refusal::new(
                     "This profile normally allows access by default. Ask your administrator for a maintained enforcing profile.",
-                ));
-            }
-            "complain" => {
-                return Err(Refusal::new(
-                    "This profile is set to log missing permissions. Ask your administrator to review it before enforcing rules.",
                 ));
             }
             "kill" | "prompt" => {
@@ -211,7 +210,7 @@ fn check_flags(header: &[u8]) -> Result<(), Refusal> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(flags.contains(&"complain"))
 }
 
 impl Policy {

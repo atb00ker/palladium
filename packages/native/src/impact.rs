@@ -2,11 +2,26 @@
 
 use palladium_domain::Refusal;
 use palladium_domain::rule::{self, Impact, Preview, Review, Rule, set_file};
+use serde::Serialize;
 
 use crate::files::Trust;
 use crate::{Error, System};
 
+/// A rule with its meaning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Line {
+    pub rule: Rule,
+    pub review: Review,
+}
+
 impl System {
+    pub fn line(&self, rule: &Rule) -> Line {
+        Line {
+            rule: rule.clone(),
+            review: self.review(rule),
+        }
+    }
+
     pub fn preview(&self, rules: &[Rule]) -> Result<Preview, Refusal> {
         Ok(Preview {
             rules: rules.iter().map(|rule| self.review(rule)).collect(),

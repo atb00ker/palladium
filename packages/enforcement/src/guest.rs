@@ -3,21 +3,23 @@
 
 use std::error::Error;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
 use palladium_domain::rule::Rule;
 use palladium_native::System;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
+use palladium_native::mode::{Mode, Status, Switch};
 use serde_json::{Value, json};
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
@@ -372,6 +374,11 @@ fn isolation_cases() -> Vec<Case> {
 }
 
 fn main() {
+    // Palladium asks this program for the system log, because the machine has no journal.
+    if std::env::args().len() > 1 {
+        let _ = print_log();
+        return;
+    }
     let result = prepare().and_then(|()| check());
     let mut output = io::stdout();
     let _ = match result {
@@ -466,11 +473,14 @@ fn check() -> Outcome<usize> {
     let problems = check_program(&system, peer.id())?;
     writeln!(io::stdout(), "added program: {problems:?}")?;
     failures += usize::from(!problems.is_empty());
+    let problems = check_denials()?;
+    writeln!(io::stdout(), "from watching to enforcing: {problems:?}")?;
+    failures += usize::from(!problems.is_empty());
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 2)
+    Ok(cases.len() + 3)
 }
 
 fn start_bus() -> Outcome {
@@ -668,6 +678,101 @@ fn check_program(system: &System, peer: u32) -> Outcome<Vec<String>> {
     }))?;
     expect("removed", &["read", "/srv/photos/one"], true)?;
     expect("removed", &["label", "palladium-label (unconfined)"], true)?;
+    Ok(problems)
+}
+
+/// Prints the messages of the kernel the way `journalctl --output=json` does.
+fn print_log() -> Outcome {
+    let mut log = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open("/dev/kmsg")?;
+    let mut record = [0; 8192];
+    // Reading past the last message fails, because nothing waits for the next one.
+    while let Ok(length) = log.read(&mut record) {
+        let record = String::from_utf8_lossy(&record[..length]);
+        if let Some((_, message)) = record.split_once(';') {
+            let message = message.lines().next().unwrap_or_default();
+            writeln!(io::stdout(), "{}", json!({"MESSAGE": message}))?;
+        }
+    }
+    Ok(())
+}
+
+/// Goes the way of a person with an app that does not work: watch it, allow what it needs, turn
+/// its limits on, and off again.
+fn check_denials() -> Outcome<Vec<String>> {
+    let system = System {
+        journal: "/init".into(),
+        ..System::default()
+    };
+    install_profile("abi <abi/4.0>,", "")?;
+    // The kernel logs only so many messages in a short time.
+    thread::sleep(Duration::from_secs(6));
+    let mut problems = Vec::new();
+    let mut expect = |stage: &str, is_right: bool| {
+        if !is_right {
+            problems.push(stage.to_owned());
+        }
+    };
+    let can_read = |file: &str| -> Outcome<bool> {
+        let status = Command::new(PROBE)
+            .args(["read", file])
+            .stderr(Stdio::null())
+            .status()?;
+        Ok(status.success())
+    };
+    let find = |file: &str| {
+        let title = format!("open {file}");
+        let items = system.blocked().unwrap_or_default();
+        items
+            .into_iter()
+            .find(|item| item.title == title && item.filename.as_deref() == Some(FILENAME))
+    };
+    let switch = |mode, status| -> Outcome<bool> {
+        let refusal = send(&Change::Switch(Switch {
+            filename: FILENAME.to_owned(),
+            revision: system.show(FILENAME)?.revision,
+            mode,
+            accept_high_impact: true,
+        }))?;
+        Ok(refusal.is_none() && system.show(FILENAME)?.status == Some(status))
+    };
+    let (needed, other) = ("/srv/My Papers/needed", "/srv/My Papers/other");
+    fs::create_dir_all("/srv/My Papers")?;
+    fs::write(needed, "content")?;
+    fs::write(other, "content")?;
+
+    expect(
+        "the profile starts on",
+        system.show(FILENAME)?.status == Some(Status::On),
+    );
+    expect("watching", switch(Mode::Watch, Status::Watching)?);
+    expect("read while watched", can_read(needed)?);
+    let item = find(needed).ok_or("the log does not show the watched read")?;
+    expect("logged as allowed", item.was_allowed);
+    let rules: Vec<Rule> = item.fixes[0]
+        .add
+        .iter()
+        .map(|line| line.rule.clone())
+        .collect();
+    expect("the fix applies", apply(&system, &json!(rules))?.is_none());
+    expect("solved", find(needed).is_none());
+    expect("enforcing", switch(Mode::Enforce, Status::On)?);
+    expect("read what the fix allows", can_read(needed)?);
+    expect("the rest stays blocked", !can_read(other)?);
+    expect(
+        "logged as blocked",
+        find(other).is_some_and(|item| !item.was_allowed),
+    );
+    expect("off", switch(Mode::Off, Status::Off)?);
+    expect("read without limits", can_read(other)?);
+    expect("enforcing again", switch(Mode::Enforce, Status::On)?);
+    expect("blocked again", !can_read(other)? && can_read(needed)?);
+    expect(
+        "rules removed",
+        apply(&system, &json!([]))?.is_none() && !can_read(needed)?,
+    );
     Ok(problems)
 }
 

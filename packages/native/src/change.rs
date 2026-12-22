@@ -10,12 +10,13 @@ use palladium_domain::app::App;
 use palladium_domain::policy::{Policy, Source};
 use palladium_domain::rule::Rule;
 use palladium_domain::set::RuleSet;
-use rustix::fs::{FlockOperation, Mode, OFlags};
+use rustix::fs::{FlockOperation, Mode as FileMode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::commit::Request;
 use crate::files::Trust;
-use crate::plan::{FileChange, Plan};
+use crate::mode::{Mode, Switch};
+use crate::plan::{FileChange, Load, Plan};
 use crate::{Error, System};
 
 /// The largest request the helper reads.
@@ -69,6 +70,7 @@ pub enum Change {
     Remove(Removal),
     SaveSet(SavedSet),
     RemoveSet(Removal),
+    Switch(Switch),
 }
 
 /// Programs to give a profile of their own.
@@ -109,7 +111,7 @@ impl System {
         let change: Change =
             serde_json::from_slice(payload).map_err(|_| Error::refused("Invalid request."))?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let lock = rustix::fs::open(&self.lock, flags, Mode::RUSR | Mode::WUSR)?;
+        let lock = rustix::fs::open(&self.lock, flags, FileMode::RUSR | FileMode::WUSR)?;
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
             Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::Busy),
             result => result?,
@@ -120,6 +122,7 @@ impl System {
             Change::Remove(removal) => self.remove_program(removal),
             Change::SaveSet(saved) => self.write_set(saved),
             Change::RemoveSet(removal) => self.delete_set(removal),
+            Change::Switch(switch) => self.switch(switch),
         };
         // Closing alone would keep the lock while any process still shares the descriptor.
         rustix::fs::flock(&lock, FlockOperation::Unlock)?;
@@ -144,8 +147,13 @@ impl System {
             self.check_program(path)?;
             let app = App::new(path)?;
             let filename = app.filename();
-            if plan.load.iter().any(|(name, _)| name == path) {
+            if plan.load.iter().any(|profile| profile.name == *path) {
                 return Err(Error::refused("Add each program once."));
+            }
+            if self.is_marked(&filename) {
+                return Err(Error::refused(
+                    "The limits of this app were turned off by hand earlier. Ask an administrator to clear that first.",
+                ));
             }
             let source = Source::parse(&filename, app.profile().into_bytes())?;
             let policy = Policy::parse(source, None)?;
@@ -157,7 +165,11 @@ impl System {
                     "The parser found an unexpected profile. No changes were made.",
                 ));
             }
-            plan.load.push((path.clone(), self.compile(&text)?));
+            plan.load.push(Load {
+                name: path.clone(),
+                binary: self.compile(&text, Mode::Enforce)?,
+                mode: Mode::Enforce,
+            });
             plan.undo_unload
                 .push((path.clone(), policy.source.text.clone()));
             plan.files.push(FileChange::create(
@@ -186,7 +198,15 @@ impl System {
             ));
         }
         let name = policy.source.name.clone();
-        let original = self.compile(&policy.source.text)?;
+        let mode = self.mode(&removal.filename, &policy.source);
+        let mut undo_load = Vec::new();
+        if mode != Mode::Off {
+            undo_load.push(Load {
+                name: name.clone(),
+                binary: self.compile(&policy.source.text, mode)?,
+                mode,
+            });
+        }
         let local = self.profiles.join("local").join(&removal.filename);
         self.run(&Plan {
             files: vec![
@@ -197,8 +217,9 @@ impl System {
                 )?,
                 FileChange::replace(local, policy.local.clone(), None)?,
             ],
-            unload: vec![(name.clone(), policy.source.text)],
-            undo_load: vec![(name, original)],
+            markers: self.markers(&removal.filename, Mode::Enforce)?,
+            unload: vec![(name, policy.source.text)],
+            undo_load,
             ..Plan::default()
         })
     }
@@ -248,7 +269,7 @@ pub(crate) fn check_revision(current: &str, reviewed: &str) -> Result<(), Error>
 }
 
 /// Only for programs of the system. A game may be called the same.
-fn is_essential(program: &Path) -> bool {
+pub(crate) fn is_essential(program: &Path) -> bool {
     let is_installed = ["/usr", "/bin", "/sbin", "/lib"]
         .iter()
         .any(|folder| program.starts_with(folder));

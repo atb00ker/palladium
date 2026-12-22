@@ -38,6 +38,7 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
           <AppLink
             filename={profile.filename}
             title={profileTitle(overview, profile)}
+            status={profile.status}
             isReadOnly={Boolean(overview.problem ?? profile.problem)}
             hasChanges={profile.filename in drafts}
           />

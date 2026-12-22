@@ -33,9 +33,11 @@ An app in a Flatpak or Snap may not be able to start `palladiumctl`.
 | `list_proposals` | Proposals that wait for a person |
 | `propose_rules` | Suggests adding or removing rules of an app |
 | `propose_apps` | Suggests adding apps |
-| `propose_app_removal` | Suggests removing all limits from an app |
+| `propose_app_removal` | Suggests removing an app that Palladium added |
 | `propose_rule_set` | Suggests a new or changed rule set |
 | `propose_rule_set_removal` | Suggests removing a rule set |
+
+No tool reads the system log or turns the limits of an app on or off.
 
 ## Review a Proposal
 

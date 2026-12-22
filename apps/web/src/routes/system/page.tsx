@@ -1,6 +1,8 @@
+import { CommandText } from "@web/components/Layout/CommandText";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import { InfoButton } from "@web/components/Learn/InfoButton";
+import { SetupChecklist } from "@web/components/Setup/SetupChecklist";
 import { CHOICES } from "@web/rules/choices";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import type { FC } from "react";
@@ -8,24 +10,19 @@ import { LuCheck, LuMinus } from "react-icons/lu";
 
 const HELP = [
   {
-    title: "AppArmor Is Unavailable",
-    text: "Some distributions, such as Fedora, use SELinux instead. On others AppArmor has to be turned on in the boot settings. Follow your distribution's guide. Palladium never changes boot or service settings.",
-    command: "sudo aa-status",
-  },
-  {
     title: "An App Is Not Listed",
     text: "Choose the plus next to Apps and pick it, or give the path of its program. Snap and Flatpak apps have a sandbox of their own and are not listed. To see which rules a running program follows, read its label.",
     command: "cat /proc/PID/attr/apparmor/current",
   },
   {
     title: "An App Is Read Only",
-    text: "Its rules came from your system in a form Palladium does not change: turned off, only logging, or without a place for your own rules.",
+    text: "Its rules came from your system in a form Palladium does not change, for example without a place for your own rules.",
     command: "sudo aa-status",
   },
   {
     title: "An App Still Cannot Open Something",
-    text: "Repeat the action, then read what AppArmor refused. The log names the profile, the operation and the path. Log lines can contain private paths. If nothing shows up, check ordinary file permissions.",
-    command: 'sudo journalctl -k --since "5 minutes ago" | grep apparmor=',
+    text: "Repeat the action, then look under Blocked Actions. If nothing shows up there, your rules are not the cause. Check ordinary file permissions, and whether the desktop itself refused.",
+    command: "ls -l FILE",
   },
 ];
 
@@ -46,6 +43,7 @@ const SystemPage: FC = () => {
       {overview && !overview.problem && !isPractice && (
         <Notice kind="success">AppArmor is on, and Palladium can apply changes.</Notice>
       )}
+      {overview && <SetupChecklist setup={overview.setup} />}
       <section aria-labelledby="coverage" className="flex flex-col gap-3">
         <h2 id="coverage" className="font-semibold">
           What Your System Can Enforce
@@ -86,9 +84,7 @@ const SystemPage: FC = () => {
             <li key={item.title} className="flex flex-col items-start gap-2 px-4 py-4">
               <h3 className="font-medium text-sm">{item.title}</h3>
               <p className="hint max-w-2xl">{item.text}</p>
-              <code className="select-all rounded bg-slate-100 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] dark:bg-slate-950">
-                {item.command}
-              </code>
+              <CommandText>{item.command}</CommandText>
             </li>
           ))}
         </ul>

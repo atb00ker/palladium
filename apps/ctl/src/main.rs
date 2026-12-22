@@ -24,7 +24,9 @@ Usage: palladiumctl COMMAND
   apply < REQUEST  Ask for authorization and apply a change
   apps             Applications without limits, and what each profile is for
   sets             The rule sets that apps can share
-  change < CHANGE  Ask for authorization, then add or remove apps and rule sets
+  activity         What AppArmor blocked in the last day, and which apps need a restart
+  setup            What has to be in place before rules have an effect
+  change < CHANGE  Ask for authorization, then add, remove or switch apps and rule sets
   mcp              Serve an AI client on standard input and output (docs/mcp.md)
 
 A request is {\"filename\", \"revision\", \"rules\", \"accept_high_impact\"}. A change is described in
@@ -41,6 +43,8 @@ fn main() -> ExitCode {
         ["features"] => system.coverage().and_then(|coverage| print(&coverage)),
         ["review"] => review(&system),
         ["apps"] => print(&system.applications()),
+        ["activity"] => print(&system.activity()),
+        ["setup"] => print(&system.setup()),
         ["sets"] => print(&system.sets()),
         ["change"] => read::<Change>().and_then(|change| system.authorize(&change)),
         ["mcp"] => serve(system),

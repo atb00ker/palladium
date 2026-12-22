@@ -1,4 +1,6 @@
+import type { Status } from "@web/api";
 import { appPath } from "@web/routes/path";
+import { STATUS_LABELS } from "@web/rules/limits";
 import type { FC } from "react";
 import { LuEye } from "react-icons/lu";
 import { NavLink } from "react-router-dom";
@@ -6,11 +8,12 @@ import { NavLink } from "react-router-dom";
 type AppLinkProps = {
   filename: string;
   title: string;
+  status: Status | null;
   isReadOnly: boolean;
   hasChanges: boolean;
 };
 
-export const AppLink: FC<AppLinkProps> = ({ filename, title, isReadOnly, hasChanges }) => (
+export const AppLink: FC<AppLinkProps> = ({ filename, title, status, isReadOnly, hasChanges }) => (
   <NavLink
     to={appPath(filename)}
     title={title}
@@ -18,6 +21,7 @@ export const AppLink: FC<AppLinkProps> = ({ filename, title, isReadOnly, hasChan
   >
     <AppInitial title={title} />
     <span className="min-w-0 flex-1 truncate">{title}</span>
+    {status && status !== "on" && <span className="badge">{STATUS_LABELS[status]}</span>}
     {isReadOnly && (
       <span title="Read Only">
         <LuEye aria-hidden className="size-3.5 text-slate-400" />

@@ -21,6 +21,51 @@ pub fn check_pair(first: &Rule, second: &Rule) -> Result<(), Refusal> {
     check_nested(&second, &first)
 }
 
+impl Rule {
+    /// Whether it stops what `attempt` would allow.
+    pub fn blocks(&self, attempt: &Self) -> bool {
+        match (self.path_scope(), attempt.path_scope(), attempt) {
+            (Some((reach, rule)), Some((attempt_reach, attempted)), _) => {
+                reach.matches(&rule.path, &attempted.path, attempt_reach)
+                    && match rule.access {
+                        PathAccess::Block => true,
+                        PathAccess::Readonly => attempted.access == PathAccess::Write,
+                        PathAccess::Read | PathAccess::Write => false,
+                    }
+            }
+            (Some((reach, rule)), None, Self::Execute(program)) => {
+                rule.access == PathAccess::Block
+                    && reach.matches(&rule.path, &program.path, Reach::File)
+            }
+            (Some(_), None, _) | (None, Some(_), _) => false,
+            (None, None, _) => {
+                let (own, attempt) = (self.scope(), attempt.scope());
+                own.is_block && own.class == attempt.class && own.covers(&attempt)
+            }
+        }
+    }
+
+    /// Whether it already allows everything that `attempt` would.
+    pub fn allows(&self, attempt: &Self) -> bool {
+        if let (Some((reach, rule)), Some((attempt_reach, attempted))) =
+            (self.path_scope(), attempt.path_scope())
+        {
+            return reach.matches(&rule.path, &attempted.path, attempt_reach)
+                && (!rule.owner || attempted.owner)
+                && matches!(
+                    (rule.access, attempted.access),
+                    (PathAccess::Write, PathAccess::Read | PathAccess::Write)
+                        | (PathAccess::Read | PathAccess::Readonly, PathAccess::Read)
+                );
+        }
+        if self.path_scope().is_some() || attempt.path_scope().is_some() {
+            return false;
+        }
+        let (own, attempt) = (self.scope(), attempt.scope());
+        !own.is_block && !attempt.is_block && own.class == attempt.class && own.covers(&attempt)
+    }
+}
+
 /// How far a path rule reaches below its path.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
@@ -187,6 +232,18 @@ fn check_execution(outer: &Rule, inner: &Rule) -> Result<(), Refusal> {
 }
 
 impl Reach {
+    /// Whether a rule on `path` applies to `inner`, which may be the same path.
+    fn matches(self, path: &str, inner: &str, inner_reach: Self) -> bool {
+        if path == inner {
+            return match self {
+                Self::File | Self::Entry => self == inner_reach,
+                Self::Children => matches!(inner_reach, Self::Entry | Self::Children),
+                Self::Tree => inner_reach != Self::File,
+            };
+        }
+        self.contains(path, inner, inner_reach)
+    }
+
     fn contains(self, path: &str, inner: &str, inner_reach: Self) -> bool {
         let Some(relative) = inner
             .strip_prefix(path)

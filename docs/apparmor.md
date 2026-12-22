@@ -4,6 +4,8 @@ Suppose a photo viewer can open your Pictures folder but fails to save one capti
 
 ## Find What Made the Decision
 
+**Blocked Actions** does this for you when your account may read the system log. It leaves out what the rules allow by now. It cannot see what the D-Bus service of your session refuses, because that is logged as an ordinary message that any program could fake. To look by hand:
+
 1. Reproduce the problem once. Note the application, operation, time and exact path. Close unrelated applications if practical.
 2. Check `sudo aa-status` for the loaded profile, its mode and the process. For a known PID, read `/proc/PID/attr/apparmor/current` or the older `/proc/PID/attr/current`. The profile name can differ from the launcher, package or executable name. A helper process can run under another profile.
 3. Inspect a short interval locally. On systems with systemd, try `sudo journalctl -k --since "5 minutes ago" | grep 'apparmor='`. With auditd, look in the audit log. Match `profile`, `operation`, `name`, `requested_mask` and `denied_mask`. Logs can include private paths. Explicit denies can be quiet unless audited. A missing event alone proves little.
@@ -16,9 +18,9 @@ The Linux kernel must have AppArmor enabled as an active security module. Usersp
 
 | State | Behavior | Palladium |
 | --- | --- | --- |
-| Enforce | A conventional enforcing profile restricts mediated operations to its grants. | Check the loaded name and enforce mode at Apply. |
-| Complain | Ordinary missing permissions are generally logged and allowed. Explicit denies can still block. | Keep read-only. Training output can contain accidental or malicious requests. |
-| Disabled or unloaded | The intended policy is absent, or the distribution loader skips it. | No automatic enablement. Inspect the service and boot configuration. |
+| Enforce | A conventional enforcing profile restricts mediated operations to its grants. | **Limits On**. Apply checks the loaded name and mode. |
+| Complain | Missing permissions are logged and allowed. On the tested kernels this includes explicit denies. | **Watch Only**. Each logged action waits for your decision, because an app can also try things it should not. |
+| Disabled or unloaded | The intended policy is absent, or the distribution loader skips it. | **Off**, or **Not Active** when the kernel does something else than the files say. |
 | Unconfined or default allow | Some distribution profiles exist chiefly to grant user namespace access or to label a process. Restrictions and reporting vary by kernel. | Exclude these flags even when the kernel reports enforce. |
 | Kill or prompt | Violations can terminate a task or require a userspace response, depending on support. | Leave these modes to the system administrator. |
 
@@ -29,7 +31,7 @@ A profile can incorporate variables, abstractions shared by many profiles, alias
 | Selection | Generated policy | Practical effect |
 | --- | --- | --- |
 | File, Allow Read | `"/srv/caption.txt" r,` | Adds a read grant. Existing writes remain possible. |
-| File, Allow Read and Write | `"/srv/caption.txt" rw,` | Also grants writes, which can include truncation, creation or deletion under AppArmor. Other access checks still apply. |
+| File, Allow Read and Write | `"/srv/caption.txt" rwk,` | Also grants locks and writes, which can include truncation, creation or deletion under AppArmor. Other access checks still apply. |
 | Read Only | `"/srv/caption.txt" r,` and `audit deny "/srv/caption.txt" wlk,` | Adds read and explicitly denies writes (including append), links and locks. Existing execution permissions remain. |
 | Folder Only | `"/srv/photos/" r,` | Allows listing names, including the names of subfolders. Adds no grant for the files themselves. |
 | Folder and Direct Files | `"/srv/photos/" r,` and `"/srv/photos/*" r,` | Also covers files directly inside. A single star stops at a slash. |
@@ -72,9 +74,18 @@ The profile starts by allowing everything, because a safe list of what an unknow
 
 A rule set is an AppArmor abstraction in `/etc/apparmor.d/abstractions/palladium`. The first line of the file records its rules, and saving it reloads every app that includes it. It cannot be deleted while an app uses it. A set with high-impact rules needs their confirmation again for each app that starts to use it.
 
+## Limits On, Watch Only and Off
+
+AppArmor itself reads two folders when the machine starts. A link in `/etc/apparmor.d/disable` keeps a profile from loading, and a link in `/etc/apparmor.d/force-complain` loads it in complain mode. Palladium sets these links and reloads the profile, so the choice also holds after a restart. The profile file stays as it is.
+
+- **Watch Only** and **Off** lift your blocks too, and ask first.
+- A program that starts while its profile is off stays without limits until it restarts. Palladium names such apps.
+- Limits stay off for programs that start or protect others, such as shells and the sign-in screen.
+- If the profile file itself says `complain`, an administrator turns it on with `sudo aa-enforce`, which edits that file.
+
 ## When an App Is Read-Only
 
-Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. Profiles from a package that only log, are turned off or do not end with a local include stay as they are. A package may also store policy outside the standard tree or generate it again at each update.
+Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. Profiles from a package that do not end with a local include stay as they are. A package may also store policy outside the standard tree or generate it again at each update.
 
 Check for a maintained profile from the distribution or application first. On a disposable test machine, an administrator can use `aa-genprof` for an executable, exercise only expected behavior, review suggestions with `aa-logprof`, then test an enforcing profile with `aa-enforce` and verify it with `aa-status`. The ordinary desktop user should never have to run Palladium as root.
 

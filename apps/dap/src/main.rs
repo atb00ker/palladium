@@ -18,11 +18,13 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             commands::overview,
+            commands::activity,
             commands::review,
             commands::check,
             commands::apply,
             commands::check_addition,
             commands::check_set,
+            commands::check_switch,
             commands::change,
             commands::pick,
             commands::path_kind,

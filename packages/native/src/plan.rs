@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{Gid, Uid};
 use tempfile::NamedTempFile;
 
+use crate::mode::{Marker, Mode};
 use crate::{Error, System};
 
 pub(crate) struct FileChange {
@@ -17,16 +18,24 @@ pub(crate) struct FileChange {
     after: Option<Vec<u8>>,
 }
 
-/// Profiles by name, with compiled policy to load or policy text to unload.
-type Profiles = Vec<(String, Vec<u8>)>;
+/// A compiled profile, and how the kernel has to list it once it is loaded.
+pub(crate) struct Load {
+    pub name: String,
+    pub binary: Vec<u8>,
+    pub mode: Mode,
+}
+
+/// Names with the policy text to unload.
+type Unloads = Vec<(String, Vec<u8>)>;
 
 #[derive(Default)]
 pub(crate) struct Plan {
     pub files: Vec<FileChange>,
-    pub load: Profiles,
-    pub unload: Profiles,
-    pub undo_load: Profiles,
-    pub undo_unload: Profiles,
+    pub markers: Vec<Marker>,
+    pub load: Vec<Load>,
+    pub unload: Unloads,
+    pub undo_load: Vec<Load>,
+    pub undo_unload: Unloads,
 }
 
 impl FileChange {
@@ -72,6 +81,7 @@ impl System {
     pub(crate) fn run(&self, plan: &Plan) -> Result<(), Error> {
         let install = || {
             plan.files.iter().try_for_each(FileChange::install)?;
+            plan.markers.iter().try_for_each(Marker::install)?;
             self.load_all(&plan.load)?;
             self.unload_all(&plan.unload)
         };
@@ -79,6 +89,7 @@ impl System {
             return Ok(());
         }
         let restore = || {
+            plan.markers.iter().try_for_each(Marker::restore)?;
             plan.files.iter().rev().try_for_each(FileChange::restore)?;
             self.load_all(&plan.undo_load)?;
             self.unload_all(&plan.undo_unload)
@@ -93,15 +104,15 @@ impl System {
         ))
     }
 
-    fn load_all(&self, profiles: &Profiles) -> Result<(), Error> {
-        for (name, binary) in profiles {
-            self.load(binary)?;
-            self.check_loaded(name)?;
+    fn load_all(&self, profiles: &[Load]) -> Result<(), Error> {
+        for profile in profiles {
+            self.load(&profile.binary)?;
+            self.check_loaded(&profile.name, profile.mode)?;
         }
         Ok(())
     }
 
-    fn unload_all(&self, profiles: &Profiles) -> Result<(), Error> {
+    fn unload_all(&self, profiles: &Unloads) -> Result<(), Error> {
         for (name, text) in profiles {
             if self.is_loaded(name)? {
                 self.unload(text)?;

@@ -164,7 +164,7 @@ impl PathRule {
                     PathAccess::Readonly => {
                         vec![format!("{target} r,"), format!("audit deny {target} wlk,")]
                     }
-                    PathAccess::Write => vec![format!("{target} rw,")],
+                    PathAccess::Write => vec![format!("{target} rwk,")],
                     PathAccess::Block => vec![format!("audit deny {target} rwklmx,")],
                 }
             })

@@ -6,6 +6,7 @@ mod literal;
 mod render;
 mod review;
 
+pub use conflict::check_pair;
 pub use kinds::{
     Abstraction, Access, Bind, Bus, Capability, Dbus, DbusAction, Execute, Family, IoUring,
     IoUringAction, Limit, Mount, Network, PathAccess, PathRule, Privilege, Ptrace, PtraceAction,

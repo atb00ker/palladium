@@ -13,7 +13,8 @@ use serde::Serialize;
 
 use crate::change::{Removal, SavedSet, check_revision};
 use crate::files::{Trust, check_folder, read_policy};
-use crate::plan::{FileChange, Plan};
+use crate::mode::Mode;
+use crate::plan::{FileChange, Load, Plan};
 use crate::{Error, System};
 
 /// Rule sets are written for the same feature ABI as the profiles Palladium adds.
@@ -75,13 +76,23 @@ impl System {
         let check = Source::parse("check", CHECK.into())?;
         self.check_rules(&check, &saved.set.rules, trust)?;
         let mut plan = Plan::default();
-        for (_, policy) in self.users(&saved.set.name, trust)? {
+        for (filename, policy) in self.users(&saved.set.name, trust)? {
             self.verify(&policy.source.alone(&render(&saved.set.rules)?))?;
-            let name = &policy.source.name;
+            let mode = self.mode(&filename, &policy.source);
+            let compile = |text: &[u8]| -> Result<Load, Error> {
+                Ok(Load {
+                    name: policy.source.name.clone(),
+                    binary: self.compile(text, mode)?,
+                    mode,
+                })
+            };
             let current = policy.preview(policy.local.as_deref());
-            plan.load
-                .push((name.clone(), self.compile(&inline(&current, &file, &text))?));
-            plan.undo_load.push((name.clone(), self.compile(&current)?));
+            let changed = compile(&inline(&current, &file, &text))?;
+            // An app whose limits are off reads the set when they are turned on.
+            if mode != Mode::Off {
+                plan.load.push(changed);
+                plan.undo_load.push(compile(&current)?);
+            }
         }
         let before = current
             .map(|_| read_policy(&self.set_folder().join(&file), trust))
@@ -108,8 +119,8 @@ impl System {
         };
         self.check_impact(&current, &saved.set.rules, saved.accept_high_impact)?;
         self.check_targets(&saved.set.rules)?;
-        for (name, _) in &plan.load {
-            self.check_loaded(name)?;
+        for profile in &plan.load {
+            self.check_loaded(&profile.name, profile.mode)?;
         }
         let folder = self.set_folder();
         match fs::create_dir(&folder) {

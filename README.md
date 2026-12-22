@@ -20,9 +20,19 @@ Use a normal Linux desktop account. [Install a package](#install) and start **Pa
 
 **Yours** are the apps you installed. **System** apps came with the distribution or were pulled in by something else. On Debian and Ubuntu this follows the package records. Elsewhere it follows where the program is stored, so a package from the distribution counts as a system app.
 
-Choose the plus next to **Apps** to add an app from the list or any program by its path, such as an AppImage in your home folder. An added app is allowed everything except what your rules block. The blocks also reach the programs it starts. **Remove All Limits** takes it out again. If an app came with rules of its own, yours are added to them.
+Choose the plus next to **Apps** to add an app from the list or any program by its path, such as an AppImage in your home folder. An added app is allowed everything except what your rules block. The blocks also reach the programs it starts. **Remove App** takes it out again. If an app came with rules of its own, yours are added to them.
 
 Palladium lists new apps and waits for you. It runs no background service, so an app you install later has no rules until you add it.
+
+## When an App Does Not Work
+
+**Blocked Actions** lists what your rules stopped in the last day, in plain language: "Tried to open /srv/media/Holiday.mkv". Choose **Allow**, pick how much, and review the change like any other. **Undo This Change** takes it back.
+
+Not sure what an app needs? Set it to **Watch Only** and use it for a while. Nothing is blocked, and Palladium shows what would have been. Allow what it needs, then turn its limits on. **Off** keeps the rules without using them.
+
+![Blocked Actions with a changed picture, a film the Files app would not have opened and a blocked SSH key](docs/blocked.png)
+
+Palladium reads the system log as your normal user and keeps no copy. If your account may not read it, the page shows the command that lets it. **This Machine** checks whether AppArmor is on and shows what to run when something is missing.
 
 ## Rule Sets
 
@@ -50,13 +60,13 @@ Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/
 | Fedora | `sudo dnf install ./palladium-*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
 | Arch, openSUSE and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. openSUSE Tumbleweed starts new installations with SELinux. |
 
-Real edits need AppArmor enabled in the kernel, mounted securityfs, readable profiles under `/etc/apparmor.d` and a root-owned `local` directory. Check `sudo aa-status`. Follow your distribution's instructions if AppArmor is inactive. Palladium leaves boot and service settings alone.
+Real edits need AppArmor enabled in the kernel, mounted securityfs, readable profiles under `/etc/apparmor.d` and a root-owned `local` directory. Check `sudo aa-status`. **This Machine** names what is missing. Palladium leaves boot and service settings alone.
 
 Apply the smallest change, restart the app and retry the operation. **Changes affect every user of the machine.** An allow adds a grant. Existing denies, file permissions and other restrictions may still prevent access. A block can break an app. Prefer a specific file over an entire folder. Remove a rule and apply again to undo that addition.
 
-The editor handles one enforcing top-level profile per file with a matching final local include. Hats and child profiles inside it are shown and left alone. It leaves vendor files intact. It does not show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
+The editor handles one top-level profile per file with a matching final local include. Hats and child profiles inside it are shown and left alone. It leaves vendor files intact. It does not show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
 
-Choose **Remove All Limits** for added apps and remove unwanted rules before uninstalling. Uninstalling removes Palladium and keeps every rule in force.
+Choose **Remove App** for added apps and remove unwanted rules before uninstalling. Uninstalling removes Palladium and keeps every rule in force.
 
 ## What a Rule Can Cover
 
@@ -66,8 +76,8 @@ Files, folders and network sockets come first. The window also guides running pr
 
 | Path | Job |
 | --- | --- |
-| `packages/domain` | Rules, rule sets, policy text, conflicts and explanations. No IO |
-| `packages/native` | Installed apps, profile files, the AppArmor parser, kernel features, applying and recovery |
+| `packages/domain` | Rules, rule sets, policy text, conflicts, denials and explanations. No IO |
+| `packages/native` | Installed apps, profile files, the AppArmor parser, kernel features, the system log, applying and recovery |
 | `packages/enforcement` | Checks each kind of rule against a real kernel |
 | `packages/tools` | What an AI may read and propose, and the MCP server |
 | `packages/assistant` | The conversation with the AI provider. The only code that uses the network |

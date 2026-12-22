@@ -3,11 +3,13 @@ import { AppList } from "@web/components/Apps/AppList";
 import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
 import Button from "@web/components/Button/Button";
 import path from "@web/routes/path";
+import { useActivity } from "@web/state/ActivityProvider";
 import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useEffect, useRef, useState } from "react";
 import {
   LuActivity,
+  LuBan,
   LuGraduationCap,
   LuHouse,
   LuLayers,
@@ -22,6 +24,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 
 const PAGES = [
   { to: path.home, label: "Overview", icon: LuHouse },
+  { to: path.blocked, label: "Blocked Actions", icon: LuBan },
   { to: path.sets, label: "Rule Sets", icon: LuLayers },
   { to: path.assistant, label: "Assistant", icon: LuSparkles },
   { to: path.system, label: "This Machine", icon: LuActivity },
@@ -31,6 +34,12 @@ export const Sidebar: FC = () => {
   const { overview, isPractice, setPractice, isLoading, isApplying, refresh, drafts } =
     useProfiles();
   const { proposals } = useAssistant();
+  const { activity } = useActivity();
+  const blocked = activity?.blocked?.filter((item) => !item.was_allowed).length ?? 0;
+  const badges: Record<string, { count: number; label: string }> = {
+    [path.assistant]: { count: proposals.length, label: "waiting" },
+    [path.blocked]: { count: blocked, label: "blocked" },
+  };
   const [query, setQuery] = useState("");
   const [origin, setOrigin] = useState<OriginChoice>("all");
   const [isAdding, setAdding] = useState(false);
@@ -86,12 +95,7 @@ export const Sidebar: FC = () => {
           >
             <page.icon aria-hidden className="size-4 shrink-0" />
             {page.label}
-            {page.to === path.assistant && proposals.length > 0 && (
-              <span className="ml-auto rounded-full bg-blue-600 px-2 font-medium text-white text-xs">
-                {proposals.length}
-                <span className="sr-only"> waiting</span>
-              </span>
-            )}
+            <CountBadge {...badges[page.to]} />
           </NavLink>
         ))}
       </nav>
@@ -141,3 +145,11 @@ export const Sidebar: FC = () => {
     </aside>
   );
 };
+
+const CountBadge: FC<{ count?: number; label?: string }> = ({ count = 0, label }) =>
+  count > 0 && (
+    <span className="ml-auto rounded-full bg-blue-600 px-2 font-medium text-white text-xs">
+      {count}
+      <span className="sr-only"> {label}</span>
+    </span>
+  );
