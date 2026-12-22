@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(cargo fmt *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo check *)",
+      "Bash(cargo test *)",
+      "Bash(cargo build *)",
+      "Bash(cargo metadata *)",
+      "Bash(cargo tree *)",
+      "Bash(make help)",
+      "Bash(make test)",
+      "Bash(make check)",
+      "Bash(make build)",
+      "Bash(bash scripts/lint-rust-imports.sh)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)"
+    ],
+    "ask": [
+      "Bash(make install *)",
+      "Bash(make install)",
+      "Bash(make uninstall *)",
+      "Bash(make uninstall)",
+      "Bash(make test-package *)",
+      "Bash(scripts/tests/package.sh *)",
+      "Bash(bash scripts/tests/package.sh *)",
+      "Bash(apparmor_parser *)",
+      "Bash(sudo *)",
+      "Bash(docker *)",
+      "Bash(cargo update *)",
+      "Bash(cargo add *)"
+    ]
+  }
+}
