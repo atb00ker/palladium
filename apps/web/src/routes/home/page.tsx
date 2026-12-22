@@ -3,6 +3,7 @@ import { AppChecklist } from "@web/components/Apps/AppChecklist";
 import { ProposalList } from "@web/components/Assistant/ProposalList";
 import Button from "@web/components/Button/Button";
 import { PageTitle } from "@web/components/Layout/PageTitle";
+import { AppLoading } from "@web/components/Suspense/AppLoading";
 import path, { newSetPath } from "@web/routes/path";
 import { isLimiting, profileOrigin } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
@@ -11,18 +12,25 @@ import { LuLayers, LuPlus, LuShieldAlert, LuShieldCheck, LuShieldQuestion } from
 import { Link } from "react-router-dom";
 
 const HomePage: FC = () => {
-  const { overview, isPractice, isLoading, setPractice } = useProfiles();
+  const { overview, isPractice, isLoading, setPractice, refresh } = useProfiles();
   const [chosen, setChosen] = useState<string[]>([]);
   const [isAdding, setAdding] = useState(false);
 
+  if (!overview && isLoading) {
+    return (
+      <>
+        <PageTitle />
+        <AppLoading />
+      </>
+    );
+  }
   if (!overview) {
     return (
       <section className="m-auto flex flex-col items-center gap-3 p-8 text-center">
         <PageTitle />
         <LuShieldQuestion aria-hidden className="size-10 text-slate-400" />
-        <h1 className="font-semibold text-xl">
-          {isLoading ? "Looking at Your Apps" : "Your Apps Could Not Be Read"}
-        </h1>
+        <h1 className="font-semibold text-xl">Your Apps Could Not Be Read</h1>
+        <Button onClick={() => refresh()}>Try Again</Button>
       </section>
     );
   }
