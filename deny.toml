@@ -1,13 +1,19 @@
-# Dependency policy for `cargo deny check` (the Security workflow).
+# Dependency policy for `cargo deny` (`make audit`, the Security workflow).
 
 [advisories]
+# Vulnerabilities and unsound crates always fail. An unmaintained crate fails only as a direct
+# dependency: transitive ones wait on their parent crate.
 unmaintained = "workspace"
 yanked = "deny"
+# Each entry needs a reason and a review date: { id = "RUSTSEC-0000-0000", reason = "..." }.
+ignore = []
 
 [licenses]
 confidence-threshold = 0.9
+# Only the licenses the dependencies use.
 allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
 
+# The workspace crates are unpublished and carry the project's own license.
 [licenses.private]
 ignore = true
 
@@ -19,3 +25,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Add a Git dependency's repository here, for example "https://github.com/atb00ker/rsauth".
+allow-git = []
