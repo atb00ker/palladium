@@ -4,7 +4,7 @@ A Linux desktop editor for AppArmor permissions. Choose a profile, add a file, f
 
 ![Palladium in practice mode showing permissions for an example photo viewer](docs/practice.png)
 
-## Try it safely
+## Try It Safely
 
 Use a normal Linux desktop account. [Install a package](#install) and start **Palladium** from the menu, or run it from this checkout with Rust, Python 3.10 or newer, PyGObject, GTK 3 and a symbolic icon theme such as Adwaita.
 

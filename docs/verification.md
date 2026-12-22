@@ -1,6 +1,6 @@
-# Verification and recovery
+# Verification and Recovery
 
-## What Apply does
+## What Apply Does
 
 The UI reads profile files as the desktop user. An installed file is a candidate. The root helper checks live state only after authorization. The desktop sends a filename, a revision of the two source files, a bounded list of typed rules and whether new high-impact rules were confirmed to a fixed helper. The helper accepts no user-provided command, directory or raw policy. Use normal system administration permissions for installation. All parents of the installation must be trusted.
 
@@ -11,7 +11,7 @@ The UI reads profile files as the desktop user. An installed file is a candidate
 
 **Apply reloads the whole profile from disk.** Coordinating with other administrators is important. Disk contents can differ from active kernel policy. Recovery uses the old disk sources. The helper does not snapshot the running kernel policy. It checks the vendor and local files for stale changes. The lock does not cover other tools or transitive includes. Use a dedicated local include and avoid concurrent package upgrades. A local file referenced by other policies may also affect them when they reload.
 
-## Recover an interrupted change
+## Recover an Interrupted Change
 
 A filesystem update and a kernel load cannot form one atomic transaction. A crash or power loss in between can leave them out of sync. Stop editing, save a copy of the affected local and vendor files somewhere outside the policy tree, and check the exact application label with `sudo aa-status`. Compare the local file to the intended policy. Preserve any administrator content. The final managed section starts with `# Palladium rules v1`. If another editor changed that section, have an administrator reconcile it before retrying.
 

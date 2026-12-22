@@ -1,8 +1,8 @@
-# AppArmor for desktop users
+# AppArmor for Desktop Users
 
 Suppose a photo viewer can open your Pictures folder but fails to save one caption. First check that its process is using the profile you plan to edit. Then allow just the caption file. A gallery that saves by writing a temporary file and renaming it may need a writable folder instead. Prefer a dedicated caption folder over granting write access to your whole home directory.
 
-## Find what made the decision
+## Find What Made the Decision
 
 1. Reproduce the problem once. Note the application, operation, time and exact path. Close unrelated applications if practical.
 2. Check `sudo aa-status` for the loaded profile, its mode and the process. For a known PID, read `/proc/PID/attr/apparmor/current` or the older `/proc/PID/attr/current`. The profile name can differ from the launcher, package or executable name. A helper process can run under another profile.
@@ -10,7 +10,7 @@ Suppose a photo viewer can open your Pictures folder but fails to save one capti
 4. Check ordinary permissions and parent directories. An AppArmor allow still leaves Unix ownership, ACLs, read-only mounts, namespaces and other security layers in place. A Flatpak portal, Snap policy or browser sandbox can impose its own limit.
 5. In Palladium, select the matching profile, add the smallest rule, review the change and approve the system prompt. Retry the exact action. Also check that an unrelated file remains protected. Remove the rule if it did not solve the problem.
 
-## What a profile controls
+## What a Profile Controls
 
 The Linux kernel must have AppArmor enabled as an active security module. Userspace compiles text policy and loads it into the kernel. A file on disk is only evidence of configuration. The running kernel may have a different version. Programs usually acquire a profile via an executable attachment at launch. A named profile can instead be entered through a transition. Reloading a profile affects processes already in that profile. It does not automatically attach an unconfined process. Restart the application and verify its label if necessary.
 
@@ -24,7 +24,7 @@ The Linux kernel must have AppArmor enabled as an active security module. Usersp
 
 A profile can incorporate variables, abstractions shared by many profiles, aliases, conditional rules, nested profiles and hats. A feature ABI tells the parser which semantics the author expected. Kernel and parser support are separate. New syntax compiling successfully on one distribution does not establish enforcement on another.
 
-## What the controls mean
+## What the Controls Mean
 
 | Selection | Generated policy | Practical effect |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ AppArmor works with paths as seen by the confined process. Symlink targets, bind
 
 A useful exception is allowing a photo library while blocking a private album. Add a recursive read grant on Pictures, then a recursive block on Pictures/Private. The album name may remain visible at the top level. A grant inside a broader explicit block cannot undo it. Narrow the broader rule instead. These folder choices generate AppArmor glob patterns automatically. No regular expression or wildcard input is needed.
 
-## Options outside the basic editor
+## Options Outside the Basic Editor
 
 | Area | What an administrator can express | Why it needs separate decisions |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ A useful exception is allowing a photo library while blocking a private album. A
 | Composition | Tunables, abstractions, aliases, includes, hats, change_profile, namespaces and stacked profiles | One include can affect more than one program. A stacked restriction may remain binding. |
 | Diagnostics | Audit flags, quiet denies, complain mode, learning with aa-genprof and aa-logprof | Review every suggestion against intended behavior. Never train on untrusted input or accept the whole log indiscriminately. |
 
-## When your app is missing or read-only
+## When Your App Is Missing or Read-Only
 
 Palladium lists readable profile files under `/etc/apparmor.d`. It edits compatible local additions. It does not invent a safe baseline for an unprofiled application. Many browser profiles shipped by Debian 13 use `flags=(unconfined)`. Those profiles are unsuitable for these controls. A package may also store policy outside the standard tree or generate it again at each update.
 
@@ -74,7 +74,7 @@ For an administrator preparing a profile, this excerpt goes at the end of a sing
 
 The local file belongs in the distribution's root-owned `local` directory. An unconditional include requires that file already to exist. Validate the complete profile with `sudo apparmor_parser -Q -K /etc/apparmor.d/usr.bin.example` before an intentional reload. Check the distribution's update policy before editing a packaged file. If the profile is complex, use the distribution's specialist tooling.
 
-## Sources and evidence
+## Sources and Evidence
 
 - [Linux kernel AppArmor documentation](https://docs.kernel.org/admin-guide/LSM/apparmor.html) covers kernel selection and userspace policy.
 - [Ubuntu Server AppArmor guide](https://documentation.ubuntu.com/server/how-to/security/apparmor/) covers local additions, modes and troubleshooting.
