@@ -2515,6 +2515,7 @@ name = "palladium-assistant"
 version = "0.1.0"
 dependencies = [
  "keyring",
+ "palladium-native",
  "palladium-tools",
  "serde",
  "serde_json",
@@ -2530,8 +2531,9 @@ version = "0.1.0"
 dependencies = [
  "palladium-assistant",
  "palladium-domain",
- "palladium-host",
  "palladium-native",
+ "palladium-tools",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
@@ -2568,28 +2570,6 @@ name = "palladium-helper"
 version = "0.1.0"
 dependencies = [
  "palladium-native",
-]
-
-[[package]]
-name = "palladium-host"
-version = "0.1.0"
-dependencies = [
- "blocking",
- "palladium-domain",
- "palladium-native",
- "palladium-tools",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "url",
- "zbus",
-]
-
-[[package]]
-name = "palladium-host-service"
-version = "0.1.0"
-dependencies = [
- "palladium-host",
 ]
 
 [[package]]

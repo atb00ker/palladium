@@ -3,24 +3,24 @@
 
 use std::sync::Arc;
 
-use palladium_assistant::{Assistant, Error, Settings, Status};
-use palladium_host::{Call, Failure};
-use serde_json::Value;
+use palladium_assistant::{Assistant, Settings, Status};
+use palladium_native::System;
+use palladium_tools::proposals::{Described, Proposals};
 use tauri::State;
 use tauri::ipc::Channel;
 
-use crate::commands::{ask, run};
+use crate::commands::{Failure, run};
 
 type Shared<'a> = State<'a, Arc<Assistant>>;
 
 #[tauri::command]
-pub async fn proposals() -> Result<Value, Failure> {
-    ask(Call::Proposals).await
+pub async fn proposals() -> Result<Vec<Described>, Failure> {
+    run(|| Ok(folder()?.describe(&System::default()))).await
 }
 
 #[tauri::command]
-pub async fn dismiss_proposal(id: String) -> Result<Value, Failure> {
-    ask(Call::DismissProposal(id)).await
+pub async fn dismiss_proposal(id: String) -> Result<(), Failure> {
+    run(move || Ok(folder()?.remove(&id)?)).await
 }
 
 #[tauri::command]
@@ -37,18 +37,13 @@ pub async fn configure_assistant(
     key: Option<String>,
 ) -> Result<Status, Failure> {
     let assistant = Arc::clone(&assistant);
-    run(move || {
-        assistant
-            .configure(&settings, key.as_deref())
-            .map_err(explain)
-    })
-    .await
+    run(move || Ok(assistant.configure(&settings, key.as_deref())?)).await
 }
 
 #[tauri::command]
 pub async fn forget_assistant(assistant: Shared<'_>) -> Result<Status, Failure> {
     let assistant = Arc::clone(&assistant);
-    run(move || assistant.forget().map_err(explain)).await
+    run(move || Ok(assistant.forget()?)).await
 }
 
 #[tauri::command]
@@ -58,7 +53,7 @@ pub async fn assistant_models(
     key: Option<String>,
 ) -> Result<Vec<String>, Failure> {
     let assistant = Arc::clone(&assistant);
-    run(move || assistant.models(&settings, key.as_deref()).map_err(explain)).await
+    run(move || Ok(assistant.models(&settings, key.as_deref())?)).await
 }
 
 /// Answers a question. `steps` gets the title of each tool as it runs.
@@ -70,18 +65,12 @@ pub async fn ask_assistant(
 ) -> Result<String, Failure> {
     let assistant = Arc::clone(&assistant);
     run(move || {
-        let run_tool = |name: &str, arguments: Value| {
-            let name = name.to_owned();
-            palladium_host::ask(Call::Tool { name, arguments }).map_err(|failure| failure.message)
-        };
-        let on_step = |step: &str| {
+        let answer = assistant.ask(&System::default(), &folder()?, &question, &|step| {
             if let Err(error) = steps.send(step.to_owned()) {
                 tracing::warn!(error = %error, "dap.assistant.step-lost");
             }
-        };
-        assistant
-            .ask(&question, &run_tool, &on_step)
-            .map_err(explain)
+        })?;
+        Ok(answer)
     })
     .await
 }
@@ -102,9 +91,6 @@ pub async fn reset_assistant(assistant: Shared<'_>) -> Result<(), Failure> {
     .await
 }
 
-fn explain(error: Error) -> Failure {
-    Failure {
-        is_cancelled: matches!(error, Error::Stopped),
-        message: error.to_string(),
-    }
+fn folder() -> Result<Proposals, Failure> {
+    Proposals::of_user().ok_or_else(|| Failure::new("Your home folder is unknown."))
 }
