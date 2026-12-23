@@ -52,7 +52,7 @@ AI apps you already use can do the same through [MCP](docs/mcp.md).
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
 
-Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm` and their checksums, and `palladium-appimage` with the [portable AppImage](#appimage). The window of the packages uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
+Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm`, the [Flatpak](#flatpak) and their checksums, and `palladium-appimage` with the [portable AppImage](#appimage). The window of the packages uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
 
 | Linux setup | Install | What to know |
 | --- | --- | --- |
@@ -64,7 +64,22 @@ Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/
 
 The AppImage brings its own WebKitGTK and runs on systems with glibc 2.35 or newer, such as Ubuntu 22.04. Make it executable and start it as your normal user, never with `sudo`.
 
-On its own it shows your rules and has Practice Mode. An AppImage is a file that you own, so Palladium never gives it administrator rights. To change rules, install the root helper once. It is a small package without a window, in `palladium-packages`.
+On its own it shows your rules and has Practice Mode. An AppImage is a file that you own, so Palladium never gives it administrator rights. To change rules, install the [helper](#helper-for-the-appimage-and-the-flatpak).
+
+If the AppImage says that it cannot mount itself, install `fuse3` or start it with `--appimage-extract-and-run`.
+
+### Flatpak
+
+```sh
+flatpak install --user ./palladium-*-x86_64.flatpak
+flatpak run io.github.atb00ker.palladium
+```
+
+The window runs in a sandbox without access to your files or to AppArmor. On its own it has Practice Mode. To see and change the rules of your machine, install the [helper](#helper-for-the-appimage-and-the-flatpak). [Flatpak and its host service](docs/flatpak.md) explains what the sandbox can reach.
+
+### Helper for the AppImage and the Flatpak
+
+A small package without a window, in `palladium-packages`. Install it once.
 
 | Linux setup | Helper |
 | --- | --- |
@@ -72,9 +87,7 @@ On its own it shows your rules and has Practice Mode. An AppImage is a file that
 | Fedora | `sudo dnf install ./palladium-helper-*.x86_64.rpm` |
 | Arch and others | `make build-helper && sudo make install-helper` in this checkout |
 
-Install the helper of the same version as the AppImage, and update both together. The `palladium` package already contains it and takes its place.
-
-If the AppImage says that it cannot mount itself, install `fuse3` or start it with `--appimage-extract-and-run`.
+Install the helper of the same version as the window, and update both together. The `palladium` package already contains it and takes its place.
 
 ### Before You Change Rules
 
@@ -99,7 +112,9 @@ Files, folders and network sockets come first. The window also guides running pr
 | `packages/enforcement` | Checks each kind of rule against a real kernel |
 | `packages/tools` | What an AI may read and propose, and the MCP server |
 | `packages/assistant` | The conversation with the AI provider. The only code that uses the network |
+| `packages/host` | What the window can ask of the machine, here or from inside the Flatpak |
 | `apps/helper` | The program that runs as root |
+| `apps/host` | The service that answers the Flatpak, as the normal user |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |
 | `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md), and the packages |
