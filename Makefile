@@ -1,4 +1,4 @@
-.PHONY: help install-deps dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement install install-helper uninstall deb rpm appimage test-package test-appimage
+.PHONY: help install-deps dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement install install-helper uninstall deb rpm appimage flatpak test-package test-appimage test-flatpak
 
 .DEFAULT_GOAL := help
 
@@ -24,10 +24,12 @@ help:
 	@echo "  test-enforcement  Every kind of rule against a real kernel in a virtual machine"
 	@echo "  deb, rpm          Packages in target/packages, each also as a helper without the window"
 	@echo "  appimage          Portable window in target/packages. Build it on the oldest system to support"
+	@echo "  flatpak           Sandboxed window in target/packages. Needs flatpak"
 	@echo "  test-package      Install, start and remove PACKAGE after its HELPER package. Only in a disposable container"
 	@echo "  test-appimage     Start APPIMAGE with and without the HELPER package. Only in a disposable container"
+	@echo "  test-flatpak      Install FLATPAK, then the HELPER package. Only in a disposable virtual machine"
 	@echo "  install           Copy a finished build into DESTDIR (default /)"
-	@echo "  install-helper    Copy only the root helper and palladiumctl, for the AppImage"
+	@echo "  install-helper    Copy only the root helper and palladiumctl, for the AppImage and the Flatpak"
 	@echo "The desktop needs WebKitGTK (apps/dap/README.md)."
 
 install-deps:
@@ -52,7 +54,7 @@ build: build-helper
 	cargo build --release --locked -p palladium-dap --features tauri/custom-protocol
 
 build-helper:
-	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper
+	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service
 
 test: web-dist
 	cargo test --workspace
@@ -79,6 +81,8 @@ test-enforcement:
 
 install-helper:
 	install -D -m 755 $(RELEASE)/palladium-helper $(APP)/apply
+	install -D -m 755 $(RELEASE)/palladium-host-service $(APP)/host
+	install -D -m 644 apps/dap/packaging/io.github.atb00ker.PalladiumHost.service $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 	install -D -m 755 $(RELEASE)/palladiumctl $(DESTDIR)/usr/bin/palladiumctl
 	install -D -m 644 apps/dap/packaging/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
@@ -93,6 +97,7 @@ uninstall:
 	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl
 	rm -f $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
 	for size in $(SIZES); do rm -f $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
+	rm -f $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 	rm -f $(SHARE)/applications/palladium.desktop $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 deb: build
@@ -100,6 +105,9 @@ deb: build
 
 rpm: build
 	apps/dap/packaging/rpm.sh $(VERSION)
+
+flatpak: build
+	apps/dap/packaging/flatpak.sh $(VERSION)
 
 # Tauri downloads linuxdeploy once, and bundles the WebKitGTK of this machine.
 appimage:
@@ -113,3 +121,6 @@ test-package:
 
 test-appimage:
 	scripts/tests/appimage.sh $(APPIMAGE) $(HELPER)
+
+test-flatpak:
+	scripts/tests/flatpak.sh $(FLATPAK) $(HELPER)

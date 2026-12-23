@@ -14,6 +14,8 @@ The Tauri 2 window for Linux, a small shell around the `apps/web` build. It runs
 
 `make appimage` builds the portable window with Tauri's bundler. It carries the WebKitGTK of the machine it is built on and needs that glibc or a newer one, so CI builds it on Ubuntu 22.04. It holds no helper. The engine starts the system's programs with a clean environment, because the AppImage points `LD_LIBRARY_PATH` and other variables at its own files.
 
+`make flatpak` wraps the same window as the packages in a Flatpak on the GNOME runtime. Inside it `src/commands.rs` reaches the machine only through the [host service](../../docs/flatpak.md).
+
 ## Linux Setup
 
 Install the system libraries once on Debian or Ubuntu. The [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) list other distributions.

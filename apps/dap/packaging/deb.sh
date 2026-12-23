@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds target/packages/palladium_VERSION_amd64.deb from a finished release build, and
-# palladium-helper_VERSION_amd64.deb with the same root helper for the AppImage.
+# palladium-helper_VERSION_amd64.deb with the same root helper for the
+# AppImage and the Flatpak.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 
@@ -45,6 +46,6 @@ Depends: apparmor (>= 3.0), pkexec | policykit-1
 Conflicts: palladium
 Replaces: palladium
 Description: Root helper of Palladium without its window
- Lets the Palladium AppImage change AppArmor rules after administrator
+ Lets the Palladium AppImage or Flatpak change AppArmor rules after administrator
  authorization. The palladium package already contains this helper.
 EOF

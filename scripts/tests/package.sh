@@ -30,7 +30,7 @@ mkdir -p /etc/apparmor.d/local
 printf '/srv/kept r,\n' >/etc/apparmor.d/local/palladium-test
 install_package
 
-for file in /usr/lib/palladium/apply /usr/bin/palladiumctl /usr/bin/palladium; do
+for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
 done
 test -f /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy

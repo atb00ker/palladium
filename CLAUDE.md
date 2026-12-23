@@ -16,6 +16,7 @@ Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a
 | Screens | `apps/web`, [page titles](.claude/rules/document-titles.md), [shared styles](.claude/rules/shared-css-styles.md) and [import paths](.claude/rules/import-paths.md) |
 | Desktop window | [apps/dap](apps/dap/README.md) and [boundary checks](boundaries.config.mjs) |
 | Command line | `apps/ctl` and [palladiumctl](docs/palladiumctl.md) |
+| Flatpak | `packages/host`, `apps/host` and the [host service](docs/flatpak.md) |
 | AI | `packages/tools`, `packages/assistant`, [assistant](docs/assistant.md) and [MCP](docs/mcp.md) |
 | Maintenance | [Dependency updates](docs/dependency-updates.md) |
 
@@ -31,7 +32,7 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 | Rust or web | `make check` formats files, runs lint, type checks, tests and boundaries. The Rust part needs WebKitGTK ([apps/dap/README.md](apps/dap/README.md)) |
 | A field or choice in a rule form | `pnpm --filter @palladium/web test -u` rewrites `apps/web/tests/fixtures/rules.json`, which `cargo test -p palladium-dap` gives to the engine. Review the difference |
 | What a rule renders to or how one is applied | `make test-enforcement` tries every kind of rule against a real kernel in a virtual machine (`KERNEL=<image>` picks one) |
-| Packaging | `make deb rpm appimage` builds into `target/packages` |
+| Packaging | `make deb rpm flatpak appimage` builds into `target/packages` |
 | Dependencies | `make audit` checks advisories, licenses and sources against [`deny.toml`](deny.toml); the Security workflow runs it too |
 
 Run `make check` before considering work done. If a check cannot run here, say so instead of skipping it silently.
@@ -39,6 +40,7 @@ Run `make check` before considering work done. If a check cannot run here, say s
 ## Palladium Rules
 
 - The desktop never runs as root. Only `apps/helper` does, through polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
+- The window asks the machine only through `palladium_host::ask`. The Flatpak gets no permission beyond its window, the network and the service in `apps/host`, which runs as the normal user.
 - `packages/domain` does no IO. Every value a rule writes into policy text goes through `rule/literal.rs`.
 - A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `packages/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
 - Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
@@ -52,5 +54,5 @@ Run `make check` before considering work done. If a check cannot run here, say s
 
 ## Local Safeguards
 
-- [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make install-helper`, `make uninstall`, `scripts/tests/package.sh` or `scripts/tests/appimage.sh` on a person's machine, and do not load AppArmor profiles there.
+- [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make install-helper`, `make uninstall`, `scripts/tests/package.sh`, `scripts/tests/appimage.sh` or `scripts/tests/flatpak.sh` on a person's machine, and do not load AppArmor profiles there.
 - Husky runs [staged checks](.husky/pre-commit) and the [push guard](.husky/pre-push). Refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [DotMCP shipping](https://github.com/atb00ker/dotmcp/blob/main/development/skills/ship-change/SKILL.md) for rebased changes.
