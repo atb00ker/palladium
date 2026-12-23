@@ -15,10 +15,10 @@ if [[ "$helper" == *.deb ]]; then
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     dbus fonts-dejavu-core fuse3 libegl1 libfontconfig1 libfreetype6 libfribidi0 libgbm1 libgl1 \
-    libgmp10 libharfbuzz0b libwayland-client0 libx11-xcb1 util-linux xauth xdotool xvfb >/dev/null
+    libcom-err2 libgmp10 libgpg-error0 libharfbuzz0b libwayland-client0 libx11-xcb1 util-linux xauth xdotool xvfb >/dev/null
   install_helper() { apt-get install -y -qq --no-install-recommends "$helper" >/dev/null; }
 else
-  dnf install -y -q dbus-daemon dejavu-sans-fonts fontconfig freetype fribidi fuse3 gmp harfbuzz \
+  dnf install -y -q dbus-daemon dejavu-sans-fonts fontconfig freetype fribidi fuse3 gmp harfbuzz libgpg-error \
     libX11-xcb libcom_err libwayland-client mesa-libEGL mesa-libGL mesa-libgbm util-linux xdotool \
     xorg-x11-server-Xvfb xorg-x11-xauth >/dev/null
   install_helper() { dnf install -y -q "$helper" >/dev/null; }
