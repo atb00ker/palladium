@@ -19,7 +19,7 @@ if command -v apt-get >/dev/null; then
     libcom-err2 libgmp10 libgpg-error0 libharfbuzz0b libwayland-client0 libx11-xcb1 util-linux xauth xdotool xvfb >/dev/null
   install_helper() { apt-get install -y -qq --no-install-recommends "$helper" >/dev/null; }
 elif command -v zypper >/dev/null; then
-  zypper --quiet --non-interactive refresh
+  scripts/tests/refresh-zypper.sh
   zypper --quiet --non-interactive install --no-recommends \
     dbus-1-daemon dejavu-fonts fontconfig fuse3 libcom_err2 libfreetype6 libfribidi0 libgbm1 libgmp10 \
     libgpg-error0 libharfbuzz0 libwayland-client0 libX11-xcb1 Mesa-libEGL1 Mesa-libGL1 Mesa-libGLESv2-2 util-linux xauth \

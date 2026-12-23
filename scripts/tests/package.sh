@@ -18,7 +18,7 @@ if [[ "$package" == *.deb ]]; then
 else
   installed_version() { rpm -q --queryformat '%{VERSION}' palladium; }
   if command -v zypper >/dev/null; then
-    zypper --quiet --non-interactive refresh
+    scripts/tests/refresh-zypper.sh
     zypper --quiet --non-interactive install --no-recommends \
       desktop-file-utils util-linux xauth xorg-x11-server-Xvfb xvfb-run >/dev/null
     install_package() {
