@@ -47,7 +47,7 @@ pub struct Subject {
     pub is_limiting: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Applications {
     pub unprotected: Vec<Application>,
     /// By profile filename.

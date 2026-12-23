@@ -6,7 +6,6 @@
 // dependencies; dev-dependencies are only compiled for tests and are not checked).
 
 const DESKTOP = ["palladium-dap", "tauri", "tauri-plugin-dialog"];
-const BUS = ["palladium-host", "zbus"];
 const NETWORK = ["axum", "hyper", "keyring", "reqwest", "ureq"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
@@ -17,34 +16,27 @@ export default {
       severity: "error",
       comment: "packages/domain does no IO and knows nothing of the machine it runs on",
       from: "palladium-domain",
-      to: ["palladium-native", "rustix", "tempfile", ...BUS, ...DESKTOP, ...NETWORK],
+      to: ["palladium-native", "rustix", "tempfile", ...DESKTOP, ...NETWORK],
     },
     {
       name: "native-no-desktop",
       severity: "error",
       comment: "packages/native is part of the root helper, so no window code may reach it",
       from: "palladium-native",
-      to: ["palladium-assistant", "palladium-tools", ...BUS, ...DESKTOP, ...NETWORK],
+      to: ["palladium-assistant", "palladium-tools", ...DESKTOP, ...NETWORK],
     },
     {
       name: "helper-no-desktop",
       severity: "error",
-      comment: "apps/helper runs as root: no window, bus or network code",
+      comment: "apps/helper runs as root: no window or network code",
       from: "palladium-helper",
-      to: ["palladium-assistant", "palladium-tools", ...BUS, ...DESKTOP, ...NETWORK],
+      to: ["palladium-assistant", "palladium-tools", ...DESKTOP, ...NETWORK],
     },
     {
       name: "tools-no-network",
       severity: "error",
       comment: "packages/tools serves MCP on standard input and output only",
       from: "palladium-tools",
-      to: ["palladium-assistant", ...DESKTOP, ...NETWORK],
-    },
-    {
-      name: "host-no-desktop",
-      severity: "error",
-      comment: "packages/host also runs outside the sandbox, where it needs no window or network",
-      from: "palladium-host",
       to: ["palladium-assistant", ...DESKTOP, ...NETWORK],
     },
     {
