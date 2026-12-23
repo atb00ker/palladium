@@ -37,8 +37,8 @@ Retest both the intended operation and an operation that should remain blocked. 
 | Web tests in Node | Every option of every rule form, compared with a file that the Rust tests give to the engine. Pending changes, undo and profiles that changed on disk. |
 | Virtual machine in CI: Ubuntu 24.04 with its own AppArmor and polkit | The installed Flatpak without the helper, then with it. What the sandbox cannot reach, a refused version, a refused and a cancelled authorization, and an app added from inside the sandbox whose blocked file stays closed. A polkit rule stands in for the password. |
 | By hand on Xvfb with the KDE 5.27 and GNOME 46 portals | The file picker of the Flatpak: a chosen file with a space in its name, and cancel. |
-| Containers in CI: Debian 13, Ubuntu 22.04, Fedora 43 | The AppImage shows its window as a normal user, mounted through FUSE and unpacked without it, before and after the separate helper package is installed. |
-| Containers in CI: Debian 13, Ubuntu 24.04, Fedora 43 | Package install in place of the helper package, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
+| Containers in CI, for the [tested distributions](distributions.md) | The AppImage shows its window as a normal user, mounted through FUSE and unpacked without it, before and after the separate helper package is installed. |
+| Containers in CI, for the [tested distributions](distributions.md) | Package install in place of the helper package, upgrade from an older version, repeat install, file ownership and modes, window start as a normal user, removal without policy loss. |
 
 A real provider key, the desktop password store, the graphical polkit prompt, a real KDE Plasma or GNOME session and system edits on Debian, Fedora, openSUSE and Arch installations still need hands-on checks. A successful compile alone does not prove a rule's effect.
 
