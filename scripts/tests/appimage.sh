@@ -8,16 +8,19 @@ image=/opt/palladium.AppImage
 install -m 755 "$1" "$image"
 helper="$(realpath "$2")"
 
-# Only what a desktop brings along. The WebKitGTK of the system is not among it.
+# Only what every desktop brings along, which an AppImage leaves out on purpose. The WebKitGTK of the
+# system is not among it.
 if [[ "$helper" == *.deb ]]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
-    dbus fonts-dejavu-core fuse3 libegl1 libgl1 util-linux xauth xdotool xvfb >/dev/null
+    dbus fonts-dejavu-core fuse3 libegl1 libfontconfig1 libfreetype6 libfribidi0 libgbm1 libgl1 \
+    libgmp10 libharfbuzz0b libwayland-client0 libx11-xcb1 util-linux xauth xdotool xvfb >/dev/null
   install_helper() { apt-get install -y -qq --no-install-recommends "$helper" >/dev/null; }
 else
-  dnf install -y -q dbus-daemon dejavu-sans-fonts fuse3 mesa-libEGL mesa-libGL util-linux \
-    xdotool xorg-x11-server-Xvfb xorg-x11-xauth >/dev/null
+  dnf install -y -q dbus-daemon dejavu-sans-fonts fontconfig freetype fribidi fuse3 gmp harfbuzz \
+    libX11-xcb libcom_err libwayland-client mesa-libEGL mesa-libGL mesa-libgbm util-linux xdotool \
+    xorg-x11-server-Xvfb xorg-x11-xauth >/dev/null
   install_helper() { dnf install -y -q "$helper" >/dev/null; }
 fi
 useradd --create-home palladium-test 2>/dev/null || true
