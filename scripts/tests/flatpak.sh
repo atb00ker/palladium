@@ -87,11 +87,28 @@ polkit.addRule(function(action, subject) {
   }
 });
 EOF
+# Palladium shows a general message, so the parser's own words go to a file.
+sudo cp /usr/sbin/apparmor_parser /usr/local/sbin/real-parser
+cat >/tmp/parser <<'EOF'
+#!/bin/bash
+cat >/tmp/parser.input
+/usr/local/sbin/real-parser "$@" </tmp/parser.input 2>/tmp/parser.errors
+code=$?
+{ echo "$* ended with $code"; cat /tmp/parser.errors; [[ $code == 0 ]] || strings /tmp/parser.input; } >>/tmp/parser.log
+cat /tmp/parser.errors >&2
+exit $code
+EOF
+chmod 755 /tmp/parser
+sudo mount --bind /tmp/parser /usr/sbin/apparmor_parser
 for _ in {1..10}; do
   answer="$(ask "$add")"
   [[ "$answer" != *"Authorization failed"* ]] && break
   sleep 1
 done
+sudo umount /usr/sbin/apparmor_parser
+uname -r
+apparmor_parser --version
+sudo cat /tmp/parser.log
 expect "$answer" '"answer":null'
 if "$folder/reader" "$folder/secret" 2>/dev/null; then
   echo "The rule had no effect" >&2
