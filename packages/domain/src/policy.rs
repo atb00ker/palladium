@@ -126,7 +126,9 @@ impl Source {
 
     /// A profile of only `rules`, under the feature ABI and variables of this one.
     pub fn alone(&self, rules: &str) -> Vec<u8> {
-        let profile = format!("profile palladium-check {{\n{rules}\n}}\n");
+        // On Linux 7.0 the AppArmor 4 parser silently rejects a profile whose only file rules are
+        // `audit deny`, so there is always one that allows.
+        let profile = format!("profile palladium-check {{\n\"/palladium-check\" r,\n{rules}\n}}\n");
         [&self.text[..self.start], profile.as_bytes()].concat()
     }
 
