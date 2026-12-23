@@ -12,9 +12,7 @@ mod settings;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use palladium_native::System;
-use palladium_tools::proposals::Proposals;
-use palladium_tools::{INSTRUCTIONS, Output, call, tools};
+use palladium_tools::{INSTRUCTIONS, tools};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -23,7 +21,6 @@ pub use crate::error::Error;
 use crate::keys::Keys;
 pub use crate::settings::{Provider, Settings};
 
-const SOURCE: &str = "Palladium Assistant";
 const MAX_STEPS: usize = 16;
 const STYLE: &str = "\n\nYou are the assistant inside the Palladium window. The person sees each \
 proposal below the conversation, with buttons to apply or dismiss it, so do not repeat its rules. \
@@ -95,12 +92,12 @@ impl Assistant {
         Endpoint::new(settings, key)?.models()
     }
 
-    /// Answers `question`. `on_step` hears the title of each tool as it runs.
+    /// Answers `question`. `run_tool` gets the name and arguments of a tool and gives back what it
+    /// found, or why not. `on_step` hears the title of each tool as it runs.
     pub fn ask(
         &self,
-        system: &System,
-        proposals: &Proposals,
         question: &str,
+        run_tool: &dyn Fn(&str, Value) -> Result<Value, String>,
         on_step: &dyn Fn(&str),
     ) -> Result<String, Error> {
         let settings = Settings::load().ok_or(Error::NotConfigured)?;
@@ -113,7 +110,14 @@ impl Assistant {
             if let Some(tool) = tools().into_iter().find(|tool| tool.name == call.name) {
                 on_step(tool.title);
             }
-            run_tool(system, proposals, call)
+            let result = match &call.arguments {
+                Some(arguments) => run_tool(&call.name, arguments.clone()),
+                None => Err("The arguments are not valid JSON.".to_owned()),
+            };
+            Outcome {
+                is_error: result.is_err(),
+                text: result.map_or_else(|error| error, |found| found.to_string()),
+            }
         };
         let result = self.converse(&endpoint, &mut messages, question, &run);
         if result.is_err() {
@@ -176,24 +180,6 @@ impl Assistant {
 
 fn given(key: Option<&str>) -> Option<&str> {
     key.map(str::trim).filter(|key| !key.is_empty())
-}
-
-fn run_tool(system: &System, proposals: &Proposals, request: &Call) -> Outcome {
-    let refuse = |text: String| Outcome {
-        text,
-        is_error: true,
-    };
-    let Some(arguments) = request.arguments.clone() else {
-        return refuse("The arguments are not valid JSON.".to_owned());
-    };
-    match call(system, proposals, SOURCE, &request.name, arguments) {
-        Some(Ok(Output(value))) => Outcome {
-            text: value.to_string(),
-            is_error: false,
-        },
-        Some(Err(error)) => refuse(error.to_string()),
-        None => refuse("There is no such tool.".to_owned()),
-    }
 }
 
 #[cfg(test)]

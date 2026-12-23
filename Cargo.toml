@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/ctl", "apps/dap", "apps/helper", "packages/*"]
+members = ["apps/ctl", "apps/dap", "apps/helper", "apps/host", "packages/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,10 +13,13 @@ license = "MIT"
 # Internal crates
 palladium-assistant = { path = "packages/assistant" }
 palladium-domain = { path = "packages/domain" }
+palladium-host = { path = "packages/host" }
 palladium-native = { path = "packages/native" }
 palladium-tools = { path = "packages/tools" }
 
 # External crates
+# Runs slow work of the D-Bus service aside, with the executor that `zbus` brings.
+blocking = "1.7.0"
 # The password store of the desktop, for provider keys.
 keyring = "4.2.0"
 regex = "1.12.2"
@@ -33,7 +36,9 @@ thiserror = "2.0.17"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-properties = "0.1.4"
+url = "2.5.7"
 ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls"] }
+zbus = "5.19.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

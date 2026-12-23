@@ -33,7 +33,7 @@ Conflicts: palladium
 AutoReqProv: no
 
 %description -n palladium-helper
-Lets the Palladium AppImage change AppArmor rules after administrator
+Lets the Palladium AppImage or Flatpak change AppArmor rules after administrator
 authorization. The palladium package already contains this helper.
 
 %install
@@ -47,6 +47,7 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 /usr/lib/palladium
 /usr/share/applications/palladium.desktop
 /usr/share/icons/hicolor/*/apps/palladium.*
+/usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 %license /usr/share/licenses/palladium/LICENSE
 
@@ -54,5 +55,6 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 %defattr(-,root,root)
 /usr/bin/palladiumctl
 /usr/lib/palladium
+/usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 %license /usr/share/licenses/palladium/LICENSE

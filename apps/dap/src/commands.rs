@@ -1,141 +1,80 @@
-//! What the window can ask for. Each command works on a thread that may block: the parser takes
-//! a moment and an authorization prompt waits for a person.
+//! What the window can ask for. The engine answers here or, for the Flatpak, outside the sandbox.
+//! Each command works on a thread that may block: the parser takes a moment and an authorization
+//! prompt waits for a person.
 
-use std::path::{Path, PathBuf};
-
-use palladium_domain::features::Coverage;
-use palladium_domain::rule::{Preview, Rule};
-use palladium_native::activity::Activity;
-use palladium_native::applications::Applications;
+use palladium_domain::rule::Rule;
+use palladium_host::{Call, Failure, PathKind};
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
-use palladium_native::desktop::{Discovery, Profile};
 use palladium_native::mode::Switch;
-use palladium_native::sets::StoredSet;
-use palladium_native::setup::Setup;
-use palladium_native::{Error, System};
-use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-/// Everything the window shows about this machine.
-#[derive(Serialize)]
-pub struct Overview {
-    #[serde(flatten)]
-    discovery: Discovery,
-    /// Nothing when the kernel does not say what it enforces.
-    coverage: Option<Vec<Coverage>>,
-    abstractions: Vec<String>,
-    applications: Applications,
-    sets: Vec<StoredSet>,
-    setup: Setup,
-    /// The person's own folder, for rules about private files.
-    home: Option<PathBuf>,
-}
+type Answer = Result<Value, Failure>;
 
-#[derive(Serialize)]
-pub struct Failure {
-    is_cancelled: bool,
-    message: String,
-}
-
-impl Failure {
-    pub fn new(message: &str) -> Self {
-        Self {
-            is_cancelled: false,
-            message: message.to_owned(),
-        }
-    }
-}
-
-impl From<Error> for Failure {
-    fn from(error: Error) -> Self {
-        Self {
-            is_cancelled: matches!(error, Error::Cancelled),
-            message: error.to_string(),
-        }
-    }
-}
-
-impl From<palladium_assistant::Error> for Failure {
-    fn from(error: palladium_assistant::Error) -> Self {
-        Self {
-            is_cancelled: matches!(error, palladium_assistant::Error::Stopped),
-            message: error.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PathKind {
-    File,
-    Folder,
+#[tauri::command]
+pub async fn overview() -> Answer {
+    ask(Call::Overview).await
 }
 
 #[tauri::command]
-pub async fn overview() -> Result<Overview, Failure> {
-    run(|| {
-        let system = System::default();
-        Ok(Overview {
-            discovery: system.discover(),
-            coverage: system.coverage().ok(),
-            abstractions: system.abstractions(),
-            applications: system.applications(),
-            sets: system.sets(),
-            setup: system.setup(),
-            home: std::env::home_dir(),
-        })
-    })
-    .await
-}
-
-/// What happens now, which changes without any change to the rules.
-#[tauri::command]
-pub async fn activity() -> Result<Activity, Failure> {
-    run(|| Ok(System::default().activity())).await
+pub async fn activity() -> Answer {
+    ask(Call::Activity).await
 }
 
 #[tauri::command]
-pub async fn review(rules: Vec<Rule>) -> Result<Preview, Failure> {
-    run(move || Ok(System::default().preview(&rules).map_err(Error::from)?)).await
+pub async fn review(rules: Vec<Rule>) -> Answer {
+    ask(Call::Review(rules)).await
 }
 
 #[tauri::command]
-pub async fn check(request: Request) -> Result<(), Failure> {
-    run(move || Ok(System::default().check(&request)?)).await
+pub async fn check(request: Request) -> Answer {
+    ask(Call::Check(request)).await
 }
 
 #[tauri::command]
-pub async fn apply(request: Request) -> Result<Profile, Failure> {
-    run(move || Ok(System::default().apply(&request)?)).await
+pub async fn apply(request: Request) -> Answer {
+    ask(Call::Apply(request)).await
 }
 
 #[tauri::command]
-pub async fn check_addition(addition: Addition) -> Result<(), Failure> {
-    run(move || Ok(System::default().check_addition(&addition)?)).await
+pub async fn check_addition(addition: Addition) -> Answer {
+    ask(Call::CheckAddition(addition)).await
 }
 
 #[tauri::command]
-pub async fn check_set(saved: SavedSet) -> Result<(), Failure> {
-    run(move || Ok(System::default().check_set(&saved)?)).await
+pub async fn check_set(saved: SavedSet) -> Answer {
+    ask(Call::CheckSet(saved)).await
 }
 
 #[tauri::command]
-pub async fn check_switch(switch: Switch) -> Result<(), Failure> {
-    run(move || Ok(System::default().check_switch(&switch)?)).await
+pub async fn check_switch(switch: Switch) -> Answer {
+    ask(Call::CheckSwitch(switch)).await
 }
 
-/// Asks for authorization, then changes programs or rule sets.
 #[tauri::command]
-pub async fn change(change: Change) -> Result<(), Failure> {
-    run(move || Ok(System::default().authorize(&change)?)).await
+pub async fn change(change: Change) -> Answer {
+    ask(Call::Change(change)).await
+}
+
+#[tauri::command]
+pub async fn resolve(path: String) -> Answer {
+    ask(Call::Resolve(path)).await
+}
+
+#[tauri::command]
+pub async fn path_kind(path: String) -> Answer {
+    ask(Call::PathKind(path)).await
 }
 
 /// Shows the desktop's own file or folder picker. Nothing when the person cancelled.
 #[tauri::command]
-pub async fn pick(app: AppHandle, kind: PathKind) -> Result<Option<String>, Failure> {
+pub async fn pick(app: AppHandle, kind: PathKind) -> Answer {
+    if palladium_host::is_sandboxed() {
+        return ask(Call::Pick(kind)).await;
+    }
     run(move || {
         let mut picker = app.dialog().file();
         if let Some(window) = app.get_webview_window("main") {
@@ -145,50 +84,27 @@ pub async fn pick(app: AppHandle, kind: PathKind) -> Result<Option<String>, Fail
             PathKind::File => picker.set_title("Choose a File").blocking_pick_file(),
             PathKind::Folder => picker.set_title("Choose a Folder").blocking_pick_folder(),
         };
+        let Some(picked) = picked else {
+            return Ok(Value::Null);
+        };
         // AppArmor sees the path behind any links.
         picked
-            .map(|path| {
-                path.into_path()
-                    .ok()
-                    .and_then(|path| path.canonicalize().ok())
-                    .and_then(|path| path.into_os_string().into_string().ok())
-                    .ok_or_else(|| {
-                        Failure::new(
-                            "This path could not be resolved. Choose an accessible file or folder.",
-                        )
-                    })
-            })
-            .transpose()
-    })
-    .await
-}
-
-/// The path of a file behind any links. Nothing when there is none.
-#[tauri::command]
-pub async fn resolve(path: String) -> Result<Option<String>, Failure> {
-    run(move || {
-        Ok(Path::new(&path)
-            .canonicalize()
+            .into_path()
             .ok()
-            .filter(|path| path.is_file())
-            .and_then(|path| path.into_os_string().into_string().ok()))
+            .and_then(|path| path.canonicalize().ok())
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .map(|path| json!(path))
+            .ok_or_else(|| {
+                Failure::new(
+                    "This path could not be resolved. Choose an accessible file or folder.",
+                )
+            })
     })
     .await
 }
 
-/// What a path leads to now. Nothing when it does not exist or cannot be read.
-#[tauri::command]
-pub async fn path_kind(path: String) -> Result<Option<PathKind>, Failure> {
-    run(move || {
-        Ok(Path::new(&path).metadata().ok().map(|metadata| {
-            if metadata.is_dir() {
-                PathKind::Folder
-            } else {
-                PathKind::File
-            }
-        }))
-    })
-    .await
+pub async fn ask(call: Call) -> Answer {
+    run(move || palladium_host::ask(call)).await
 }
 
 pub async fn run<Output: Send + 'static>(
@@ -196,8 +112,6 @@ pub async fn run<Output: Send + 'static>(
 ) -> Result<Output, Failure> {
     spawn_blocking(work).await.unwrap_or_else(|error| {
         tracing::error!(error = %error, "dap.command.failed");
-        Err(Failure::new(
-            "Palladium stopped unexpectedly. Refresh before retrying.",
-        ))
+        Err(Failure::stopped())
     })
 }
