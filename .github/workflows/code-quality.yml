@@ -7,9 +7,11 @@ on:
   push:
     branches: ["main"]
   workflow_dispatch:
+  # The Release workflow builds and tests with this one.
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: quality-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -37,6 +39,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           bash scripts/test-ci-scope.sh
+          bash scripts/release.sh check "v$(jq -r .version package.json)"
           bash scripts/ci-scope.sh "$EVENT" "$BASE" >> "$GITHUB_OUTPUT"
 
   # Cheap checks on the smallest runner (1 vCPU, no Rust), so they fail fast.
@@ -63,7 +66,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
-          cache: pnpm
+          cache: ${{ github.ref_type != 'tag' && 'pnpm' || '' }}
 
       - name: Install dependencies
         env:
@@ -119,7 +122,9 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update --component clippy,rustfmt
           rustup target add x86_64-unknown-linux-musl
 
+      # A release is built without caches from other runs.
       - name: Cache Cargo
+        if: github.ref_type != 'tag'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install native tools
@@ -135,7 +140,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
-          cache: pnpm
+          cache: ${{ github.ref_type != 'tag' && 'pnpm' || '' }}
 
       - name: Validate lockfiles
         run: |
@@ -171,9 +176,15 @@ jobs:
 
       - name: Build packages
         run: |
-          make deb rpm flatpak
+          make deb rpm flatpak previous-packages
           cd target/packages
-          sha256sum ./*.deb ./*.rpm ./*.flatpak > SHA256SUMS
+          sha256sum -- *.deb *.rpm *.flatpak THIRD-PARTY-LICENSES > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: previous-version
+          path: target/packages/previous/*
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -182,6 +193,7 @@ jobs:
             target/packages/*.deb
             target/packages/*.rpm
             target/packages/*.flatpak
+            target/packages/THIRD-PARTY-LICENSES
             target/packages/SHA256SUMS
           if-no-files-found: error
 
@@ -198,7 +210,13 @@ jobs:
             package: deb
           - image: ubuntu:24.04
             package: deb
-          - image: fedora:43
+          - image: ubuntu:26.04
+            package: deb
+          - image: fedora:44
+            package: rpm
+          - image: fedora:45
+            package: rpm
+          - image: opensuse/tumbleweed
             package: rpm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,13 +226,17 @@ jobs:
         with:
           name: palladium-packages
           path: packages
-      - name: Install, start and remove
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: previous-version
+          path: packages/previous
+      - name: Install, upgrade, start and remove
         env:
           IMAGE: ${{ matrix.image }}
           PACKAGE: ${{ matrix.package }}
         run: |
           docker run --rm --network host -v "$PWD:/checkout:ro" -w /checkout "$IMAGE" \
-            bash -c "scripts/tests/package.sh packages/palladium[-_][0-9]*.$PACKAGE packages/palladium-helper*.$PACKAGE"
+            bash -c "scripts/tests/package.sh packages/palladium[-_][0-9]*.$PACKAGE packages/palladium-helper*.$PACKAGE packages/previous/palladium[-_][0-9]*.$PACKAGE"
 
   # The runner is a virtual machine with AppArmor and polkit, which a container does not have.
   flatpak:
@@ -259,7 +281,9 @@ jobs:
       - name: Setup Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
 
+      # A release is built without caches from other runs.
       - name: Cache Cargo
+        if: github.ref_type != 'tag'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install native tools
@@ -274,14 +298,14 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
-          cache: pnpm
+          cache: ${{ github.ref_type != 'tag' && 'pnpm' || '' }}
 
       - name: Build
         run: |
           pnpm install --frozen-lockfile
           make appimage
           cd target/packages
-          sha256sum ./*.AppImage > SHA256SUMS
+          sha256sum -- *.AppImage > SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -302,10 +326,18 @@ jobs:
         include:
           - image: debian:13
             package: deb
+          - image: debian:12
+            package: deb
           - image: ubuntu:22.04
             package: deb
-          - image: fedora:43
+          - image: ubuntu:26.04
+            package: deb
+          - image: fedora:45
             package: rpm
+          - image: opensuse/tumbleweed
+            package: rpm
+          # There is no helper package for Arch.
+          - image: archlinux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -322,4 +354,28 @@ jobs:
         run: |
           docker run --rm --network host --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "$PWD:/checkout:ro" -w /checkout "$IMAGE" \
-            bash -c "scripts/tests/appimage.sh artifacts/palladium-appimage/*.AppImage artifacts/palladium-packages/palladium-helper*.$PACKAGE"
+            bash -c "scripts/tests/appimage.sh artifacts/palladium-appimage/*.AppImage ${PACKAGE:+artifacts/palladium-packages/palladium-helper*.$PACKAGE}"
+
+  # Everything a release holds, also from pull requests, so a release brings no surprise.
+  collect:
+    name: Release files
+    needs: [rust, appimage]
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: palladium-*
+          path: artifacts
+      - name: Check and collect
+        run: |
+          bash scripts/release.sh collect artifacts release
+          cat release/manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release
+          path: release/*
+          if-no-files-found: error

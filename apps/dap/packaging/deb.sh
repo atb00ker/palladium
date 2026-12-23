@@ -13,7 +13,9 @@ package() {
   local root="target/packages/$1-deb"
   rm -rf "$root"
   make --no-print-directory "$2" DESTDIR="$PWD/$root"
-  install -D -m 644 LICENSE "$root/usr/share/doc/$1/copyright"
+  mkdir -p "$root/usr/share/doc/$1"
+  # Minimal systems leave out every other file of this folder.
+  { cat LICENSE && echo && cat target/packages/THIRD-PARTY-LICENSES; } >"$root/usr/share/doc/$1/copyright"
   mkdir "$root/DEBIAN"
   {
     cat <<EOF

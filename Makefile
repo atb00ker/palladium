@@ -1,4 +1,4 @@
-.PHONY: help install-deps dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement install install-helper uninstall deb rpm appimage flatpak test-package test-appimage test-flatpak
+.PHONY: help install-deps licenses appimage-tools dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement install install-helper uninstall deb rpm appimage flatpak previous-packages test-package test-appimage test-flatpak
 
 .DEFAULT_GOAL := help
 
@@ -7,6 +7,7 @@
 TARGET := x86_64-unknown-linux-musl
 RELEASE := target/$(TARGET)/release
 DESKTOP := target/release/palladium
+LICENSES := target/packages/THIRD-PARTY-LICENSES
 SIZES := 32x32 128x128
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP := $(DESTDIR)/usr/lib/palladium
@@ -25,7 +26,7 @@ help:
 	@echo "  deb, rpm          Packages in target/packages, each also as a helper without the window"
 	@echo "  appimage          Portable window in target/packages. Build it on the oldest system to support"
 	@echo "  flatpak           Sandboxed window in target/packages. Needs flatpak"
-	@echo "  test-package      Install, start and remove PACKAGE after its HELPER package. Only in a disposable container"
+	@echo "  test-package      Install PACKAGE over its HELPER package and a PREVIOUS version, start and remove it. Only in a disposable container"
 	@echo "  test-appimage     Start APPIMAGE with and without the HELPER package. Only in a disposable container"
 	@echo "  test-flatpak      Install FLATPAK, then the HELPER package. Only in a disposable virtual machine"
 	@echo "  install           Copy a finished build into DESTDIR (default /)"
@@ -100,24 +101,40 @@ uninstall:
 	rm -f $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 	rm -f $(SHARE)/applications/palladium.desktop $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
-deb: build
+# The licenses of what is built into the programs, for every package.
+licenses:
+	mkdir -p target/packages
+	node scripts/licenses.mjs > $(LICENSES)
+
+deb: build licenses
 	apps/dap/packaging/deb.sh $(VERSION)
 
-rpm: build
+rpm: build licenses
 	apps/dap/packaging/rpm.sh $(VERSION)
 
-flatpak: build
+flatpak: build licenses
 	apps/dap/packaging/flatpak.sh $(VERSION)
 
-# Tauri downloads linuxdeploy once, and bundles the WebKitGTK of this machine.
-appimage:
+# Puts the tools Tauri would download into its folder, so it uses exactly these.
+appimage-tools:
+	apps/dap/packaging/appimage-tools.sh target/.tauri
+
+# Bundles the WebKitGTK of this machine. The runtime is the program that the file starts with.
+appimage: licenses appimage-tools
 	pnpm --filter @palladium/web build
-	pnpm --filter @palladium/dap tauri build --bundles appimage --config packaging/appimage.json -- --locked
-	mkdir -p target/packages
+	LDAI_RUNTIME_FILE=$(CURDIR)/target/.tauri/runtime-x86_64 pnpm --filter @palladium/dap tauri build --bundles appimage --config packaging/appimage.json -- --locked
+	@test "$$(find target/.tauri -type f | wc -l)" = 4 || (echo "Tauri added a tool without a checksum. Update apps/dap/packaging/appimage-tools.sh and empty target/.tauri." && false)
 	cp target/release/bundle/appimage/Palladium_$(VERSION)_amd64.AppImage target/packages/palladium-$(VERSION)-x86_64.AppImage
 
+# The same packages with an older version, for the upgrade test.
+previous-packages: build licenses
+	apps/dap/packaging/deb.sh 0.0.1
+	apps/dap/packaging/rpm.sh 0.0.1
+	mkdir -p target/packages/previous
+	mv target/packages/palladium*[-_]0.0.1[-_]* target/packages/previous/
+
 test-package:
-	scripts/tests/package.sh $(PACKAGE) $(HELPER)
+	scripts/tests/package.sh $(PACKAGE) $(HELPER) $(PREVIOUS)
 
 test-appimage:
 	scripts/tests/appimage.sh $(APPIMAGE) $(HELPER)

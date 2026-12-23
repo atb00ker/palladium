@@ -9,8 +9,9 @@ BuildArch: x86_64
 # AppArmor itself is only recommended: Fedora has no package for it, and practice mode works
 # without one.
 Requires: glibc >= 2.39
-Requires: gtk3
-Requires: webkit2gtk4.1
+# Fedora and openSUSE name these packages differently, and the libraries the same.
+Requires: libgtk-3.so.0()(64bit)
+Requires: libwebkit2gtk-4.1.so.0()(64bit)
 Requires: /usr/bin/pkexec
 Recommends: apparmor-parser
 Conflicts: palladium-helper
@@ -38,7 +39,8 @@ authorization. The palladium package already contains this helper.
 
 %install
 make -C %{checkout} --no-print-directory install DESTDIR=%{buildroot}
-install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/LICENSE
+install -d %{buildroot}/usr/share/licenses/palladium
+install -m 644 %{checkout}/LICENSE %{checkout}/target/packages/THIRD-PARTY-LICENSES %{buildroot}/usr/share/licenses/palladium/
 
 %files
 %defattr(-,root,root)
@@ -49,7 +51,7 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 /usr/share/icons/hicolor/*/apps/palladium.*
 /usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
-%license /usr/share/licenses/palladium/LICENSE
+%license /usr/share/licenses/palladium
 
 %files -n palladium-helper
 %defattr(-,root,root)
@@ -57,4 +59,4 @@ install -D -m 644 %{checkout}/LICENSE %{buildroot}/usr/share/licenses/palladium/
 /usr/lib/palladium
 /usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
-%license /usr/share/licenses/palladium/LICENSE
+%license /usr/share/licenses/palladium

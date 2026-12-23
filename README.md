@@ -52,13 +52,18 @@ AI apps you already use can do the same through [MCP](docs/mcp.md).
 
 The desktop always runs as your normal user. Applying a system change starts a small root-owned helper through `pkexec` and your desktop's polkit agent, which asks for an administrator password each time. No daemon, network service or standing permission is installed.
 
-Every [Code quality workflow run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml) on `main` attaches `palladium-packages` with a `.deb`, an `.rpm`, the [Flatpak](#flatpak) and their checksums, and `palladium-appimage` with the [portable AppImage](#appimage). The window of the packages uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
+There is no published release yet. Until then, open the latest [Code quality run](https://github.com/atb00ker/palladium/actions/workflows/code-quality.yml?query=branch%3Amain) on `main` that built the packages and download `release`. It holds a `.deb`, an `.rpm`, the [Flatpak](#flatpak), the [AppImage](#appimage), the [helper](#helper-for-the-appimage-and-the-flatpak) and a manifest. Check the download with `sha256sum --check SHA256SUMS` in its folder.
+
+The window of the packages uses the WebKitGTK of the distribution. The root helper is a static binary that loads no libraries.
 
 | Linux setup | Install | What to know |
 | --- | --- | --- |
-| Debian 13, Ubuntu 24.04 and derivatives | `sudo apt install ./palladium_[0-9]*_amd64.deb` | AppArmor is on by default. |
+| Debian 13, Ubuntu 24.04 or newer and derivatives | `sudo apt install ./palladium_[0-9]*_amd64.deb` | AppArmor is on by default. |
 | Fedora | `sudo dnf install ./palladium-[0-9]*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
-| Arch, openSUSE and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. openSUSE Tumbleweed starts new installations with SELinux. |
+| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./palladium-[0-9]*.x86_64.rpm` | New installations start with SELinux. Real changes need AppArmor. |
+| Arch and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. |
+
+[Tested distributions](docs/distributions.md) says what was tried where. To update, install the newer file the same way. Your rules stay.
 
 ### AppImage
 
@@ -79,12 +84,13 @@ The window runs in a sandbox without access to your files or to AppArmor. On its
 
 ### Helper for the AppImage and the Flatpak
 
-A small package without a window, in `palladium-packages`. Install it once.
+A small package without a window. Install it once.
 
 | Linux setup | Helper |
 | --- | --- |
 | Debian, Ubuntu and derivatives | `sudo apt install ./palladium-helper_*_amd64.deb` |
 | Fedora | `sudo dnf install ./palladium-helper-*.x86_64.rpm` |
+| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./palladium-helper-*.x86_64.rpm` |
 | Arch and others | `make build-helper && sudo make install-helper` in this checkout |
 
 Install the helper of the same version as the window, and update both together. The `palladium` package already contains it and takes its place.

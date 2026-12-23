@@ -1,8 +1,15 @@
 {
   "bundle": {
     "active": true,
+    "useLocalToolsDir": true,
     "linux": {
-      "deb": { "desktopTemplate": "packaging/palladium.desktop" }
+      "deb": { "desktopTemplate": "packaging/palladium.desktop" },
+      "appimage": {
+        "files": {
+          "/usr/share/doc/palladium/copyright": "../../LICENSE",
+          "/usr/share/doc/palladium/THIRD-PARTY-LICENSES": "../../target/packages/THIRD-PARTY-LICENSES"
+        }
+      }
     }
   }
 }

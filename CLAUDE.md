@@ -18,6 +18,7 @@ Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a
 | Command line | `apps/ctl` and [palladiumctl](docs/palladiumctl.md) |
 | Flatpak | `packages/host`, `apps/host` and the [host service](docs/flatpak.md) |
 | AI | `packages/tools`, `packages/assistant`, [assistant](docs/assistant.md) and [MCP](docs/mcp.md) |
+| Releases | [Releasing](docs/releasing.md), only on the owner's word, and the [tested distributions](docs/distributions.md) |
 | Maintenance | [Dependency updates](docs/dependency-updates.md) |
 
 Read applicable [path rules](.claude/rules/) for the files you touch.

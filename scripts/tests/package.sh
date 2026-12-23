@@ -1,39 +1,59 @@
 #!/usr/bin/env bash
-# Installs, starts and removes a package. Run as root in a disposable container only.
+# Installs, upgrades, starts and removes a package. Run as root in a disposable container only.
 # The helper package comes first, so the package has to take its place.
-# Usage: scripts/tests/package.sh PACKAGE HELPER_PACKAGE
+# Usage: scripts/tests/package.sh PACKAGE HELPER_PACKAGE PREVIOUS_PACKAGE
 set -euo pipefail
 trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 package="$(realpath "$1")"
 helper="$(realpath "$2")"
+previous="$(realpath "$3")"
 if [[ "$package" == *.deb ]]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends xvfb xauth util-linux >/dev/null
-  install_package() { apt-get install -y -qq --no-install-recommends --reinstall "$package" >/dev/null; }
-  install_helper() { apt-get install -y -qq --no-install-recommends "$helper" >/dev/null; }
+  apt-get install -y -qq --no-install-recommends desktop-file-utils xvfb xauth util-linux >/dev/null
+  install_package() { apt-get install -y -qq --no-install-recommends --reinstall "$1" >/dev/null; }
   remove_package() { apt-get remove -y -qq palladium >/dev/null; }
+  installed_version() { dpkg-query --show --showformat='${Version}' palladium; }
 else
-  dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth util-linux >/dev/null
-  install_package() { dnf install -y -q --allowerasing "$package" >/dev/null || dnf reinstall -y -q "$package" >/dev/null; }
-  install_helper() { dnf install -y -q "$helper" >/dev/null; }
-  remove_package() { dnf remove -y -q palladium >/dev/null; }
+  installed_version() { rpm -q --queryformat '%{VERSION}' palladium; }
+  if command -v zypper >/dev/null; then
+    zypper --quiet --non-interactive refresh
+    zypper --quiet --non-interactive install --no-recommends \
+      desktop-file-utils util-linux xauth xorg-x11-server-Xvfb xvfb-run >/dev/null
+    install_package() {
+      zypper --quiet --non-interactive install --no-recommends --allow-unsigned-rpm --force \
+        --force-resolution "$1" >/dev/null
+    }
+    remove_package() { zypper --quiet --non-interactive remove palladium >/dev/null; }
+  else
+    dnf install -y -q desktop-file-utils xorg-x11-server-Xvfb xorg-x11-xauth util-linux >/dev/null
+    install_package() { dnf install -y -q --allowerasing "$1" >/dev/null || dnf reinstall -y -q "$1" >/dev/null; }
+    remove_package() { dnf remove -y -q palladium >/dev/null; }
+  fi
 fi
 
-install_helper
+install_package "$helper"
 test -x /usr/lib/palladium/apply
 test ! -e /usr/bin/palladium
-install_package
+install_package "$previous"
+[[ "$(installed_version)" == 0.0.1 ]]
 # A rule someone added must survive an upgrade and a removal.
 mkdir -p /etc/apparmor.d/local
 printf '/srv/kept r,\n' >/etc/apparmor.d/local/palladium-test
-install_package
+install_package "$package"
+[[ "$(basename "$package")" == palladium[-_]"$(installed_version)"[-_]* ]]
+install_package "$package"
 
 for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
 done
 test -f /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
+desktop-file-validate /usr/share/applications/palladium.desktop
+test -f /usr/share/icons/hicolor/scalable/apps/palladium.svg
+licenses=/usr/share/licenses/palladium/THIRD-PARTY-LICENSES
+[[ -e "$licenses" ]] || licenses=/usr/share/doc/palladium/copyright
+grep -q "^Palladium contains these open source components" "$licenses"
 
 useradd --create-home palladium-test 2>/dev/null || true
 as_user() { runuser -u palladium-test -- "$@"; }
@@ -49,7 +69,7 @@ status=0
 as_user timeout 20 xvfb-run -a palladium >/tmp/window.log 2>&1 || status=$?
 cat /tmp/window.log
 [[ "$status" == 124 ]]
-if grep -qE "dap\.app\.failed|panicked" /tmp/window.log; then
+if grep -qE "dap\.app\.failed|panicked|error while loading" /tmp/window.log; then
   echo "The window failed" >&2
   exit 1
 fi
