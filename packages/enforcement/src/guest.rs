@@ -651,28 +651,52 @@ fn check_cached_reload(system: &System) -> Outcome {
     let cache = "/run/palladium-cache";
     let cached_load = || -> Outcome {
         let output = Command::new("/usr/sbin/apparmor_parser")
-            .args(["--replace", "--write-cache", "--cache-loc", cache, &path])
+            .args([
+                "--replace",
+                "--write-cache",
+                "--cache-loc",
+                cache,
+                "/etc/apparmor.d",
+            ])
             .output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
         Ok(())
     };
+    let start_again = || -> Outcome {
+        // Start with no test profile in the kernel. Reload the on-disk policy directory using
+        // the populated cache, as the normal startup loader does.
+        let output = Command::new("/usr/sbin/apparmor_parser")
+            .args(["--remove", "--skip-cache", &path])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        cached_load()
+    };
     let grant = json!([{"kind": "file", "path": "/srv/photos/one", "access": "read"}]);
     let can_read = || -> Outcome<bool> {
         Ok(Command::new(PROBE)
             .args(["read", "/srv/photos/one"])
+            .uid(1000)
+            .gid(1000)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
             .success())
     };
     install_profile("abi <abi/4.0>,", "")?;
+    cached_load()?;
+    start_again()?;
+    if can_read()? {
+        return Err("The initial cached profile granted an ordinary read.".into());
+    }
     if let Some(refusal) = apply(system, &grant)? {
         return Err(refusal.into());
     }
     cached_load()?;
-    cached_load()?;
+    start_again()?;
     if !can_read()? {
         return Err("The cached profile lost the test grant.".into());
     }
@@ -682,9 +706,31 @@ fn check_cached_reload(system: &System) -> Outcome {
     if can_read()? {
         return Err("The immediate reload kept the removed grant.".into());
     }
-    cached_load()?;
+    start_again()?;
     if can_read()? {
         return Err("The startup loader restored the removed grant.".into());
+    }
+
+    install_profile("abi <abi/4.0>,", "  /srv/photos/one r,\n")?;
+    cached_load()?;
+    if !can_read()? {
+        return Err("The ordinary account cannot read the test file before the block.".into());
+    }
+    let block = json!([{"kind": "file", "path": "/srv/photos/one", "access": "block"}]);
+    if let Some(refusal) = apply(system, &block)? {
+        return Err(refusal.into());
+    }
+    cached_load()?;
+    start_again()?;
+    if can_read()? {
+        return Err("The cached profile failed to keep the file blocked.".into());
+    }
+    if let Some(refusal) = apply(system, &json!([]))? {
+        return Err(refusal.into());
+    }
+    start_again()?;
+    if !can_read()? {
+        return Err("The startup loader restored the removed block.".into());
     }
     Ok(())
 }

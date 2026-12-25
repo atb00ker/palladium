@@ -38,6 +38,10 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 
 Run `make check` before considering work done. If a check cannot run here, say so instead of skipping it silently.
 
+- For an enforcement change, verify the intended allowed and blocked operations under an ordinary account after reloading the saved policy with the cache.
+- For an interface change, check what the window says when kernel state is unknown, the files change during review or a log read fails.
+- For an authorization change, check that the prompt and window agree on the action and its target. Verify that the helper rejects a summary that differs from the request.
+
 ## Palladium Rules
 
 - The desktop never runs as root. Only `apps/helper` does, through polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
