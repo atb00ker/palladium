@@ -12,6 +12,7 @@ import {
   LuBan,
   LuEllipsis,
   LuGraduationCap,
+  LuGrid2X2,
   LuHouse,
   LuLayers,
   LuPlus,
@@ -25,8 +26,9 @@ import { NavLink, useNavigate } from "react-router-dom";
 
 const PAGES = [
   { to: path.home, label: "Overview", icon: LuHouse },
+  { to: path.apps, label: "Apps", icon: LuGrid2X2 },
   { to: path.blocked, label: "Blocked Actions", icon: LuBan },
-  { to: path.sets, label: "Rule Sets", icon: LuLayers },
+  { to: path.sets, label: "Shared Rules", icon: LuLayers },
   { to: path.assistant, label: "Assistant", icon: LuSparkles },
   { to: path.system, label: "This Machine", icon: LuActivity },
 ];

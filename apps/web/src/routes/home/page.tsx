@@ -1,6 +1,5 @@
 import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
-import { AppChecklist } from "@web/components/Apps/AppChecklist";
-import { AppLink } from "@web/components/Apps/AppLink";
+import { ActivitySummary, ProtectionSummary } from "@web/components/Apps/Dashboard";
 import { RecoveryNotices } from "@web/components/Apps/OrphanRules";
 import { ProposalList } from "@web/components/Assistant/ProposalList";
 import { BlockedCard } from "@web/components/Blocked/BlockedCard";
@@ -10,15 +9,13 @@ import { PageTitle } from "@web/components/Layout/PageTitle";
 import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { AppLoading } from "@web/components/Suspense/AppLoading";
 import path, { newSetPath } from "@web/routes/path";
-import { isLimiting, profilePath, profileTitle } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
 import { LuPlus, LuShieldCheck, LuShieldQuestion } from "react-icons/lu";
 import { Link, useNavigate } from "react-router-dom";
 
 const HomePage: FC = () => {
-  const { overview, isPractice, isLoading, refresh, drafts } = useProfiles();
-  const [chosen, setChosen] = useState<string[]>([]);
+  const { overview, isPractice, isLoading, refresh } = useProfiles();
   const navigate = useNavigate();
   const [isAdding, setAdding] = useState(false);
 
@@ -41,10 +38,7 @@ const HomePage: FC = () => {
     );
   }
 
-  const inactive = overview.profiles.filter((profile) => !isLimiting(overview, profile));
-  const open = overview.applications.unprotected.filter((item) => item.origin === "user");
   const defaults = overview.sets.filter((set) => set.is_default);
-  const picked = chosen.filter((item) => open.some((app) => app.path === item));
 
   return (
     <div className="page-body">
@@ -75,61 +69,12 @@ const HomePage: FC = () => {
           </div>
         </Notice>
       )}
+      <ProtectionSummary overview={overview} />
+      <ActivitySummary />
       <RestartNotice />
       <RecoveryNotices overview={overview} />
       <ProposalList />
       <BlockedCard />
-      {open.length > 0 && !overview.problem && (
-        <section aria-labelledby="open" className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h2 id="open" className="font-semibold">
-                Your Apps Without Rules
-              </h2>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                variant="white"
-                onClick={() =>
-                  setChosen(picked.length === open.length ? [] : open.map((item) => item.path))
-                }
-              >
-                {picked.length === open.length ? "Choose None" : "Choose All"}
-              </Button>
-              <Button disabled={picked.length === 0} onClick={() => setAdding(true)}>
-                {picked.length > 1 ? `Add ${picked.length} Apps` : "Add App"}
-              </Button>
-            </div>
-          </div>
-          <AppChecklist
-            label="Your Apps Without Rules"
-            applications={open}
-            chosen={picked}
-            onChange={setChosen}
-          />
-        </section>
-      )}
-      {inactive.length > 0 && (
-        <details className="card">
-          <summary className="cursor-pointer font-medium text-sm">
-            Profiles Without Effect ({inactive.length})
-          </summary>
-          <ul className="mt-2">
-            {inactive.map((profile) => (
-              <li key={profile.filename}>
-                <AppLink
-                  filename={profile.filename}
-                  title={profileTitle(overview, profile)}
-                  programPath={profilePath(overview, profile)}
-                  status={profile.status}
-                  hasChanges={profile.filename in drafts}
-                  isReadOnly={Boolean(profile.problem ?? overview.problem)}
-                />
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
       {!overview.problem && (
         <Link
           to={defaults.length > 0 ? path.sets : newSetPath("default")}
@@ -139,14 +84,7 @@ const HomePage: FC = () => {
         </Link>
       )}
       {isAdding && (
-        <AddAppsDialog
-          overview={overview}
-          chosen={picked}
-          onClose={() => {
-            setAdding(false);
-            setChosen([]);
-          }}
-        />
+        <AddAppsDialog overview={overview} chosen={[]} onClose={() => setAdding(false)} />
       )}
     </div>
   );

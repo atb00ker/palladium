@@ -1,4 +1,5 @@
-import { failureText, isCancelled, type Overview, type Profile } from "@web/api";
+import { failureText, isCancelled } from "@web/api";
+import { AppOptions } from "@web/components/Apps/AppOptions";
 import { AppTabs, type Tab } from "@web/components/Apps/AppTabs";
 import { BlockedTab } from "@web/components/Blocked/BlockedTab";
 import Button from "@web/components/Button/Button";
@@ -14,7 +15,7 @@ import { ProfileSource } from "@web/components/Rules/ProfileSource";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import { SetProblems } from "@web/components/Sets/SetProblems";
 import path from "@web/routes/path";
-import { profileOrigin, profilePath, profileTitle } from "@web/rules/names";
+import { profilePath } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useAppGroups } from "@web/state/AppGroups";
 import { useProfiles } from "@web/state/ProfilesProvider";
@@ -28,6 +29,7 @@ const AppView: FC = () => {
   const { filename } = useParams();
   const location = useLocation();
   const { activity } = useActivity();
+  const groups = useAppGroups();
   const { overview, isPractice, removeApp, isApplying } = useProfiles();
   const [isRemoving, setRemoving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
@@ -38,7 +40,7 @@ const AppView: FC = () => {
   if (!profile) return <Navigate to={path.home} replace />;
   const problem = profile.problem ?? overview.problem;
   const tab = selectedTab ?? (profile.declarations?.length ? "Source Text" : "Your Rules");
-  const title = profileTitle(overview, profile);
+  const title = groups.title(overview, profile);
   const programPath = profilePath(overview, profile);
   const blocked = activity?.blocked?.filter((item) => item.filename === filename).length ?? 0;
 
@@ -73,7 +75,7 @@ const AppView: FC = () => {
         </div>
         <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
           <p className="hint [overflow-wrap:anywhere]">{programPath}</p>
-          <AppGroupSelect overview={overview} profile={profile} />
+          <AppOptions overview={overview} profile={profile} />
         </div>
         <AppTabs current={tab} blocked={blocked} onChange={setTab} />
       </header>
@@ -113,27 +115,6 @@ const AppView: FC = () => {
       {tab === "Built-In Rules" && <BuiltInRules rules={profile.existing} />}
       {tab === "Source Text" && <ProfileSource profile={profile} />}
     </>
-  );
-};
-
-const AppGroupSelect: FC<{ overview: Overview; profile: Profile }> = ({ overview, profile }) => {
-  const groups = useAppGroups();
-  return (
-    <select
-      aria-label="App Group"
-      className="rounded border border-line bg-white px-2 py-1 text-xs dark:bg-slate-900"
-      value={groups.override(profile) ?? "automatic"}
-      onChange={(event) => {
-        const value = event.target.value;
-        groups.setGroup(profile, value === "user" || value === "system" ? value : undefined);
-      }}
-    >
-      <option value="automatic">
-        Auto · {profileOrigin(overview, profile) === "user" ? "Your Apps" : "System Apps"}
-      </option>
-      <option value="user">Your Apps</option>
-      <option value="system">System Apps</option>
-    </select>
   );
 };
 

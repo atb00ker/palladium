@@ -38,15 +38,22 @@ export type Profile = {
 export type Origin = "user" | "system";
 
 /** An application without a profile that limits it. */
-export type Application = { name: string; path: string; origin: Origin };
+export type Application = { name: string; path: string; origin: Origin; icon?: string };
 
 export type Subject = {
+  icon?: string;
   /** The name in the desktop's menu. */
   name: string | null;
   path: string | null;
   origin: Origin;
   /** False when the profile allows everything or its program is not installed. */
   is_limiting: boolean;
+};
+
+export type AbstractionSource = {
+  text: string;
+  includes: string[];
+  users: { filename: string; label: string }[];
 };
 
 export type RuleSet = { name: string; is_default: boolean; rules: Rule[] };
@@ -164,6 +171,7 @@ export type Activity = {
   /** The attempts of the last day. Missing when the journal could not be read. */
   blocked: Blocked[] | null;
   log_problem: LogProblem | null;
+  timeline?: { start: number; blocked: number; observed: number }[] | null;
   /** The profile files of apps that started before their rules did. */
   restart: string[];
 };
@@ -213,6 +221,7 @@ export function isCancelled(error: unknown): boolean {
 }
 
 export const api = {
+  abstraction: (name: string) => invoke<AbstractionSource>("abstraction", { name }),
   overview: () => invoke<Overview>("overview"),
   activity: () => invoke<Activity>("activity"),
   review: (rules: Rule[]) => invoke<Preview>("review", { rules }),

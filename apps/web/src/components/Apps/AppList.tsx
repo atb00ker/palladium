@@ -1,7 +1,7 @@
 import type { Overview, Profile } from "@web/api";
 import { AppLink } from "@web/components/Apps/AppLink";
 import type { OriginChoice } from "@web/components/Apps/OriginFilter";
-import { isLimiting, profilePath, profileTitle } from "@web/rules/names";
+import { isLimiting, profilePath } from "@web/rules/names";
 import { useAppGroups } from "@web/state/AppGroups";
 import type { Drafts } from "@web/state/drafts";
 import type { FC } from "react";
@@ -15,12 +15,12 @@ type AppListProps = {
 
 /** The apps managed in the sidebar. */
 export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) => {
-  const { group } = useAppGroups();
+  const { group, title, icon } = useAppGroups();
   const words = query.trim().toLowerCase();
   const found = overview.profiles
     .filter((profile) => isLimiting(overview, profile))
     .filter((profile) => {
-      const names = [profileTitle(overview, profile), profile.name, profile.filename];
+      const names = [title(overview, profile), profile.name, profile.filename];
       for (const declaration of profile.declarations ?? []) {
         names.push(declaration.label, ...declaration.attachments);
       }
@@ -39,7 +39,8 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
         <li key={profile.filename}>
           <AppLink
             filename={profile.filename}
-            title={profileTitle(overview, profile)}
+            title={title(overview, profile)}
+            icon={icon(profile) ?? overview.applications.subjects[profile.filename]?.icon}
             programPath={profilePath(overview, profile)}
             status={profile.status}
             isReadOnly={Boolean(overview.problem ?? profile.problem)}
