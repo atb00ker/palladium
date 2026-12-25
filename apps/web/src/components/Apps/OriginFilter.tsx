@@ -4,9 +4,9 @@ import type { FC } from "react";
 export type OriginChoice = Origin | "all";
 
 const OPTIONS: { value: OriginChoice; label: string; title: string }[] = [
-  { value: "user", label: "Yours", title: "Your Apps" },
-  { value: "system", label: "System", title: "System Apps" },
-  { value: "all", label: "All", title: "All App Groups" },
+  { value: "user", label: "Yours", title: "Your Applications" },
+  { value: "system", label: "System", title: "System Applications" },
+  { value: "all", label: "All", title: "All Application Groups" },
 ];
 
 type OriginFilterProps = {
@@ -16,7 +16,7 @@ type OriginFilterProps = {
 
 export const OriginFilter: FC<OriginFilterProps> = ({ value, onChange }) => (
   <fieldset className="flex rounded-md bg-slate-100 p-0.5 dark:bg-slate-800">
-    <legend className="sr-only">Show Apps</legend>
+    <legend className="sr-only">Show Applications</legend>
     {OPTIONS.map((option) => (
       <button
         key={option.value}

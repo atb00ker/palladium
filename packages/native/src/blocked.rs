@@ -24,7 +24,7 @@ const ITEM_LIMIT: usize = 200;
 
 const READ_ONLY: &str = "Palladium shows the rules behind this, but cannot change them.";
 const CLASH: &str =
-    "Another rule you added covers part of this. Change that rule on the page of the app.";
+    "Another rule you added covers part of this. Change that rule on the page of the application.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

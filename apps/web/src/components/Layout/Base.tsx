@@ -10,8 +10,8 @@ export const Layout: FC<{ children: ReactNode }> = ({ children }) => {
     <div className="flex h-full flex-col">
       {isPractice && (
         <p className="border-amber-300 border-b bg-amber-100 px-4 py-2 text-amber-950 text-sm dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
-          <strong className="font-semibold">Practice Mode</strong> Explore example apps. Nothing on
-          this machine changes.
+          <strong className="font-semibold">Practice Mode</strong> Explore example applications.
+          Nothing on this machine changes.
         </p>
       )}
       <AppGroupsProvider isPractice={isPractice}>

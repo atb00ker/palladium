@@ -25,8 +25,7 @@ const BlockedPage: FC = () => {
       <div>
         <h1 className="font-semibold text-xl">Blocked Actions</h1>
         <p className="hint max-w-2xl">
-          What your rules stopped in the last day. Most of it needs nothing from you. If an app does
-          not work, find what it tried and allow only that.
+          Review actions from the last day. If an application fails, allow only the access it needs.
         </p>
         <p className="hint mt-1">The kernel can drop messages during bursts of activity.</p>
       </div>
@@ -38,7 +37,7 @@ const BlockedPage: FC = () => {
           <LuCircleCheck aria-hidden className="size-10 text-green-600 dark:text-green-400" />
           <h2 className="font-semibold">Nothing Was Blocked</h2>
           <p className="hint max-w-sm">
-            If an app still does not work, repeat what failed and come back to this window.
+            If an application still does not work, repeat what failed and come back to this window.
           </p>
         </section>
       )}

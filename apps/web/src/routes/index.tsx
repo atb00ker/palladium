@@ -18,7 +18,7 @@ export function AppRouter() {
     <>
       {failure && (
         <div className="p-4 pb-0">
-          <Notice kind="error" title="Your Apps Could Not Be Refreshed">
+          <Notice kind="error" title="Your Applications Could Not Be Refreshed">
             <p>{failure}</p>
           </Notice>
         </div>

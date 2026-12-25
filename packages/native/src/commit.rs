@@ -137,7 +137,7 @@ impl System {
     pub(crate) fn check_loaded(&self, name: &str, mode: Mode) -> Result<(), Error> {
         if self.loaded_mode(name)?.as_deref() != Some(mode.kernel_word()) {
             return Err(Error::refused(
-                "The limits of this app are not active the way they are saved. Set them again on its page first.",
+                "The limits of this application are not active the way they are saved. Set them again on its page first.",
             ));
         }
         Ok(())

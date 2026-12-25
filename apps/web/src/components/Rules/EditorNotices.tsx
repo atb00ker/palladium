@@ -41,7 +41,7 @@ export const EditorNotices: FC<EditorNoticesProps> = ({
         <p>
           {isPractice
             ? "The example was updated. Nothing on this machine changed."
-            : "Restart the app if it still behaves as before."}
+            : "Restart the application if it still behaves as before."}
         </p>
         <button type="button" className="font-medium underline" onClick={onUndo}>
           Undo This Change

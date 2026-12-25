@@ -259,7 +259,7 @@ impl Desk<'_> {
             .find(|rule| !profile.rules.contains(rule))
         {
             return Err(Refusal::new(format!(
-                "The app has no such rule to remove: {}. Use the rules from get_app.",
+                "The application has no such rule to remove: {}. Use the rules from get_app.",
                 rule.review().title
             ))
             .into());
@@ -324,7 +324,7 @@ impl Desk<'_> {
         let profile = self.profile(&input.app)?;
         if profile.app.is_none() {
             return Err(Error::refused(
-                "This app came with rules of its own. Remove the added rules instead.",
+                "This application came with rules of its own. Remove the added rules instead.",
             ));
         }
         self.propose(
@@ -361,7 +361,7 @@ impl Desk<'_> {
             .any(|item| uses_set(&item.rules, &input.name))
         {
             return Err(Error::refused(
-                "Apps still use this rule set. Take it out of them first.",
+                "Applications still use this rule set. Take it out of them first.",
             ));
         }
         self.propose(
@@ -399,7 +399,7 @@ impl Desk<'_> {
             .any(|profile| profile.filename == app);
         if !is_listed {
             return Err(Error::refused(
-                "No app has this id. Use list_apps to find it, or propose_apps to add it.",
+                "No application has this id. Use list_apps to find it, or propose_apps to add it.",
             ));
         }
         self.system.show(app)

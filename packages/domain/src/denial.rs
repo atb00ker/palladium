@@ -28,10 +28,10 @@ const OWN_SANDBOX: &str = "build its own sandbox";
 const MOVING_PATH: &str = "This path has another number each time, so a rule for it would not last. An administrator can write one with a pattern.";
 const NO_RULE: &str = "Palladium has no rule for this. An administrator can add one by hand.";
 const NO_PATH: &str = "AppArmor could not tell which file this was, so no rule can name it.";
-const SECRETS: &str = "Keys and passwords are kept here. Few apps have a reason to open them, so allow it only if you know why.";
+const SECRETS: &str = "Keys and passwords are kept here. Few applications have a reason to open them, so allow it only if you know why.";
 const UNNAMED_SOCKET: &str =
     "The log does not name the connection. Use Watch Only and try again to see which one it is.";
-const SANDBOX: &str = "Your system stops apps it does not know from building their own sandbox. Add this app to Palladium, which lets it.";
+const SANDBOX: &str = "Your system stops applications it does not know from building their own sandbox. Add this application to Palladium, which lets it.";
 
 /// One attempt that AppArmor stopped, or would have stopped while only watching.
 #[derive(Debug, Clone, PartialEq)]

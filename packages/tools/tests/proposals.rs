@@ -154,7 +154,7 @@ fn a_rule_set_proposal_names_what_it_changes() {
     let described = &proposals.describe(&system)[0];
     assert_eq!(
         described.title,
-        "Change the rule set Shared and stop starting new apps with it"
+        "Change the rule set Shared and stop starting new applications with it"
     );
     assert_eq!(described.reaches, ["example"]);
     assert_eq!((described.added.len(), described.removed.len()), (1, 1));

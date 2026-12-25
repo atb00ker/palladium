@@ -119,8 +119,8 @@ export const SetupForm: FC<SetupFormProps> = ({ onDone }) => {
       {failure && <Notice kind="error">{failure}</Notice>}
       <Notice kind="info">
         <p>
-          This provider receives your questions, app names, paths, and rules. Palladium uses your
-          desktop password store for the key.
+          This provider receives your questions, application names, paths, and rules. Palladium uses
+          your desktop password store for the key.
         </p>
       </Notice>
       <div className="flex justify-end gap-2">

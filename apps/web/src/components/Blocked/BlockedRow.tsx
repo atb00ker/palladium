@@ -100,14 +100,14 @@ export const BlockedRow: FC<BlockedRowProps> = ({ item, app }) => {
 
 const CauseText: FC<{ cause: Blocked["cause"] }> = ({ cause }) => {
   if (cause.by === "rule") return "Because of a rule you added.";
-  if (cause.by === "profile") return "The rules this app came with do not allow it.";
+  if (cause.by === "profile") return "The rules this application came with do not allow it.";
   return (
     <>
       Because of the rule set{" "}
       <Link to={setPath(cause.filename)} className="font-medium underline">
         {cause.name}
       </Link>
-      . Changing it affects every app that uses it.
+      . Changing it affects every application that uses it.
     </>
   );
 };

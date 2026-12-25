@@ -47,7 +47,7 @@ const Orphan: FC<{ orphan: OrphanRules; overview: Overview }> = ({ orphan, overv
   );
   const groups = [
     ["Possible matches", suggested],
-    ["Other apps", others],
+    ["Other applications", others],
   ] as const;
   const target = profiles.find((profile) => profile.filename === filename);
   const current = target ? (drafts[target.filename]?.rules ?? target.rules) : [];
@@ -63,20 +63,20 @@ const Orphan: FC<{ orphan: OrphanRules; overview: Overview }> = ({ orphan, overv
     <Notice kind="warning" title="Saved Rules Without a Matching Profile">
       <p className="break-all font-mono text-xs">/etc/apparmor.d/local/{orphan.filename}</p>
       <p>
-        No profile has this filename. Choose the app these rules belong to and review them before
-        applying. The original file stays available.
+        No profile has this filename. Choose the application these rules belong to and review them
+        before applying. The original file stays available.
       </p>
       {!overview.problem && profiles.length > 0 && (
         <div className="mt-2 flex flex-wrap items-end gap-2">
           <label htmlFor={id} className="flex min-w-0 flex-col gap-1 font-medium">
-            App to recover rules for
+            Application to recover rules for
             <select
               id={id}
               value={filename}
               onChange={(event) => setFilename(event.target.value)}
               className="max-w-full rounded-md border border-line bg-white px-2 py-1 dark:bg-slate-900"
             >
-              <option value="">Choose an app</option>
+              <option value="">Choose an application</option>
               {groups.map(
                 ([label, group]) =>
                   group.length > 0 && (
@@ -98,7 +98,7 @@ const Orphan: FC<{ orphan: OrphanRules; overview: Overview }> = ({ orphan, overv
           >
             Review Saved Rules
           </Button>
-          {target && additions.length === 0 && <p>This app already has these rules.</p>}
+          {target && additions.length === 0 && <p>This application already has these rules.</p>}
         </div>
       )}
     </Notice>

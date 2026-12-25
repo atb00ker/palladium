@@ -117,8 +117,8 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
 
   return (
     <Dialog
-      title="Add Apps"
-      details="Adding an app creates an AppArmor profile. Rules you add can limit what the app does."
+      title="Add Applications"
+      details="Adding an application creates an AppArmor profile. Rules you add can limit what the application does."
       isLocked={isApplying}
       onClose={onClose}
       className="max-w-2xl"
@@ -135,7 +135,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
             Cancel
           </Button>
           <Button onClick={save} disabled={!isReady}>
-            {chosen.length > 1 ? `Add ${chosen.length} Apps` : "Add App"}
+            {chosen.length > 1 ? `Add ${chosen.length} Applications` : "Add Application"}
           </Button>
         </>
       }
@@ -166,9 +166,9 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
           )}
         </div>
       </form>
-      <section aria-label="Installed Apps" className="flex flex-col gap-2">
+      <section aria-label="Installed Applications" className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-3">
-          <h3 className="font-medium text-sm">Installed Apps</h3>
+          <h3 className="font-medium text-sm">Installed Applications</h3>
           <div className="w-52">
             <OriginFilter value={origin} onChange={setOrigin} />
           </div>
@@ -188,23 +188,23 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
             aria-pressed={showConfigured}
             onClick={() => setShowConfigured(true)}
           >
-            All Apps
+            All Applications
           </button>
         </div>
         {shown.length > 0 ? (
           <div className="max-h-56 overflow-y-auto">
             <AppChecklist
-              label="Installed Apps"
+              label="Installed Applications"
               applications={shown}
               chosen={chosen}
               onChange={setChosen}
             />
           </div>
         ) : (
-          <p className="hint">No apps without rules in this group.</p>
+          <p className="hint">No applications without rules in this group.</p>
         )}
         {showConfigured && (
-          <ul aria-label="Apps With Rules" className="row-list max-h-40 overflow-auto">
+          <ul aria-label="Applications With Rules" className="row-list max-h-40 overflow-auto">
             {overview.profiles
               .filter((profile) => origin === "all" || groups.group(overview, profile) === origin)
               .map((profile) => (

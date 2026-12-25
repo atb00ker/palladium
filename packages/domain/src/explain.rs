@@ -208,7 +208,7 @@ fn explain_class(body: &str) -> Option<String> {
         "umount" => "unmounting",
         "pivot_root" => "replacing the root folder",
         "userns" => "user namespaces",
-        "io_uring" => "io_uring options",
+        "io_uring" => "I/O ring options",
         "mqueue" => "message queues",
         "change_profile" => "switching to another profile",
         "file" if conditions.is_empty() => return Some("all file access".to_owned()),

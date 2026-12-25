@@ -16,8 +16,8 @@ export const BlockedTab: FC<BlockedTabProps> = ({ title, filename }) => {
   return (
     <div className="page-body">
       <p className="hint">
-        What the rules of this app stopped in the last day, or would have stopped while it was only
-        watched.
+        Actions this application’s rules blocked in the last day, including actions they would have
+        blocked in Watch Only mode.
       </p>
       {!activity && <p className="hint">Reading the system log.</p>}
       {problem && <LogHelp problem={problem} />}

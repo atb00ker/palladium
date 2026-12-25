@@ -184,7 +184,8 @@ function allow(kind: string, path: string, name: string): ReviewedRule {
     rule: { kind, path, access: "read" },
     review: {
       title: `Allow reading ${path} (${name})`,
-      effect: "The app can open and copy it. If the app could already change it, it still can.",
+      effect:
+        "The application can open and copy it. If the application could already change it, it still can.",
       impact: "standard",
     },
   };
@@ -210,7 +211,7 @@ const EXAMPLES: Example[] = [
             rule: { kind: "folder", path: PICTURES, access: "write" },
             review: {
               title: `Allow reading and writing ${PICTURES} (folder and all subfolders)`,
-              effect: "The app can open it, change it and delete it.",
+              effect: "The application can open it, change it and delete it.",
               impact: "standard",
             },
           },
@@ -220,7 +221,8 @@ const EXAMPLES: Example[] = [
             rule: { kind: "folder", path: PICTURES, access: "readonly" },
             review: {
               title: `Read only ${PICTURES} (folder and all subfolders)`,
-              effect: "The app can open and copy it, but cannot change, rename or delete it.",
+              effect:
+                "The application can open and copy it, but cannot change, rename or delete it.",
               impact: "standard",
             },
           },

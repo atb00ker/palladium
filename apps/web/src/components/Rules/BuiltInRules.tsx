@@ -5,7 +5,8 @@ import type { FC } from "react";
 export const BuiltInRules: FC<{ rules: string[] }> = ({ rules }) => (
   <div className="page-body">
     <Notice kind="info">
-      These rules came with the app or your system. Palladium shows them and leaves them alone.
+      These rules came with the application or your system. Palladium shows them and leaves them
+      alone.
     </Notice>
     {rules.length > 0 ? (
       <ul className="row-list">

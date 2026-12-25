@@ -92,8 +92,8 @@ export const SetReviewDetails: FC<
   return (
     <>
       {users.length > 0 && (
-        <section aria-label="Affected Apps">
-          <h3 className="font-semibold text-sm">Affected Apps</h3>
+        <section aria-label="Affected Applications">
+          <h3 className="font-semibold text-sm">Affected Applications</h3>
           <p className="mt-1 text-sm [overflow-wrap:anywhere]">{users.join(", ")}</p>
         </section>
       )}

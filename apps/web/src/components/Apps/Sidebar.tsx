@@ -26,7 +26,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 
 const PAGES = [
   { to: path.home, label: "Overview", icon: LuHouse },
-  { to: path.apps, label: "Apps", icon: LuGrid2X2 },
+  { to: path.apps, label: "Applications", icon: LuGrid2X2 },
   { to: path.blocked, label: "Blocked Actions", icon: LuBan },
   { to: path.sets, label: "Shared Rules", icon: LuLayers },
   { to: path.assistant, label: "Assistant", icon: LuSparkles },
@@ -140,12 +140,12 @@ export const Sidebar: FC = () => {
       </nav>
       <div className="flex flex-col gap-2 border-line border-t px-4 pt-3">
         <div className="flex items-center justify-between">
-          <h2 className="font-semibold text-sm">Apps</h2>
+          <h2 className="font-semibold text-sm">Applications</h2>
           <button
             type="button"
             className="icon-button"
-            aria-label="Add App"
-            title="Add App"
+            aria-label="Add Application"
+            title="Add Application"
             disabled={!overview || Boolean(overview.problem)}
             onClick={() => setAdding(true)}
           >
@@ -160,9 +160,9 @@ export const Sidebar: FC = () => {
             className="field pl-9"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Find an App"
-            aria-label="Find an App"
-            title="Find an App (Ctrl+F)"
+            placeholder="Find an Application"
+            aria-label="Find an Application"
+            title="Find an Application (Ctrl+F)"
           />
         </div>
         <OriginFilter value={filter} onChange={setFilter} />

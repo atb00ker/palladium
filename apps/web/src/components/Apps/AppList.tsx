@@ -29,8 +29,8 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
     .filter((profile) => origin === "all" || group(overview, profile) === origin);
   const of = (origin: string) => found.filter((profile) => group(overview, profile) === origin);
   const groups = [
-    { label: "Your Apps", profiles: of("user") },
-    { label: "System Apps", profiles: of("system") },
+    { label: "Your Applications", profiles: of("user") },
+    { label: "System Applications", profiles: of("system") },
   ].filter((group) => group.profiles.length > 0);
 
   const links = (profiles: Profile[]) => (
@@ -52,7 +52,7 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
   );
 
   return (
-    <nav aria-label="Apps" className="sidebar-app-list min-h-0 flex-1 px-2">
+    <nav aria-label="Applications" className="sidebar-app-list min-h-0 flex-1 px-2">
       {groups.map((group) => (
         <section key={group.label} aria-label={group.label} className="mb-3">
           <h2 className="group-title">
@@ -62,7 +62,9 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
         </section>
       ))}
       {found.length === 0 && (
-        <p className="hint px-2 py-1">{words ? "No matching apps." : "No apps here yet."}</p>
+        <p className="hint px-2 py-1">
+          {words ? "No matching applications." : "No applications here yet."}
+        </p>
       )}
     </nav>
   );

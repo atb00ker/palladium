@@ -22,8 +22,8 @@ export const RestartNotice: FC<RestartNoticeProps> = ({ filename }) => {
   return (
     <Notice kind="warning" title={`Restart ${names.join(", ")}`}>
       <p>
-        {names.length === 1 ? "This app was" : "These apps were"} open before the rules were turned
-        on. Close and open again to put the rules into effect.
+        {names.length === 1 ? "This application was" : "These applications were"} open before the
+        rules were turned on. Close and open again to put the rules into effect.
       </p>
     </Notice>
   );

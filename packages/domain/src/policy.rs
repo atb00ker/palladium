@@ -208,7 +208,7 @@ pub fn declarations(text: &[u8]) -> Vec<Declaration<'_>> {
 fn find_header(text: &[u8]) -> Result<Header, Refusal> {
     let unsupported = || {
         Refusal::new(
-            "This file needs an expert editor. Palladium supports one top-level profile per file.",
+            "Mode changes require one top-level profile per file. Choose a profile in Your Rules.",
         )
     };
     let headers = top_level_headers(text).ok_or_else(unsupported)?;
@@ -270,7 +270,7 @@ fn read_flags(header: &[u8]) -> Result<bool, Refusal> {
             }
             "kill" | "prompt" => {
                 return Err(Refusal::new(
-                    "This profile can stop the app or ask for a decision. Choose a standard enforcing profile.",
+                    "This profile can stop the application or ask for a decision. Choose a standard enforcing profile.",
                 ));
             }
             _ => {}
@@ -304,7 +304,7 @@ impl Policy {
         };
         let edited = || {
             Refusal::new(
-                "The Palladium section has been edited outside this app. Ask an administrator to review it.",
+                "The Palladium section has been edited outside this application. Ask an administrator to review it.",
             )
         };
         let (is_created, rules) = parse_tail(&text[start..]).ok_or_else(edited)?;

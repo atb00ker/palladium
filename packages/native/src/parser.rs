@@ -67,7 +67,7 @@ impl System {
             .ok_or_else(|| Error::refused("Install the AppArmor parser to apply changes."))
     }
 
-    fn parse(&self, options: &[&str], input: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn parse(&self, options: &[&str], input: &[u8]) -> Result<Vec<u8>, Error> {
         let mut child = command(self.parser()?)
             .arg("-K")
             .args(options)

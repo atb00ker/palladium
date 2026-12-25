@@ -64,14 +64,14 @@ const COLORS = [
 ];
 
 /** The first letter of an app on a color of its own. */
-export const AppInitial: FC<{ title: string }> = ({ title }) => {
+export const AppInitial: FC<{ title: string; large?: boolean }> = ({ title, large }) => {
   const sum = [...title].reduce((total, letter) => total + (letter.codePointAt(0) ?? 0), 0);
   return (
     <span
       aria-hidden
-      className={`flex size-6 shrink-0 items-center justify-center rounded-md font-semibold text-xs ${COLORS[sum % COLORS.length]}`}
+      className={`flex shrink-0 items-center justify-center font-semibold ${large ? "size-14 rounded-xl text-2xl" : "size-6 rounded-md text-xs"} ${COLORS[sum % COLORS.length]}`}
     >
-      {title.charAt(0).toUpperCase()}
+      {[...title][0]?.toUpperCase()}
     </span>
   );
 };

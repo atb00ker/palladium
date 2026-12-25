@@ -21,7 +21,11 @@ export const MODES: { mode: Mode; label: string; hint: string }[] = [
     label: "Watch Only",
     hint: "AppArmor records access the rules do not allow. Explicit blocks can still apply.",
   },
-  { mode: "off", label: "Off", hint: "The rules are kept, but the app does not follow them." },
+  {
+    mode: "off",
+    label: "Off",
+    hint: "The rules are kept, but the application does not follow them.",
+  },
 ];
 
 /** The person confirmed the switch before this is sent. */

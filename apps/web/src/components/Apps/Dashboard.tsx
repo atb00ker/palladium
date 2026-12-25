@@ -92,7 +92,7 @@ function Shortcuts({ overview }: { overview: Overview }) {
   const defaults = overview.sets.some((set) => set.is_default);
   const items = [
     {
-      title: "Apps Without Rules",
+      title: "Applications Without Rules",
       icon: LuGrid2X2,
       to: "/apps?rules=without&group=all",
       count: overview.applications.unprotected.length,

@@ -31,7 +31,7 @@ const HomePage: FC = () => {
       <section className="m-auto flex flex-col items-center gap-3 p-8 text-center">
         <PageTitle />
         <LuShieldQuestion aria-hidden className="size-10 text-slate-400" />
-        <h1 className="font-semibold text-xl">Your Apps Could Not Be Read</h1>
+        <h1 className="font-semibold text-xl">Your Applications Could Not Be Read</h1>
         <Button onClick={() => refresh()}>Try Again</Button>
       </section>
     );
@@ -54,7 +54,7 @@ const HomePage: FC = () => {
         </div>
         {!overview.problem && (
           <Button className="gap-1.5" onClick={() => setAdding(true)}>
-            <LuPlus aria-hidden /> Add Apps
+            <LuPlus aria-hidden /> Add Applications
           </Button>
         )}
       </header>
