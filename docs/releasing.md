@@ -30,6 +30,19 @@ The repository owner configures required checks for `main`, prevents updates and
 
 The checksums show that a download is complete and is what the workflow built. The packages are not signed.
 
+## Verified Build
+
+For Palladium 0.1.0, the Release rehearsal built the four distribution formats and produced an Actions artifact. The branch rehearsal skipped draft creation. [Release rehearsal](https://github.com/atb00ker/palladium/actions/runs/51734887288)
+
+The subsequent 0.1.0 artifact from commit `a8166ba` on `main` passed the package checks for AppImage, Flatpak, native Debian and native RPM. We downloaded `release`, compared the archive hash with GitHub's record, and verified `SHA256SUMS` and each package's name, size and digest against `manifest.json`. The manifest identified the source commit and architecture. The package archives were inspected for launchers, install paths and licenses, including the separate native host helpers. [Main build and checks](https://github.com/atb00ker/palladium/actions/runs/51743063018)
+
+To repeat the download checks before publishing, run the following with the run ID from the rehearsal or a completed release build.
+
+```sh
+gh run download RUN_ID --name release --dir ./release-files
+(cd release-files && sha256sum --check --strict SHA256SUMS)
+```
+
 ## The AppImage Tools
 
 Tauri would download the tools for the AppImage without a checksum, and one of them becomes the start of the finished file. [`appimage-tools.sh`](../apps/dca/packaging/appimage-tools.sh) downloads fixed versions with checksums instead. The build fails when an update of `@tauri-apps/cli` wants a tool that is not in that list.
