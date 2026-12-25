@@ -1,12 +1,13 @@
 use std::path::Path;
 
+use palladium_native::{FORMAT_VERSION, MATCH_HELPER};
 use serde_json::Value;
 use zbus::blocking::{Connection, Proxy};
 use zbus::fdo;
 
 use crate::call::empty_overview;
 use crate::service::Reply;
-use crate::{Call, Failure, NAME, PATH, VERSION};
+use crate::{Call, Failure, NAME, PATH};
 
 const NO_SERVICE: &str = "Install the palladium-helper package to see and change the rules of this machine. Practice Mode works without it.";
 
@@ -23,12 +24,7 @@ pub fn ask(call: Call) -> Result<Value, Failure> {
     match send(&call) {
         Ok(Reply::Answer(answer)) => Ok(answer),
         Ok(Reply::Failure(failure)) => Err(failure),
-        Ok(Reply::OtherVersion(version)) => answer_alone(
-            call,
-            &format!(
-                "The installed palladium-helper is version {version}. Install version {VERSION} to match this app."
-            ),
-        ),
+        Ok(Reply::OtherVersion(_)) => answer_alone(call, MATCH_HELPER),
         Err(Unreachable::Missing) => answer_alone(call, NO_SERVICE),
         Err(Unreachable::Lost(_)) => Err(Failure::new(
             "The Palladium helper stopped. Refresh before retrying.",
@@ -71,7 +67,8 @@ fn send(call: &Call) -> Result<Reply, Unreachable> {
     let call =
         serde_json::to_string(call).map_err(|error| zbus::Error::Failure(error.to_string()))?;
     let connection = Connection::session()?;
-    let reply: String = Proxy::new(&connection, NAME, PATH, NAME)?.call("Ask", &(VERSION, call))?;
+    let reply: String =
+        Proxy::new(&connection, NAME, PATH, NAME)?.call("Ask", &(FORMAT_VERSION, call))?;
     Ok(serde_json::from_str(&reply).map_err(|error| zbus::Error::Failure(error.to_string()))?)
 }
 

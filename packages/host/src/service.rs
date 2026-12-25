@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use palladium_native::FORMAT_VERSION;
 use palladium_native::change::REQUEST_LIMIT;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zbus::blocking::connection::Builder;
 
-use crate::{Call, Failure, NAME, PATH, VERSION};
+use crate::{Call, Failure, NAME, PATH};
 
 const IDLE: Duration = Duration::from_secs(60);
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -18,7 +19,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) enum Reply {
     Answer(Value),
     Failure(Failure),
-    /// The window and this service only understand each other in the same version.
+    /// The window and service use different protocol formats.
     OtherVersion(String),
 }
 
@@ -78,10 +79,10 @@ pub fn serve() -> Result<(), zbus::Error> {
 }
 
 pub(crate) fn reply(version: &str, call: &str) -> String {
-    let reply = if version == VERSION {
+    let reply = if version == FORMAT_VERSION {
         answer(call).map_or_else(Reply::Failure, Reply::Answer)
     } else {
-        Reply::OtherVersion(VERSION.to_owned())
+        Reply::OtherVersion(FORMAT_VERSION.to_owned())
     };
     serde_json::to_string(&reply).unwrap_or_default()
 }

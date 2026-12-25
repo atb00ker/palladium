@@ -53,6 +53,7 @@ export type Setup = {
   checks: { step: SetupStep; is_done: boolean }[];
   family: "debian" | "arch" | "suse" | "other";
   has_selinux: boolean;
+  helper_problem?: string | null;
 };
 
 export type Overview = {

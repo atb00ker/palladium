@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use palladium_native::System;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
+use palladium_native::{FORMAT_VERSION, System};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -73,6 +73,15 @@ impl Machine {
         fs::write(system.profiles.join(FILENAME), BASE).unwrap();
         write_script(&system.parsers[0], PARSER);
         Self { folder, system }
+    }
+
+    pub fn install_compatible_helper(&self) {
+        write_script(
+            &self.system.helper,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --protocol-version ] || exit 1\nprintf '%s\\n' '{FORMAT_VERSION}'\n"
+            ),
+        );
     }
 
     pub fn local(&self) -> PathBuf {

@@ -45,14 +45,19 @@ const HELP: Record<SetupStep, Help> = {
   helper: {
     done: "Palladium Can Ask for Your Password",
     missing: "Palladium Cannot Ask for Your Password",
-    text: "Changes go through a small helper that asks for an administrator password. The Palladium package brings it. For the AppImage or the Flatpak, install the palladium-helper package of the same version. All of them need polkit.",
+    text: "Changes go through a small helper that asks for an administrator password. The Palladium package brings it. For the AppImage or the Flatpak, install the palladium-helper package that matches this app. All of them need polkit.",
     command: () => null,
   },
 };
 
-export function setupSteps({ checks, family }: Setup) {
+export function setupSteps({ checks, family, helper_problem }: Setup) {
   return checks.map((check) => {
     const { done, missing, text, command } = HELP[check.step];
-    return { ...check, title: check.is_done ? done : missing, text, command: command(family) };
+    return {
+      ...check,
+      title: check.is_done ? done : missing,
+      text: check.step === "helper" ? (helper_problem ?? text) : text,
+      command: command(family),
+    };
   });
 }

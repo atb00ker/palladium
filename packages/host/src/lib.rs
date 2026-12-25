@@ -13,7 +13,6 @@ pub use service::serve;
 
 const NAME: &str = "io.github.atb00ker.PalladiumHost";
 const PATH: &str = "/io/github/atb00ker/PalladiumHost";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests;

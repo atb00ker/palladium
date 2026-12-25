@@ -40,7 +40,7 @@ The service shows the file picker itself, through the portal of the desktop. The
 
 Any program outside a sandbox that runs as you can ask this service too. It can do no more there than `palladiumctl` or your own shell. Another Flatpak needs the permission above.
 
-The window and the service must have the same version. Otherwise the window names the version to install.
+The desktop, host service, and installed root helper must speak the same protocol and policy format. **This Machine** asks for a matching helper when it detects an older or incompatible installation. Practice Mode remains available.
 
 ## Without the Service
 

@@ -17,7 +17,7 @@ use crate::commit::Request;
 use crate::files::{Trust, read_policy};
 use crate::mode::{Running, Status};
 use crate::system::command;
-use crate::{Error, System};
+use crate::{Error, FORMAT_VERSION, MATCH_HELPER, System};
 
 /// A profile file as shown to a person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -147,6 +147,9 @@ impl System {
 
     /// Asks for authorization and has the root helper make a change.
     pub fn authorize(&self, change: &Change) -> Result<(), Error> {
+        if let Some(problem) = self.helper_problem() {
+            return Err(Error::refused(problem));
+        }
         let payload = serde_json::to_vec(change).map_err(|_| Error::refused("Invalid request."))?;
         let mut child = command(&self.pkexec)
             .arg("--disable-internal-agent")
@@ -212,16 +215,27 @@ impl System {
         if !self.is_enabled() {
             return Some("Cannot confirm AppArmor is enabled. Check your Linux security settings.");
         }
-        (!self.can_authorize())
-            .then_some("Install the Palladium helper and polkit to apply changes.")
+        self.helper_problem()
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
         fs::read_to_string(&self.enabled).is_ok_and(|state| state.trim() == "Y")
     }
 
-    pub(crate) fn can_authorize(&self) -> bool {
-        self.helper.is_file() && self.pkexec.is_file()
+    pub(crate) fn helper_problem(&self) -> Option<&'static str> {
+        if !self.helper.is_file() || !self.pkexec.is_file() {
+            return Some("Install the Palladium helper and polkit to apply changes.");
+        }
+        let compatible = command(&self.helper)
+            .arg("--protocol-version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && output.stdout.strip_suffix(b"\n") == Some(FORMAT_VERSION.as_bytes())
+            });
+        (!compatible).then_some(MATCH_HELPER)
     }
 }
 
