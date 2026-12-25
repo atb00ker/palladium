@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use palladium_domain::Refusal;
 use rustix::fs::{Gid, Uid};
 use tempfile::NamedTempFile;
 
@@ -20,6 +21,7 @@ pub(crate) struct FileChange {
 
 /// A compiled profile, and how the kernel has to list it once it is loaded.
 pub(crate) struct Load {
+    pub filename: String,
     pub name: String,
     pub binary: Vec<u8>,
     pub mode: Mode,
@@ -88,17 +90,45 @@ impl System {
         if install().is_ok() {
             return Ok(());
         }
-        let restore = || {
-            plan.markers.iter().try_for_each(Marker::restore)?;
-            plan.files.iter().rev().try_for_each(FileChange::restore)?;
-            self.load_all(&plan.undo_load)?;
-            self.unload_all(&plan.undo_unload)
+        let mut incomplete = Vec::new();
+        let mut restore = |path: &Path, result: Result<(), Error>| {
+            if result.is_err() {
+                incomplete.push(path.to_path_buf());
+            }
         };
-        restore().map_err(|_| {
-            Error::refused(
-                "Recovery incomplete. Ask an administrator to verify the local file and reload AppArmor now.",
-            )
-        })?;
+        for marker in &plan.markers {
+            restore(marker.path(), marker.restore());
+        }
+        for file in plan.files.iter().rev() {
+            restore(&file.path, file.restore());
+        }
+        let mut problems: Vec<String> = incomplete
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let sets = self.profiles.join("abstractions/palladium");
+        for profile in &plan.undo_load {
+            let has_failed_input = incomplete.iter().any(|path| {
+                path.parent() == Some(&sets)
+                    || path
+                        .file_name()
+                        .is_some_and(|name| name == profile.filename.as_str())
+            });
+            if !has_failed_input && self.load_all(std::slice::from_ref(profile)).is_err() {
+                problems.push(profile.filename.clone());
+            }
+        }
+        for unloaded in &plan.undo_unload {
+            if self.unload_all(std::slice::from_ref(unloaded)).is_err() {
+                problems.push(unloaded.0.clone());
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Refusal::new(format!(
+                "Recovery incomplete. Ask an administrator to verify these files or profiles before reloading AppArmor. {}",
+                problems.join(", ")
+            )).into());
+        }
         Err(Error::refused(
             "Reload failed. The previous disk policy was restored and reloaded.",
         ))
@@ -112,7 +142,7 @@ impl System {
         Ok(())
     }
 
-    fn unload_all(&self, profiles: &Unloads) -> Result<(), Error> {
+    fn unload_all(&self, profiles: &[(String, Vec<u8>)]) -> Result<(), Error> {
         for (name, text) in profiles {
             if self.is_loaded(name)? {
                 self.unload(text)?;

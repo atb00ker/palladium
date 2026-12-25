@@ -14,7 +14,7 @@ use rustix::fs::{FlockOperation, Mode as FileMode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::commit::Request;
-use crate::files::Trust;
+use crate::files::{Trust, read_policy};
 use crate::mode::{Mode, Switch};
 use crate::plan::{FileChange, Load, Plan};
 use crate::{Error, System};
@@ -158,7 +158,18 @@ impl System {
                 ));
             }
             let source = Source::parse(&filename, app.profile().into_bytes())?;
-            let policy = Policy::parse(source, None)?;
+            let local_path = self.profiles.join("local").join(&filename);
+            let existing = match fs::symlink_metadata(&local_path) {
+                Ok(_) => Some(read_policy(&local_path, trust)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let policy = Policy::parse(source, existing)?;
+            if policy.local.is_some() && !policy.owns_local() {
+                return Err(Error::refused(
+                    "An administrator's local file already exists for this program. Its contents were kept.",
+                ));
+            }
             let local = policy.updated(&addition.rules)?;
             self.check_rules(&policy.source, &addition.rules, trust)?;
             let text = policy.preview(local.as_deref());
@@ -168,16 +179,19 @@ impl System {
                 ));
             }
             plan.load.push(Load {
+                filename: filename.clone(),
                 name: path.clone(),
                 binary: self.compile(&text, Mode::Enforce)?,
                 mode: Mode::Enforce,
             });
             plan.undo_unload
                 .push((path.clone(), policy.source.text.clone()));
-            plan.files.push(FileChange::create(
-                self.profiles.join("local").join(&filename),
-                local,
-            )?);
+            let change = if policy.owns_local() {
+                FileChange::replace(local_path, policy.local, local)?
+            } else {
+                FileChange::create(local_path, local)?
+            };
+            plan.files.push(change);
             plan.files.push(FileChange::create(
                 self.profiles.join(&filename),
                 Some(policy.source.text),
@@ -205,6 +219,7 @@ impl System {
         let mut undo_load = Vec::new();
         if mode != Mode::Off {
             undo_load.push(Load {
+                filename: removal.filename.clone(),
                 name: name.clone(),
                 binary: self.compile(&policy.source.text, mode)?,
                 mode,

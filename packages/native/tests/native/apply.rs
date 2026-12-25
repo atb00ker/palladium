@@ -669,3 +669,85 @@ fn tells_chosen_applications_from_the_system() {
     assert_eq!(found.subjects[&disks].origin, Origin::System);
     assert!(found.subjects[&disks].is_limiting);
 }
+
+#[test]
+fn reuses_only_a_palladium_owned_orphan() {
+    let machine = Machine::new();
+    let program = machine.program("editor");
+    let file = App::new(&program).unwrap().filename();
+    let vendor = machine.system.profiles.join(&file);
+    let local = machine.system.profiles.join("local").join(&file);
+    machine.add(&[&program], report()).unwrap();
+    let previous = fs::read(&local).unwrap();
+    fs::remove_file(&vendor).unwrap();
+    machine.add(&[&program], report()).unwrap();
+    assert_eq!(fs::read(&local).unwrap(), previous);
+
+    fs::remove_file(&vendor).unwrap();
+    fs::write(&local, "# Administrator's policy\n").unwrap();
+    let error = machine.add(&[&program], report()).unwrap_err();
+    assert!(error.contains("administrator"));
+    assert_eq!(
+        fs::read_to_string(&local).unwrap(),
+        "# Administrator's policy\n"
+    );
+    assert!(!vendor.exists());
+}
+
+#[test]
+fn checks_an_uneditable_set_consumer_before_saving() {
+    let machine = Machine::new();
+    let set = |path| json!({"name":"Shared","rules":[{"kind":"file","path":path,"access":"read"}]});
+    machine.save(set("/srv/original"), None).unwrap();
+    machine
+        .change(json!([{"kind":"set","name":"Shared"}]))
+        .unwrap();
+
+    let vendor = machine.system.profiles.join("vendor.profile");
+    fs::write(
+        &vendor,
+        "/usr/bin/other {\n include if exists <local/vendor.profile>\n /extra r,\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        machine.system.profiles.join("local/vendor.profile"),
+        "include <abstractions/palladium/shared>\n",
+    )
+    .unwrap();
+    machine.hook("#!/bin/sh\nif [ \"$1\" = verify ] && grep -q '^/usr/bin/other ' .input && grep -q /srv/conflict .input; then exit 1; fi\n");
+    let before = machine.system.sets()[0].revision.clone();
+    let failure = machine
+        .save(set("/srv/conflict"), Some(before.clone()))
+        .unwrap_err();
+    assert!(failure.contains("vendor.profile"), "{failure}");
+    assert_eq!(machine.system.sets()[0].revision, before);
+    machine.save(set("/srv/compatible"), Some(before)).unwrap();
+    assert!(machine.loaded().contains("/srv/compatible"));
+}
+
+#[test]
+fn continues_recovery_after_one_file_cannot_be_restored() {
+    let machine = Machine::new();
+    let paths = [machine.program("first"), machine.program("second")];
+    let files = paths
+        .each_ref()
+        .map(|path| App::new(path).unwrap().filename());
+    let [first, second] = files
+        .each_ref()
+        .map(|file| machine.system.profiles.join("local").join(file));
+    machine.hook(&format!(
+        "#!/bin/sh\nif [ \"$1\" = load ]; then rm -- '{}'; mkdir -- '{}'; exit 1; fi\n",
+        second.display(),
+        second.display()
+    ));
+    let error = machine.add(&[&paths[0], &paths[1]], report()).unwrap_err();
+    assert!(error.contains("Recovery incomplete"), "{error}");
+    assert!(error.contains(&files[1]), "{error}");
+    assert!(!first.exists());
+    assert!(second.is_dir());
+    assert!(
+        files
+            .iter()
+            .all(|file| !machine.system.profiles.join(file).exists())
+    );
+}

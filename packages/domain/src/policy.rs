@@ -56,16 +56,9 @@ pub fn is_profile_filename(filename: &str) -> bool {
 /// still supply a loaded label.
 pub fn is_loadable_profile_filename(filename: &str) -> bool {
     is_profile_filename(filename)
+        && !filename.contains(".dpkg-")
         && ![
-            ".dpkg-new",
-            ".dpkg-old",
-            ".dpkg-dist",
-            ".rpmnew",
-            ".rpmsave",
-            ".pacnew",
-            ".pacsave",
-            ".orig",
-            ".rej",
+            ".rpmnew", ".rpmsave", ".pacnew", ".pacsave", ".orig", ".rej",
         ]
         .iter()
         .any(|suffix| filename.ends_with(suffix))
@@ -163,6 +156,27 @@ impl Source {
 struct Header {
     name: String,
     range: Range<usize>,
+}
+
+/// Substitutes the matching local include for offline checks of an uneditable vendor file.
+pub fn with_local(text: &[u8], filename: &str, local: &[u8]) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut offset = 0;
+    for found in LOCAL_INCLUDE
+        .captures_iter(text)
+        .filter(|found| found[2] == *filename.as_bytes())
+    {
+        let range = found.get_match().range();
+        output.extend_from_slice(&text[offset..range.start]);
+        output.extend_from_slice(local);
+        output.push(b'\n');
+        offset = range.end;
+    }
+    if offset == 0 {
+        return None;
+    }
+    output.extend_from_slice(&text[offset..]);
+    Some(output)
 }
 
 /// Recognized top-level labels, including files with several declarations or unsupported modes.
@@ -283,6 +297,11 @@ impl Policy {
             return Err(edited());
         }
         Ok(policy)
+    }
+
+    /// Whether the existing local file contains only a section created by Palladium.
+    pub fn owns_local(&self) -> bool {
+        self.is_created && self.local.is_some()
     }
 
     /// The local file that holds `rules`. Keep an existing managed section, even when empty,
