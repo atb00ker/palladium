@@ -17,6 +17,7 @@ const BlockedPage: FC = () => {
   const { activity } = useActivity();
   if (!overview) return null;
   const blocked = activity?.blocked;
+  const problem = activity?.log_problem;
 
   return (
     <div className="page-body">
@@ -27,11 +28,12 @@ const BlockedPage: FC = () => {
           What your rules stopped in the last day. Most of it needs nothing from you. If an app does
           not work, find what it tried and allow only that.
         </p>
+        <p className="hint mt-1">The kernel can drop messages during bursts of activity.</p>
       </div>
       <RestartNotice />
       {!activity && <p className="hint">Reading the system log.</p>}
-      {blocked === null && <LogHelp />}
-      {blocked?.length === 0 && (
+      {problem && <LogHelp problem={problem} />}
+      {!problem && blocked?.length === 0 && (
         <section className="m-auto flex flex-col items-center gap-2 p-8 text-center">
           <LuCircleCheck aria-hidden className="size-10 text-green-600 dark:text-green-400" />
           <h2 className="font-semibold">Nothing Was Blocked</h2>

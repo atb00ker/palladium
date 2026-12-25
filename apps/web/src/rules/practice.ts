@@ -266,7 +266,7 @@ export function practiceActivity(overview: Overview): Activity {
     const isGone = !profile || item.fixes.some((fix) => isApplied(fix, profile.rules));
     return isGone ? [] : [{ ...item, last: Date.now() - minutes * 60_000 }];
   });
-  return { blocked, restart: [] };
+  return { blocked, log_problem: null, restart: [] };
 }
 
 function isApplied(fix: Fix, rules: Rule[]): boolean {

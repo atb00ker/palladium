@@ -1,17 +1,19 @@
-import { api, failureText, isCancelled, type Mode, type Profile } from "@web/api";
+import { type Activity, api, failureText, isCancelled, type Mode, type Profile } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
 import { CheckNotice, type CheckState } from "@web/components/Rules/CheckNotice";
+import path from "@web/routes/path";
 import { switchRequest } from "@web/rules/limits";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 const TEXTS: Record<Mode, { title: string; text: string; action: string }> = {
   enforce: {
     title: "Turn Limits On for",
-    text: "The app can then only do what its rules allow. Everything else is blocked and shows up under Blocked Actions. You can go back at any time.",
+    text: "The app can then only do what its rules allow. Blocked Actions shows denials from the system log. You can go back at any time.",
     action: "Turn Limits On",
   },
   watch: {
@@ -97,6 +99,7 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({ profile, title, mode, onCl
       }
     >
       <p className="text-sm">{text.text}</p>
+      {mode === "enforce" && <EnforceLogWarning activity={activity} onClose={onClose} />}
       {missed.length > 0 && (
         <Notice kind="warning" title="This Will Be Blocked">
           <p>The app did this in the last day, and its rules do not allow it.</p>
@@ -117,5 +120,23 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({ profile, title, mode, onCl
         </Notice>
       )}
     </Dialog>
+  );
+};
+
+export const EnforceLogWarning: FC<{ activity: Activity | null; onClose: () => void }> = ({
+  activity,
+  onClose,
+}) => {
+  if (activity?.blocked && !activity.log_problem) return null;
+  return (
+    <Notice kind="warning" title="Blocked Actions May Be Missing">
+      <p>
+        The audit history is unavailable or incomplete. Turning limits on may stop actions you have
+        not seen here.
+      </p>
+      <Link to={path.blocked} onClick={onClose} className="font-medium underline">
+        See System Log Help
+      </Link>
+    </Notice>
   );
 };
