@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use palladium_native::change::REQUEST_LIMIT;
-use palladium_native::{Error, System};
+use palladium_native::{Error, FORMAT_VERSION, System};
 
 fn main() -> ExitCode {
     match run() {
@@ -18,6 +18,11 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Error> {
+    if std::env::args_os().skip(1).eq(["--protocol-version"]) {
+        writeln!(io::stdout(), "{FORMAT_VERSION}")?;
+        return Ok(());
+    }
+
     let mut payload = Vec::new();
     io::stdin()
         .lock()

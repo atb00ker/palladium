@@ -3,6 +3,7 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 
+use palladium_native::change::Change;
 use palladium_native::setup::{Family, Step};
 use serde_json::json;
 
@@ -30,7 +31,7 @@ fn goes_through_what_has_to_be_in_place() {
     );
     fs::write(&machine.system.enabled, "Y\n").unwrap();
     write_script(&machine.system.pkexec, "");
-    write_script(&machine.system.helper, "");
+    machine.install_compatible_helper();
     for (answer, is_done) in [("disabled", false), ("masked", false), ("enabled", true)] {
         let script = format!(
             "#!/bin/sh\n[ \"$*\" = 'is-enabled apparmor.service' ] && echo {answer}\nexit 1\n"
@@ -94,4 +95,47 @@ fn finds_apps_that_started_before_their_rules() {
         panic!("one app");
     };
     assert!(filename.starts_with("palladium.editor."));
+}
+
+#[test]
+fn rejects_an_incompatible_helper_before_starting_polkit() {
+    let machine = Machine::new();
+    fs::write(&machine.system.enabled, "Y\n").unwrap();
+    let marker = machine.folder.path().join("authorized");
+    write_script(
+        &machine.system.pkexec,
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    let request = Change::Edit(machine.request(json!([])));
+    for script in [
+        "#!/bin/sh\nprintf 'palladium-99\\n'\n",
+        "#!/bin/sh\nexit 1\n",
+    ] {
+        write_script(&machine.system.helper, script);
+        let setup = machine.system.setup();
+        assert_eq!(
+            setup.helper_problem.as_deref(),
+            Some(palladium_native::MATCH_HELPER)
+        );
+        assert!(
+            setup
+                .checks
+                .iter()
+                .any(|check| check.step == Step::Helper && !check.is_done)
+        );
+        assert_eq!(machine.system.discover().problem, setup.helper_problem);
+        assert!(
+            machine
+                .system
+                .authorize(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible")
+        );
+        assert!(!marker.exists());
+    }
+    machine.install_compatible_helper();
+    assert_eq!(machine.system.setup().helper_problem, None);
+    machine.system.authorize(&request).unwrap();
+    assert!(marker.is_file());
 }

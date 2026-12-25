@@ -1,9 +1,10 @@
+use palladium_native::FORMAT_VERSION;
 use palladium_native::change::REQUEST_LIMIT;
 use serde_json::{Value, json};
 
+use crate::Call;
 use crate::client::answer_alone;
 use crate::service::reply;
-use crate::{Call, VERSION};
 
 fn send(version: &str, call: &str) -> Value {
     serde_json::from_str(&reply(version, call)).unwrap()
@@ -12,8 +13,11 @@ fn send(version: &str, call: &str) -> Value {
 #[test]
 fn answers_only_the_same_version() {
     let call = r#"{"path_kind": "/"}"#;
-    assert_eq!(send(VERSION, call), json!({"answer": "folder"}));
-    assert_eq!(send("0.0.0", call), json!({"other_version": VERSION}));
+    assert_eq!(send(FORMAT_VERSION, call), json!({"answer": "folder"}));
+    assert_eq!(
+        send("0.0.0", call),
+        json!({"other_version": FORMAT_VERSION})
+    );
 }
 
 #[test]
@@ -37,7 +41,7 @@ fn refuses_what_is_no_question_of_the_window() {
         ),
     ] {
         assert_eq!(
-            send(VERSION, call)["failure"],
+            send(FORMAT_VERSION, call)["failure"],
             json!({"is_cancelled": false, "message": message})
         );
     }
@@ -48,6 +52,7 @@ fn leaves_practice_mode_without_the_service() {
     let overview = answer_alone(Call::Overview, "Install it.").unwrap();
     assert_eq!(overview["problem"], "Install it.");
     assert_eq!(overview["profiles"], json!([]));
+    assert_eq!(overview["setup"]["helper_problem"], "Install it.");
     assert_eq!(
         overview["setup"]["checks"],
         json!([{"step": "helper", "is_done": false}])

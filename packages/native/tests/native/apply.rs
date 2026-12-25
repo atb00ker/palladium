@@ -298,6 +298,7 @@ fn refuses_malformed_requests() {
 #[test]
 fn reports_authorization_results() {
     let machine = Machine::new();
+    machine.install_compatible_helper();
     let request = machine.request(report());
     for (script, message) in [
         ("exit 126", "cancelled"),
@@ -346,7 +347,7 @@ fn discovers_editable_profiles_first() {
             .contains("Install")
     );
     write_script(&machine.system.pkexec, "");
-    write_script(&machine.system.helper, "");
+    machine.install_compatible_helper();
     assert_eq!(machine.system.discover().problem, None);
     machine.system.check(&machine.request(report())).unwrap();
     assert!(!machine.local().exists());

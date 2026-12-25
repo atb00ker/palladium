@@ -93,7 +93,7 @@ A small package without a window. Install it once.
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./palladium-helper-*.x86_64.rpm` |
 | Arch and others | `make build-helper && sudo make install-helper` in this checkout |
 
-Install the helper of the same version as the window, and update both together. The `palladium` package already contains it and takes its place.
+Install the helper that matches the window. Palladium checks compatibility before asking for authorization and shows any mismatch in **This Machine**. The `palladium` package already contains it and takes its place.
 
 ### Before You Change Rules
 

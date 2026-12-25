@@ -9,7 +9,7 @@ bundle="$(realpath "$1")"
 helper="$(realpath "$2")"
 app=io.github.atb00ker.palladium
 host=io.github.atb00ker.PalladiumHost
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$(dirname "$0")/../../Cargo.toml" | head -1)"
+protocol=unavailable
 folder=/srv/palladium-test
 
 if [[ ! -d "${XDG_RUNTIME_DIR-}" ]]; then
@@ -23,7 +23,7 @@ inside() { flatpak run --command="$1" "$app" "${@:2}"; }
 # Asks what the window asks, from inside the sandbox. gdbus escapes some of the answer.
 ask() {
   inside gdbus call --session --timeout 60 --dest "$host" --object-path "/${host//.//}" \
-    --method "$host.Ask" "$version" "'$1'" 2>&1 | tr -d '\134' || true
+    --method "$host.Ask" "$protocol" "'$1'" 2>&1 | tr -d '\134' || true
 }
 expect() {
   if [[ "$1" != *"$2"* ]]; then
@@ -58,10 +58,20 @@ start
 
 echo "With the helper"
 sudo apt-get install -y -qq --no-install-recommends "$helper" >/dev/null
+protocol="$(/usr/lib/palladium/apply --protocol-version)"
 expect "$(ask '"overview"')" '"problem":null'
 expect "$(ask '{"tool":{"name":"list_apps","arguments":{}}}')" '"with_rules"'
 expect "$(ask '{"run":"/bin/sh"}')" "Invalid request."
-expect "$(version=0.0.0 ask '"overview"')" '"other_version"'
+expect "$(protocol=palladium-0 ask '"overview"')" '"other_version"'
+mismatched="$(mktemp)"
+printf '#!/bin/sh\nprintf "palladium-0\\n"\n' >"$mismatched"
+chmod 755 "$mismatched"
+sudo mount --bind "$mismatched" /usr/lib/palladium/apply
+overview="$(ask '"overview"')"
+sudo umount /usr/lib/palladium/apply
+expect "$overview" 'The installed Palladium helper is incompatible.'
+expect "$overview" '{"is_done":false,"step":"helper"}'
+rm -f -- "$mismatched"
 start
 
 echo "Changes"

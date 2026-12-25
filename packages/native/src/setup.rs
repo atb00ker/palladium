@@ -45,6 +45,7 @@ pub struct Setup {
     /// In the order to go through them. Steps that cannot be checked here are left out.
     pub checks: Vec<Check>,
     pub family: Family,
+    pub helper_problem: Option<String>,
     /// Whether this machine uses SELinux, which takes the place of AppArmor.
     pub has_selinux: bool,
 }
@@ -53,11 +54,12 @@ impl System {
     pub fn setup(&self) -> Setup {
         let has_tools =
             self.profiles.is_dir() && self.parsers.iter().any(|parser| parser.is_file());
+        let helper_problem = self.helper_problem();
         let checks = [
             (Step::Kernel, Some(self.is_enabled())),
             (Step::Tools, Some(has_tools)),
             (Step::Service, self.is_service_enabled()),
-            (Step::Helper, Some(self.can_authorize())),
+            (Step::Helper, Some(helper_problem.is_none())),
         ];
         let modules = fs::read_to_string(self.security.with_file_name("lsm")).unwrap_or_default();
         Setup {
@@ -66,6 +68,7 @@ impl System {
                 .filter_map(|(step, is_done)| is_done.map(|is_done| Check { step, is_done }))
                 .collect(),
             family: self.family(),
+            helper_problem: helper_problem.map(str::to_owned),
             has_selinux: modules.trim().split(',').any(|module| module == "selinux"),
         }
     }

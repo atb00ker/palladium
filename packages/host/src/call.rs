@@ -152,6 +152,7 @@ impl Overview {
 /// What a sandbox shows while it cannot reach the machine, so that Practice Mode works.
 pub(crate) fn empty_overview(problem: &str) -> Result<Value, Failure> {
     let mut setup = System::default().setup();
+    setup.helper_problem = Some(problem.to_owned());
     setup.checks = vec![Check {
         step: Step::Helper,
         is_done: false,
