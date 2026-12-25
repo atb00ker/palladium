@@ -145,7 +145,7 @@ impl System {
             };
         }
         let profiles = self.discover().profiles;
-        let attachments = self.attachments();
+
         let sets = self.sets();
         let mut items: Vec<Blocked> = Vec::new();
         for (time, denial) in entries {
@@ -158,26 +158,25 @@ impl System {
             }
             // A part of a profile has rules of its own, which Palladium shows but does not change.
             let name = denial.profile.split("//").next().unwrap_or_default();
-            let filename = profiles
-                .iter()
-                .find(|profile| profile.name == name)
-                .map(|profile| &profile.filename)
-                .or_else(|| {
-                    let (filename, _) = attachments
-                        .iter()
-                        .find(|(_, items)| items.iter().any(|item| item.name == name))?;
-                    Some(filename)
-                });
-            let profile = profiles
-                .iter()
-                .find(|profile| Some(&profile.filename) == filename);
+            let mut candidates = profiles.iter().filter(|profile| {
+                if profile.declarations.is_empty() {
+                    return profile.status.is_some() && profile.name == name;
+                }
+                profile.declarations.iter().any(|entry| entry.label == name)
+            });
+            let profile = candidates.next().filter(|_| candidates.next().is_none());
+            let filename = profile.map(|profile| &profile.filename);
             let is_part = denial.profile.contains("//");
+            let individual = !is_part
+                && profile.is_some_and(|p| {
+                    p.declarations.iter().filter(|d| d.label == name).count() == 1
+                });
             let editable = profile.filter(|profile| profile.problem.is_none() && !is_part);
             let Some((cause, fixes)) = self.explain(&denial.attempt, editable, &sets) else {
                 continue;
             };
             let note = denial.attempt.note.or_else(|| {
-                let is_open = cause == Cause::Profile && fixes.is_empty();
+                let is_open = cause == Cause::Profile && fixes.is_empty() && !individual;
                 is_open.then_some(if editable.is_some() { CLASH } else { READ_ONLY })
             });
             items.push(Blocked {

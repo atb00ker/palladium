@@ -261,6 +261,34 @@ fn explains_profiles_it_cannot_change() {
         let items = machine.deny(&[denial(1, profile, "/srv/x", "r")]);
         assert_eq!(items[0].filename.as_deref(), filename);
         assert!(items[0].fixes.is_empty());
-        assert!(items[0].note.unwrap().contains("cannot change"));
+        if profile == "other" {
+            assert!(items[0].note.is_none());
+        } else {
+            assert!(items[0].note.unwrap().contains("cannot change"));
+        }
     }
+}
+
+#[test]
+fn activity_uses_the_declared_label_and_never_guesses_between_files() {
+    let machine = Machine::new();
+    let fixture = include_str!("../fixtures/claude.apparmor");
+    fs::write(machine.system.profiles.join("sample"), fixture).unwrap();
+    let events = [
+        denial(1, "claude-versions", "/srv/x", "r"),
+        denial(2, "/usr/bin/claude-desktop", "/srv/x", "r"),
+    ];
+    let items = machine.deny(&events);
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item.filename.as_deref(), Some("sample"));
+        assert!(item.note.is_none() && item.fixes.is_empty());
+    }
+    fs::write(machine.system.profiles.join("duplicate"), fixture).unwrap();
+    assert!(
+        machine
+            .deny(&events)
+            .iter()
+            .all(|item| item.filename.is_none())
+    );
 }

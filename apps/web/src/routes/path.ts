@@ -15,8 +15,9 @@ export function abstractionPath(name: string): string {
   return `/shared-rules/${encodeURIComponent(name)}`;
 }
 
-export function appPath(filename: string): string {
-  return `/apps/${encodeURIComponent(filename)}`;
+export function appPath(filename: string, label?: string): string {
+  const page = `/apps/${encodeURIComponent(filename)}`;
+  return label ? `${page}?profile=${encodeURIComponent(label)}` : page;
 }
 
 /** The editor of a rule set, or of a new one from the template `id`. */

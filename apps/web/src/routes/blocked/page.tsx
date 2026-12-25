@@ -6,6 +6,7 @@ import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { appPath } from "@web/routes/path";
 import { type BlockedGroup, groupBlocked } from "@web/rules/blocked";
 import { STATUS_LABELS } from "@web/rules/limits";
+import { visiblePath } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
@@ -65,8 +66,12 @@ const Group: FC<GroupProps> = ({ group, status }) => {
       <h2 className="flex items-center gap-2 font-semibold text-sm">
         <AppInitial title={title} />
         {filename ? (
-          <Link to={appPath(filename)} className="hover:underline [overflow-wrap:anywhere]">
+          <Link
+            to={appPath(filename, group.label)}
+            className="hover:underline [overflow-wrap:anywhere]"
+          >
             {title}
+            {group.label && ` · ${visiblePath(group.label)}`}
           </Link>
         ) : (
           <span className="[overflow-wrap:anywhere]">{title}</span>

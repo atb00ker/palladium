@@ -57,10 +57,7 @@ function AbstractionView({ name }: { name: string }) {
               <ul className="row-list">
                 {source.users.map(({ filename, label }) => (
                   <li key={JSON.stringify([filename, label])}>
-                    <Link
-                      className="nav-link gap-3 px-4 py-2.5"
-                      to={`${appPath(filename)}?profile=${encodeURIComponent(label)}`}
-                    >
+                    <Link className="nav-link gap-3 px-4 py-2.5" to={appPath(filename, label)}>
                       <span className="min-w-0 flex-1 truncate">{visiblePath(label)}</span>
                       <LuChevronRight aria-hidden className="size-4 text-slate-400" />
                     </Link>
