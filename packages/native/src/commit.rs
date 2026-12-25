@@ -50,6 +50,7 @@ impl System {
         trust: Trust,
     ) -> Result<(Policy, Plan), Error> {
         let policy = self.inspect(&request.filename, trust)?;
+        self.check_unique_label(&request.filename)?;
         check_revision(&policy.revision(), &request.revision)?;
         let local = policy.updated(&request.rules)?;
         self.check_rules(&policy.source, &request.rules, trust)?;

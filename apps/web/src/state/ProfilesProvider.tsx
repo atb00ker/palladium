@@ -22,6 +22,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -66,16 +67,22 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
   const [isApplying, setApplying] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
 
+  const refreshGeneration = useRef(0);
+
   const refresh = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
     setLoading(true);
     try {
-      setSystemOverview(await api.overview());
+      const current = await api.overview();
+      if (generation !== refreshGeneration.current) return;
+      setSystemOverview(current);
       setFailure(null);
     } catch (error) {
+      if (generation !== refreshGeneration.current) return;
       log("warn", "web.profiles.load.failed", { error: failureText(error) });
       setFailure(failureText(error));
     } finally {
-      setLoading(false);
+      if (generation === refreshGeneration.current) setLoading(false);
     }
   }, []);
 
@@ -83,15 +90,28 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
     refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    const refreshOnFocus = () => {
+      if (!isApplying && !isPractice) void refresh();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    return () => window.removeEventListener("focus", refreshOnFocus);
+  }, [isApplying, isPractice, refresh]);
+
   const overview = isPractice ? practice : system;
   const drafts = isPractice ? practiceDrafts : systemDrafts;
   const setDrafts = isPractice ? setPracticeDrafts : setSystemDrafts;
 
   const value = useMemo<ProfilesContextValue>(() => {
+    const startApplying = () => {
+      ++refreshGeneration.current;
+      setLoading(false);
+      setApplying(true);
+    };
     const applyDraft = async (profile: Profile, acceptHighImpact: boolean) => {
       const draft = drafts[profile.filename];
       if (!draft) return;
-      setApplying(true);
+      startApplying();
       try {
         const applied = isPractice
           ? { ...profile, rules: draft.rules }
@@ -112,7 +132,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
       }
     };
     const change = async (request: Change, rehearse: (current: Overview) => Overview) => {
-      setApplying(true);
+      startApplying();
       try {
         if (isPractice) {
           setPracticeOverview(rehearse);

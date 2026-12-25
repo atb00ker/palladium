@@ -1,5 +1,6 @@
 //! The unprivileged side. The helper rechecks every decision when a change is applied.
 
+use std::collections::BTreeMap;
 use std::fs::{self, FileType};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -8,7 +9,9 @@ use std::process::Stdio;
 use palladium_domain::Refusal;
 use palladium_domain::app::App;
 use palladium_domain::features::Coverage;
-use palladium_domain::policy::is_profile_filename;
+use palladium_domain::policy::{
+    declared_labels, is_loadable_profile_filename, is_profile_filename,
+};
 use palladium_domain::rule::Rule;
 use serde::Serialize;
 
@@ -61,6 +64,10 @@ impl System {
             .into_iter()
             .map(|filename| self.describe(filename, running.as_ref()))
             .collect();
+        let duplicates = self.label_collisions();
+        for profile in &mut profiles {
+            profile.note_collision(&duplicates);
+        }
         profiles.sort_by_cached_key(|profile| {
             (
                 profile.problem.is_some(),
@@ -81,7 +88,51 @@ impl System {
     }
 
     pub fn show(&self, filename: &str) -> Result<Profile, Error> {
-        self.read(filename, self.running().as_ref())
+        let mut profile = self.read(filename, self.running().as_ref())?;
+        profile.note_collision(&self.label_collisions());
+        Ok(profile)
+    }
+
+    pub(crate) fn check_unique_label(&self, filename: &str) -> Result<(), Error> {
+        match self.label_collisions().remove(filename) {
+            Some(problem) => Err(Refusal::new(problem).into()),
+            None => Ok(()),
+        }
+    }
+
+    fn label_collisions(&self) -> BTreeMap<String, String> {
+        let mut declarations = BTreeMap::<String, Vec<String>>::new();
+        for filename in self
+            .profile_names()
+            .into_iter()
+            .filter(|name| is_loadable_profile_filename(name))
+        {
+            if let Ok(text) = read_policy(&self.profiles.join(&filename), Trust::Any) {
+                for label in declared_labels(&text) {
+                    declarations
+                        .entry(label)
+                        .or_default()
+                        .push(filename.clone());
+                }
+            }
+        }
+        let mut collisions = BTreeMap::new();
+        for files in declarations.values_mut() {
+            files.sort_unstable();
+            files.dedup();
+            if files.len() > 1 {
+                let message = format!(
+                    "Several policy files define the same profile. The kernel can enforce only one definition. Check: {}.",
+                    files.join(", ")
+                );
+                for file in files.iter() {
+                    collisions
+                        .entry(file.clone())
+                        .or_insert_with(|| message.clone());
+                }
+            }
+        }
+        collisions
     }
 
     fn read(&self, filename: &str, running: Option<&Running>) -> Result<Profile, Error> {
@@ -257,4 +308,13 @@ fn names(folder: &Path, is_wanted: fn(&FileType) -> bool) -> impl Iterator<Item 
         .filter(move |entry| entry.file_type().is_ok_and(|kind| is_wanted(&kind)))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.'))
+}
+
+impl Profile {
+    fn note_collision(&mut self, collisions: &BTreeMap<String, String>) {
+        if let Some(reason) = collisions.get(&self.filename) {
+            self.status = Some(Status::Unknown);
+            self.problem = Some(reason.clone());
+        }
+    }
 }

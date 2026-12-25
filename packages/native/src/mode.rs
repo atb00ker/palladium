@@ -39,6 +39,8 @@ pub enum Status {
     Off,
     /// The kernel does something else than the files say.
     Inactive,
+    /// The kernel does not expose a complete answer for this profile.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +55,11 @@ pub struct Switch {
 }
 
 /// How the kernel applies each profile, by name.
-pub(crate) type Running = BTreeMap<String, String>;
+#[derive(Default)]
+pub(crate) struct Running {
+    modes: BTreeMap<String, String>,
+    is_partial: bool,
+}
 
 impl Mode {
     pub(crate) fn kernel_word(self) -> &'static str {
@@ -89,9 +95,13 @@ impl System {
         running: Option<&Running>,
     ) -> Status {
         let mode = self.mode(filename, source);
-        let word = running.map(|running| running.get(&source.name).map_or("", String::as_str));
+        let Some(running) = running else {
+            return Status::Unknown;
+        };
+        let observed = running.modes.get(&source.name).map(String::as_str);
         match mode {
-            _ if word.is_some_and(|word| word != mode.kernel_word()) => Status::Inactive,
+            _ if observed.is_none() && running.is_partial => Status::Unknown,
+            _ if observed.unwrap_or_default() != mode.kernel_word() => Status::Inactive,
             Mode::Enforce => Status::On,
             Mode::Watch => Status::Watching,
             Mode::Off => Status::Off,
@@ -108,14 +118,39 @@ impl System {
 
     /// What the kernel says without root. Nothing where it keeps that to itself.
     pub(crate) fn running(&self) -> Option<Running> {
-        let entries = fs::read_dir(self.security.join("policy/profiles")).ok()?;
-        let mut running = Running::new();
-        for entry in entries.flatten() {
-            let read = |file: &str| fs::read_to_string(entry.path().join(file)).ok();
-            running.insert(
-                read("name")?.trim_end().to_owned(),
-                read("mode")?.trim_end().to_owned(),
-            );
+        let mut running = Running::default();
+        if let Ok(entries) = fs::read_dir(self.security.join("policy/profiles")) {
+            for item in entries {
+                let Ok(entry) = item else {
+                    running.is_partial = true;
+                    continue;
+                };
+                let path = entry.path();
+                let record = fs::read_to_string(path.join("name")).and_then(|name| {
+                    fs::read_to_string(path.join("mode")).map(|mode| (name, mode))
+                });
+                match record {
+                    Ok((name, mode)) => {
+                        running
+                            .modes
+                            .insert(name.trim_end().to_owned(), mode.trim_end().to_owned());
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound && !path.exists() => {}
+                    Err(_) => running.is_partial = true,
+                }
+            }
+        } else {
+            // Some kernels only expose the combined list to the caller.
+            let profiles = fs::read_to_string(self.security.join("profiles")).ok()?;
+            for line in profiles.lines() {
+                if let Some((name, word)) = line.rsplit_once(" (")
+                    && let Some(word) = word.strip_suffix(')')
+                {
+                    running.modes.insert(name.to_owned(), word.to_owned());
+                } else {
+                    running.is_partial = true;
+                }
+            }
         }
         Some(running)
     }
@@ -145,6 +180,7 @@ impl System {
 
     fn plan_switch(&self, switch: &Switch, trust: Trust, is_check: bool) -> Result<Plan, Error> {
         let policy = self.inspect(&switch.filename, trust)?;
+        self.check_unique_label(&switch.filename)?;
         check_revision(&policy.revision(), &switch.revision)?;
         let source = &policy.source;
         self.own_names(source)?;

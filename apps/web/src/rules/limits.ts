@@ -1,16 +1,21 @@
 import type { Mode, Profile, Status, Switch } from "@web/api";
 
 export const STATUS_LABELS: Record<Status, string> = {
-  on: "Limits On",
+  on: "Enforce Mode",
   watching: "Watching",
   off: "Limits Off",
   inactive: "Not Active",
+  unknown: "Unknown",
 };
 
 export const STATUS_OF: Record<Mode, Status> = { enforce: "on", watch: "watching", off: "off" };
 
 export const MODES: { mode: Mode; label: string; hint: string }[] = [
-  { mode: "enforce", label: "On", hint: "The app can only do what its rules allow." },
+  {
+    mode: "enforce",
+    label: "On",
+    hint: "Ask AppArmor to reload the saved policy in enforce mode.",
+  },
   {
     mode: "watch",
     label: "Watch Only",

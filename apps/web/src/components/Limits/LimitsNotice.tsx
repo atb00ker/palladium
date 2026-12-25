@@ -21,6 +21,13 @@ export const LimitsNotice: FC<{ status: Profile["status"] }> = ({ status }) => {
       </Notice>
     );
   }
+  if (status === "unknown") {
+    return (
+      <Notice kind="warning" title="Limits Could Not Be Confirmed">
+        <p>Palladium could not confirm what AppArmor is enforcing for this profile.</p>
+      </Notice>
+    );
+  }
   if (status === "inactive") {
     return (
       <Notice kind="warning" title="The Rules Are Not Active">
