@@ -5,6 +5,7 @@ import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { LimitsNotice } from "@web/components/Limits/LimitsNotice";
 import { LimitsSwitch } from "@web/components/Limits/LimitsSwitch";
 import { RestartNotice } from "@web/components/Limits/RestartNotice";
@@ -40,12 +41,13 @@ const AppView: FC = () => {
   const blocked = activity?.blocked?.filter((item) => item.filename === filename).length ?? 0;
 
   const remove = async () => {
-    setRemoving(false);
     setFailure(null);
     try {
       await removeApp(profile);
     } catch (error) {
       if (!isCancelled(error)) setFailure(failureText(error));
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -83,6 +85,8 @@ const AppView: FC = () => {
           description={`Palladium removes its profile for ${programPath} and forgets the rules. The app stays installed.`}
           action="Remove App"
           cancel="Keep App"
+          isLocked={isApplying}
+          status={<AuthorizationStatus />}
           onClose={() => setRemoving(false)}
           onConfirm={remove}
         />

@@ -18,15 +18,23 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Error> {
-    if std::env::args_os().skip(1).eq(["--protocol-version"]) {
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if arguments == ["--protocol-version"] {
         writeln!(io::stdout(), "{FORMAT_VERSION}")?;
         return Ok(());
     }
+    let summary = match arguments.as_slice() {
+        [summary] => summary.to_str(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        Error::refused("Review the authorization summary in Palladium before applying.")
+    })?;
 
     let mut payload = Vec::new();
     io::stdin()
         .lock()
         .take(REQUEST_LIMIT as u64 + 1)
         .read_to_end(&mut payload)?;
-    System::default().apply_request(&payload)
+    System::default().apply_request(&payload, summary)
 }

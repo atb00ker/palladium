@@ -117,8 +117,12 @@ impl Machine {
     }
 
     pub fn send(&self, change: &Change) -> Result<(), String> {
+        let summary = self
+            .system
+            .authorization_summary(change)
+            .unwrap_or_default();
         self.system
-            .apply_request(&serde_json::to_vec(change).unwrap())
+            .apply_request(&serde_json::to_vec(change).unwrap(), &summary)
             .map_err(|error| error.to_string())
     }
 

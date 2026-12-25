@@ -1,6 +1,7 @@
 import { failureText, isCancelled, type Proposal } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Notice } from "@web/components/Layout/Notice";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { impactReviewKey, ruleKey, ruleSetFor } from "@web/rules/changes";
@@ -87,11 +88,7 @@ export const ProposalCard: FC<{ proposal: Proposal }> = ({ proposal }) => {
         </Notice>
       )}
       <div className="flex items-center justify-end gap-2">
-        {isWaiting && isApplying && (
-          <p role="status" className="hint mr-auto">
-            Waiting for administrator authorization.
-          </p>
-        )}
+        {isWaiting && isApplying && <AuthorizationStatus />}
         <Button
           variant="white"
           disabled={isApplying}

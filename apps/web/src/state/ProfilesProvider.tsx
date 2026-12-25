@@ -35,6 +35,7 @@ type ProfilesContextValue = {
   isLoading: boolean;
   /** Why the last refresh failed. */
   failure: string | null;
+  authorization: string | null;
   drafts: Drafts;
   refresh: () => Promise<void>;
   saveDraft: (profile: Profile, rules: Rule[]) => void;
@@ -66,6 +67,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
   const [systemDrafts, setSystemDrafts] = useState<Drafts>({});
   const [isLoading, setLoading] = useState(true);
   const [isApplying, setApplying] = useState(false);
+  const [authorization, setAuthorization] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
   const refreshGeneration = useRef(0);
@@ -109,12 +111,17 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
       setLoading(false);
       setApplying(true);
     };
+    const describe = async (change: Change) => {
+      const summary = await api.authorization(change);
+      setAuthorization(summary);
+      return summary;
+    };
     const applyDraft = async (profile: Profile, request: Request) => {
       startApplying();
       try {
         const applied = isPractice
           ? { ...profile, rules: request.rules }
-          : await api.apply(request);
+          : await api.apply(request, await describe({ edit: request }));
         if (isPractice) {
           setPracticeOverview((current) => replaceProfile(current, applied));
         } else {
@@ -122,6 +129,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
         }
         setDrafts((current) => removeDraft(current, profile.filename));
       } finally {
+        setAuthorization(null);
         setApplying(false);
       }
     };
@@ -131,10 +139,11 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
         if (isPractice) {
           setPracticeOverview(rehearse);
         } else {
-          await api.change(request);
+          await api.change(request, await describe(request));
           await refresh();
         }
       } finally {
+        setAuthorization(null);
         setApplying(false);
       }
     };
@@ -144,6 +153,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
       overview,
       isLoading: isLoading && !isPractice,
       failure: isPractice ? null : failure,
+      authorization,
       drafts,
       refresh,
       saveDraft: (profile, rules) => setDrafts((current) => updateDraft(current, profile, rules)),
@@ -179,6 +189,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
     overview,
     isLoading,
     failure,
+    authorization,
     drafts,
     systemDrafts,
     refresh,

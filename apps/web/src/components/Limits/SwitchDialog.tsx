@@ -2,6 +2,7 @@ import { type Activity, api, failureText, isCancelled, type Mode, type Profile }
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { CheckNotice, type CheckState, switchOutcome } from "@web/components/Rules/CheckNotice";
 import path from "@web/routes/path";
 import { switchRequest } from "@web/rules/limits";
@@ -88,11 +89,7 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({
       onClose={onClose}
       footer={
         <>
-          {isApplying && (
-            <p role="status" className="hint mr-auto">
-              Waiting for administrator authorization.
-            </p>
-          )}
+          {isApplying && <AuthorizationStatus />}
           <Button variant="white" onClick={onClose} disabled={isApplying}>
             Leave as It Is
           </Button>

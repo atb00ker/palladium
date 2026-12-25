@@ -1,6 +1,7 @@
 import type { Review, Rule } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { findChanges, ruleKey } from "@web/rules/changes";
@@ -46,11 +47,7 @@ export const SetReview: FC<Props> = ({
       className="max-w-3xl"
       footer={
         <>
-          {isApplying && (
-            <p role="status" className="hint mr-auto">
-              Waiting for administrator authorization.
-            </p>
-          )}
+          {isApplying && <AuthorizationStatus />}
           <Button variant="white" onClick={onClose} disabled={isApplying}>
             Keep Editing
           </Button>

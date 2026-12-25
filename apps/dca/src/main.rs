@@ -21,6 +21,7 @@ fn main() {
             commands::activity,
             commands::review,
             commands::check,
+            commands::authorization,
             commands::apply,
             commands::check_addition,
             commands::check_set,

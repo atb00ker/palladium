@@ -11,6 +11,7 @@ import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { SetReview } from "@web/components/Sets/SetReview";
 import { SetRules } from "@web/components/Sets/SetRules";
 import path from "@web/routes/path";
@@ -153,10 +154,12 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start, isResto
           description="No app uses this rule set. Deleting it changes nothing else."
           action="Delete Rule Set"
           cancel="Keep Rule Set"
+          isLocked={isApplying}
+          status={<AuthorizationStatus />}
           onClose={() => setRemoving(false)}
-          onConfirm={() => {
+          onConfirm={async () => {
+            await attempt(() => removeSet(stored));
             setRemoving(false);
-            attempt(() => removeSet(stored));
           }}
         />
       )}
