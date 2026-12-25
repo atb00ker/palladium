@@ -44,6 +44,17 @@ function read(): Preferences {
   }
 }
 
+/** Saved preferences follow the same application across rule edits and reloads.
+ * A different program or declaration in a reused policy file gets its own defaults.
+ */
+export function applicationIdentity(profile: Profile) {
+  const declarations =
+    profile.declarations
+      ?.map(({ label, attachments }) => JSON.stringify([label, [...attachments].sort()]))
+      .sort() ?? [];
+  return JSON.stringify([profile.filename, profile.name, profile.app, declarations]);
+}
+
 const AppGroups = createContext<ReturnType<typeof usePreferences> | null>(null);
 
 function usePreferences(isPractice: boolean) {
@@ -66,11 +77,11 @@ function usePreferences(isPractice: boolean) {
     catalog,
     setCatalog: (next: Catalog) => set((current) => ({ ...current, catalog: next })),
     title: (overview: Overview, profile: Profile) => {
-      const custom = appearance?.[profile.filename]?.name;
+      const custom = appearance?.[applicationIdentity(profile)]?.name;
       return typeof custom === "string" && custom.trim() ? custom : profileTitle(overview, profile);
     },
     icon: (profile: Profile) => {
-      const image = appearance?.[profile.filename]?.icon;
+      const image = appearance?.[applicationIdentity(profile)]?.icon;
       return typeof image === "string" && image.startsWith("data:image/png;base64,")
         ? image
         : undefined;
@@ -78,18 +89,18 @@ function usePreferences(isPractice: boolean) {
     setAppearance: (profile: Profile, value: { name?: string; icon?: string }) => {
       set((current) => ({
         ...current,
-        appearance: { ...current.appearance, [profile.filename]: value },
+        appearance: { ...current.appearance, [applicationIdentity(profile)]: value },
       }));
     },
     setFilter: (filter: OriginChoice) => set((current) => ({ ...current, filter })),
     group: (overview: Overview, profile: Profile) =>
-      overrides.get(profile.filename) ?? profileOrigin(overview, profile),
-    override: (profile: Profile) => overrides.get(profile.filename),
+      overrides.get(applicationIdentity(profile)) ?? profileOrigin(overview, profile),
+    override: (profile: Profile) => overrides.get(applicationIdentity(profile)),
     setGroup: (profile: Profile, origin?: Origin) => {
       set((current) => {
         const updated = new Map(current.groups);
-        if (origin) updated.set(profile.filename, origin);
-        else updated.delete(profile.filename);
+        if (origin) updated.set(applicationIdentity(profile), origin);
+        else updated.delete(applicationIdentity(profile));
         return { ...current, groups: [...updated] };
       });
     },
