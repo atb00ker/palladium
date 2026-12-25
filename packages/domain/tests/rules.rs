@@ -277,3 +277,39 @@ fn follows_kernel_features() {
         .collect();
     assert_eq!(supported, ["network sockets"]);
 }
+
+#[test]
+fn location_protection_is_explicit_and_needs_mount_mediation() {
+    let path = "/srv/photos/album";
+    let regular = rules(json!([{"kind": "folder", "path": path, "access": "block"}]));
+    let protected = rules(
+        json!([{"kind": "folder", "path": path, "access": "block", "protect_location": true}]),
+    );
+
+    let policy = render(&protected).unwrap();
+    assert!(policy.starts_with(&render(&regular).unwrap()));
+    assert!(policy.contains("audit deny \"/srv/photos/\" w,"));
+    assert!(policy.contains("audit deny mount \"/srv/photos/\" -> /**,"));
+    assert!(policy.contains("audit deny mount \"/srv/photos/album/**\" -> /**,"));
+    assert!(!policy.contains("deny userns"));
+    assert!(protected[0].review().title.contains("location protected"));
+
+    let mut features = Features::default();
+    assert!(features.check(&regular).is_ok());
+    assert!(
+        features
+            .check(&protected)
+            .unwrap_err()
+            .to_string()
+            .contains("mount")
+    );
+    features.insert("mount/mask", "mount");
+    features.check(&protected).unwrap();
+
+    for (access, owner) in [("block", true), ("read", false), ("write", false)] {
+        let incompatible = rules(
+            json!([{"kind":"file","path":path,"access":access,"owner":owner,"protect_location":true}]),
+        );
+        assert!(render(&incompatible).is_err());
+    }
+}

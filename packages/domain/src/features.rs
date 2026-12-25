@@ -71,6 +71,14 @@ impl Features {
     fn missing(&self, rule: &Rule) -> Option<&'static str> {
         let (is_supported, name) = match rule {
             // The loaded enforcing profile already shows that the kernel mediates files.
+            Rule::File(path)
+            | Rule::Directory(path)
+            | Rule::Children(path)
+            | Rule::Folder(path)
+                if path.protect_location =>
+            {
+                (self.has("mount/mask", "mount"), "mount")
+            }
             Rule::File(_)
             | Rule::Directory(_)
             | Rule::Children(_)

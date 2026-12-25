@@ -55,6 +55,9 @@ pub struct PathRule {
     /// Limits the rule to files owned by the user running the program.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner: bool,
+    /// Also restricts changes to parent directory entries and mounts from protected paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protect_location: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

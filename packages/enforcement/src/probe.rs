@@ -31,6 +31,7 @@ fn attempt(arguments: &[&str]) -> Result<(), Box<dyn Error>> {
     match *arguments {
         ["read", path] => drop(fs::read(path)?),
         ["list", path] => drop(fs::read_dir(path)?),
+        ["permissions", path] => fs::set_permissions(path, fs::metadata(path)?.permissions())?,
         ["write", path] => drop(OpenOptions::new().write(true).open(path)?),
         ["append", path] => drop(OpenOptions::new().append(true).open(path)?),
         ["lock", path] => File::open(path)?.lock()?,

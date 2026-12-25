@@ -64,6 +64,15 @@ function pathRule(picks: PathKind): Field[] {
       label: "Only Files Owned by the User Running the App",
       isOptional: true,
     },
+    {
+      type: "check",
+      name: "protect_location",
+      label: "Protect the Folder Location",
+      hint: "Restricts changes to parent folder entries and blocks mounts from the protected paths. This can affect apps that organize or mount folders.",
+      isOptional: true,
+      when: (values) =>
+        values.owner !== true && (values.access === "block" || values.access === "readonly"),
+    },
   ];
 }
 

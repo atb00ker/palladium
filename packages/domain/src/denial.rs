@@ -238,6 +238,7 @@ impl Fields {
             path: path.to_owned(),
             access,
             owner: false,
+            protect_location: false,
         };
         let is_private = is_private(path);
         let is_shareable = |folder: &str| !is_private && is_shareable(folder);
