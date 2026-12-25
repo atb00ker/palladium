@@ -1,17 +1,18 @@
-import type { Overview, Profile } from "@web/api";
+import type { Origin, Overview, Profile } from "@web/api";
+import { AppInitial } from "@web/components/Apps/AppLink";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
-import { profileTitle } from "@web/rules/names";
+import { profileOrigin, profilePath, profileTitle } from "@web/rules/names";
 import { useAppGroups } from "@web/state/AppGroups";
-import { useState } from "react";
-import { LuEllipsis } from "react-icons/lu";
+import { useRef, useState } from "react";
+import { LuImagePlus, LuRotateCcw, LuSlidersHorizontal } from "react-icons/lu";
 
 async function iconData(file: File) {
   if (
     file.size > 2 * 1024 * 1024 ||
     !["image/png", "image/jpeg", "image/webp"].includes(file.type)
   ) {
-    throw new Error("Choose a PNG, JPEG, or WebP under 2 MB.");
+    throw new Error("Choose a PNG, JPEG, or WebP up to 2 MB.");
   }
   const image = await createImageBitmap(file);
   try {
@@ -29,119 +30,179 @@ async function iconData(file: File) {
   }
 }
 
-export function AppOptions({ overview, profile }: { overview: Overview; profile: Profile }) {
-  const groups = useAppGroups();
+type AppOptionsProps = { overview: Overview; profile: Profile };
+
+export function AppOptions(props: AppOptionsProps) {
   const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button variant="white" className="gap-2" onClick={() => setOpen(true)}>
+        <LuSlidersHorizontal aria-hidden /> Application Options
+      </Button>
+      {open && <OptionsDialog {...props} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+const ORIGINS = [
+  { value: undefined, label: "Automatic" },
+  { value: "user", label: "Yours" },
+  { value: "system", label: "System" },
+] as const;
+
+export function OptionsDialog({
+  overview,
+  profile,
+  onClose,
+}: AppOptionsProps & { onClose: () => void }) {
+  const groups = useAppGroups();
   const title = groups.title(overview, profile);
   const fallback = profileTitle(overview, profile);
-  const [name, setName] = useState("");
-  const [icon, setIcon] = useState<string>();
+  const [name, setName] = useState(title === fallback ? "" : title);
+  const [icon, setIcon] = useState(groups.icon(profile));
   const [group, setGroup] = useState(groups.override(profile));
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+
+  async function selectIcon(file: File) {
+    setReading(true);
+    setError("");
+    try {
+      setIcon(await iconData(file));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Cannot read this icon.");
+    } finally {
+      setReading(false);
+    }
+  }
+
+  function save() {
+    groups.setAppearance(profile, { name: name.trim() || undefined, icon });
+    groups.setGroup(profile, group);
+    onClose();
+  }
 
   return (
-    <>
-      <Button
-        variant="white"
-        onClick={() => {
-          setName(title === fallback ? "" : title);
-          setIcon(groups.icon(profile));
-          setGroup(groups.override(profile));
-          setError("");
-          setOpen(true);
-        }}
-      >
-        <LuEllipsis aria-hidden /> App Options
-      </Button>
-      {open && (
-        <Dialog
-          title="App Options"
-          onClose={() => setOpen(false)}
-          footer={
-            <>
-              <Button variant="white" onClick={() => setOpen(false)}>
-                Cancel
-              </Button>
-              <Button
-                disabled={reading}
-                onClick={() => {
-                  groups.setAppearance(profile, { name: name.trim() || undefined, icon });
-                  groups.setGroup(profile, group);
-                  setOpen(false);
-                }}
-              >
-                Save
-              </Button>
-            </>
-          }
-        >
-          <label className="grid gap-1 text-sm">
-            Display Name
-            <input
-              className="field"
-              placeholder={fallback}
-              maxLength={80}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </label>
-          <fieldset>
-            <legend className="mb-1 text-sm">App Group</legend>
-            <div className="flex flex-wrap gap-1">
-              {([undefined, "user", "system"] as const).map((value) => (
-                <button
-                  type="button"
-                  className={`nav-link ${group === value ? "nav-link-active" : ""}`}
-                  aria-pressed={group === value}
-                  key={value ?? "auto"}
-                  onClick={() => setGroup(value)}
-                >
-                  {value === "user"
-                    ? "Your Apps"
-                    : value === "system"
-                      ? "System Apps"
-                      : "Automatic"}
-                </button>
-              ))}
-            </div>
-          </fieldset>
-          <label className="grid gap-1 text-sm">
-            Custom Icon
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              disabled={reading}
-              onChange={async (event) => {
-                const file = event.target.files?.[0];
-                if (!file) return;
-                setReading(true);
-                setError("");
-                try {
-                  setIcon(await iconData(file));
-                } catch (reason) {
-                  setError(reason instanceof Error ? reason.message : "Cannot read this icon.");
-                } finally {
-                  setReading(false);
-                }
-              }}
-            />
-          </label>
+    <Dialog
+      title="Application Options"
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="white" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={reading} onClick={save}>
+            Save
+          </Button>
+        </>
+      }
+    >
+      <ApplicationPreview
+        name={name.trim() || fallback}
+        icon={icon ?? overview.applications.subjects[profile.filename]?.icon}
+        group={group ?? profileOrigin(overview, profile)}
+        path={profilePath(overview, profile)}
+      />
+      <label className="grid gap-1.5 font-medium text-sm">
+        Display Name
+        <input
+          className="field min-w-0 font-normal"
+          placeholder={fallback}
+          maxLength={80}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </label>
+      <fieldset>
+        <legend className="mb-1.5 font-medium text-sm">Application Group</legend>
+        <div className="grid grid-cols-3 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+          {ORIGINS.map(({ value, label }) => (
+            <label
+              key={label}
+              className="cursor-pointer rounded-md px-2 py-1.5 text-center font-medium text-slate-600 text-sm hover:text-slate-900 has-checked:bg-white has-checked:text-blue-700 has-checked:shadow-sm has-focus-visible:outline-2 has-focus-visible:outline-blue-500 dark:text-slate-300 dark:has-checked:bg-slate-700 dark:has-checked:text-blue-200 dark:hover:text-white"
+            >
+              <input
+                className="sr-only"
+                type="radio"
+                name="application-group"
+                checked={group === value}
+                onChange={() => setGroup(value)}
+              />
+              {label}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend className="mb-1.5 font-medium text-sm">Application Icon</legend>
+        <div className="flex flex-wrap gap-2">
+          <input
+            ref={picker}
+            hidden
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) void selectIcon(file);
+            }}
+          />
+          <Button
+            variant="white"
+            className="gap-2"
+            disabled={reading}
+            onClick={() => picker.current?.click()}
+          >
+            <LuImagePlus aria-hidden /> {reading ? "Reading…" : "Choose Icon"}
+          </Button>
           {icon && (
-            <div className="flex items-center gap-2">
-              <img className="size-8 object-contain" src={icon} alt="Custom icon preview" />
-              <Button variant="white" onClick={() => setIcon(undefined)}>
-                Use Default Icon
-              </Button>
-            </div>
+            <Button
+              variant="white"
+              className="gap-2"
+              disabled={reading}
+              onClick={() => {
+                setIcon(undefined);
+                setError("");
+              }}
+            >
+              <LuRotateCcw aria-hidden /> Use Default Icon
+            </Button>
           )}
-          {error && (
-            <p role="alert" className="text-sm text-red-600">
-              {error}
-            </p>
-          )}
-        </Dialog>
+        </div>
+        <p className="hint mt-1.5">PNG, JPEG or WebP up to 2 MB</p>
+        {error && (
+          <p role="alert" className="error-text">
+            {error}
+          </p>
+        )}
+      </fieldset>
+    </Dialog>
+  );
+}
+
+type PreviewProps = { name: string; icon?: string; group: Origin; path: string };
+
+export function ApplicationPreview({ name, icon, group, path }: PreviewProps) {
+  return (
+    <section
+      aria-label="Application Preview"
+      className="flex items-center gap-4 rounded-xl border border-line bg-slate-50 p-4 dark:bg-slate-900"
+    >
+      {icon ? (
+        <img className="size-14 shrink-0 rounded-xl object-contain" src={icon} alt="" />
+      ) : (
+        <AppInitial large title={name} />
       )}
-    </>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <h3 className="font-semibold text-lg [overflow-wrap:anywhere]">{name}</h3>
+          <span className="badge">{group === "user" ? "Yours" : "System"}</span>
+        </div>
+        <p className="hint truncate" title={path}>
+          {path}
+        </p>
+      </div>
+    </section>
   );
 }

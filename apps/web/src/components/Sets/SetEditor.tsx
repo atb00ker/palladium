@@ -103,7 +103,7 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start, isResto
             checked={isDefault}
             onChange={(event) => setDefault(event.target.checked)}
           />
-          Start every new app with these rules
+          Start every new application with these rules
         </label>
         <SetRules
           overview={overview}
@@ -141,8 +141,8 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start, isResto
           {isDefault !== (stored?.is_default ?? false) && (
             <p className="text-sm">
               {isDefault
-                ? "New apps will start with this set."
-                : "New apps will start without this set."}
+                ? "New applications will start with this set."
+                : "New applications will start without this set."}
             </p>
           )}
           <FailureNotice failure={failure} />
@@ -151,7 +151,7 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start, isResto
       {isRemoving && stored && (
         <ConfirmDialog
           title={`Delete ${stored.name}?`}
-          description="No app uses this rule set. Deleting it changes nothing else."
+          description="No application uses this rule set. Deleting it changes nothing else."
           action="Delete Rule Set"
           cancel="Keep Rule Set"
           isLocked={isApplying}
@@ -180,7 +180,7 @@ function affectedApps(
     users: setUsers(overview, { filename, name }),
     problem:
       !isPractice && !Object.hasOwn(overview.set_users, filename)
-        ? "Palladium could not read which apps use this set. Ask an administrator to check the profile files."
+        ? "Palladium could not read which applications use this set. Ask an administrator to check the profile files."
         : null,
   };
 }

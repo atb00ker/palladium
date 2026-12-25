@@ -10,18 +10,18 @@ import { LuCheck, LuMinus } from "react-icons/lu";
 
 const HELP = [
   {
-    title: "An App Is Not Listed",
-    text: "Choose the plus next to Apps and pick it, or give the path of its program. Snap and Flatpak apps have a sandbox of their own and are not listed. To see which rules a running program follows, read its label.",
+    title: "An Application Is Not Listed",
+    text: "Select the plus next to Applications, then choose the application or enter its path. Snap and Flatpak applications use their own sandboxes and are not listed. To check a running program’s rules, read its label.",
     command: "cat /proc/PID/attr/apparmor/current",
   },
   {
-    title: "An App Is Read Only",
-    text: "Its rules came from your system in a form Palladium does not change, for example without a place for your own rules.",
+    title: "An Application Is Read Only",
+    text: "Palladium cannot edit some system profiles, including those without a place for your own rules.",
     command: "sudo aa-status",
   },
   {
-    title: "An App Still Cannot Open Something",
-    text: "Repeat the action, then look under Blocked Actions. If nothing shows up there, your rules are not the cause. Check ordinary file permissions, and whether the desktop itself refused.",
+    title: "An Application Still Cannot Open Something",
+    text: "Try again, then check Blocked Actions. If you see no matching entry, check file permissions and desktop restrictions too.",
     command: "ls -l FILE",
   },
 ];

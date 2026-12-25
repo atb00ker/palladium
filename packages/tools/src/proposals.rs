@@ -187,8 +187,8 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
             };
             let was_default = current.is_some_and(|set| set.set.is_default);
             let suffix = match (was_default, saved.set.is_default) {
-                (false, true) => " and start new apps with it",
-                (true, false) => " and stop starting new apps with it",
+                (false, true) => " and start new applications with it",
+                (true, false) => " and stop starting new applications with it",
                 _ => "",
             };
             (
@@ -213,7 +213,7 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
             Vec::new(),
             Vec::new(),
             Some(Refusal::new(
-                "Only you can do this, on the page of the app.",
+                "Only you can do this, on the page of the application.",
             )),
         ),
     };

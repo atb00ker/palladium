@@ -73,7 +73,7 @@ impl Rule {
                 let path = &rule.path;
                 match (rule.transition, &rule.profile) {
                     (Transition::Inherit, _) => {
-                        format!("Run {path} with the same rules as this app")
+                        format!("Run {path} with the same rules as this application")
                     }
                     (Transition::Profile, Some(profile)) => {
                         format!("Run {path} with the rules of {profile}")
@@ -179,7 +179,7 @@ impl Rule {
                     IoUringAction::Polling => "kernel polling threads",
                     IoUringAction::Credentials => "switching credentials",
                 };
-                format!("{} io_uring {action}", rule.access.verb())
+                format!("{} I/O ring {action}", rule.access.verb())
             }
             Self::Limit(rule) => {
                 let unit = match rule.resource {
@@ -215,32 +215,32 @@ impl Rule {
                     "Also restricts changes to the parent folder entries and mounts from these paths. Other paths to the same data may have different permissions."
                 }
                 PathAccess::Read => {
-                    "The app can open and copy it. If the app could already change it, it still can."
+                    "The application can open and copy it. If the application could already change it, it still can."
                 }
                 PathAccess::Readonly => {
                     "Grants reading and denies writes, links and locks at this path. Other paths to the same data may have different permissions."
                 }
-                PathAccess::Write => "The app can open it, change it and delete it.",
+                PathAccess::Write => "The application can open it, change it and delete it.",
                 PathAccess::Block => {
                     "Denies reading, changing and running at this path. Other paths to the same data may have different permissions."
                 }
             },
             Self::Execute(rule) => match rule.transition {
                 Transition::Inherit => {
-                    "The program gets the same permissions as this app, and the app can also read its file."
+                    "The program gets the same permissions as this application, and the application can also read its file."
                 }
                 Transition::Profile => {
-                    "The program follows the other rules instead of the ones of this app. It cannot start if they are not loaded."
+                    "The program follows the other rules instead of the ones of this application. It cannot start if they are not loaded."
                 }
                 Transition::Unconfined => {
-                    "The program runs with no AppArmor limits, so this app can use it to reach anything your account can."
+                    "The program runs with no AppArmor limits, so this application can use it to reach anything your account can."
                 }
                 Transition::Block => {
                     "Denies direct execution at this path. A separate copy or an interpreter is governed by its own rules."
                 }
             },
             Self::Network(_) => {
-                "Covers the internet, your home network and this machine itself. Another program that is already running can still go online for the app."
+                "Covers the internet, your home network and this machine itself. Another program that is already running can still go online for the application."
             }
             Self::Unix(rule) => match rule.action {
                 UnixAction::Connect => {
@@ -251,10 +251,10 @@ impl Rule {
                 }
             },
             Self::Dbus(rule) if rule.starts_programs() => {
-                "This service can start programs that have their own AppArmor rules. Review whether the app needs to start them."
+                "This service can start programs that have their own AppArmor rules. Review whether the application needs to start them."
             }
             Self::Dbus(rule) if rule.unknown_destination() => {
-                "Palladium does not recognize this D-Bus service. It may start programs outside this app's rules."
+                "Palladium does not recognize this D-Bus service. It may start programs outside this application's rules."
             }
             Self::Dbus(rule) => match rule.action {
                 DbusAction::Call if rule.by_object => {
@@ -297,14 +297,14 @@ impl Rule {
             }
             Self::IoUring(rule) => match rule.action {
                 IoUringAction::Polling => {
-                    "Covers only the polling thread option. Other io_uring use follows the ordinary file and socket rules."
+                    "Covers only the polling thread option. Other I/O ring use follows the ordinary file and socket rules."
                 }
                 IoUringAction::Credentials => {
                     "Covers running requests under stored credentials of another task."
                 }
             },
             Self::Limit(_) => {
-                "Lowers the ceiling for each process of this app. Running processes keep their limits until they restart."
+                "Lowers the ceiling for each process of this application. Running processes keep their limits until they restart."
             }
             Self::Abstraction(_) => {
                 "Adds every rule in the shared file, including what later system updates put there. Read the file first."

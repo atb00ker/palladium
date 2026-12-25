@@ -46,15 +46,15 @@ export default function AppsPage() {
   const SortIcon = catalog.descending ? LuArrowDownZA : LuArrowDownAZ;
   return (
     <div className="page-body">
-      <PageTitle page="Apps" />
+      <PageTitle page="Applications" />
       <header className="flex items-center justify-between gap-3">
-        <h1 className="font-semibold text-xl">Apps</h1>
+        <h1 className="font-semibold text-xl">Applications</h1>
         <Button
           className="gap-1.5"
           onClick={() => setAdding([])}
           disabled={Boolean(overview.problem)}
         >
-          <LuPlus aria-hidden /> Add Apps
+          <LuPlus aria-hidden /> Add Applications
         </Button>
       </header>
       <div className="flex flex-wrap items-center gap-3">
@@ -63,8 +63,8 @@ export default function AppsPage() {
           <input
             type="search"
             className="field pl-9"
-            placeholder="Find an App"
-            aria-label="Find an App"
+            placeholder="Find an Application"
+            aria-label="Find an Application"
             value={catalog.query}
             maxLength={100}
             onChange={(event) => update({ query: event.target.value })}
@@ -113,7 +113,7 @@ export default function AppsPage() {
         </button>
       )}
       {rows.length ? (
-        <ul aria-label="Apps" className="row-list">
+        <ul aria-label="Applications" className="row-list">
           {rows.map((row) => {
             const style =
               "flex w-full items-center gap-3 rounded-lg px-4 py-2.5 text-left hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:cursor-not-allowed dark:hover:bg-slate-700/50";
@@ -151,7 +151,7 @@ export default function AppsPage() {
           })}
         </ul>
       ) : (
-        <p className="hint">No apps match these filters.</p>
+        <p className="hint">No applications match these filters.</p>
       )}
       {adding && (
         <AddAppsDialog overview={overview} chosen={adding} onClose={() => setAdding(null)} />

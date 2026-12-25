@@ -10,7 +10,7 @@ export const MODES = {
 } satisfies Record<Status, string>;
 
 export const FILTERS = {
-  all: "All Apps",
+  all: "All Applications",
   with: "With Rules",
   without: "Without Rules",
   inactive: "Inactive Profiles",

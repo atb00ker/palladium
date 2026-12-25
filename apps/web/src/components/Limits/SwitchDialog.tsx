@@ -25,7 +25,7 @@ const TEXTS: Record<Mode, { title: string; text: string; action: string }> = {
   },
   off: {
     title: "Turn Limits Off for",
-    text: "This profile will stop limiting the app.",
+    text: "This profile will stop limiting the application.",
     action: "Turn Limits Off",
   },
 };
@@ -88,7 +88,7 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({
       details={
         <>
           <span className="mb-1 block font-medium">{programPath}</span>
-          {isPractice ? "This applies to the practice app." : switchOutcome(mode)}
+          {isPractice ? "This applies to the practice application." : switchOutcome(mode)}
         </>
       }
       isLocked={isApplying}

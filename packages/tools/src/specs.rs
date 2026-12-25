@@ -38,7 +38,7 @@ pub fn tools() -> Vec<Tool> {
         is_read_only: false,
         ..read(name, title, description, properties, required)
     };
-    let app = json!({"type": "string", "description": "The app's `id` from list_apps."});
+    let app = json!({"type": "string", "description": "The application's `id` from list_apps."});
     let reason = json!({
         "type": "string",
         "description": "One or two plain sentences for the person: why, and what may stop working.",
@@ -48,22 +48,22 @@ pub fn tools() -> Vec<Tool> {
     vec![
         read(
             "list_apps",
-            "List Apps",
-            "Every app: the ones with rules, with their id, and the installed ones without rules, with their path. `origin` is `user` for apps the person installed and `system` for the rest.",
+            "List Applications",
+            "Every application: the ones with rules, with their id, and the installed ones without rules, with their path. `origin` is `user` for applications the person installed and `system` for the rest.",
             json!({"search": {"type": "string", "description": "Part of a name or path."}}),
             &[],
         ),
         read(
             "get_app",
-            "Read an App's Rules",
-            "The rules a person added to an app, as data and in plain language, and a summary of the rules it came with.",
+            "Read an Application's Rules",
+            "The rules a person added to an application, as data and in plain language, and a summary of the rules it came with.",
             json!({"app": app}),
             &["app"],
         ),
         read(
             "list_rule_sets",
             "List Rule Sets",
-            "The rule sets that apps share, with their rules and the apps that use them. New apps start with the default ones.",
+            "The rule sets that applications share, with their rules and the applications that use them. New applications start with the default ones.",
             json!({}),
             &[],
         ),
@@ -83,8 +83,8 @@ pub fn tools() -> Vec<Tool> {
         ),
         write(
             "propose_rules",
-            "Propose Rules for an App",
-            "Proposes adding and removing rules of an app that already has an id. Rules you do not name stay as they are.",
+            "Propose Rules for an Application",
+            "Proposes adding and removing rules of an application that already has an id. Rules you do not name stay as they are.",
             json!({
                 "app": app,
                 "add": rules("Rules to add."),
@@ -95,7 +95,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         write(
             "propose_apps",
-            "Propose Adding Apps",
+            "Propose Adding Applications",
             "Proposes giving programs without rules their first rules. Also works for a program that list_apps does not show, such as an AppImage.",
             json!({
                 "paths": {
@@ -110,18 +110,18 @@ pub fn tools() -> Vec<Tool> {
         ),
         write(
             "propose_app_removal",
-            "Propose Removing an App",
-            "Proposes taking an app out of Palladium again, which removes all of its limits. Only for apps with `can_remove`.",
+            "Propose Removing an Application",
+            "Proposes taking an application out of Palladium again, which removes all of its limits. Only for applications with `can_remove`.",
             json!({"app": app, "reason": reason}),
             &["app", "reason"],
         ),
         write(
             "propose_rule_set",
             "Propose a Rule Set",
-            "Proposes creating a rule set, or replacing all rules of the one with that name. Apps use it through the rule {\"kind\": \"set\", \"name\": \"...\"}.",
+            "Proposes creating a rule set, or replacing all rules of the one with that name. Applications use it through the rule {\"kind\": \"set\", \"name\": \"...\"}.",
             json!({
                 "name": {"type": "string"},
-                "is_default": {"type": "boolean", "description": "Whether new apps start with it."},
+                "is_default": {"type": "boolean", "description": "Whether new applications start with it."},
                 "rules": rules("Every rule of the set. A set cannot hold another set."),
                 "reason": reason,
             }),
@@ -130,7 +130,7 @@ pub fn tools() -> Vec<Tool> {
         write(
             "propose_rule_set_removal",
             "Propose Deleting a Rule Set",
-            "Proposes deleting a rule set that no app uses.",
+            "Proposes deleting a rule set that no application uses.",
             json!({"name": {"type": "string"}, "reason": reason}),
             &["name", "reason"],
         ),

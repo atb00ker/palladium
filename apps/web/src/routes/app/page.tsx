@@ -69,7 +69,7 @@ const AppView: FC = () => {
               <LimitsSwitch profile={profile} title={title} programPath={programPath} />
               {profile.app && (
                 <Button variant="white" disabled={isApplying} onClick={() => setRemoving(true)}>
-                  Remove App
+                  Remove Application
                 </Button>
               )}
             </div>
@@ -83,7 +83,7 @@ const AppView: FC = () => {
       </header>
       {failure && (
         <div className="px-6 pt-5">
-          <Notice kind="error" title="The App Was Not Removed">
+          <Notice kind="error" title="The Application Was Not Removed">
             <p>{failure}</p>
           </Notice>
         </div>
@@ -91,9 +91,9 @@ const AppView: FC = () => {
       {isRemoving && (
         <ConfirmDialog
           title={`Remove ${title} From Palladium?`}
-          description={`Palladium removes its profile for ${programPath} and forgets the rules. The app stays installed.`}
-          action="Remove App"
-          cancel="Keep App"
+          description={`Palladium removes its profile for ${programPath} and forgets the rules. The application stays installed.`}
+          action="Remove Application"
+          cancel="Keep Application"
           isLocked={isApplying}
           status={<AuthorizationStatus />}
           onClose={() => setRemoving(false)}

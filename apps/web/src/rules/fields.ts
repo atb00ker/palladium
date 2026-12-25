@@ -61,14 +61,14 @@ function pathRule(picks: PathKind): Field[] {
     {
       type: "check",
       name: "owner",
-      label: "Only Files Owned by the User Running the App",
+      label: "Only Files Owned by the User Running the Application",
       isOptional: true,
     },
     {
       type: "check",
       name: "protect_location",
       label: "Protect the Folder Location",
-      hint: "Restricts changes to parent folder entries and blocks mounts from the protected paths. This can affect apps that organize or mount folders.",
+      hint: "Restricts changes to parent folder entries and blocks mounts from the protected paths. This can affect applications that organize or mount folders.",
       isOptional: true,
       when: (values) =>
         values.owner !== true && (values.access === "block" || values.access === "readonly"),
@@ -173,7 +173,7 @@ export const FIELDS: Record<string, Field[]> = {
       name: "transition",
       label: "How It Runs",
       options: [
-        { value: "inherit", label: "With the Same Rules as This App" },
+        { value: "inherit", label: "With the Same Rules as This Application" },
         { value: "profile", label: "With Its Own Rules" },
         { value: "unconfined", label: "Without Any Limits" },
         { value: "block", label: "Blocked" },

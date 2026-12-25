@@ -4,7 +4,7 @@ const APPS = [12, 46, 80].flatMap((x) => [6, 44].map((y) => ({ x, y })));
 const SHIELD = "M0-9c3 2.5 5 3 8 3.5V1c0 4.5-3 7.5-8 9.5C-5 8.5-8 5.5-8 1v-6.5c3-.5 5-1 8-3.5Z";
 
 /** One app after the other gets its shield. */
-export function AppLoading({ label = "Looking at Your Apps" }: { label?: string }) {
+export function AppLoading({ label = "Looking at Your Applications" }: { label?: string }) {
   return (
     <div role="status" className="app-loading">
       <svg aria-hidden="true" className="app-loading-art" viewBox="0 0 120 80">

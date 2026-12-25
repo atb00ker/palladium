@@ -114,7 +114,7 @@ impl Settings {
             "http" if is_own_machine(host) => {}
             "http" => {
                 return Err(Error::Invalid(
-                    "Use an https address. Plain http would show your key and apps to the network.",
+                    "Use an https address. Plain http would show your key and applications to the network.",
                 ));
             }
             _ => return Err(invalid),

@@ -16,12 +16,13 @@ export function templates(home: string | null): Template[] {
   return [
     {
       id: "default",
-      description: "Keeps apps away from your keys and saved passwords. New apps start with it.",
+      description:
+        "Keeps applications away from your keys and saved passwords. New applications start with it.",
       set: { name: "Default Rules", is_default: true, rules: privateFiles },
     },
     {
       id: "offline",
-      description: "For apps that should never reach the internet.",
+      description: "For applications that should never reach the internet.",
       set: {
         name: "No Internet",
         is_default: false,
@@ -30,7 +31,7 @@ export function templates(home: string | null): Template[] {
     },
     {
       id: "documents",
-      description: "Apps can open your documents but not change or delete them.",
+      description: "Applications can open your documents but not change or delete them.",
       set: {
         name: "Protected Documents",
         is_default: false,

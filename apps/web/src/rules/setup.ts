@@ -45,7 +45,7 @@ const HELP: Record<SetupStep, Help> = {
   helper: {
     done: "Palladium Can Ask for Your Password",
     missing: "Palladium Cannot Ask for Your Password",
-    text: "Changes go through a small helper that asks for an administrator password. The Palladium package brings it. For the AppImage or the Flatpak, install the palladium-helper package that matches this app. All of them need polkit.",
+    text: "Changes go through a small helper that asks for an administrator password. The Palladium package brings it. For the AppImage or the Flatpak, install the palladium-helper package that matches this application. All of them need polkit.",
     command: () => null,
   },
 };

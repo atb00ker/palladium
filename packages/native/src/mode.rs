@@ -178,7 +178,7 @@ impl System {
     pub(crate) fn switch(&self, switch: &Switch) -> Result<(), Error> {
         if switch.mode != Mode::Enforce && !switch.accept_high_impact {
             return Err(Error::refused(
-                "Confirm first that this app may do everything its rules block.",
+                "Confirm first that this application may do everything its rules block.",
             ));
         }
         for folder in [DISABLE, COMPLAIN] {
@@ -235,7 +235,7 @@ impl System {
     fn check_enforceable(&self, filename: &str, source: &Source) -> Result<(), Error> {
         if source.is_complain {
             return Err(Refusal::new(format!(
-                "The rule file of this app says to only watch, and Palladium does not change that file. An administrator can: sudo aa-enforce {}",
+                "The rule file of this application says to only watch, and Palladium does not change that file. An administrator can: sudo aa-enforce {}",
                 self.profiles.join(filename).display()
             ))
             .into());

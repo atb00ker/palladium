@@ -6,7 +6,7 @@ import type { FC } from "react";
 export const LimitsNotice: FC<{ status: Profile["status"] }> = ({ status }) => {
   if (status === "watching") {
     return (
-      <Notice kind="info" title="This App Is Only Watched">
+      <Notice kind="info" title="This Application Is in Watch Only Mode">
         <p>
           AppArmor records access the rules do not allow. Explicit blocks can still apply. Review
           Blocked Actions before you turn the limits on.
@@ -32,8 +32,8 @@ export const LimitsNotice: FC<{ status: Profile["status"] }> = ({ status }) => {
     return (
       <Notice kind="warning" title="The Rules Are Not Active">
         <p>
-          The system does not follow what is saved for this app. Choose Limits On, Watch Only or Off
-          to put it into effect.
+          The system is not applying the saved rules for this application. Choose Enforce, Watch
+          Only or Off to set the mode.
         </p>
       </Notice>
     );

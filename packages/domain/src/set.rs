@@ -36,7 +36,7 @@ impl RuleSet {
     pub fn parse(file: &str, text: &[u8]) -> Result<Self, Refusal> {
         let edited = || {
             Refusal::new(format!(
-                "The rule set {file} has been edited outside this app. Ask an administrator to review it."
+                "The rule set {file} has been edited outside this application. Ask an administrator to review it."
             ))
         };
         let text = std::str::from_utf8(text).map_err(|_| edited())?;

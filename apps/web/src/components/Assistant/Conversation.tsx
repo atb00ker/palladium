@@ -5,8 +5,8 @@ import { type FC, useEffect, useRef } from "react";
 import { LuLoaderCircle } from "react-icons/lu";
 
 const IDEAS = [
-  "Which of my apps can still read my SSH keys?",
-  "Block the internet for one of my apps.",
+  "Which of my applications can still read my SSH keys?",
+  "Block the internet for one of my applications.",
   "What does the user namespaces permission do?",
 ];
 

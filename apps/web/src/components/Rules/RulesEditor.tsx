@@ -81,9 +81,9 @@ export const RulesEditor: FC<RulesEditorProps> = ({
         />
         <div className="flex flex-wrap items-center justify-end gap-3">
           <div className="flex items-center gap-2">
-            <InfoTip label="About Rules for This App">
+            <InfoTip label="About Rules for This Application">
               {profile.app
-                ? "This app can do everything except what you block here. Blocks also cover the programs it starts, for every user of this machine."
+                ? "This application can do everything except what you block here. Blocks also cover the programs it starts, for every user of this machine."
                 : "These rules apply alongside built-in rules, for every user. A block wins over an allow."}
             </InfoTip>
             <Button
@@ -178,7 +178,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({
       {open?.dialog === "discard" && (
         <ConfirmDialog
           title="Discard Pending Changes?"
-          description="This brings back the rules saved for this app."
+          description="This brings back the rules saved for this application."
           action="Discard Changes"
           onClose={() => setOpen(null)}
           onConfirm={() => {

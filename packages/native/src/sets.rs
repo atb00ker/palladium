@@ -292,7 +292,7 @@ impl System {
                 })
                 .collect();
             return Err(Refusal::new(format!(
-                "Take this rule set out of these apps first: {}.",
+                "Take this rule set out of these applications first: {}.",
                 names.join(", ")
             ))
             .into());

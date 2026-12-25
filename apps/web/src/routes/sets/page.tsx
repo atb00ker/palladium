@@ -26,8 +26,9 @@ const SetsPage: FC = () => {
           <InfoButton topic="Rule Set" />
         </div>
         <p className="hint max-w-2xl">
-          Write rules once and use them in many apps. Changing a set changes every app that follows
-          it. Sets marked as default are chosen for each app you add.
+          Write rules once and use them in many applications. Changing a set changes every
+          application that follows it. Sets marked as default are chosen for each application you
+          add.
         </p>
       </header>
       {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}

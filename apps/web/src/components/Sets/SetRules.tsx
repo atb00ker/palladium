@@ -41,7 +41,7 @@ export const SetRules: FC<SetRulesProps> = ({
         <p className="hint">
           {users.length > 0
             ? `Changes reach ${users.join(", ")} as soon as you save.`
-            : "Apps follow these rules once you add the set to them."}
+            : "Applications follow these rules once you add the set to them."}
         </p>
         <Button
           variant="white"

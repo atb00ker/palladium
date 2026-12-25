@@ -27,7 +27,7 @@ const AssistantPage: FC = () => {
         <PageTitle page="Assistant" />
         <h1 className="font-semibold text-xl">Assistant</h1>
         <Notice kind="info">
-          The assistant works with the apps on this machine. Leave Practice Mode to use it.
+          The assistant works with the applications on this machine. Leave Practice Mode to use it.
         </Notice>
       </div>
     );

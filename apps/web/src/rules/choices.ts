@@ -73,7 +73,7 @@ export const CHOICES: Choice[] = [
   {
     label: "Program",
     group: "Files and Programs",
-    description: "Choose whether and how the app may start another program.",
+    description: "Choose whether and how the application may start another program.",
     icon: LuSquareTerminal,
     category: "execution",
     kindLabel: "",
@@ -82,7 +82,7 @@ export const CHOICES: Choice[] = [
   {
     label: "Rule Set",
     group: "Files and Programs",
-    description: "Follow a list of rules that several apps share.",
+    description: "Follow a list of rules that several applications share.",
     icon: LuLayers,
     category: null,
     kindLabel: "",
@@ -174,9 +174,9 @@ export const CHOICES: Choice[] = [
     kinds: only("userns"),
   },
   {
-    label: "io_uring",
+    label: "I/O Ring",
     group: "System",
-    description: "Special options of the fast input and output interface.",
+    description: "Control kernel polling and credential switching for batch requests.",
     icon: LuCpu,
     category: "io_uring",
     kindLabel: "",

@@ -93,7 +93,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
       details={
         <>
           <span className="mb-1 block font-medium">{programPath}</span>
-          Other rules the app came with still apply.
+          Other rules the application came with still apply.
         </>
       }
       isLocked={isApplying}
@@ -179,7 +179,7 @@ const PolicyPreview: FC<{ policy?: string; hasUnchanged: boolean }> = ({
     <div className="mt-2 flex flex-col">
       <PolicyText
         label="Generated AppArmor Rules"
-        text={policy || "# This app will have no Palladium rules."}
+        text={policy || "# This application will have no Palladium rules."}
       />
       {hasUnchanged && <p className="hint mt-2">Includes the rules that stay as they are.</p>}
     </div>
