@@ -914,7 +914,7 @@ fn check_denials() -> Outcome<Vec<String>> {
     };
     let find = |file: &str| {
         let title = format!("open {file}");
-        let items = system.blocked().unwrap_or_default();
+        let items = system.blocked().blocked.unwrap_or_default();
         items
             .into_iter()
             .find(|item| item.title == title && item.filename.as_deref() == Some(FILENAME))

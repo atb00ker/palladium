@@ -12,7 +12,7 @@ The engine without a window. It reads and writes JSON, so the desktop and script
 | `apply` | A request | The profile as it is after the change |
 | `apps` | | Menu applications without limits, and the name and origin (`user` or `system`) of each profile's program |
 | `sets` | | The rule sets that apps can share |
-| `activity` | | What AppArmor blocked in the last day with rules that would allow it, or `null` when this user may not read the system log. Also the profiles of apps that have to restart |
+| `activity` | | What AppArmor blocked in the last day with rules that would allow it. `log_problem` explains unavailable or incomplete journal history. Also the profiles of apps that have to restart |
 | `setup` | | What has to be in place before rules have an effect |
 | `change` | A change | Nothing |
 | `mcp` | MCP messages | MCP messages. Lets [AI apps](mcp.md) read rules and propose changes |

@@ -3,7 +3,7 @@
 use std::fs;
 
 use palladium_domain::app::App;
-use palladium_native::blocked::{Blocked, Cause};
+use palladium_native::blocked::{Blocked, Cause, LogProblem};
 use serde_json::{Value, json};
 
 use crate::machine::{FILENAME, Machine, write_script};
@@ -32,7 +32,7 @@ impl Machine {
             .map(|message| json!({"MESSAGE": message}))
             .collect();
         self.log(&entries);
-        self.system.blocked().unwrap()
+        self.system.blocked().blocked.unwrap()
     }
 }
 
@@ -52,11 +52,39 @@ fn fixes(item: &Blocked) -> Vec<(Vec<&str>, Vec<&str>)> {
 #[test]
 fn tells_an_empty_log_from_one_it_may_not_read() {
     let machine = Machine::new();
-    assert_eq!(machine.system.blocked(), None, "no journal");
-    write_script(&machine.system.journal, "#!/bin/sh\nexit 1\n");
-    assert_eq!(machine.system.blocked(), None);
+    let missing = machine.system.blocked();
+    assert_eq!(missing.blocked, None);
+    assert_eq!(missing.log_problem, Some(LogProblem::JournalUnavailable));
+    // Nonzero status takes precedence over any partial output the command left behind.
+    write_script(&machine.system.journal, "#!/bin/sh\necho '{}'; exit 1\n");
+    let failed = machine.system.blocked();
+    assert_eq!(failed.blocked, None);
+    assert_eq!(failed.log_problem, Some(LogProblem::JournalUnavailable));
+    write_script(
+        &machine.system.journal,
+        "#!/bin/sh\necho 'Permission denied' >&2; exit 1\n",
+    );
+    assert_eq!(
+        machine.system.blocked().log_problem,
+        Some(LogProblem::JournalUnreadable)
+    );
     machine.log(&[json!({"MESSAGE": "usb 1-1: new device"})]);
-    assert_eq!(machine.system.blocked(), Some(Vec::new()));
+    let readable = machine.system.blocked();
+    assert_eq!(readable.blocked, Some(Vec::new()));
+    assert_eq!(readable.log_problem, None);
+}
+
+#[test]
+fn points_to_the_audit_log_when_the_journal_has_no_apparmor_messages() {
+    let machine = Machine::new();
+    write_script(
+        &machine.system.service_query,
+        "#!/bin/sh\n[ \"$*\" = 'is-active --quiet auditd.service' ]\n",
+    );
+    machine.log(&[json!({"MESSAGE": "usb 1-1: new device"})]);
+    let log = machine.system.blocked();
+    assert_eq!(log.blocked, Some(Vec::new()));
+    assert_eq!(log.log_problem, Some(LogProblem::AuditLogSeparate));
 }
 
 #[test]
@@ -101,7 +129,7 @@ fn groups_repeats_and_counts_an_event_once() {
         binary,
         json!({"MESSAGE": denial(3, NOTES, photo, "w")}),
     ]);
-    let items = machine.system.blocked().unwrap();
+    let items = machine.system.blocked().blocked.unwrap();
     let found: Vec<(&str, usize, u64)> = items
         .iter()
         .map(|item| (&*item.title, item.count, item.last))
@@ -134,7 +162,7 @@ fn offers_the_smallest_change_and_forgets_what_is_solved() {
     );
     let rules = json!([items[0].fixes[0].add[0].rule]);
     machine.change(rules).unwrap();
-    assert_eq!(machine.system.blocked(), Some(Vec::new()));
+    assert_eq!(machine.system.blocked().blocked, Some(Vec::new()));
 
     // Writing next takes the place of the rule for reading.
     let write = denial(2, NOTES, "/srv/photos/one", "w");

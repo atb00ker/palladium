@@ -7,12 +7,12 @@ use palladium_domain::attachment::Attachment;
 use serde::Serialize;
 
 use crate::System;
-use crate::blocked::Blocked;
+use crate::blocked::BlockedLog;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Activity {
-    /// Nothing when this user may not read the system log.
-    pub blocked: Option<Vec<Blocked>>,
+    #[serde(flatten)]
+    pub log: BlockedLog,
     /// The profile files of apps that started before their rules did.
     pub restart: Vec<String>,
 }
@@ -20,7 +20,7 @@ pub struct Activity {
 impl System {
     pub fn activity(&self) -> Activity {
         Activity {
-            blocked: self.blocked(),
+            log: self.blocked(),
             restart: self.outdated_apps(),
         }
     }

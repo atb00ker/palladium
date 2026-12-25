@@ -10,6 +10,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -24,11 +25,16 @@ const ActivityContext = createContext<ActivityContextValue | null>(null);
 export const ActivityProvider: FC<{ children: ReactNode }> = ({ children }) => {
   const { isPractice, overview } = useProfiles();
   const [system, setSystem] = useState<Activity | null>(null);
+  const generation = useRef(0);
 
   const refresh = useCallback(async () => {
+    const request = ++generation.current;
     try {
-      setSystem(await api.activity());
+      const current = await api.activity();
+      if (generation.current === request) setSystem(current);
     } catch (error) {
+      if (generation.current !== request) return;
+      setSystem({ blocked: null, log_problem: "activity_unavailable", restart: [] });
       log("warn", "web.activity.load.failed", { error: failureText(error) });
     }
   }, []);

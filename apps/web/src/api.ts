@@ -148,9 +148,13 @@ export type Blocked = {
   note: string | null;
 };
 
+export type LogProblem =
+  "journal_unavailable" | "journal_unreadable" | "audit_log_separate" | "activity_unavailable";
+
 export type Activity = {
-  /** The attempts of the last day. Missing when this user may not read the system log. */
+  /** The attempts of the last day. Missing when the journal could not be read. */
   blocked: Blocked[] | null;
+  log_problem: LogProblem | null;
   /** The profile files of apps that started before their rules did. */
   restart: string[];
 };

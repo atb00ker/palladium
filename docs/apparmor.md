@@ -4,7 +4,7 @@ Suppose a photo viewer can open your Pictures folder but fails to save one capti
 
 ## Find What Made the Decision
 
-**Blocked Actions** does this for you when your account may read the system log. It leaves out what the rules allow by now. It cannot see what the D-Bus service of your session refuses, because that is logged as an ordinary message that any program could fake. To look by hand:
+**Blocked Actions** does this for you when your account may read the system log. It leaves out what the rules allow by now. Palladium shows when the journal is unavailable or AppArmor messages may be in the separate audit log. The kernel can also drop messages during bursts of activity. The window uses trusted kernel and audit messages. To check a denial recorded by another service, look by hand:
 
 1. Reproduce the problem once. Note the application, operation, time and exact path. Close unrelated applications if practical.
 2. Check `sudo aa-status` for the loaded profile, its mode and the process. For a known PID, read `/proc/PID/attr/apparmor/current` or the older `/proc/PID/attr/current`. The profile name can differ from the launcher, package or executable name. A helper process can run under another profile.

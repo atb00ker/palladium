@@ -1,6 +1,8 @@
 //! What AppArmor stopped lately, from the system log, with the change that would allow it.
 
 use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
 use palladium_domain::denial::{Attempt, Denial};
@@ -21,6 +23,26 @@ const ITEM_LIMIT: usize = 200;
 const READ_ONLY: &str = "Palladium shows the rules behind this, but cannot change them.";
 const CLASH: &str =
     "Another rule you added covers part of this. Change that rule on the page of the app.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogProblem {
+    JournalUnavailable,
+    JournalUnreadable,
+    AuditLogSeparate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BlockedLog {
+    /// Missing when the journal could not be read.
+    pub blocked: Option<Vec<Blocked>>,
+    pub log_problem: Option<LogProblem>,
+}
+
+struct Denials {
+    entries: Vec<(u64, Denial)>,
+    warning: Option<LogProblem>,
+}
 
 /// One kind of attempt of one app, however often it happened.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -65,18 +87,28 @@ pub struct Fix {
 }
 
 impl System {
-    /// The attempts of the last day, the latest first. Nothing when this user may not read the
-    /// system log.
-    pub fn blocked(&self) -> Option<Vec<Blocked>> {
-        let denials = self.denials()?;
-        if denials.is_empty() {
-            return Some(Vec::new());
+    /// The attempts of the last day and whether the journal was available to this account.
+    pub fn blocked(&self) -> BlockedLog {
+        let Denials { entries, warning } = match self.denials() {
+            Ok(denials) => denials,
+            Err(error) => {
+                return BlockedLog {
+                    blocked: None,
+                    log_problem: Some(error),
+                };
+            }
+        };
+        if entries.is_empty() {
+            return BlockedLog {
+                blocked: Some(Vec::new()),
+                log_problem: warning,
+            };
         }
         let profiles = self.discover().profiles;
         let attachments = self.attachments();
         let sets = self.sets();
         let mut items: Vec<Blocked> = Vec::new();
-        for (time, denial) in denials {
+        for (time, denial) in entries {
             let known = items
                 .iter_mut()
                 .find(|item| item.profile == denial.profile && item.title == denial.attempt.title);
@@ -125,7 +157,10 @@ impl System {
                 break;
             }
         }
-        Some(items)
+        BlockedLog {
+            blocked: Some(items),
+            log_problem: warning,
+        }
     }
 
     /// Why it was stopped and what would allow it. Nothing when the rules allow it by now.
@@ -214,11 +249,16 @@ impl System {
 
     /// Reads the log. The kernel and the audit system vouch for these two sources, so an ordinary
     /// program cannot invent an entry. The same event can come from both.
-    fn denials(&self) -> Option<Vec<(u64, Denial)>> {
+    fn denials(&self) -> Result<Denials, LogProblem> {
         let sources = ["_TRANSPORT=kernel", "+", "_TRANSPORT=audit"];
-        let day = self.journal(&[&["--since=-24h", LINE_LIMIT], &sources[..]].concat());
-        if day.is_empty() && self.journal(&["--lines=1", sources[0]]).is_empty() {
-            return None;
+        let day = self.journal(&[&["--since=-24h", LINE_LIMIT], &sources[..]].concat())?;
+        let warning = (!day.contains("apparmor=") && self.auditd_active())
+            .then_some(LogProblem::AuditLogSeparate);
+        if warning.is_none()
+            && day.is_empty()
+            && self.journal(&["--lines=1", sources[0]])?.is_empty()
+        {
+            return Err(LogProblem::JournalUnreadable);
         }
         let mut seen = HashSet::new();
         let mut denials: Vec<(u64, Denial)> = day
@@ -234,19 +274,56 @@ impl System {
             })
             .collect();
         denials.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-        Some(denials)
+        Ok(Denials {
+            entries: denials,
+            warning,
+        })
     }
 
-    fn journal(&self, arguments: &[&str]) -> String {
-        command(&self.journal)
+    fn auditd_active(&self) -> bool {
+        let is_service = command(&self.service_query)
+            .args(["is-active", "--quiet", "auditd.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        is_service
+            || fs::read_dir(&self.processes)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|process| {
+                    process
+                        .file_name()
+                        .as_encoded_bytes()
+                        .iter()
+                        .all(u8::is_ascii_digit)
+                })
+                .any(|process| {
+                    process.metadata().is_ok_and(|metadata| metadata.uid() == 0)
+                        && fs::read(process.path().join("comm"))
+                            .is_ok_and(|name| name.trim_ascii() == b"auditd")
+                })
+    }
+
+    fn journal(&self, arguments: &[&str]) -> Result<String, LogProblem> {
+        let output = command(&self.journal)
             .args(["--quiet", "--no-pager", "--output=json"])
             .arg("--output-fields=MESSAGE,_SOURCE_REALTIME_TIMESTAMP,_AUDIT_ID")
             .args(arguments)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default()
+            .map_err(|_| LogProblem::JournalUnavailable)?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let failure = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if failure.contains("permission denied") || failure.contains("insufficient permissions") {
+            Err(LogProblem::JournalUnreadable)
+        } else {
+            Err(LogProblem::JournalUnavailable)
+        }
     }
 }
 
