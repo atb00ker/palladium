@@ -470,6 +470,8 @@ fn check() -> Outcome<usize> {
         }
         failures += usize::from(!problems.is_empty());
     }
+    check_dbus_object_block(&system)?;
+    writeln!(io::stdout(), "ok     D-Bus object block")?;
     check_protected_location(&system)?;
     writeln!(io::stdout(), "ok     protected folder location")?;
     check_cached_reload(&system)?;
@@ -485,7 +487,7 @@ fn check() -> Outcome<usize> {
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 5)
+    Ok(cases.len() + 6)
 }
 
 fn start_bus() -> Outcome {
@@ -534,6 +536,52 @@ fn run(system: &System, case: &Case) -> Outcome<Vec<String>> {
         problems.push("the profile still lists managed rules".to_owned());
     }
     Ok(problems)
+}
+
+/// Check a matched D-Bus call, a second permitted method and removal of the rule.
+fn check_dbus_object_block(system: &System) -> Outcome {
+    let extra = format!(
+        "{LIBRARIES}  dbus send bus=session interface=org.freedesktop.DBus member={{ListNames,GetId}},\n"
+    );
+    install_profile("abi <abi/4.0>,", &extra)?;
+    let call = |method: &str| -> Outcome<bool> {
+        Ok(Command::new(PROBE)
+            .args([
+                "run",
+                "/usr/bin/dbus-send",
+                "--bus=unix:path=/run/bus",
+                "--print-reply",
+                "--reply-timeout=2000",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                method,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    for block in [false, true, false] {
+        let rules = if block {
+            json!([{
+                "kind": "dbus", "bus": "session", "action": "call", "access": "block",
+                "by_object": true, "path": "/org/freedesktop/DBus",
+                "interface": "org.freedesktop.DBus", "member": "ListNames"
+            }])
+        } else {
+            json!([])
+        };
+        if let Some(refusal) = apply(system, &rules)? {
+            return Err(refusal.into());
+        }
+        if call("org.freedesktop.DBus.ListNames")? == block || !call("org.freedesktop.DBus.GetId")?
+        {
+            return Err(
+                format!("D-Bus object block did not match exactly while enabled={block}").into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Check the specific operations the optional location restriction promises.

@@ -313,3 +313,45 @@ fn location_protection_is_explicit_and_needs_mount_mediation() {
         assert!(render(&incompatible).is_err());
     }
 }
+
+#[test]
+fn blocks_calls_to_an_exact_object_and_interface() {
+    let base = json!({
+        "kind": "dbus", "bus": "session", "action": "call",
+        "path": "/org/example/Object", "interface": "org.example.Interface", "access": "block"
+    });
+    let mut scoped = base.clone();
+    scoped["by_object"] = json!(true);
+    let parsed = rules(json!([scoped]));
+    assert_eq!(
+        render(&parsed).unwrap(),
+        "audit deny dbus send bus=session path=\"/org/example/Object\" interface=\"org.example.Interface\",\n"
+    );
+    assert!(
+        parsed[0]
+            .review()
+            .effect
+            .contains("regardless of the destination name")
+    );
+    for (field, value) in [
+        ("access", json!("allow")),
+        ("action", json!("receive")),
+        ("path", json!(null)),
+        ("interface", json!(null)),
+        ("name", json!("org.example.Service")),
+    ] {
+        let mut invalid = scoped.clone();
+        invalid[field] = value;
+        assert!(render(&rules(json!([invalid]))).is_err());
+    }
+    assert!(render(&rules(json!([base.clone()]))).is_err());
+    let mut named = base;
+    named["name"] = json!("org.example.Service");
+    let parsed = rules(json!([named]));
+    assert!(
+        render(&parsed)
+            .unwrap()
+            .contains("peer=(name=\"org.example.Service\")")
+    );
+    assert!(parsed[0].review().effect.contains("specified service name"));
+}

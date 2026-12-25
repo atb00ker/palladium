@@ -187,67 +187,67 @@
       "kind": "dbus",
       "bus": "session",
       "action": "call",
+      "access": "allow",
       "name": "org.example.Service",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "allow"
+      "member": "Example"
     },
     {
       "kind": "dbus",
       "bus": "system",
       "action": "call",
+      "access": "allow",
       "name": "org.example.Service",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "allow"
+      "member": "Example"
     },
     {
       "kind": "dbus",
       "bus": "session",
       "action": "call",
+      "access": "allow",
       "name": "org.example.Service",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "allow"
+      "member": "Example"
     },
     {
       "kind": "dbus",
       "bus": "session",
       "action": "receive",
+      "access": "allow",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "allow"
+      "member": "Example"
     },
     {
       "kind": "dbus",
       "bus": "session",
       "action": "own",
-      "name": "org.example.Service",
-      "access": "allow"
+      "access": "allow",
+      "name": "org.example.Service"
     },
     {
       "kind": "dbus",
       "bus": "session",
       "action": "call",
+      "access": "allow",
       "name": "org.example.Service",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "allow"
+      "member": "Example"
     },
     {
       "kind": "dbus",
       "bus": "session",
       "action": "call",
+      "access": "block",
       "name": "org.example.Service",
       "interface": "org.example.Interface",
       "path": "/srv/example",
-      "member": "Example",
-      "access": "block"
+      "member": "Example"
     },
     {
       "kind": "signal",
@@ -775,6 +775,16 @@
       "path": "/srv/example",
       "access": "block",
       "protect_location": true
+    },
+    {
+      "kind": "dbus",
+      "bus": "session",
+      "action": "call",
+      "access": "block",
+      "by_object": true,
+      "interface": "org.example.Interface",
+      "path": "/srv/example",
+      "member": "Example"
     }
   ]
 }

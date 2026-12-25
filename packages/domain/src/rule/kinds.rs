@@ -151,6 +151,9 @@ pub struct Dbus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
     pub access: Access,
+    /// Blocks a specific object and interface independently of the destination service name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_object: bool,
 }
 
 words!(Bus {
