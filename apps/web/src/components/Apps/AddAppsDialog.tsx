@@ -1,5 +1,6 @@
 import { type Application, api, failureText, isCancelled, type Overview } from "@web/api";
 import { AppChecklist } from "@web/components/Apps/AppChecklist";
+import { AppLink } from "@web/components/Apps/AppLink";
 import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
 import { StartingRules } from "@web/components/Apps/StartingRules";
 import Button from "@web/components/Button/Button";
@@ -9,8 +10,9 @@ import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus"
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { appPath } from "@web/routes/path";
 import { selectedSetRevisions } from "@web/rules/changes";
-import { baseName } from "@web/rules/names";
+import { baseName, profilePath } from "@web/rules/names";
 import { practiceProfile } from "@web/rules/practice";
+import { useAppGroups } from "@web/state/AppGroups";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { useImpactAcceptance } from "@web/state/useImpactAcceptance";
 import { usePreview } from "@web/state/usePreview";
@@ -27,6 +29,8 @@ type AddAppsDialogProps = {
 /** Picks programs from the menu or by path, and the rule sets they start with. */
 export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initial, onClose }) => {
   const { addApps, isApplying, isPractice } = useProfiles();
+  const groups = useAppGroups();
+  const [showConfigured, setShowConfigured] = useState(false);
   const [chosen, setChosen] = useState(initial);
   const [extra, setExtra] = useState<Application[]>([]);
   const [path, setPath] = useState("");
@@ -168,6 +172,24 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
             <OriginFilter value={origin} onChange={setOrigin} />
           </div>
         </div>
+        <div className="flex gap-1">
+          <button
+            type="button"
+            className="nav-link"
+            aria-pressed={!showConfigured}
+            onClick={() => setShowConfigured(false)}
+          >
+            Without Rules
+          </button>
+          <button
+            type="button"
+            className="nav-link"
+            aria-pressed={showConfigured}
+            onClick={() => setShowConfigured(true)}
+          >
+            All Apps
+          </button>
+        </div>
         {shown.length > 0 ? (
           <div className="max-h-56 overflow-y-auto">
             <AppChecklist
@@ -178,7 +200,29 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
             />
           </div>
         ) : (
-          <p className="hint">Every app here already has rules.</p>
+          <p className="hint">No apps without rules in this group.</p>
+        )}
+        {showConfigured && (
+          <ul aria-label="Apps With Rules" className="row-list max-h-40 overflow-auto">
+            {overview.profiles
+              .filter((profile) => origin === "all" || groups.group(overview, profile) === origin)
+              .map((profile) => (
+                <li key={profile.filename}>
+                  <AppLink
+                    onOpen={onClose}
+                    filename={profile.filename}
+                    title={groups.title(overview, profile)}
+                    programPath={profilePath(overview, profile)}
+                    status={profile.status}
+                    hasChanges={false}
+                    isReadOnly={Boolean(profile.problem)}
+                    icon={
+                      groups.icon(profile) ?? overview.applications.subjects[profile.filename]?.icon
+                    }
+                  />
+                </li>
+              ))}
+          </ul>
         )}
       </section>
       <StartingRules sets={overview.sets} chosen={sets} onChange={setSets} onLeave={onClose} />

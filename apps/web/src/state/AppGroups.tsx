@@ -1,9 +1,13 @@
 import type { Origin, Overview, Profile } from "@web/api";
 import type { OriginChoice } from "@web/components/Apps/OriginFilter";
-import { profileOrigin } from "@web/rules/names";
+import { profileOrigin, profileTitle } from "@web/rules/names";
 import { createContext, type FC, type ReactNode, useContext, useEffect, useState } from "react";
 
-type Preferences = { filter: OriginChoice; groups: [string, Origin][] };
+type Preferences = {
+  filter: OriginChoice;
+  groups: [string, Origin][];
+  appearance?: Record<string, { name?: string; icon?: string }>;
+};
 const KEY = "palladium.app-groups";
 const empty: Preferences = { filter: "user", groups: [] };
 
@@ -21,6 +25,8 @@ function read(): Preferences {
     return {
       filter: saved?.filter === "all" || saved?.filter === "system" ? saved.filter : "user",
       groups,
+      appearance:
+        saved?.appearance && typeof saved.appearance === "object" ? saved.appearance : undefined,
     };
   } catch {
     return empty;
@@ -32,7 +38,7 @@ const AppGroups = createContext<ReturnType<typeof usePreferences> | null>(null);
 function usePreferences(isPractice: boolean) {
   const [saved, setSaved] = useState(read);
   const [practice, setPractice] = useState(empty);
-  const { filter, groups } = isPractice ? practice : saved;
+  const { filter, groups, appearance } = isPractice ? practice : saved;
   const set = isPractice ? setPractice : setSaved;
   const overrides = new Map(groups);
 
@@ -46,6 +52,22 @@ function usePreferences(isPractice: boolean) {
 
   return {
     filter,
+    title: (overview: Overview, profile: Profile) => {
+      const custom = appearance?.[profile.filename]?.name;
+      return typeof custom === "string" && custom.trim() ? custom : profileTitle(overview, profile);
+    },
+    icon: (profile: Profile) => {
+      const image = appearance?.[profile.filename]?.icon;
+      return typeof image === "string" && image.startsWith("data:image/png;base64,")
+        ? image
+        : undefined;
+    },
+    setAppearance: (profile: Profile, value: { name?: string; icon?: string }) => {
+      set((current) => ({
+        ...current,
+        appearance: { ...current.appearance, [profile.filename]: value },
+      }));
+    },
     setFilter: (filter: OriginChoice) => set((current) => ({ ...current, filter })),
     group: (overview: Overview, profile: Profile) =>
       overrides.get(profile.filename) ?? profileOrigin(overview, profile),

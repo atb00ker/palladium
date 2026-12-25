@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use palladium_domain::denial::{Attempt, Denial};
 use palladium_domain::display::one_line;
@@ -38,6 +39,38 @@ pub struct BlockedLog {
     /// Missing when the journal could not be read.
     pub blocked: Option<Vec<Blocked>>,
     pub log_problem: Option<LogProblem>,
+    pub timeline: Option<Vec<ActivityHour>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ActivityHour {
+    pub start: u64,
+    pub blocked: usize,
+    pub observed: usize,
+}
+
+fn timeline(entries: &[(u64, Denial)], now: u64) -> Vec<ActivityHour> {
+    const HOUR: u64 = 3_600_000;
+    const HOURS: u64 = 24;
+    let first = now.saturating_sub(HOURS * HOUR);
+    let mut hours: Vec<_> = (0..HOURS)
+        .map(|offset| ActivityHour {
+            start: first + offset * HOUR,
+            ..ActivityHour::default()
+        })
+        .collect();
+    for (time, denial) in entries {
+        if *time < first || *time > now {
+            continue;
+        }
+        let index = ((*time - first) / HOUR).min(HOURS - 1) as usize;
+        if denial.was_allowed {
+            hours[index].observed += 1;
+        } else {
+            hours[index].blocked += 1;
+        }
+    }
+    hours
 }
 
 struct Denials {
@@ -95,13 +128,19 @@ impl System {
             Err(error) => {
                 return BlockedLog {
                     blocked: None,
+                    timeline: None,
                     log_problem: Some(error),
                 };
             }
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let timeline = Some(timeline(&entries, now.as_millis() as u64));
         if entries.is_empty() {
             return BlockedLog {
                 blocked: Some(Vec::new()),
+                timeline,
                 log_problem: warning,
             };
         }
@@ -160,6 +199,7 @@ impl System {
         }
         BlockedLog {
             blocked: Some(items),
+            timeline,
             log_problem: warning,
         }
     }

@@ -13,12 +13,12 @@ type AppChecklistProps = {
 /** Apps to pick from, by the path of their program. */
 export const AppChecklist: FC<AppChecklistProps> = ({ label, applications, chosen, onChange }) => (
   <ul aria-label={label} className="row-list">
-    {applications.map(({ name, path }) => (
+    {applications.map(({ name, path, icon }) => (
       <li key={path}>
         <label className="flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-700/50">
           <input
             type="checkbox"
-            className="size-4 shrink-0 accent-blue-600"
+            className="app-checkbox size-5 shrink-0"
             checked={chosen.includes(path)}
             onChange={(event) =>
               onChange(
@@ -26,7 +26,11 @@ export const AppChecklist: FC<AppChecklistProps> = ({ label, applications, chose
               )
             }
           />
-          <AppInitial title={name} />
+          {icon ? (
+            <img src={icon} className="size-6 shrink-0 rounded object-contain" alt="" />
+          ) : (
+            <AppInitial title={name} />
+          )}
           <span className="min-w-0">
             <span className="block truncate font-medium text-sm">{name}</span>
             <span className="hint block truncate" title={visiblePath(path)}>

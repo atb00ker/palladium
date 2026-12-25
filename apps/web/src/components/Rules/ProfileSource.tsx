@@ -1,9 +1,10 @@
 import type { Profile } from "@web/api";
 import { PolicyText } from "@web/components/Rules/PolicyText";
+import { abstractionPath, setPath } from "@web/routes/path";
 import { STATUS_LABELS } from "@web/rules/limits";
 import { visiblePath } from "@web/rules/names";
 import type { FC } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
   const [params, setParams] = useSearchParams();
@@ -12,6 +13,16 @@ export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
   for (const { label } of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
   const declarations = labels.filter(({ label }) => counts.get(label) === 1);
   const declaration = declarations.find(({ label }) => label === params.get("profile"));
+  const source = declaration?.text ?? profile.sources;
+  const includes = [
+    ...new Set(
+      [
+        ...source.matchAll(
+          /^\s*#?include\s+(?:if\s+exists\s+)?<abstractions\/([a-zA-Z0-9._+/-]+)>/gm
+        ),
+      ].map((entry) => entry[1])
+    ),
+  ];
   return (
     <div className="page-body">
       {declarations.length > 0 && (
@@ -47,6 +58,25 @@ export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
             </p>
           )}
         </div>
+      )}
+      {includes.length > 0 && (
+        <section>
+          <h2 className="font-semibold">Included Rules</h2>
+          <ul className="flex flex-wrap gap-2">
+            {includes.map((name) => (
+              <li key={name}>
+                <Link
+                  className="nav-link"
+                  to={
+                    name.startsWith("palladium/") ? setPath(name.slice(10)) : abstractionPath(name)
+                  }
+                >
+                  {visiblePath(name)}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       <PolicyText
         label="Source Text"

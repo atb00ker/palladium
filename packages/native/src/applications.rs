@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::path::{Path, PathBuf};
 
 use palladium_domain::attachment::Attachment;
@@ -33,6 +36,8 @@ const SHARED: [&str; 14] = [
 /// An application without a profile that limits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Application {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub name: String,
     pub path: String,
     pub origin: Origin,
@@ -41,6 +46,8 @@ pub struct Application {
 /// What a profile is about, for a person who does not know its file name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Subject {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// The name in the desktop's menu.
     pub name: Option<String>,
     /// Canonical executable path when the profile covers an installed program.
@@ -76,7 +83,14 @@ impl System {
             .zip(&programs)
             .map(|((filename, items), program)| {
                 let subject = Subject {
-                    name: program.as_ref().and_then(|path| menu.get(path)).cloned(),
+                    icon: program
+                        .as_ref()
+                        .and_then(|path| menu.get(path))
+                        .and_then(|entry| entry.1.clone()),
+                    name: program
+                        .as_ref()
+                        .and_then(|path| menu.get(path))
+                        .map(|entry| entry.0.clone()),
                     path: program.clone(),
                     origin: program
                         .as_ref()
@@ -95,8 +109,9 @@ impl System {
         let mut unprotected: Vec<Application> = menu
             .iter()
             .filter(|(path, _)| !is_limited(path))
-            .map(|(path, name)| Application {
+            .map(|(path, (name, icon))| Application {
                 name: name.clone(),
+                icon: icon.clone(),
                 path: path.clone(),
                 origin: packages.origin(path),
             })
@@ -122,7 +137,7 @@ impl System {
     }
 
     /// Name by program. An entry in an earlier folder hides one with the same file name.
-    fn menu(&self) -> BTreeMap<String, String> {
+    fn menu(&self) -> BTreeMap<String, (String, Option<String>)> {
         let mut seen = BTreeSet::new();
         let mut menu = BTreeMap::new();
         for folder in &self.applications {
@@ -138,7 +153,7 @@ impl System {
                 if !seen.insert(entry.file_name().map(ToOwned::to_owned)) {
                     continue;
                 }
-                let Some((name, command)) = fs::read_to_string(&entry)
+                let Some((name, command, icon)) = fs::read_to_string(&entry)
                     .ok()
                     .and_then(|text| read_entry(&text))
                 else {
@@ -151,13 +166,75 @@ impl System {
                         name
                     };
                     menu.entry(program)
-                        .and_modify(|known: &mut String| *known = shared_name(known, &name))
-                        .or_insert(name);
+                        .and_modify(|known: &mut (String, Option<String>)| {
+                            known.0 = shared_name(&known.0, &name)
+                        })
+                        .or_insert_with(|| {
+                            (
+                                name,
+                                icon.and_then(|icon| desktop_icon(&icon, &self.applications)),
+                            )
+                        });
                 }
             }
         }
         menu
     }
+}
+
+fn desktop_icon(icon: &str, applications: &[PathBuf]) -> Option<String> {
+    let candidate = Path::new(icon);
+    let valid_name = !icon.is_empty()
+        && icon
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+    let name = icon.strip_suffix(".png").unwrap_or(icon);
+    for root in applications.iter().filter_map(|folder| folder.parent()) {
+        let paths = if candidate.is_absolute() && candidate.starts_with(root) {
+            vec![candidate.to_owned()]
+        } else if valid_name {
+            let mut paths: Vec<_> = [48, 64, 32, 128, 24, 256]
+                .into_iter()
+                .flat_map(|size| ["hicolor", "Adwaita", "breeze"].map(move |theme| (theme, size)))
+                .map(|(theme, size)| {
+                    root.join(format!("icons/{theme}/{size}x{size}/apps/{name}.png"))
+                })
+                .collect();
+            paths.push(root.join(format!("pixmaps/{name}.png")));
+            paths
+        } else {
+            continue;
+        };
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        for path in paths {
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if !path.starts_with(&root)
+                || !path.is_file()
+                || path.extension().is_none_or(|ext| ext != "png")
+            {
+                continue;
+            }
+            const LIMIT: u64 = 32 * 1024;
+            let mut image = Vec::new();
+            if std::fs::File::open(path)
+                .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut image))
+                .is_ok_and(|size| size as u64 <= LIMIT)
+                && image.starts_with(b"\x89PNG\r\n\x1a\n")
+                && image.get(16..24).is_some_and(|size| {
+                    let width = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
+                    let height = u32::from_be_bytes([size[4], size[5], size[6], size[7]]);
+                    (1..=512).contains(&width) && (1..=512).contains(&height)
+                })
+            {
+                return Some(format!("data:image/png;base64,{}", STANDARD.encode(image)));
+            }
+        }
+    }
+    None
 }
 
 fn is_limiting(attachment: &Attachment) -> bool {
@@ -190,7 +267,7 @@ fn shared_name(first: &str, second: &str) -> String {
 }
 
 /// The name and command of an application shown in the menu.
-fn read_entry(text: &str) -> Option<(String, String)> {
+fn read_entry(text: &str) -> Option<(String, String, Option<String>)> {
     let fields: BTreeMap<&str, &str> = text
         .lines()
         .skip_while(|line| line.trim() != "[Desktop Entry]")
@@ -206,6 +283,7 @@ fn read_entry(text: &str) -> Option<(String, String)> {
     Some((
         one_line(fields.get("Name")?, 80),
         (*fields.get("Exec")?).to_owned(),
+        fields.get("Icon").map(|icon| (*icon).to_owned()),
     ))
 }
 

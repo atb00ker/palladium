@@ -1,5 +1,6 @@
 //! AppArmor on this machine: profile files, the parser, the kernel and the root helper.
 
+mod abstraction;
 pub mod activity;
 pub mod applications;
 pub mod blocked;

@@ -25,6 +25,11 @@ pub async fn activity() -> Answer {
 }
 
 #[tauri::command]
+pub async fn abstraction(name: String) -> Answer {
+    ask(Call::Abstraction(name)).await
+}
+
+#[tauri::command]
 pub async fn review(rules: Vec<Rule>) -> Answer {
     ask(Call::Review(rules)).await
 }

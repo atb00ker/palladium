@@ -31,6 +31,7 @@ pub enum Call {
     /// What happens now, which changes without any change to the rules.
     Activity,
     Review(Vec<Rule>),
+    Abstraction(String),
     Check(Request),
     Authorization(Change),
     Apply {
@@ -121,6 +122,7 @@ impl Call {
         match self {
             Self::Overview => value(&Overview::read(&system)),
             Self::Activity => value(&system.activity()),
+            Self::Abstraction(name) => value(&system.abstraction_source(&name)?),
             Self::Review(rules) => value(&system.preview(&rules).map_err(Error::from)?),
             Self::Check(request) => value(&system.check(&request)?),
             Self::Authorization(change) => value(&system.authorization_summary(&change)?),

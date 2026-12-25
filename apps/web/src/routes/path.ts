@@ -1,13 +1,19 @@
 const path = {
   home: "/",
+  apps: "/apps",
   app: "/apps/:filename",
   blocked: "/blocked",
+  abstraction: "/shared-rules/:name",
   sets: "/rule-sets",
   set: "/rule-sets/:filename",
   assistant: "/assistant",
   system: "/system",
   other: "*",
 };
+
+export function abstractionPath(name: string): string {
+  return `/shared-rules/${encodeURIComponent(name)}`;
+}
 
 export function appPath(filename: string): string {
   return `/apps/${encodeURIComponent(filename)}`;

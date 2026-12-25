@@ -15,9 +15,13 @@ export function visiblePath(text: string): string {
 
 /** What a person calls the app a profile is for. */
 export function profileTitle(overview: Overview, profile: Profile): string {
-  if ((profile.declarations?.length ?? 0) > 1) return visiblePath(profile.filename);
+  if ((profile.declarations?.length ?? 0) > 1) return visiblePath(capitalize(profile.filename));
   const name = overview.applications.subjects[profile.filename]?.name;
-  return visiblePath(name ?? baseName(profile.app ?? profile.name));
+  return visiblePath(name ?? capitalize(baseName(profile.app ?? profile.name)));
+}
+
+function capitalize(value: string) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 export function profilePath(overview: Overview, profile: Profile): string {

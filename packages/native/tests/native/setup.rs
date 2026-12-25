@@ -252,3 +252,34 @@ fn describes_each_label_in_a_hand_written_policy_file() {
     }
     assert_eq!(fs::read_to_string(file).unwrap(), policy);
 }
+
+#[test]
+fn shared_source_finds_four_declarations_through_a_nested_include() {
+    let machine = Machine::new();
+    let policy = include_str!("../fixtures/claude.apparmor");
+    fs::write(machine.system.profiles.join("claude"), policy).unwrap();
+    let abstractions = machine.system.profiles.join("abstractions");
+    fs::create_dir_all(&abstractions).unwrap();
+    fs::write(
+        abstractions.join("cursor"),
+        "include <abstractions/project-files>\n",
+    )
+    .unwrap();
+    fs::write(
+        abstractions.join("project-files"),
+        "/home/example/projects/** r,\n",
+    )
+    .unwrap();
+
+    let cursor = machine.system.abstraction_source("cursor").unwrap();
+    assert_eq!(cursor.includes, ["project-files"]);
+    let nested = machine.system.abstraction_source("project-files").unwrap();
+    assert_eq!(nested.users.len(), 4);
+    assert!(
+        nested
+            .users
+            .iter()
+            .any(|entry| entry.label == "claude-versions")
+    );
+    assert!(machine.system.abstraction_source("../claude").is_err());
+}

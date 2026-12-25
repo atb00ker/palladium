@@ -20,6 +20,7 @@ fn main() {
             commands::overview,
             commands::activity,
             commands::review,
+            commands::abstraction,
             commands::check,
             commands::authorization,
             commands::apply,
