@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use crate::display::visible_path_text;
 use crate::rule::{
     Access, Bus, Dbus, DbusAction, Family, IoUringAction, PathAccess, PathRule, Privilege,
     PtraceAction, Resource, Rule, SignalAction, Transition, Transport, UnixAction,
@@ -24,7 +25,7 @@ pub enum Impact {
 impl Rule {
     pub fn review(&self) -> Review {
         Review {
-            title: self.title(),
+            title: visible_path_text(&self.title()),
             effect: self.effect(),
             impact: self.impact(),
         }

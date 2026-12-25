@@ -2,9 +2,10 @@ import { type Activity, api, failureText, isCancelled, type Mode, type Profile }
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { CheckNotice, type CheckState } from "@web/components/Rules/CheckNotice";
+import { CheckNotice, type CheckState, switchOutcome } from "@web/components/Rules/CheckNotice";
 import path from "@web/routes/path";
 import { switchRequest } from "@web/rules/limits";
+import { visiblePath } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useCallback, useEffect, useState } from "react";
@@ -18,12 +19,12 @@ const TEXTS: Record<Mode, { title: string; text: string; action: string }> = {
   },
   watch: {
     title: "Only Watch",
-    text: "The app can do everything for now, even what you blocked. Palladium shows what its rules would have blocked, so you can allow what it needs. Turn the limits on when you are done.",
+    text: "AppArmor records access the rules do not allow. Explicit blocks can still apply. Review Blocked Actions before turning the limits on.",
     action: "Only Watch",
   },
   off: {
     title: "Turn Limits Off for",
-    text: "The app can do everything, even what you blocked, until you turn the limits on again. Your rules are kept.",
+    text: "This app stops using this profile. Turning limits on again reuses your saved rules.",
     action: "Turn Limits Off",
   },
 };
@@ -32,11 +33,18 @@ type SwitchDialogProps = {
   profile: Profile;
   /** What a person calls the app. */
   title: string;
+  programPath: string;
   mode: Mode;
   onClose: () => void;
 };
 
-export const SwitchDialog: FC<SwitchDialogProps> = ({ profile, title, mode, onClose }) => {
+export const SwitchDialog: FC<SwitchDialogProps> = ({
+  profile,
+  title,
+  programPath,
+  mode,
+  onClose,
+}) => {
   const { isPractice, isApplying, switchApp } = useProfiles();
   const { activity } = useActivity();
   const [check, setCheck] = useState<CheckState>({ state: "running" });
@@ -98,6 +106,7 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({ profile, title, mode, onCl
         </>
       }
     >
+      <p className="hint break-all">{programPath}</p>
       <p className="text-sm">{text.text}</p>
       {mode === "enforce" && <EnforceLogWarning activity={activity} onClose={onClose} />}
       {missed.length > 0 && (
@@ -106,14 +115,16 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({ profile, title, mode, onCl
           <ul className="list-disc pl-4">
             {missed.slice(0, 5).map((item) => (
               <li key={item.title} className="[overflow-wrap:anywhere]">
-                Tried to {item.title}
+                Tried to {visiblePath(item.title)}
               </li>
             ))}
           </ul>
           {missed.length > 5 && <p>And {missed.length - 5} more.</p>}
         </Notice>
       )}
-      {!isPractice && !failure && <CheckNotice check={check} onRetry={runCheck} />}
+      {!isPractice && !failure && (
+        <CheckNotice check={check} outcome={switchOutcome(mode)} onRetry={runCheck} />
+      )}
       {failure && (
         <Notice kind={failure.isCancelled ? "info" : "error"}>
           <p>{failure.text}</p>

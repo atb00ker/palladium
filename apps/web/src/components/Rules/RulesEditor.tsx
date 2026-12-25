@@ -9,7 +9,7 @@ import { ReviewDialog } from "@web/components/Rules/ReviewDialog";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { countChanges, findChanges } from "@web/rules/changes";
-import { profileTitle } from "@web/rules/names";
+import { profilePath, profileTitle } from "@web/rules/names";
 import { isStale } from "@web/state/drafts";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { usePreview } from "@web/state/usePreview";
@@ -162,6 +162,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({
         <ReviewDialog
           profile={profile}
           title={profileTitle(overview, profile)}
+          programPath={profilePath(overview, profile)}
           draft={draft}
           sets={overview.sets}
           onClose={() => setOpen(null)}

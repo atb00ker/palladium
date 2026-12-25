@@ -24,4 +24,8 @@ pub enum Error {
     Stopped,
     #[error("The settings cannot be saved or removed. Check your home folder and password store.")]
     Storage,
+    #[error(
+        "The saved provider key could not be removed. Check password store access and try again."
+    )]
+    ForgetKey,
 }

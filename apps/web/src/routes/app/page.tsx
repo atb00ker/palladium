@@ -13,7 +13,7 @@ import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import { SetProblems } from "@web/components/Sets/SetProblems";
 import path from "@web/routes/path";
-import { profileTitle } from "@web/rules/names";
+import { profilePath, profileTitle } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
@@ -36,6 +36,7 @@ const AppView: FC = () => {
   if (!profile) return <Navigate to={path.home} replace />;
   const problem = profile.problem ?? overview.problem;
   const title = profileTitle(overview, profile);
+  const programPath = profilePath(overview, profile);
   const blocked = activity?.blocked?.filter((item) => item.filename === filename).length ?? 0;
 
   const remove = async () => {
@@ -57,7 +58,7 @@ const AppView: FC = () => {
           {problem && <span className="badge">Read Only</span>}
           {!problem && (
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              <LimitsSwitch profile={profile} title={title} />
+              <LimitsSwitch profile={profile} title={title} programPath={programPath} />
               {profile.app && (
                 <Button variant="white" disabled={isApplying} onClick={() => setRemoving(true)}>
                   Remove App
@@ -66,9 +67,7 @@ const AppView: FC = () => {
             </div>
           )}
         </div>
-        <p className="hint mt-1 [overflow-wrap:anywhere]">
-          {profile.app ?? `/etc/apparmor.d/${profile.filename}`}
-        </p>
+        <p className="hint mt-1 [overflow-wrap:anywhere]">{programPath}</p>
         <AppTabs current={tab} blocked={blocked} onChange={setTab} />
       </header>
       {failure && (
@@ -81,7 +80,7 @@ const AppView: FC = () => {
       {isRemoving && (
         <ConfirmDialog
           title={`Remove ${title} From Palladium?`}
-          description="Palladium forgets this app and its rules, and it can do everything again. The app itself stays installed."
+          description={`Palladium removes its profile for ${programPath} and forgets the rules. The app stays installed.`}
           action="Remove App"
           cancel="Keep App"
           onClose={() => setRemoving(false)}
@@ -105,10 +104,7 @@ const AppView: FC = () => {
       {tab === "Built-In Rules" && <BuiltInRules rules={profile.existing} />}
       {tab === "Source Text" && (
         <div className="page-body">
-          <p className="hint">
-            What AppArmor reads for this app, as written. Palladium keeps this text unchanged,
-            including anything it cannot explain.
-          </p>
+          <p className="hint">The profile and local rules AppArmor reads for this app.</p>
           <PolicyText
             label="Source Text"
             text={profile.sources || "# This file cannot be shown."}

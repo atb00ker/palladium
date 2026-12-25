@@ -10,7 +10,7 @@ import {
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { CheckNotice, type CheckState } from "@web/components/Rules/CheckNotice";
+import { CheckNotice, type CheckState, editOutcome } from "@web/components/Rules/CheckNotice";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RuleRow } from "@web/components/Rules/RuleRow";
@@ -31,6 +31,7 @@ type ReviewDialogProps = {
   profile: Profile;
   /** What a person calls the app. */
   title: string;
+  programPath: string;
   draft: Draft;
   sets: StoredSet[];
   onApplied: () => void;
@@ -40,6 +41,7 @@ type ReviewDialogProps = {
 export const ReviewDialog: FC<ReviewDialogProps> = ({
   profile,
   title,
+  programPath,
   draft,
   sets,
   onApplied,
@@ -106,6 +108,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
         </>
       }
     >
+      <p className="hint break-all">{programPath}</p>
       <p className="text-sm">
         {isPractice
           ? `Updates the example ${title} until you close Palladium.`
@@ -150,7 +153,9 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
         hasUnchanged={missingRules(draft.rules, added).length > 0}
       />
       {problem && <Notice kind="error">{problem}</Notice>}
-      {!isPractice && !failure && <CheckNotice check={check} onRetry={runCheck} />}
+      {!isPractice && !failure && (
+        <CheckNotice check={check} outcome={editOutcome(profile.status)} onRetry={runCheck} />
+      )}
       {failure && (
         <Notice
           kind={failure.isCancelled ? "info" : "error"}

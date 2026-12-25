@@ -5,6 +5,7 @@ import { InfoButton } from "@web/components/Learn/InfoButton";
 import path, { appPath, setPath } from "@web/routes/path";
 import { timeAgo, withFix } from "@web/rules/blocked";
 import { findChoice } from "@web/rules/choices";
+import { visiblePath } from "@web/rules/names";
 import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
@@ -45,7 +46,9 @@ export const BlockedRow: FC<BlockedRowProps> = ({ item, app }) => {
     <li className="flex items-start gap-3 px-4 py-3">
       <Icon aria-hidden className="mt-0.5 size-4 shrink-0 text-slate-500 dark:text-slate-400" />
       <div className="min-w-0 flex-1">
-        <p className="font-medium text-sm [overflow-wrap:anywhere]">Tried to {item.title}</p>
+        <p className="font-medium text-sm [overflow-wrap:anywhere]">
+          Tried to {visiblePath(item.title)}
+        </p>
         <p className="hint mt-1">
           {[
             item.was_allowed ? "Would have been blocked" : "Blocked",
@@ -85,7 +88,7 @@ export const BlockedRow: FC<BlockedRowProps> = ({ item, app }) => {
       {isChoosing && (
         <FixDialog
           app={app}
-          title={item.title}
+          title={visiblePath(item.title)}
           fixes={item.fixes}
           onClose={() => setChoosing(false)}
           onPick={pick}

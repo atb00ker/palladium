@@ -35,6 +35,7 @@ export type Application = { name: string; path: string; origin: Origin };
 export type Subject = {
   /** The name in the desktop's menu. */
   name: string | null;
+  path: string | null;
   origin: Origin;
   /** False when the profile allows everything or its program is not installed. */
   is_limiting: boolean;

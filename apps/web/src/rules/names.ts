@@ -5,10 +5,26 @@ export function baseName(path: string): string {
   return name || path;
 }
 
+/** Identifies visually ambiguous characters without changing the actual filename. */
+export function visiblePath(text: string): string {
+  return text.replace(
+    /[\u2028\u2029\u3164]/gu,
+    (letter) => `[U+${letter.charCodeAt(0).toString(16).toUpperCase()}]`
+  );
+}
+
 /** What a person calls the app a profile is for. */
 export function profileTitle(overview: Overview, profile: Profile): string {
   const name = overview.applications.subjects[profile.filename]?.name;
-  return name ?? baseName(profile.app ?? profile.name);
+  return visiblePath(name ?? baseName(profile.app ?? profile.name));
+}
+
+export function profilePath(overview: Overview, profile: Profile): string {
+  return visiblePath(
+    profile.app ??
+      overview.applications.subjects[profile.filename]?.path ??
+      `/etc/apparmor.d/${profile.filename}`
+  );
 }
 
 export function profileOrigin(overview: Overview, profile: Profile): Origin {

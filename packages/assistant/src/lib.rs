@@ -60,14 +60,14 @@ impl Assistant {
     /// address. Starts a new conversation.
     pub fn configure(&self, settings: &Settings, key: Option<&str>) -> Result<Status, Error> {
         settings.check()?;
-        if let Some(key) = given(key) {
-            self.keys.set(settings, key);
-        }
         // Turning the assistant off later only knows the last address.
         if let Some(previous) = Settings::load()
             && previous.base()? != settings.base()?
         {
             self.keys.remove(&previous)?;
+        }
+        if let Some(key) = given(key) {
+            self.keys.set(settings, key);
         }
         settings.save()?;
         self.reset();

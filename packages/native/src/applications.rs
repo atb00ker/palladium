@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use palladium_domain::attachment::Attachment;
+use palladium_domain::display::one_line;
 use serde::Serialize;
 
 use crate::System;
@@ -42,6 +43,8 @@ pub struct Application {
 pub struct Subject {
     /// The name in the desktop's menu.
     pub name: Option<String>,
+    /// Canonical executable path when the profile covers an installed program.
+    pub path: Option<String>,
     pub origin: Origin,
     /// False for a profile that allows everything, and for one whose program is not installed.
     pub is_limiting: bool,
@@ -74,6 +77,7 @@ impl System {
             .map(|((filename, items), program)| {
                 let subject = Subject {
                     name: program.as_ref().and_then(|path| menu.get(path)).cloned(),
+                    path: program.clone(),
                     origin: program
                         .as_ref()
                         .map_or(Origin::System, |path| packages.origin(path)),
@@ -141,6 +145,11 @@ impl System {
                     continue;
                 };
                 if let Some(program) = find_program(&command) {
+                    let name = if name.is_empty() {
+                        one_line(program.rsplit('/').next().unwrap_or(&program), 80)
+                    } else {
+                        name
+                    };
                     menu.entry(program)
                         .and_modify(|known: &mut String| *known = shared_name(known, &name))
                         .or_insert(name);
@@ -195,7 +204,7 @@ fn read_entry(text: &str) -> Option<(String, String)> {
         return None;
     }
     Some((
-        (*fields.get("Name")?).to_owned(),
+        one_line(fields.get("Name")?, 80),
         (*fields.get("Exec")?).to_owned(),
     ))
 }

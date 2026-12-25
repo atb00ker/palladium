@@ -3,6 +3,7 @@
 pub mod app;
 pub mod attachment;
 pub mod denial;
+pub mod display;
 pub mod explain;
 pub mod features;
 pub mod policy;

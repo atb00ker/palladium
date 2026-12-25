@@ -8,10 +8,11 @@ type LimitsSwitchProps = {
   profile: Profile;
   /** What a person calls the app. */
   title: string;
+  programPath: string;
 };
 
 /** On, Watch Only or Off. Each choice asks before it changes anything. */
-export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title }) => {
+export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title, programPath }) => {
   const { isApplying } = useProfiles();
   const [wanted, setWanted] = useState<Mode | null>(null);
 
@@ -47,6 +48,7 @@ export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title }) => {
         <SwitchDialog
           profile={profile}
           title={title}
+          programPath={programPath}
           mode={wanted}
           onClose={() => setWanted(null)}
         />

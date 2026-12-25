@@ -19,7 +19,7 @@ export const MODES: { mode: Mode; label: string; hint: string }[] = [
   {
     mode: "watch",
     label: "Watch Only",
-    hint: "Nothing is blocked. Palladium shows what the rules would have blocked.",
+    hint: "AppArmor records access the rules do not allow. Explicit blocks can still apply.",
   },
   { mode: "off", label: "Off", hint: "The rules are kept, but the app does not follow them." },
 ];

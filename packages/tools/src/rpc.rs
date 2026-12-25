@@ -1,9 +1,10 @@
 //! MCP's JSON-RPC messages, without the transport.
 
+use palladium_domain::display::one_line;
 use palladium_native::System;
 use serde_json::{Value, json};
 
-use crate::proposals::{Proposals, one_line};
+use crate::proposals::Proposals;
 use crate::{INSTRUCTIONS, Output, call, tools};
 
 /// Protocol versions the server speaks, newest first.
