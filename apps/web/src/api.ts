@@ -9,7 +9,7 @@ export type Rule = { kind: string; [field: string]: string | number | boolean };
 export type Mode = "enforce" | "watch" | "off";
 
 /** `inactive` when the kernel does something else than what is saved. */
-export type Status = "on" | "watching" | "off" | "inactive";
+export type Status = "on" | "watching" | "off" | "inactive" | "unknown";
 
 export type Profile = {
   filename: string;

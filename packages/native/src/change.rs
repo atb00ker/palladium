@@ -188,6 +188,7 @@ impl System {
 
     fn remove_program(&self, removal: &Removal) -> Result<(), Error> {
         let policy = self.inspect(&removal.filename, Trust::Administrator)?;
+        self.check_unique_label(&removal.filename)?;
         check_revision(&policy.revision(), &removal.revision)?;
         if App::parse(&removal.filename, &policy.source.text).is_none() {
             return Err(Error::refused(

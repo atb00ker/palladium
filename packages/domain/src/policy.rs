@@ -52,6 +52,25 @@ pub fn is_profile_filename(filename: &str) -> bool {
     starts_well && filename.len() <= 200 && filename.bytes().all(is_allowed)
 }
 
+/// Whether the distribution loader considers the filename. Some files the editor refuses can
+/// still supply a loaded label.
+pub fn is_loadable_profile_filename(filename: &str) -> bool {
+    is_profile_filename(filename)
+        && ![
+            ".dpkg-new",
+            ".dpkg-old",
+            ".dpkg-dist",
+            ".rpmnew",
+            ".rpmsave",
+            ".pacnew",
+            ".pacsave",
+            ".orig",
+            ".rej",
+        ]
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+}
+
 pub fn check_filename(filename: &str) -> Result<(), Refusal> {
     let is_backup = BACKUP_SUFFIXES
         .iter()
@@ -146,14 +165,26 @@ struct Header {
     range: Range<usize>,
 }
 
-/// Finds the only top-level profile. Hats and child profiles may be nested inside it.
+/// Recognized top-level labels, including files with several declarations or unsupported modes.
+pub fn declared_labels(text: &[u8]) -> Vec<String> {
+    top_level_headers(text).map_or_else(Vec::new, |headers| {
+        headers.into_iter().map(|header| header.name).collect()
+    })
+}
+
 fn find_header(text: &[u8]) -> Result<Header, Refusal> {
     let unsupported = || {
         Refusal::new(
             "This file needs an expert editor. Palladium supports one top-level profile per file.",
         )
     };
-    let mut found = None;
+    let headers = top_level_headers(text).ok_or_else(unsupported)?;
+    let [header]: [Header; 1] = headers.try_into().map_err(|_| unsupported())?;
+    Ok(header)
+}
+
+fn top_level_headers(text: &[u8]) -> Option<Vec<Header>> {
+    let mut headers = Vec::new();
     let mut depth = 0_usize;
     let mut offset = 0;
     for line in text.split_inclusive(|byte| *byte == b'\n') {
@@ -164,27 +195,23 @@ fn find_header(text: &[u8]) -> Result<Header, Refusal> {
             continue;
         }
         if BLOCK_END.is_match(line) {
-            depth = depth.checked_sub(1).ok_or_else(unsupported)?;
+            depth = depth.checked_sub(1)?;
         } else if BLOCK_START.is_match(line) {
             if depth == 0 {
-                let header = HEADER.captures(line).ok_or_else(unsupported)?;
+                let header = HEADER.captures(line)?;
                 let name = header
                     .get(1)
                     .or_else(|| header.get(2))
-                    .or_else(|| header.get(3))
-                    .ok_or_else(unsupported)?;
-                let header = Header {
+                    .or_else(|| header.get(3))?;
+                headers.push(Header {
                     name: String::from_utf8_lossy(name.as_bytes()).into_owned(),
                     range: start..start + line.len(),
-                };
-                if found.replace(header).is_some() {
-                    return Err(unsupported());
-                }
+                });
             }
             depth += 1;
         }
     }
-    found.filter(|_| depth == 0).ok_or_else(unsupported)
+    (depth == 0).then_some(headers)
 }
 
 /// Refuses modes that Palladium leaves alone. Returns whether the profile only logs.

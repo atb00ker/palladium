@@ -23,6 +23,7 @@ export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title }) => {
       >
         {MODES.map(({ mode, label, hint }) => {
           const isCurrent = profile.status === STATUS_OF[mode];
+          const text = isCurrent && mode === "enforce" ? "Enforce Mode" : label;
           return (
             <button
               key={mode}
@@ -37,7 +38,7 @@ export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title }) => {
                   : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
               }`}
             >
-              {mode === "enforce" ? "Limits On" : label}
+              {text}
             </button>
           );
         })}

@@ -158,7 +158,7 @@ fn explains_a_file_that_says_to_only_watch() {
     let machine = Machine::new();
     let text = BASE.replace(" {", " flags=(complain) {");
     fs::write(machine.system.profiles.join(FILENAME), &text).unwrap();
-    assert_eq!(machine.status(), Some(Status::Watching));
+    assert_eq!(machine.status(), Some(Status::Inactive));
     let refusal = machine.switch(FILENAME, Mode::Enforce, false).unwrap_err();
     assert!(refusal.contains("sudo aa-enforce"));
     // Its rules can be prepared before that.

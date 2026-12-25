@@ -139,3 +139,74 @@ fn rejects_an_incompatible_helper_before_starting_polkit() {
     machine.system.authorize(&request).unwrap();
     assert!(marker.is_file());
 }
+
+#[test]
+fn does_not_confirm_duplicate_profile_definitions() {
+    let machine = Machine::new();
+    let duplicate = "vendor.profile";
+    fs::write(
+        machine.system.profiles.join(duplicate),
+        "profile unrelated {\n}\nprofile /usr/bin/notes flags=(unconfined) {\n}\n",
+    )
+    .unwrap();
+    let discovery = machine.system.discover();
+    assert_eq!(discovery.profiles.len(), 2);
+    for profile in discovery.profiles {
+        assert_eq!(
+            profile.status,
+            Some(palladium_native::mode::Status::Unknown)
+        );
+        let problem = profile.problem.unwrap();
+        assert!(problem.contains("same profile"));
+        assert!(problem.contains(duplicate));
+        assert!(problem.contains(crate::machine::FILENAME));
+    }
+    let failure = machine
+        .system
+        .check(&machine.request(json!([])))
+        .unwrap_err();
+    assert!(failure.to_string().contains("same profile"));
+    fs::rename(
+        machine.system.profiles.join(duplicate),
+        machine.system.profiles.join("vendor.profile.dpkg-new"),
+    )
+    .unwrap();
+    assert!(machine.system.check(&machine.request(json!([]))).is_ok());
+}
+
+#[test]
+fn distinguishes_unavailable_status_and_keeps_other_loaded_entries() {
+    use palladium_native::mode::Status;
+
+    let machine = Machine::new();
+    let filename = crate::machine::FILENAME;
+    fs::remove_file(machine.system.security.join("profiles")).unwrap();
+    assert_eq!(
+        machine.system.show(filename).unwrap().status,
+        Some(Status::Unknown)
+    );
+
+    let tree = machine.system.security.join("policy/profiles");
+    let running = tree.join("notes.1");
+    let gone = tree.join("unrelated.2");
+    fs::create_dir_all(&running).unwrap();
+    fs::create_dir_all(&gone).unwrap();
+    fs::write(running.join("name"), "/usr/bin/notes\n").unwrap();
+    fs::write(running.join("mode"), "enforce\n").unwrap();
+    assert_eq!(
+        machine.system.show(filename).unwrap().status,
+        Some(Status::On)
+    );
+
+    fs::create_dir(gone.join("mode")).unwrap();
+    fs::write(gone.join("name"), "unrelated\n").unwrap();
+    assert_eq!(
+        machine.system.show(filename).unwrap().status,
+        Some(Status::On)
+    );
+    fs::remove_dir_all(&running).unwrap();
+    assert_eq!(
+        machine.system.show(filename).unwrap().status,
+        Some(Status::Unknown)
+    );
+}
