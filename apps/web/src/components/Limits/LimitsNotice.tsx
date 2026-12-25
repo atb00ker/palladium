@@ -8,8 +8,8 @@ export const LimitsNotice: FC<{ status: Profile["status"] }> = ({ status }) => {
     return (
       <Notice kind="info" title="This App Is Only Watched">
         <p>
-          Nothing is blocked. Use the app as usual, look under Blocked for what its rules would have
-          stopped, and turn the limits on when that looks right.
+          AppArmor records access the rules do not allow. Explicit blocks can still apply. Review
+          Blocked Actions before you turn the limits on.
         </p>
       </Notice>
     );
@@ -17,7 +17,7 @@ export const LimitsNotice: FC<{ status: Profile["status"] }> = ({ status }) => {
   if (status === "off") {
     return (
       <Notice kind="warning" title="The Limits Are Off">
-        <p>This app can do everything. Your rules are kept and wait until you turn them on.</p>
+        <p>This profile is off. Palladium keeps the rules for when you turn limits on again.</p>
       </Notice>
     );
   }

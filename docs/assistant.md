@@ -26,6 +26,6 @@ Answers can be wrong. Read the rules in the proposal, not only the explanation n
 
 Your questions, the names and paths of your apps, their profiles and rules, and your rule sets. Paths can contain your user name. It cannot read the system log. **Ask the Assistant** next to a blocked action writes a question that names this one action, and you send it or not. Palladium has no tool that opens the contents of your files, runs programs or browses the web for the assistant.
 
-The key goes to the password store of your desktop, such as GNOME Keyring or KWallet. It belongs to one address, so another address never receives it, and switching to another address deletes it. Without a password store, and in the [Flatpak](flatpak.md), it stays in memory until you close the window. The conversation is never written to disk. **Turn Off** deletes the key and the settings in `~/.config/palladium/assistant.json`.
+The key goes to the password store of your desktop, such as GNOME Keyring or KWallet. It belongs to one address, so another address never receives it, and switching to another address deletes it. Without a password store, and in the [Flatpak](flatpak.md), it stays in memory until you close the window. The conversation is never written to disk. **Turn Off** deletes the key and the settings in `~/.config/palladium/assistant.json`. If the password store refuses to delete a key, Palladium reports the failure and keeps the settings available so you can unlock the store and retry.
 
 To use an AI app you already have, connect it with [MCP](mcp.md).

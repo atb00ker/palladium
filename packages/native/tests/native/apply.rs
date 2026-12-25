@@ -623,6 +623,25 @@ fn shares_a_rule_set_between_programs() {
 }
 
 #[test]
+fn normalizes_an_external_menu_name_and_keeps_its_program_path() {
+    let machine = Machine::new();
+    let entries = &machine.system.applications[0];
+    fs::create_dir(entries).unwrap();
+    let path = machine.program("reader");
+    let tail = "Long".repeat(60);
+    fs::write(entries.join("reader.desktop"), format!("[Desktop Entry]\nType=Application\nName=Notes\u{2028}for\u{3164} {tail}\nExec=\"{path}\"\n")).unwrap();
+    let found = machine.system.applications();
+    let app = found
+        .unprotected
+        .iter()
+        .find(|app| app.path == path)
+        .unwrap();
+    assert!(app.name.starts_with("Notes for Long"));
+    assert_eq!(app.name.chars().count(), 80);
+    assert!(!app.name.contains(['\u{2028}', '\u{3164}']));
+}
+
+#[test]
 fn tells_chosen_applications_from_the_system() {
     let machine = Machine::new();
     let entries = &machine.system.applications[0];

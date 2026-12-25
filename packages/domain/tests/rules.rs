@@ -17,6 +17,19 @@ fn refusal(items: Value) -> String {
 }
 
 #[test]
+fn shows_ambiguous_path_characters_without_changing_the_policy_path() {
+    let path = "/srv/a\u{2028}b\u{2029}c\u{3164}d";
+    let rules = rules(json!([{"kind":"file","path":path,"access":"block"}]));
+    assert!(render(&rules).unwrap().contains(path));
+    assert!(
+        rules[0]
+            .review()
+            .title
+            .contains("/srv/a[U+2028]b[U+2029]c[U+3164]d")
+    );
+}
+
+#[test]
 fn quotes_paths_and_covers_folders() {
     assert_eq!(
         policy(json!([

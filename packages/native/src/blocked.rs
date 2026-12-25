@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
 use palladium_domain::denial::{Attempt, Denial};
+use palladium_domain::display::one_line;
 use palladium_domain::rule::{PathAccess, Rule, check_pair};
 use serde::Serialize;
 use serde_json::Value;
@@ -142,7 +143,7 @@ impl System {
             });
             items.push(Blocked {
                 filename: filename.cloned(),
-                program: denial.program,
+                program: one_line(&denial.program, 80),
                 kind: denial.attempt.kind,
                 title: denial.attempt.title,
                 note,

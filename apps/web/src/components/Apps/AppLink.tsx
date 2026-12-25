@@ -8,19 +8,30 @@ import { NavLink } from "react-router-dom";
 type AppLinkProps = {
   filename: string;
   title: string;
+  programPath: string;
   status: Status | null;
   isReadOnly: boolean;
   hasChanges: boolean;
 };
 
-export const AppLink: FC<AppLinkProps> = ({ filename, title, status, isReadOnly, hasChanges }) => (
+export const AppLink: FC<AppLinkProps> = ({
+  filename,
+  title,
+  programPath,
+  status,
+  isReadOnly,
+  hasChanges,
+}) => (
   <NavLink
     to={appPath(filename)}
-    title={title}
+    title={`${title}\n${programPath}`}
     className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
   >
     <AppInitial title={title} />
-    <span className="min-w-0 flex-1 truncate">{title}</span>
+    <span className="min-w-0 flex-1">
+      <span className="block truncate">{title}</span>
+      <span className="hint block truncate font-normal text-xs">{programPath}</span>
+    </span>
     {status && status !== "on" && <span className="badge">{STATUS_LABELS[status]}</span>}
     {isReadOnly && (
       <span title="Read Only">

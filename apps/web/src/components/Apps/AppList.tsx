@@ -1,7 +1,7 @@
 import type { Overview, Profile } from "@web/api";
 import { AppLink } from "@web/components/Apps/AppLink";
 import type { OriginChoice } from "@web/components/Apps/OriginFilter";
-import { isLimiting, profileOrigin, profileTitle } from "@web/rules/names";
+import { isLimiting, profileOrigin, profilePath, profileTitle } from "@web/rules/names";
 import type { Drafts } from "@web/state/drafts";
 import type { FC } from "react";
 
@@ -38,6 +38,7 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
           <AppLink
             filename={profile.filename}
             title={profileTitle(overview, profile)}
+            programPath={profilePath(overview, profile)}
             status={profile.status}
             isReadOnly={Boolean(overview.problem ?? profile.problem)}
             hasChanges={profile.filename in drafts}

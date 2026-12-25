@@ -103,9 +103,9 @@ export const PRACTICE: Overview = {
   profiles,
   applications: {
     subjects: Object.fromEntries(
-      APPS.map(({ name, origin }, index) => [
+      APPS.map(({ name, path, origin }, index) => [
         profiles[index]?.filename ?? "",
-        { name, origin, is_limiting: true },
+        { name, path, origin, is_limiting: true },
       ])
     ),
     unprotected: [
@@ -134,6 +134,7 @@ export function protectApps(overview: Overview, paths: string[], rules: Rule[]):
             filename,
             {
               name: known.get(name)?.name ?? null,
+              path: name,
               origin: known.get(name)?.origin ?? "user",
               is_limiting: true,
             },

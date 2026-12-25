@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use palladium_domain::Refusal;
-use palladium_domain::rule::{Rule, is_hidden};
+use palladium_domain::display::one_line;
+use palladium_domain::rule::Rule;
 use palladium_native::change::Change;
 use palladium_native::desktop::Profile;
 use palladium_native::impact::Line;
@@ -263,13 +264,4 @@ fn missing(system: &System, rules: &[Rule], from: &[Rule]) -> Vec<Line> {
 
 fn app_name(profile: &Profile) -> &str {
     profile.app.as_deref().unwrap_or(&profile.name)
-}
-
-/// Text from an AI or its client, without hidden characters or line breaks.
-pub(crate) fn one_line(text: &str, limit: usize) -> String {
-    let words: Vec<&str> = text
-        .split(|letter: char| letter.is_whitespace() || is_hidden(letter))
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.join(" ").chars().take(limit).collect()
 }

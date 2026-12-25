@@ -9,12 +9,14 @@ license.workspace = true
 [dependencies]
 keyring.workspace = true
 palladium-tools.workspace = true
+secret-service.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 ureq.workspace = true
+zbus.workspace = true
 
 [lints]
 workspace = true

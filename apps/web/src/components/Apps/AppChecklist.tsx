@@ -1,5 +1,6 @@
 import type { Application } from "@web/api";
 import { AppInitial } from "@web/components/Apps/AppLink";
+import { visiblePath } from "@web/rules/names";
 import type { FC } from "react";
 
 type AppChecklistProps = {
@@ -28,7 +29,9 @@ export const AppChecklist: FC<AppChecklistProps> = ({ label, applications, chose
           <AppInitial title={name} />
           <span className="min-w-0">
             <span className="block truncate font-medium text-sm">{name}</span>
-            <span className="hint block truncate">{path}</span>
+            <span className="hint block truncate" title={visiblePath(path)}>
+              {visiblePath(path)}
+            </span>
           </span>
         </label>
       </li>
