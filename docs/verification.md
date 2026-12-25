@@ -15,6 +15,8 @@ The UI reads profile files as the desktop user. An installed file is a candidate
 
 The desktop compares the kernel's reported mode with the saved mode. A label and mode identify the active profile but do not prove that the loaded rule contents match the disk. If records cannot be read, Palladium shows an unknown state. When it sees conflicting declarations for a label, it lists the affected policy files and disables editing those profiles.
 
+A review expands named rule sets and sends their revisions with the requested app change. The helper checks those revisions again before applying it. A shared set's own save review lists its additions, removals and affected apps. A removed restriction is marked because it can restore access.
+
 ## Recover an Interrupted Change
 
 After a profile file disappears, the Apps page lists the saved local rules and suggests matching profiles. Choose the app and review the recovered rules as a normal draft. The local file stays available for inspection.

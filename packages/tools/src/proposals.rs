@@ -154,7 +154,10 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
                 format!("Change the rules of {}", app_name(&profile)),
                 profile.rules,
                 request.rules.clone(),
-                (profile.revision != request.revision).then(stale),
+                (profile.revision != request.revision
+                    || system.set_revisions(&request.rules).ok().as_ref()
+                        != Some(&request.set_revisions))
+                .then(stale),
             ),
             Err(_) => gone(format!("Change the rules of {}", request.filename)),
         },
@@ -162,7 +165,8 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
             format!("Add {}", addition.paths.join(", ")),
             Vec::new(),
             addition.rules.clone(),
-            None,
+            (system.set_revisions(&addition.rules).ok().as_ref() != Some(&addition.set_revisions))
+                .then(stale),
         ),
         Change::Remove(removal) => match system.show(&removal.filename) {
             Ok(profile) => (
@@ -231,11 +235,15 @@ fn reaches(system: &System, change: &Change) -> Vec<String> {
     let Change::SaveSet(saved) = change else {
         return Vec::new();
     };
-    let profiles = system.discover().profiles;
-    profiles
-        .iter()
-        .filter(|profile| uses_set(&profile.rules, &saved.set.name))
-        .map(|profile| app_name(profile).to_owned())
+    system
+        .set_users(&saved.set.name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|filename| {
+            system
+                .show(&filename)
+                .map_or(filename, |profile| app_name(&profile).to_owned())
+        })
         .collect()
 }
 

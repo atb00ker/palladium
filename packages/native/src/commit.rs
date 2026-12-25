@@ -1,16 +1,18 @@
 //! A change to the rules of one installed profile.
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use palladium_domain::Refusal;
 use palladium_domain::policy::{Policy, Source};
-use palladium_domain::rule::{Rule, Transition, UNIX_SETUP, render, set_file};
+use palladium_domain::rule::{Rule, Transition, UNIX_SETUP, render};
 use serde::{Deserialize, Serialize};
 
 use crate::change::check_revision;
 use crate::files::Trust;
 use crate::mode::Mode;
 use crate::plan::{FileChange, Load, Plan};
+use crate::sets::check_set_revisions;
 use crate::{Error, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +22,9 @@ pub struct Request {
     /// The revision the person reviewed.
     pub revision: String,
     pub rules: Vec<Rule>,
+    /// Revisions of the rule sets shown during review, by their saved names.
+    #[serde(default)]
+    pub set_revisions: BTreeMap<String, String>,
     /// Whether the person confirmed the new high-impact rules on their own.
     #[serde(default)]
     pub accept_high_impact: bool,
@@ -53,7 +58,12 @@ impl System {
         self.check_unique_label(&request.filename)?;
         check_revision(&policy.revision(), &request.revision)?;
         let local = policy.updated(&request.rules)?;
-        self.check_rules(&policy.source, &request.rules, trust)?;
+        self.check_rules(
+            &policy.source,
+            &request.rules,
+            &request.set_revisions,
+            trust,
+        )?;
         let candidate = policy.preview(local.as_deref());
         if self.names(&candidate)? != self.own_names(&policy.source)? {
             return Err(unexpected_profile());
@@ -99,27 +109,20 @@ impl System {
         &self,
         source: &Source,
         rules: &[Rule],
+        revisions: &BTreeMap<String, String>,
         trust: Trust,
     ) -> Result<(), Error> {
-        let mut all = Vec::new();
+        let sets = self.rule_sets(rules, trust)?;
+        check_set_revisions(&sets, revisions)?;
         for rule in rules {
-            match rule {
-                Rule::Set(rule) => {
-                    let stored = self.read_set(&set_file(&rule.name)?, trust)?;
-                    // Another spelling reads the same file, but hides who uses the set.
-                    if stored.set.name != rule.name {
-                        return Err(Refusal::new(format!(
-                            "The rule set is called {}.",
-                            stored.set.name
-                        ))
-                        .into());
-                    }
-                    all.extend(stored.set.rules);
-                }
-                Rule::Abstraction(rule) => self.check_abstraction(&rule.name, trust)?,
-                _ => {}
+            if let Rule::Abstraction(rule) = rule {
+                self.check_abstraction(&rule.name, trust)?;
             }
         }
+        let mut all: Vec<Rule> = sets
+            .into_iter()
+            .flat_map(|stored| stored.set.rules)
+            .collect();
         all.extend(rules.iter().cloned());
         self.features()?.check(&all)?;
         let mut text = render(rules)?;

@@ -1,6 +1,7 @@
 //! What a person can ask the root helper to do. No request names a policy file by path, a parser,
 //! a command or raw policy.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -80,6 +81,8 @@ pub struct Addition {
     pub paths: Vec<String>,
     /// The rules each of them starts with.
     pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub set_revisions: BTreeMap<String, String>,
     #[serde(default)]
     pub accept_high_impact: bool,
 }
@@ -171,7 +174,12 @@ impl System {
                 ));
             }
             let local = policy.updated(&addition.rules)?;
-            self.check_rules(&policy.source, &addition.rules, trust)?;
+            self.check_rules(
+                &policy.source,
+                &addition.rules,
+                &addition.set_revisions,
+                trust,
+            )?;
             let text = policy.preview(local.as_deref());
             if self.names(&text)? != [path.clone()] {
                 return Err(Error::refused(

@@ -7,7 +7,7 @@ use palladium_domain::app::App;
 use palladium_domain::rule::Impact;
 use palladium_native::Error;
 use palladium_native::applications::Origin;
-use palladium_native::change::{Change, Removal, SavedSet};
+use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde_json::json;
@@ -520,6 +520,34 @@ fn knows_a_rule_set_by_one_name() {
             .save(set("private files"), Some(revision))
             .unwrap_err()
             .contains("already exists")
+    );
+}
+
+#[test]
+fn refuses_to_add_or_edit_an_app_with_an_unreviewed_set_revision() {
+    let machine = Machine::new();
+    let program = machine.program("reader");
+    let set = |path| json!({"name":"Shared Files","rules":[{"kind":"file","path":path,"access":"block"}]});
+    machine.save(set("/srv/first"), None).unwrap();
+    let rules = json!([{"kind":"set","name":"Shared Files"}]);
+    let request = machine.request(rules);
+    let addition = Addition {
+        paths: vec![program],
+        rules: request.rules.clone(),
+        set_revisions: request.set_revisions.clone(),
+        accept_high_impact: false,
+    };
+    let revision = machine.system.sets()[0].revision.clone();
+    machine.save(set("/srv/second"), Some(revision)).unwrap();
+    let error = machine.send(&Change::Add(addition)).unwrap_err();
+    assert!(
+        error.contains("Review the current rules in Shared Files"),
+        "{error}"
+    );
+    let error = machine.submit(&request).unwrap_err();
+    assert!(
+        error.contains("Review the current rules in Shared Files"),
+        "{error}"
     );
 }
 

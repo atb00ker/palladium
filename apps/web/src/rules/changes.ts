@@ -1,4 +1,4 @@
-import type { Rule } from "@web/api";
+import type { Rule, StoredSet } from "@web/api";
 
 /** Equal for rules that say the same, whatever the order of their fields. */
 export function ruleKey(rule: Rule): string {
@@ -21,4 +21,31 @@ export function findChanges(saved: Rule[], draft: Rule[]): Changes {
 
 export function countChanges({ added, removed }: Changes): number {
   return added.length + removed.length;
+}
+
+/** Versions shown for all named rule sets in the proposed profile. */
+export function selectedSetRevisions(rules: Rule[], sets: StoredSet[]): Record<string, string> {
+  const names = new Set(rules.filter(({ kind }) => kind === "set").map(({ name }) => name));
+  return Object.fromEntries(
+    sets.filter(({ name }) => names.has(name)).map(({ name, revision }) => [name, revision])
+  );
+}
+
+export function ruleSetFor(rule: Rule, sets: StoredSet[]): StoredSet | undefined {
+  return rule.kind === "set" ? sets.find(({ name }) => name === rule.name) : undefined;
+}
+
+export function impactReviewKey(rules: Rule[], sets: StoredSet[] = []): string {
+  return JSON.stringify(
+    rules.map((rule) => [ruleKey(rule), ruleSetFor(rule, sets)?.revision]).sort()
+  );
+}
+
+export function isRestriction(rule: Rule): boolean {
+  return (
+    rule.access === "block" ||
+    rule.access === "readonly" ||
+    rule.transition === "block" ||
+    rule.kind === "limit"
+  );
 }

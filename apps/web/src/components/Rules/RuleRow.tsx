@@ -1,6 +1,8 @@
-import type { Review, Rule } from "@web/api";
+import type { Review, Rule, StoredSet } from "@web/api";
 import { InfoButton } from "@web/components/Learn/InfoButton";
 import { ImpactBadge } from "@web/components/Rules/ImpactBadge";
+import { SetContents } from "@web/components/Sets/SetContents";
+import { isRestriction } from "@web/rules/changes";
 import { findChoice } from "@web/rules/choices";
 import type { FC, ReactNode } from "react";
 import { LuFileQuestion } from "react-icons/lu";
@@ -10,6 +12,7 @@ type RuleRowProps = {
   /** Missing until the engine has answered. */
   review: Review | undefined;
   change?: "added" | "removed";
+  set?: StoredSet;
   children?: ReactNode;
 };
 
@@ -19,7 +22,7 @@ const CHANGE_CLASSES = {
 };
 
 /** One rule in plain language, with its actions as children. */
-export const RuleRow: FC<RuleRowProps> = ({ rule, review, change, children }) => {
+export const RuleRow: FC<RuleRowProps> = ({ rule, review, change, set, children }) => {
   const choice = findChoice(rule.kind);
   const Icon = choice?.icon ?? LuFileQuestion;
   return (
@@ -42,8 +45,12 @@ export const RuleRow: FC<RuleRowProps> = ({ rule, review, change, children }) =>
             </span>
           )}
           {review?.impact === "high" && change !== "removed" && <ImpactBadge />}
+          {change === "removed" && isRestriction(rule) && (
+            <ImpactBadge label="May Restore Access" />
+          )}
         </div>
         {review && change !== "removed" && <p className="hint mt-1">{review.effect}</p>}
+        {set && <SetContents set={set} change={change} />}
       </div>
       <div className="flex shrink-0 items-center gap-1">
         {choice && <InfoButton topic={choice.label} />}

@@ -1,4 +1,12 @@
-import { api, failureText, isCancelled, type Profile, type Rule } from "@web/api";
+import {
+  api,
+  failureText,
+  isCancelled,
+  type Profile,
+  type Request,
+  type Rule,
+  type StoredSet,
+} from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
@@ -6,17 +14,25 @@ import { CheckNotice, type CheckState } from "@web/components/Rules/CheckNotice"
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RuleRow } from "@web/components/Rules/RuleRow";
-import { findChanges, missingRules } from "@web/rules/changes";
+import {
+  findChanges,
+  impactReviewKey,
+  missingRules,
+  ruleSetFor,
+  selectedSetRevisions,
+} from "@web/rules/changes";
 import type { Draft } from "@web/state/drafts";
 import { useProfiles } from "@web/state/ProfilesProvider";
+import { useImpactAcceptance } from "@web/state/useImpactAcceptance";
 import { usePreview } from "@web/state/usePreview";
-import { type FC, useCallback, useEffect, useState } from "react";
+import { type FC, useCallback, useEffect, useMemo, useState } from "react";
 
 type ReviewDialogProps = {
   profile: Profile;
   /** What a person calls the app. */
   title: string;
   draft: Draft;
+  sets: StoredSet[];
   onApplied: () => void;
   onClose: () => void;
 };
@@ -25,47 +41,43 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
   profile,
   title,
   draft,
+  sets,
   onApplied,
   onClose,
 }) => {
   const { isPractice, applyDraft, isApplying } = useProfiles();
+  const revisions = JSON.stringify(selectedSetRevisions(draft.rules, sets));
+  const request = useMemo(
+    (): Request => ({
+      filename: profile.filename,
+      revision: draft.revision,
+      rules: draft.rules,
+      set_revisions: JSON.parse(revisions),
+      accept_high_impact: false,
+    }),
+    [profile.filename, draft, revisions]
+  );
   const { added, removed } = findChanges(profile.rules, draft.rules);
-  const { preview, problem } = usePreview(draft.rules);
-  const { preview: before } = usePreview(profile.rules);
-  const [check, setCheck] = useState<CheckState>({ state: "running" });
-  const [isAccepted, setAccepted] = useState(false);
+  const { preview, problem } = usePreview(draft.rules, revisions);
+  const { preview: before } = usePreview(
+    profile.rules,
+    JSON.stringify(selectedSetRevisions(profile.rules, sets))
+  );
+  const { check, runCheck } = useRuleCheck(request, isPractice);
   const [failure, setFailure] = useState<{ isCancelled: boolean; text: string } | null>(null);
-
-  const runCheck = useCallback(async () => {
-    setCheck({ state: "running" });
-    try {
-      if (!isPractice) {
-        await api.check({
-          filename: profile.filename,
-          revision: draft.revision,
-          rules: draft.rules,
-          accept_high_impact: false,
-        });
-      }
-      setCheck({ state: "passed" });
-    } catch (error) {
-      setCheck({ state: "failed", reason: failureText(error) });
-    }
-  }, [isPractice, profile.filename, draft]);
-
-  useEffect(() => {
-    runCheck();
-  }, [runCheck]);
 
   const addedReview = (rule: Rule) => preview?.rules[draft.rules.indexOf(rule)];
   const highImpact = added.filter((rule) => addedReview(rule)?.impact === "high");
+  const { isAccepted, setAccepted } = useImpactAcceptance(
+    preview && impactReviewKey(highImpact, sets)
+  );
   const isReady =
     preview !== null && check.state === "passed" && (highImpact.length === 0 || isAccepted);
 
   const apply = async () => {
     setFailure(null);
     try {
-      await applyDraft(profile, isAccepted);
+      await applyDraft(profile, { ...request, accept_high_impact: isAccepted });
       onApplied();
     } catch (error) {
       setFailure({ isCancelled: isCancelled(error), text: failureText(error) });
@@ -106,6 +118,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
             rule={rule}
             review={addedReview(rule)}
             change="added"
+            set={ruleSetFor(rule, sets)}
           />
         ))}
         {removed.map((rule) => (
@@ -114,6 +127,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
             rule={rule}
             review={before?.rules[profile.rules.indexOf(rule)]}
             change="removed"
+            set={ruleSetFor(rule, sets)}
           />
         ))}
       </ul>
@@ -131,18 +145,10 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
           onChange={setAccepted}
         />
       )}
-      <details>
-        <summary className="cursor-pointer font-medium text-sm">Generated AppArmor Rules</summary>
-        <div className="mt-2 flex flex-col">
-          <PolicyText
-            label="Generated AppArmor Rules"
-            text={preview?.policy || "# This app will have no Palladium rules."}
-          />
-          {missingRules(draft.rules, added).length > 0 && (
-            <p className="hint mt-2">Includes the rules that stay as they are.</p>
-          )}
-        </div>
-      </details>
+      <PolicyPreview
+        policy={preview?.policy}
+        hasUnchanged={missingRules(draft.rules, added).length > 0}
+      />
       {problem && <Notice kind="error">{problem}</Notice>}
       {!isPractice && !failure && <CheckNotice check={check} onRetry={runCheck} />}
       {failure && (
@@ -156,3 +162,45 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
     </Dialog>
   );
 };
+
+const PolicyPreview: FC<{ policy?: string; hasUnchanged: boolean }> = ({
+  policy,
+  hasUnchanged,
+}) => (
+  <details>
+    <summary className="cursor-pointer font-medium text-sm">Generated AppArmor Rules</summary>
+    <div className="mt-2 flex flex-col">
+      <PolicyText
+        label="Generated AppArmor Rules"
+        text={policy || "# This app will have no Palladium rules."}
+      />
+      {hasUnchanged && <p className="hint mt-2">Includes the rules that stay as they are.</p>}
+    </div>
+  </details>
+);
+
+function useRuleCheck(request: Request, isPractice: boolean) {
+  const [validation, setValidation] = useState<{ request: Request; check: CheckState } | null>(
+    null
+  );
+  const check: CheckState =
+    validation?.request === request ? validation.check : { state: "running" };
+
+  const runCheck = useCallback(async () => {
+    setValidation({ request, check: { state: "running" } });
+    const finish = (check: CheckState) =>
+      setValidation((current) => (current?.request === request ? { request, check } : current));
+    try {
+      if (!isPractice) await api.check(request);
+      finish({ state: "passed" });
+    } catch (error) {
+      finish({ state: "failed", reason: failureText(error) });
+    }
+  }, [isPractice, request]);
+
+  useEffect(() => {
+    runCheck();
+  }, [runCheck]);
+
+  return { check, runCheck };
+}

@@ -75,6 +75,7 @@ export type Overview = {
   abstractions: string[];
   applications: { unprotected: Application[]; subjects: Record<string, Subject> };
   sets: StoredSet[];
+  set_users: Record<string, string[]>;
   set_problems: SetProblem[];
   orphan_rules: OrphanRules[];
   home: string | null;
@@ -89,10 +90,16 @@ export type Request = {
   filename: string;
   revision: string;
   rules: Rule[];
+  set_revisions: Record<string, string>;
   accept_high_impact: boolean;
 };
 
-export type Addition = { paths: string[]; rules: Rule[]; accept_high_impact: boolean };
+export type Addition = {
+  paths: string[];
+  rules: Rule[];
+  set_revisions: Record<string, string>;
+  accept_high_impact: boolean;
+};
 
 export type SavedSet = { set: RuleSet; revision: string | null; accept_high_impact: boolean };
 

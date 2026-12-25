@@ -59,7 +59,7 @@ A refused command prints the reason to standard error and exits with 1.
 | `{"remove_set": {"filename": "no-internet", "revision": ""}}` | Removes a rule set that no app uses |
 | `{"switch": {"filename": "", "revision": "", "mode": "watch"}}` | Turns the limits of an app on (`enforce`), only logs what they would block (`watch`) or turns them `off`. The last two need `accept_high_impact` |
 
-An app uses a rule set through the rule `{"kind": "set", "name": "No Internet"}`.
+An app uses a rule set through the rule `{"kind": "set", "name": "No Internet"}`. Before an edit or addition, read `palladiumctl sets` and review each set in the proposed rules. Include `"set_revisions": {"No Internet": "the revision shown by sets"}` alongside `rules`. The helper asks for a new review if one of those sets has changed.
 
 ## Rules
 

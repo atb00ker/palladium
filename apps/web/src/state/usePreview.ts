@@ -5,26 +5,30 @@ type Result = { preview: Preview | null; problem: string | null };
 
 const EMPTY: Result = { preview: null, problem: null };
 
-/** The engine's account of `rules`. Keeps the previous one until the next arrives. */
-export function usePreview(rules: Rule[] | null): Result {
-  const [result, setResult] = useState(EMPTY);
+/** The engine's account of the current rule payload. */
+export function usePreview(rules: Rule[] | null, revision = ""): Result {
+  const [answer, setAnswer] = useState<{
+    request: string;
+    revision: string;
+    result: Result;
+  } | null>(null);
   // The rules as text, so an equal list built again does not ask again.
   const request = rules && JSON.stringify(rules);
 
   useEffect(() => {
-    if (request === null) {
-      setResult(EMPTY);
-      return;
-    }
+    if (request === null) return;
     let isCurrent = true;
     api.review(JSON.parse(request)).then(
-      (preview) => isCurrent && setResult({ preview, problem: null }),
-      (error) => isCurrent && setResult({ preview: null, problem: failureText(error) })
+      (preview) =>
+        isCurrent && setAnswer({ request, revision, result: { preview, problem: null } }),
+      (error) =>
+        isCurrent &&
+        setAnswer({ request, revision, result: { preview: null, problem: failureText(error) } })
     );
     return () => {
       isCurrent = false;
     };
-  }, [request]);
+  }, [request, revision]);
 
-  return result;
+  return answer?.request === request && answer.revision === revision ? answer.result : EMPTY;
 }

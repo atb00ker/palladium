@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use palladium_domain::rule::Rule;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::{FORMAT_VERSION, System};
@@ -97,6 +98,7 @@ impl Machine {
     }
 
     pub fn request(&self, rules: Value) -> Request {
+        let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();
         Request {
             filename: FILENAME.to_owned(),
             revision: self
@@ -104,7 +106,8 @@ impl Machine {
                 .show(FILENAME)
                 .map(|profile| profile.revision)
                 .unwrap_or_default(),
-            rules: serde_json::from_value(rules).unwrap(),
+            set_revisions: self.system.set_revisions(&rules).unwrap_or_default(),
+            rules,
             accept_high_impact: false,
         }
     }
@@ -128,9 +131,11 @@ impl Machine {
     }
 
     pub fn add(&self, paths: &[&str], rules: Value) -> Result<(), String> {
+        let rules: Vec<Rule> = serde_json::from_value(rules).unwrap();
         self.send(&Change::Add(Addition {
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-            rules: serde_json::from_value(rules).unwrap(),
+            set_revisions: self.system.set_revisions(&rules).unwrap_or_default(),
+            rules,
             accept_high_impact: false,
         }))
     }

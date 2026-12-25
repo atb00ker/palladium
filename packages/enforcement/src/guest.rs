@@ -719,10 +719,12 @@ fn compare(
 
 /// Gives the test profile these rules. Returns the refusal, if any.
 fn apply(system: &System, rules: &Value) -> Outcome<Option<String>> {
+    let rules: Vec<Rule> = serde_json::from_value(rules.clone())?;
     let request = Request {
         filename: FILENAME.to_owned(),
         revision: system.show(FILENAME)?.revision,
-        rules: serde_json::from_value::<Vec<Rule>>(rules.clone())?,
+        set_revisions: system.set_revisions(&rules)?,
+        rules,
         accept_high_impact: true,
     };
     send(&Change::Edit(request))
@@ -779,9 +781,12 @@ fn check_program(system: &System, peer: u32) -> Outcome<Vec<String>> {
 
     expect("before", &["label", "palladium-label (unconfined)"], true)?;
     accept(&set(json!([photos, network]), None)?)?;
+    let starting: Vec<Rule> =
+        serde_json::from_value(json!([{"kind": "set", "name": "Default Rules"}]))?;
     accept(&Change::Add(Addition {
         paths: vec![APP.to_owned()],
-        rules: serde_json::from_value(json!([{"kind": "set", "name": "Default Rules"}]))?,
+        set_revisions: system.set_revisions(&starting)?,
+        rules: starting,
         accept_high_impact: false,
     }))?;
     for (arguments, is_allowed) in [
