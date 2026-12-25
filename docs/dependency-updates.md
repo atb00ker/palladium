@@ -9,6 +9,7 @@ Routine dependency updates wait at least seven full days after the upstream rele
 | Dependabot | `cooldown: default-days: 7` on every ecosystem in [`.github/dependabot.yml`](../.github/dependabot.yml) | npm packages, the Cargo workspace and GitHub Actions |
 | pnpm | `minimumReleaseAge: 10080` in [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) | Every npm package that pnpm resolves |
 | Cargo | No setting on stable Cargo | `cargo update` resolves the newest release, so check the merge rule below by hand |
+| Rust | Exact version in [`rust-toolchain.toml`](../rust-toolchain.toml) | Local builds and the Rust setup steps in GitHub Actions |
 
 ## Merging a Routine Update
 
@@ -17,6 +18,8 @@ Routine dependency updates wait at least seven full days after the upstream rele
 3. Read the release notes and the manifest and lock file diff. Run `make check` and `make audit`. Investigate unexpected new packages, integrity changes and failing checks before merging.
 
 After a local `cargo update`, look up the publication time of every crate version that changed in `Cargo.lock` (crates.io lists it on each version page). Revert any crate younger than seven days with `cargo update -p <crate> --precise <older version>`.
+
+Review new Rust releases during the same routine updates. Apply the cooldown, change `rust-toolchain.toml` and run the full workflow checks before merging. The workflows read that exact version for the native builds, the AppImage and the Cargo security audit.
 
 ## Expediting a Critical Fix
 

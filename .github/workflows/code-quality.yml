@@ -119,7 +119,7 @@ jobs:
       # rustup ships with the runner, so no third-party action sets up Rust.
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update --component clippy,rustfmt
+          rustup toolchain install "$(bash scripts/rust-version.sh)" --profile minimal --no-self-update --component clippy,rustfmt
           rustup target add x86_64-unknown-linux-musl
 
       # A release is built without caches from other runs.
@@ -279,7 +279,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update
+        run: rustup toolchain install "$(bash scripts/rust-version.sh)" --profile minimal --no-self-update
 
       # A release is built without caches from other runs.
       - name: Cache Cargo
