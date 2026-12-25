@@ -42,7 +42,7 @@ A rule set holds rules once for many apps. Changing the set changes every app th
 
 ## Ask an AI
 
-Open **Assistant**, connect your own AI provider and say what you want, such as "keep my photo viewer off the internet". It can read your rules and propose changes, never apply them. You see each rule in plain language and decide. Read [what the provider sees](docs/assistant.md#what-your-provider-sees) first. Without a provider Palladium makes no network request.
+Choose **Assistant** from the three-dot menu next to **Palladium**. Connect your own AI provider and say what you want, such as "keep my photo viewer off the internet". It can read your rules and propose changes, never apply them. You see each rule in plain language and decide. Read [what the provider sees](docs/assistant.md#what-your-provider-sees) first. Without a provider Palladium makes no network request.
 
 AI apps you already use can do the same through [MCP](docs/mcp.md).
 
