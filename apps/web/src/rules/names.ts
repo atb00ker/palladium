@@ -20,7 +20,13 @@ export function isLimiting(overview: Overview, profile: Profile): boolean {
 }
 
 /** The apps that follow a set, by name. */
-export function setUsers(overview: Overview, set: StoredSet): string[] {
+export function setUsers(overview: Overview, set: Pick<StoredSet, "filename" | "name">): string[] {
+  const files = overview.set_users[set.filename];
+  if (files)
+    return files.map((filename) => {
+      const profile = overview.profiles.find((item) => item.filename === filename);
+      return profile ? profileTitle(overview, profile) : filename;
+    });
   return overview.profiles
     .filter((profile) =>
       profile.rules.some((rule) => rule.kind === "set" && rule.name === set.name)

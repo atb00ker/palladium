@@ -163,6 +163,7 @@ export const RulesEditor: FC<RulesEditorProps> = ({
           profile={profile}
           title={profileTitle(overview, profile)}
           draft={draft}
+          sets={overview.sets}
           onClose={() => setOpen(null)}
           onApplied={() => {
             setOpen(null);

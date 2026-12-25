@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use palladium_domain::features::Coverage;
@@ -75,6 +76,7 @@ struct Overview {
     abstractions: Vec<String>,
     applications: Applications,
     sets: Vec<StoredSet>,
+    set_users: BTreeMap<String, Vec<String>>,
     set_problems: Vec<SetProblem>,
     orphan_rules: Vec<OrphanRules>,
     setup: Setup,
@@ -142,12 +144,27 @@ impl Overview {
         let discovery = system.discover();
         let set_problems = system.set_problems(&discovery.profiles);
         let orphan_rules = system.orphan_rules(&discovery.profiles);
+        let sets = system.sets();
+        let set_users = sets
+            .iter()
+            .map(|stored| (&stored.filename, &stored.set.name))
+            .chain(
+                set_problems
+                    .iter()
+                    .filter_map(|set| Some((&set.filename, set.name.as_ref()?))),
+            )
+            .filter_map(|(file, name)| {
+                let users = system.set_users(name).ok()?;
+                Some((file.clone(), users))
+            })
+            .collect();
         Self {
             discovery,
             coverage: system.coverage().ok(),
             abstractions: system.abstractions(),
             applications: system.applications(),
-            sets: system.sets(),
+            sets,
+            set_users,
             set_problems,
             orphan_rules,
             setup: system.setup(),
@@ -173,6 +190,7 @@ pub(crate) fn empty_overview(problem: &str) -> Result<Value, Failure> {
         abstractions: Vec::new(),
         applications: Applications::default(),
         sets: Vec::new(),
+        set_users: BTreeMap::new(),
         set_problems: Vec::new(),
         orphan_rules: Vec::new(),
         setup,

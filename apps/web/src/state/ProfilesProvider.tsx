@@ -6,6 +6,7 @@ import {
   type Mode,
   type Overview,
   type Profile,
+  type Request,
   type Rule,
   type SavedSet,
   type StoredSet,
@@ -39,7 +40,7 @@ type ProfilesContextValue = {
   saveDraft: (profile: Profile, rules: Rule[]) => void;
   discardDraft: (filename: string) => void;
   /** Applies the draft of a profile. Rejects with the engine's reason. */
-  applyDraft: (profile: Profile, acceptHighImpact: boolean) => Promise<void>;
+  applyDraft: (profile: Profile, request: Request) => Promise<void>;
   /** Gives apps a profile with these rules. Rejects with the engine's reason, as do the others. */
   addApps: (addition: Addition) => Promise<void>;
   removeApp: (profile: Profile) => Promise<void>;
@@ -108,19 +109,12 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
       setLoading(false);
       setApplying(true);
     };
-    const applyDraft = async (profile: Profile, acceptHighImpact: boolean) => {
-      const draft = drafts[profile.filename];
-      if (!draft) return;
+    const applyDraft = async (profile: Profile, request: Request) => {
       startApplying();
       try {
         const applied = isPractice
-          ? { ...profile, rules: draft.rules }
-          : await api.apply({
-              filename: profile.filename,
-              revision: draft.revision,
-              rules: draft.rules,
-              accept_high_impact: acceptHighImpact,
-            });
+          ? { ...profile, rules: request.rules }
+          : await api.apply(request);
         if (isPractice) {
           setPracticeOverview((current) => replaceProfile(current, applied));
         } else {

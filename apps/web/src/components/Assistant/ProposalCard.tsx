@@ -3,17 +3,26 @@ import Button from "@web/components/Button/Button";
 import { Notice } from "@web/components/Layout/Notice";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { RuleRow } from "@web/components/Rules/RuleRow";
+import { impactReviewKey, ruleKey, ruleSetFor } from "@web/rules/changes";
 import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
+import { useImpactAcceptance } from "@web/state/useImpactAcceptance";
 import { type FC, useState } from "react";
 
 export const ProposalCard: FC<{ proposal: Proposal }> = ({ proposal }) => {
   const { applyProposal, dismissProposal } = useAssistant();
-  const { isApplying } = useProfiles();
-  const [isAccepted, setAccepted] = useState(false);
+  const { isApplying, overview } = useProfiles();
+  const sets = overview?.sets ?? [];
   const [isWaiting, setWaiting] = useState(false);
   const [failure, setFailure] = useState<{ isCancelled: boolean; text: string } | null>(null);
-  const highImpact = proposal.added.filter(({ review }) => review.impact === "high").length;
+  const impactful = proposal.added.filter(({ review }) => review.impact === "high");
+  const highImpact = impactful.length;
+  const { isAccepted, setAccepted } = useImpactAcceptance(
+    impactReviewKey(
+      impactful.map(({ rule }) => rule),
+      sets
+    )
+  );
   const isReady = !proposal.problem && !isApplying && (highImpact === 0 || isAccepted);
 
   const attempt = async (work: () => Promise<void>) => {
@@ -38,10 +47,22 @@ export const ProposalCard: FC<{ proposal: Proposal }> = ({ proposal }) => {
       {proposal.added.length + proposal.removed.length > 0 && (
         <ul className="row-list" aria-label="Changes">
           {proposal.added.map(({ rule, review }) => (
-            <RuleRow key={JSON.stringify(rule)} rule={rule} review={review} change="added" />
+            <RuleRow
+              key={ruleKey(rule)}
+              rule={rule}
+              review={review}
+              change="added"
+              set={ruleSetFor(rule, sets)}
+            />
           ))}
           {proposal.removed.map(({ rule, review }) => (
-            <RuleRow key={JSON.stringify(rule)} rule={rule} review={review} change="removed" />
+            <RuleRow
+              key={ruleKey(rule)}
+              rule={rule}
+              review={review}
+              change="removed"
+              set={ruleSetFor(rule, sets)}
+            />
           ))}
         </ul>
       )}

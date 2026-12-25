@@ -98,6 +98,7 @@ export const PRACTICE: Overview = {
     .slice(0, 1)
     .map(({ set }) => practiceSet(set)),
   set_problems: [],
+  set_users: {},
   orphan_rules: [],
   profiles,
   applications: {

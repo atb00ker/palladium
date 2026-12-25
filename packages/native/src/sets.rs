@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use palladium_domain::Refusal;
 use palladium_domain::policy::{Source, declared_labels, digest, with_local};
-use palladium_domain::rule::{set_file, set_include};
+use palladium_domain::rule::{Rule, set_file, set_include};
 use palladium_domain::set::RuleSet;
 use serde::Serialize;
 
@@ -46,6 +46,43 @@ struct SetUpdate<'a> {
 }
 
 impl System {
+    /// Profile filenames using this set, including files Palladium leaves read-only.
+    pub fn set_users(&self, name: &str) -> Result<Vec<String>, Error> {
+        Ok(self
+            .users(name, Trust::Any)?
+            .into_iter()
+            .map(|(filename, _)| filename)
+            .collect())
+    }
+
+    /// Captures the versions behind a rule list for an operation that needs review.
+    pub fn set_revisions(&self, rules: &[Rule]) -> Result<BTreeMap<String, String>, Error> {
+        Ok(self
+            .rule_sets(rules, Trust::Any)?
+            .into_iter()
+            .map(|stored| (stored.set.name, stored.revision))
+            .collect())
+    }
+
+    pub(crate) fn rule_sets(&self, rules: &[Rule], trust: Trust) -> Result<Vec<StoredSet>, Error> {
+        let mut sets = Vec::new();
+        for rule in rules {
+            if let Rule::Set(rule) = rule {
+                let stored = self.read_set(&set_file(&rule.name)?, trust)?;
+                // Another spelling reads the same file, but hides who uses the set.
+                if stored.set.name != rule.name {
+                    return Err(Refusal::new(format!(
+                        "The rule set is called {}.",
+                        stored.set.name
+                    ))
+                    .into());
+                }
+                sets.push(stored);
+            }
+        }
+        Ok(sets)
+    }
+
     /// Every rule set that can be read, by name. Edited ones are left to an administrator.
     pub fn sets(&self) -> Vec<StoredSet> {
         let mut sets: Vec<StoredSet> = fs::read_dir(self.set_folder())
@@ -75,7 +112,7 @@ impl System {
         }
         for profile in profiles {
             for rule in &profile.rules {
-                if let palladium_domain::rule::Rule::Set(rule) = rule
+                if let Rule::Set(rule) = rule
                     && let Ok(file) = set_file(&rule.name)
                 {
                     let (name, users) = files.entry(file).or_default();
@@ -127,7 +164,7 @@ impl System {
             }
         }
         let check = Source::parse("check", CHECK.into())?;
-        self.check_rules(&check, &saved.set.rules, trust)?;
+        self.check_rules(&check, &saved.set.rules, &BTreeMap::new(), trust)?;
         let mut plan = Plan::default();
         let duplicates = self.label_collisions();
         let running = self.running();
@@ -298,6 +335,22 @@ impl System {
     fn set_folder(&self) -> PathBuf {
         self.profiles.join("abstractions/palladium")
     }
+}
+
+pub(crate) fn check_set_revisions(
+    sets: &[StoredSet],
+    revisions: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    for stored in sets {
+        if revisions.get(&stored.set.name) != Some(&stored.revision) {
+            return Err(Refusal::new(format!(
+                "Review the current rules in {} before applying this change.",
+                stored.set.name
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// `policy` with the new text of a set in place of its include, before it is on disk.

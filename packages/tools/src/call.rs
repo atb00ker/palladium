@@ -281,6 +281,7 @@ impl Desk<'_> {
         let request = Request {
             filename: profile.filename,
             revision: profile.revision,
+            set_revisions: self.system.set_revisions(&rules)?,
             rules,
             accept_high_impact: false,
         };
@@ -311,6 +312,7 @@ impl Desk<'_> {
                 .iter()
                 .map(|path| resolve(path))
                 .collect::<Result<_, _>>()?,
+            set_revisions: self.system.set_revisions(&rules)?,
             rules,
             accept_high_impact: false,
         };
