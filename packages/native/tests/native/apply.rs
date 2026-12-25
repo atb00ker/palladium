@@ -28,7 +28,11 @@ fn applies_and_removes_a_rule() {
         0o644
     );
     machine.change(json!([])).unwrap();
-    assert!(!machine.local().exists());
+    assert_eq!(
+        fs::read_to_string(machine.local()).unwrap(),
+        "\n# Palladium rules v1 new []\n"
+    );
+    assert!(machine.system.show(FILENAME).unwrap().rules.is_empty());
     assert_eq!(
         fs::read_to_string(machine.system.profiles.join(FILENAME)).unwrap(),
         BASE
@@ -49,7 +53,7 @@ fn keeps_administrator_content_and_permissions() {
     machine.change(json!([])).unwrap();
     assert_eq!(
         fs::read_to_string(machine.local()).unwrap(),
-        "/existing rw,"
+        "/existing rw,\n# Palladium rules v1 existing []\n"
     );
     assert_eq!(
         fs::metadata(machine.local()).unwrap().permissions().mode() & 0o777,

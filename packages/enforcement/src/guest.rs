@@ -469,6 +469,8 @@ fn check() -> Outcome<usize> {
         }
         failures += usize::from(!problems.is_empty());
     }
+    check_cached_reload(&system)?;
+    writeln!(io::stdout(), "ok     cached startup after clearing rules")?;
     failures += usize::from(!check_unsupported(&system)?);
     let problems = check_program(&system, peer.id())?;
     writeln!(io::stdout(), "added program: {problems:?}")?;
@@ -480,7 +482,7 @@ fn check() -> Outcome<usize> {
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 3)
+    Ok(cases.len() + 4)
 }
 
 fn start_bus() -> Outcome {
@@ -525,10 +527,54 @@ fn run(system: &System, case: &Case) -> Outcome<Vec<String>> {
         problems.push(refusal);
     }
     compare(case, "removed", |(_, before, _)| *before, &mut problems)?;
-    if Path::new("/etc/apparmor.d/local").join(FILENAME).exists() {
-        problems.push("the local file is still there".to_owned());
+    if !system.show(FILENAME)?.rules.is_empty() {
+        problems.push("the profile still lists managed rules".to_owned());
     }
     Ok(problems)
+}
+
+/// Repeat the distribution loader's cached load after removing the last managed grant.
+fn check_cached_reload(system: &System) -> Outcome {
+    let path = format!("/etc/apparmor.d/{FILENAME}");
+    let cache = "/run/palladium-cache";
+    let cached_load = || -> Outcome {
+        let output = Command::new("/usr/sbin/apparmor_parser")
+            .args(["--replace", "--write-cache", "--cache-loc", cache, &path])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    };
+    let grant = json!([{"kind": "file", "path": "/srv/photos/one", "access": "read"}]);
+    let can_read = || -> Outcome<bool> {
+        Ok(Command::new(PROBE)
+            .args(["read", "/srv/photos/one"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    install_profile("abi <abi/4.0>,", "")?;
+    if let Some(refusal) = apply(system, &grant)? {
+        return Err(refusal.into());
+    }
+    cached_load()?;
+    cached_load()?;
+    if !can_read()? {
+        return Err("The cached profile lost the test grant.".into());
+    }
+    if let Some(refusal) = apply(system, &json!([]))? {
+        return Err(refusal.into());
+    }
+    if can_read()? {
+        return Err("The immediate reload kept the removed grant.".into());
+    }
+    cached_load()?;
+    if can_read()? {
+        return Err("The startup loader restored the removed grant.".into());
+    }
+    Ok(())
 }
 
 fn compare(
