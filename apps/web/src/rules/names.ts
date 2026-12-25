@@ -15,11 +15,15 @@ export function visiblePath(text: string): string {
 
 /** What a person calls the app a profile is for. */
 export function profileTitle(overview: Overview, profile: Profile): string {
+  if ((profile.declarations?.length ?? 0) > 1) return visiblePath(profile.filename);
   const name = overview.applications.subjects[profile.filename]?.name;
   return visiblePath(name ?? baseName(profile.app ?? profile.name));
 }
 
 export function profilePath(overview: Overview, profile: Profile): string {
+  if ((profile.declarations?.length ?? 0) > 1) {
+    return visiblePath(`/etc/apparmor.d/${profile.filename}`);
+  }
   return visiblePath(
     profile.app ??
       overview.applications.subjects[profile.filename]?.path ??

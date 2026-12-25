@@ -19,11 +19,13 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
   const words = query.trim().toLowerCase();
   const found = overview.profiles
     .filter((profile) => isLimiting(overview, profile))
-    .filter((profile) =>
-      `${profileTitle(overview, profile)} ${profile.name} ${profile.filename}`
-        .toLowerCase()
-        .includes(words)
-    )
+    .filter((profile) => {
+      const names = [profileTitle(overview, profile), profile.name, profile.filename];
+      for (const declaration of profile.declarations ?? []) {
+        names.push(declaration.label, ...declaration.attachments);
+      }
+      return names.join(" ").toLowerCase().includes(words);
+    })
     .filter((profile) => origin === "all" || group(overview, profile) === origin);
   const of = (origin: string) => found.filter((profile) => group(overview, profile) === origin);
   const groups = [

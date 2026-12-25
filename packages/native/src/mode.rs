@@ -62,6 +62,15 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    pub(crate) fn observed_status(&self, name: &str) -> Status {
+        match self.modes.get(name).map(String::as_str) {
+            Some("enforce") => Status::On,
+            Some("complain") => Status::Watching,
+            None if self.excludes(name) => Status::Inactive,
+            _ => Status::Unknown,
+        }
+    }
+
     pub(crate) fn excludes(&self, name: &str) -> bool {
         !self.is_partial && !self.modes.contains_key(name)
     }

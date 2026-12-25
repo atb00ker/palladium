@@ -8,9 +8,11 @@ use std::process::Stdio;
 
 use palladium_domain::Refusal;
 use palladium_domain::app::App;
+use palladium_domain::attachment::Attachment;
 use palladium_domain::features::Coverage;
 use palladium_domain::policy::{
-    Policy, Source, declared_labels, is_loadable_profile_filename, is_profile_filename,
+    Policy, Source, declarations, declared_labels, is_loadable_profile_filename,
+    is_profile_filename,
 };
 use palladium_domain::rule::Rule;
 use serde::Serialize;
@@ -36,8 +38,19 @@ pub struct Profile {
     /// Rules outside Palladium, in plain language.
     pub existing: Vec<String>,
     pub sources: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declarations: Vec<ProfileDeclaration>,
     /// The program, when Palladium added this profile.
     pub app: Option<String>,
+}
+
+/// An individual label in a file that Palladium leaves read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProfileDeclaration {
+    pub label: String,
+    pub attachments: Vec<String>,
+    pub status: Status,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +210,7 @@ impl System {
             problem: None,
             existing: explanation.rules,
             sources: explanation.text,
+            declarations: Vec::new(),
         })
     }
 
@@ -307,8 +321,28 @@ impl System {
     }
 
     fn describe(&self, filename: String, running: Option<&Running>) -> Profile {
-        self.read(&filename, running)
-            .unwrap_or_else(|error| Profile {
+        self.read(&filename, running).unwrap_or_else(|error| {
+            let text = read_policy(&self.profiles.join(&filename), Trust::Any).unwrap_or_default();
+            let declarations = declarations(&text)
+                .into_iter()
+                .map(|declaration| {
+                    let text = String::from_utf8_lossy(declaration.text).into_owned();
+                    let attachments = Attachment::read(text.trim_start())
+                        .into_iter()
+                        .find(|item| item.name == declaration.label)
+                        .map_or_else(Vec::new, |item| item.paths);
+                    let status = running.map_or(Status::Unknown, |running| {
+                        running.observed_status(&declaration.label)
+                    });
+                    ProfileDeclaration {
+                        label: declaration.label,
+                        attachments,
+                        status,
+                        text,
+                    }
+                })
+                .collect();
+            Profile {
                 name: filename.clone(),
                 rules: Vec::new(),
                 revision: String::new(),
@@ -321,11 +355,11 @@ impl System {
                 }),
                 existing: Vec::new(),
                 app: None,
-                sources: read_policy(&self.profiles.join(&filename), Trust::Any)
-                    .map(|source| String::from_utf8_lossy(&source).into_owned())
-                    .unwrap_or_default(),
+                sources: String::from_utf8_lossy(&text).into_owned(),
+                declarations,
                 filename,
-            })
+            }
+        })
     }
 
     fn problem(&self) -> Option<&'static str> {
@@ -380,6 +414,9 @@ impl Profile {
     fn note_collision(&mut self, collisions: &BTreeMap<String, String>) {
         if let Some(reason) = collisions.get(&self.filename) {
             self.status = Some(Status::Unknown);
+            for declaration in &mut self.declarations {
+                declaration.status = Status::Unknown;
+            }
             self.problem = Some(reason.clone());
         }
     }

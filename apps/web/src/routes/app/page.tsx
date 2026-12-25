@@ -10,7 +10,7 @@ import { LimitsNotice } from "@web/components/Limits/LimitsNotice";
 import { LimitsSwitch } from "@web/components/Limits/LimitsSwitch";
 import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { BuiltInRules } from "@web/components/Rules/BuiltInRules";
-import { PolicyText } from "@web/components/Rules/PolicyText";
+import { ProfileSource } from "@web/components/Rules/ProfileSource";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import { SetProblems } from "@web/components/Sets/SetProblems";
 import path from "@web/routes/path";
@@ -31,12 +31,13 @@ const AppView: FC = () => {
   const { overview, isPractice, removeApp, isApplying } = useProfiles();
   const [isRemoving, setRemoving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("Your Rules");
+  const [selectedTab, setTab] = useState<Tab>();
 
   if (!overview) return null;
   const profile = overview.profiles.find((item) => item.filename === filename);
   if (!profile) return <Navigate to={path.home} replace />;
   const problem = profile.problem ?? overview.problem;
+  const tab = selectedTab ?? (profile.declarations?.length ? "Source Text" : "Your Rules");
   const title = profileTitle(overview, profile);
   const programPath = profilePath(overview, profile);
   const blocked = activity?.blocked?.filter((item) => item.filename === filename).length ?? 0;
@@ -110,15 +111,7 @@ const AppView: FC = () => {
       )}
       {tab === "Blocked" && <BlockedTab title={title} filename={profile.filename} />}
       {tab === "Built-In Rules" && <BuiltInRules rules={profile.existing} />}
-      {tab === "Source Text" && (
-        <div className="page-body">
-          <p className="hint">The profile and local rules AppArmor reads for this app.</p>
-          <PolicyText
-            label="Source Text"
-            text={profile.sources || "# This file cannot be shown."}
-          />
-        </div>
-      )}
+      {tab === "Source Text" && <ProfileSource profile={profile} />}
     </>
   );
 };
