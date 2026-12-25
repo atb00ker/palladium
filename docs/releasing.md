@@ -2,7 +2,7 @@
 
 Only the owner releases. A tag builds and tests everything and leaves a **draft** on the [releases page](https://github.com/atb00ker/palladium/releases). Nothing is public until someone publishes the draft.
 
-1. Set the same version in `Cargo.toml`, `package.json`, `apps/web/package.json`, `apps/dca/package.json` and `apps/dca/tauri.conf.json`. Run `cargo check` to update `Cargo.lock`, then merge.
+1. Set the same version in `Cargo.toml`, `package.json`, `apps/web/package.json`, `apps/dca/package.json` and `apps/dca/tauri.conf.json`. Run `cargo check` to update `Cargo.lock`, then merge. For `1.0.0`, also [turn the release wait for dependencies back on](dependency-updates.md#turning-the-wait-back-on).
 2. To rehearse, start the [Release workflow](https://github.com/atb00ker/palladium/actions/workflows/release.yml) by hand on `main`. It does everything except the draft and attaches the files as `release`.
 3. Tag the commit on `main` and push the tag.
 
