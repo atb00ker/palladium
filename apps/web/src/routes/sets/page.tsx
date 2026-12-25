@@ -25,11 +25,6 @@ const SetsPage: FC = () => {
           <h1 className="font-semibold text-xl">Shared Rules</h1>
           <InfoButton topic="Rule Set" />
         </div>
-        <p className="hint max-w-2xl">
-          Write rules once and use them in many applications. Changing a set changes every
-          application that follows it. Sets marked as default are chosen for each application you
-          add.
-        </p>
       </header>
       {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}
       <SetProblems overview={overview} />

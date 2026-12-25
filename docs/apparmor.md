@@ -41,13 +41,24 @@ A profile can incorporate variables, abstractions shared by many profiles, alias
 
 Rules normally accumulate at equal priority. An explicit deny takes precedence over an overlapping allow at that priority, even if the allow appears later. Some newer policy versions support different priorities, which can change this result. An existing deny may therefore make a new allow ineffective. Removing a Palladium rule restores the other policy's decision. For a block, that may mean renewed access.
 
-AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. **Only Files Owned by the User Running the App** adds the `owner` qualifier.
+AppArmor works with paths as seen by the confined process. Symlink targets, bind mounts, private mount namespaces and alternate hard links matter. Use the resolved path from the denial when possible. The editor treats names literally and rejects wildcard syntax, hidden controls, ambiguous components, root and conflicting scopes. A file choice targets a path even if the object is later replaced. Folder permissions can cover other users' files. **Only Files Owned by the User Running the Application** adds the `owner` qualifier.
 
 **Protect the Folder Location** is available for Read Only and Block Access when the rule covers all owners. It adds write restrictions to the parent folder entries and denies mounts from the matched paths and their parent folders. It can affect apps that organize or mount folders, so review the generated rules before applying. This choice needs AppArmor mount mediation. It leaves browser and application sandbox settings in place. AppArmor evaluates the selected paths, so the setting does not establish a single permission for every name that can refer to the same data.
 
 **Built-In Rules** summarizes common file permissions, IP and Unix socket rules, capabilities and shared includes. The list reflects declarations on disk, including the pre-existing part of the local file. It does not evaluate conditions, expand every abstraction or query a process for its effective privileges. **Source Text** shows advanced syntax as written. **Your Rules** holds the rules Palladium manages, saved and pending.
 
 A useful exception is allowing a photo library while blocking a private album. Add a recursive read grant on Pictures, then a recursive block on Pictures/Private. The album name may remain visible at the top level. A grant inside a broader explicit block cannot undo it. Narrow the broader rule instead. These folder choices generate AppArmor glob patterns automatically. No regular expression or wildcard input is needed.
+
+## Handwritten Profiles and Shared Rules
+
+Open an application and choose **Your Rules**. Select the profile by its full label. For a named profile, the attachment below the selector shows which executables it matches.
+
+- **Only This Profile** adds a private local include to that declaration on the first save. Later edits change the private rules. Existing includes, comments and sibling profiles stay in place. A grant here cannot override an explicit denial in a shared file at the same priority.
+- **Open Shared Rules** opens the included file. You can also find it under **Shared Rules → Installed Abstractions**. Expand **Used By** to visit referring profiles. Review lists the profiles AppArmor found affected by the actual change.
+- Under **Path Rules**, search for a path or permission. The pencil changes the permission on that exact pattern. A trailing `/**` covers the contents recursively. A trailing `/*` stops at a slash. Neither adds a separate grant for the folder itself. To choose a different path, remove the original rule and add a new one before reviewing.
+- The editor recognizes simple allow rules with `r`, `rw`, `rwk`, `rm`, `ix`, `mix` or `rwixk` and denials with `r`, `w` or `rw`. Inherited execution keeps the current profile. Read access alone leaves other grants in place. **Source Text** shows declarations that stay unchanged, including complex process and mount rules.
+
+Direct editing requires a top-level administrator-maintained abstraction or a simple profile file with distinct labels. Palladium checks package ownership before writing. Files with nested profiles or unsupported flags can still be inspected. A multi-profile file has no independent startup mode switches.
 
 ## Areas of AppArmor Policy
 

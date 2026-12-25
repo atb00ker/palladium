@@ -17,6 +17,14 @@ The desktop compares the kernel's reported mode with the saved mode. A label and
 
 A review expands named rule sets and sends their revisions with the requested app change. The helper checks those revisions again before applying it. A shared set's own save review lists its additions, removals and affected apps. A removed restriction is marked because it can restore access.
 
+## Review Handwritten Policy
+
+The desktop sends the profile filename and label or the abstraction name with the revision, typed rules and any path edits. A path edit identifies an existing entry by position. The helper derives its original pattern and owner qualifier from disk. The authorization summary identifies the target and includes a digest of the request.
+
+The helper checks package ownership and snapshots profile sources, startup markers, local files, abstractions, feature ABIs and tunables. The proposed includes resolve in a private directory. AppArmor preprocesses each loadable root against both trees, then checks the names and compiles each affected file. A private edit must affect exactly the selected label. A shared edit must have at least one affected profile. Review the list, current text and proposed text before applying.
+
+The helper refuses a stale revision, unknown ownership, unresolved include or incompatible loaded mode. It prepares the original and replacement policies before writing. A new private include is installed after its local file. Recovery restores the previous files in reverse order and reloads the original policies for the affected active profiles.
+
 ## Recover an Interrupted Change
 
 After a profile file disappears, the Apps page lists the saved local rules and suggests matching profiles. Choose the app and review the recovered rules as a normal draft. The local file stays available for inspection.
