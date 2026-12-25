@@ -4,7 +4,7 @@ The **Assistant** page answers questions about your apps and turns what you ask 
 
 ## Set It Up
 
-1. Open **Assistant** and pick a provider.
+1. Open the three-dot menu next to **Palladium**, choose **Assistant**, and pick a provider.
 2. Paste a key from that provider. **Ollama on This Machine** needs none.
 3. Pick a model that can use tools. **Load Models** lists what your key can use, and shows that the connection works.
 

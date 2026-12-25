@@ -29,7 +29,6 @@ const PAGES = [
   { to: path.apps, label: "Applications", icon: LuGrid2X2 },
   { to: path.blocked, label: "Blocked Actions", icon: LuBan },
   { to: path.sets, label: "Shared Rules", icon: LuLayers },
-  { to: path.assistant, label: "Assistant", icon: LuSparkles },
   { to: path.system, label: "This Machine", icon: LuActivity },
 ];
 
@@ -39,10 +38,6 @@ export const Sidebar: FC = () => {
   const { proposals } = useAssistant();
   const { activity } = useActivity();
   const blocked = activity?.blocked?.filter((item) => !item.was_allowed).length ?? 0;
-  const badges: Record<string, { count: number; label: string }> = {
-    [path.assistant]: { count: proposals.length, label: "waiting" },
-    [path.blocked]: { count: blocked, label: "blocked" },
-  };
   const [query, setQuery] = useState("");
   const { filter, setFilter } = useAppGroups();
   const more = useRef<HTMLDetailsElement>(null);
@@ -114,6 +109,28 @@ export const Sidebar: FC = () => {
             <LuEllipsis aria-hidden />
           </summary>
           <div className="absolute right-0 z-20 mt-1 min-w-44 rounded-md border border-line bg-white p-1 shadow-lg dark:bg-slate-900">
+            <NavLink
+              to={path.assistant}
+              className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
+              onClick={(event) => {
+                if (
+                  event.button !== 0 ||
+                  event.altKey ||
+                  event.ctrlKey ||
+                  event.metaKey ||
+                  event.shiftKey
+                )
+                  return;
+                if (more.current) {
+                  more.current.open = false;
+                  more.current.querySelector("summary")?.focus();
+                }
+              }}
+            >
+              <LuSparkles aria-hidden className="size-4 shrink-0" />
+              Assistant
+              <CountBadge count={proposals.length} label="waiting" />
+            </NavLink>
             <button
               type="button"
               disabled={isApplying}
@@ -134,7 +151,7 @@ export const Sidebar: FC = () => {
           >
             <page.icon aria-hidden className="size-4 shrink-0" />
             {page.label}
-            <CountBadge {...badges[page.to]} />
+            {page.to === path.blocked && <CountBadge count={blocked} label="blocked" />}
           </NavLink>
         ))}
       </nav>
