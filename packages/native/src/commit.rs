@@ -62,6 +62,7 @@ impl System {
         let mode = self.mode(&request.filename, &policy.source);
         let compile = |text: &[u8]| -> Result<Load, Error> {
             Ok(Load {
+                filename: request.filename.clone(),
                 name: name.clone(),
                 binary: self.compile(text, mode)?,
                 mode,

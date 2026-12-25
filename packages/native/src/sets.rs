@@ -6,14 +6,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use palladium_domain::Refusal;
-use palladium_domain::policy::{Policy, Source, digest};
-use palladium_domain::rule::{render, set_file, set_include};
+use palladium_domain::policy::{Source, declared_labels, digest, with_local};
+use palladium_domain::rule::{set_file, set_include};
 use palladium_domain::set::RuleSet;
 use serde::Serialize;
 
 use crate::change::{Removal, SavedSet, check_revision};
 use crate::files::{Trust, check_folder, read_policy};
-use crate::mode::Mode;
+use crate::mode::{Mode, Running};
 use crate::plan::{FileChange, Load, Plan};
 use crate::{Error, System};
 
@@ -76,22 +76,24 @@ impl System {
         let check = Source::parse("check", CHECK.into())?;
         self.check_rules(&check, &saved.set.rules, trust)?;
         let mut plan = Plan::default();
-        for (filename, policy) in self.users(&saved.set.name, trust)? {
-            self.verify(&policy.source.alone(&render(&saved.set.rules)?))?;
-            let mode = self.mode(&filename, &policy.source);
-            let compile = |text: &[u8]| -> Result<Load, Error> {
-                Ok(Load {
-                    name: policy.source.name.clone(),
-                    binary: self.compile(text, mode)?,
-                    mode,
-                })
-            };
-            let current = policy.preview(policy.local.as_deref());
-            let changed = compile(&inline(&current, &file, &text))?;
-            // An app whose limits are off reads the set when they are turned on.
-            if mode != Mode::Off {
-                plan.load.push(changed);
-                plan.undo_load.push(compile(&current)?);
+        let duplicates = self.label_collisions();
+        let running = self.running();
+        for (filename, local) in self.users(&saved.set.name, trust)? {
+            if let Some(problem) = duplicates.get(&filename) {
+                return Err(Refusal::new(problem.clone()).into());
+            }
+            match self.plan_set_user(&filename, &local, &file, &text, trust, running.as_ref()) {
+                Ok(Some((changed, current))) => {
+                    plan.load.push(changed);
+                    plan.undo_load.push(current);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Refusal::new(format!(
+                        "Cannot update the rule set for {filename}. {error}"
+                    ))
+                    .into());
+                }
             }
         }
         let before = current
@@ -103,6 +105,45 @@ impl System {
             Some(text.into_bytes()),
         )?);
         Ok(plan)
+    }
+
+    fn plan_set_user(
+        &self,
+        filename: &str,
+        local: &[u8],
+        file: &str,
+        text: &str,
+        trust: Trust,
+        running: Option<&Running>,
+    ) -> Result<Option<(Load, Load)>, Error> {
+        let policy = match self.inspect(filename, trust) {
+            Ok(policy) => policy,
+            Err(_) => {
+                let vendor = read_policy(&self.profiles.join(filename), trust)?;
+                let candidate = with_local(&vendor, filename, &inline(local, file, text))
+                    .ok_or_else(|| Error::refused("Cannot verify the local include offline."))?;
+                // Verify a dependent we cannot safely reload before it next reads the set.
+                self.verify(&candidate)?;
+                return Ok(None);
+            }
+        };
+        self.verify(&policy.source.alone(text))?;
+        let mode = self.mode(filename, &policy.source);
+        let compile = |text: &[u8]| -> Result<Load, Error> {
+            Ok(Load {
+                filename: filename.to_owned(),
+                name: policy.source.name.clone(),
+                binary: self.compile(text, mode)?,
+                mode,
+            })
+        };
+        let current = policy.preview(policy.local.as_deref());
+        let changed = compile(&inline(&current, file, text))?;
+        if mode == Mode::Off || running.is_some_and(|running| running.excludes(&policy.source.name))
+        {
+            return Ok(None);
+        }
+        Ok(Some((changed, compile(&current)?)))
     }
 
     pub(crate) fn write_set(&self, saved: &SavedSet) -> Result<(), Error> {
@@ -120,7 +161,10 @@ impl System {
         self.check_impact(&current, &saved.set.rules, saved.accept_high_impact)?;
         self.check_targets(&saved.set.rules)?;
         for profile in &plan.load {
-            self.check_loaded(&profile.name, profile.mode)?;
+            self.check_loaded(&profile.name, profile.mode)
+                .map_err(|error| {
+                    Refusal::new(format!("Cannot reload {}. {error}", profile.filename))
+                })?;
         }
         let folder = self.set_folder();
         match fs::create_dir(&folder) {
@@ -137,9 +181,14 @@ impl System {
         check_revision(&stored.revision, &removal.revision)?;
         let users = self.users(&stored.set.name, Trust::Administrator)?;
         if !users.is_empty() {
-            let names: Vec<&str> = users
-                .iter()
-                .map(|(_, policy)| policy.source.name.as_str())
+            let names: Vec<String> = users
+                .into_iter()
+                .map(|(filename, _)| {
+                    read_policy(&self.profiles.join(&filename), Trust::Administrator)
+                        .ok()
+                        .and_then(|text| declared_labels(&text).into_iter().next())
+                        .unwrap_or(filename)
+                })
                 .collect();
             return Err(Refusal::new(format!(
                 "Take this rule set out of these apps first: {}.",
@@ -156,20 +205,27 @@ impl System {
     }
 
     /// Every profile that uses the set called `name`.
-    fn users(&self, name: &str, trust: Trust) -> Result<Vec<(String, Policy)>, Error> {
+    fn users(&self, name: &str, trust: Trust) -> Result<Vec<(String, Vec<u8>)>, Error> {
         let file = set_file(name)?;
         let include = set_include(&file);
         let mut users = Vec::new();
-        for filename in self.profile_names() {
-            let local = read_policy(&self.profiles.join("local").join(&filename), Trust::Any);
-            let is_user = local.is_ok_and(|local| {
-                String::from_utf8_lossy(&local)
-                    .lines()
-                    .any(|line| line == include)
-            });
-            if is_user {
-                let policy = self.inspect(&filename, trust)?;
-                users.push((filename, policy));
+        for filename in self.loadable_profile_names() {
+            let path = self.profiles.join("local").join(&filename);
+            let local = match read_policy(&path, trust) {
+                Ok(content) => content,
+                Err(Error::Access(error)) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(Refusal::new(format!(
+                        "Cannot check whether {filename} uses this rule set. {error}"
+                    ))
+                    .into());
+                }
+            };
+            if local
+                .split(|byte| *byte == b'\n')
+                .any(|line| line.trim_ascii() == include.as_bytes())
+            {
+                users.push((filename, local));
             }
         }
         Ok(users)

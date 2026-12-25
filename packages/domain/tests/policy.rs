@@ -203,3 +203,24 @@ fn separates_existing_rules_from_managed_ones() {
     assert!(explanation.text.contains("priority=1"));
     assert!(!explanation.text.contains("/home/example"));
 }
+
+#[test]
+fn distinguishes_loader_backups_from_editing_exclusions() {
+    use palladium_domain::policy::is_loadable_profile_filename;
+
+    for ignored in [
+        "tool.dpkg-new",
+        "tool.dpkg-extra",
+        "tool.rpmnew",
+        "tool.rpmsave",
+        "tool.pacnew",
+        "tool.pacsave",
+        "tool.orig",
+        "tool.rej",
+        "tool~",
+    ] {
+        assert!(!is_loadable_profile_filename(ignored), "{ignored}");
+    }
+    assert!(is_loadable_profile_filename("tool.bak"));
+    assert!(is_loadable_profile_filename("tool.old"));
+}

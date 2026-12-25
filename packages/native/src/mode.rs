@@ -61,6 +61,12 @@ pub(crate) struct Running {
     is_partial: bool,
 }
 
+impl Running {
+    pub(crate) fn excludes(&self, name: &str) -> bool {
+        !self.is_partial && !self.modes.contains_key(name)
+    }
+}
+
 impl Mode {
     pub(crate) fn kernel_word(self) -> &'static str {
         match self {
@@ -190,6 +196,7 @@ impl System {
         let text = policy.preview(policy.local.as_deref());
         let compile = |mode| -> Result<Load, Error> {
             Ok(Load {
+                filename: switch.filename.clone(),
                 name: source.name.clone(),
                 binary: self.compile(&text, mode)?,
                 mode,
@@ -284,6 +291,10 @@ impl Marker {
 
     pub(crate) fn install(&self) -> Result<(), Error> {
         self.set(self.after.as_deref())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(crate) fn restore(&self) -> Result<(), Error> {

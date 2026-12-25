@@ -107,8 +107,7 @@ impl System {
     /// The programs each profile file is for. Disabled files count: turning one back on would
     /// otherwise clash with a new profile.
     pub(crate) fn attachments(&self) -> Vec<(String, Vec<Attachment>)> {
-        self.profile_names()
-            .into_iter()
+        self.loadable_profile_names()
             .map(|filename| {
                 let text = read_policy(&self.profiles.join(&filename), Trust::Any);
                 let text = text.unwrap_or_default();

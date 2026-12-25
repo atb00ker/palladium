@@ -87,6 +87,12 @@ impl System {
             .collect()
     }
 
+    pub(crate) fn loadable_profile_names(&self) -> impl Iterator<Item = String> {
+        self.profile_names()
+            .into_iter()
+            .filter(|name| is_loadable_profile_filename(name))
+    }
+
     pub fn show(&self, filename: &str) -> Result<Profile, Error> {
         let mut profile = self.read(filename, self.running().as_ref())?;
         profile.note_collision(&self.label_collisions());
@@ -100,13 +106,9 @@ impl System {
         }
     }
 
-    fn label_collisions(&self) -> BTreeMap<String, String> {
+    pub(crate) fn label_collisions(&self) -> BTreeMap<String, String> {
         let mut declarations = BTreeMap::<String, Vec<String>>::new();
-        for filename in self
-            .profile_names()
-            .into_iter()
-            .filter(|name| is_loadable_profile_filename(name))
-        {
+        for filename in self.loadable_profile_names() {
             if let Ok(text) = read_policy(&self.profiles.join(&filename), Trust::Any) {
                 for label in declared_labels(&text) {
                     declarations
