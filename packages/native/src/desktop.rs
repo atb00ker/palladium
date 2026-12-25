@@ -289,8 +289,9 @@ impl System {
             Some(0) => {}
             Some(126) => return Err(Error::Cancelled),
             Some(127) => {
+                // Some desktop agents return this even when their prompt was dismissed.
                 return Err(Error::refused(
-                    "Authorization failed. Check that a policy agent is running.",
+                    "Authorization failed. Try again. If the prompt was missing, check that your desktop’s authentication agent is running.",
                 ));
             }
             _ => {

@@ -349,7 +349,7 @@ fn reports_authorization_results() {
     let request = machine.request(report());
     for (script, message) in [
         ("exit 126", "cancelled"),
-        ("exit 127", "Authorization failed"),
+        ("exit 127", "If the prompt was missing"),
         (
             "cat > /dev/null; echo 'Reload failed.'; exit 1",
             "Reload failed.",
