@@ -1,6 +1,8 @@
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import { InfoButton } from "@web/components/Learn/InfoButton";
+import { SetProblems } from "@web/components/Sets/SetProblems";
+import { AppLoading } from "@web/components/Suspense/AppLoading";
 import path, { newSetPath, setPath } from "@web/routes/path";
 import { setUsers } from "@web/rules/names";
 import { templates } from "@web/rules/templates";
@@ -10,8 +12,8 @@ import { LuChevronRight, LuPlus } from "react-icons/lu";
 import { Link, Navigate } from "react-router-dom";
 
 const SetsPage: FC = () => {
-  const { overview } = useProfiles();
-  if (!overview) return <Navigate to={path.home} replace />;
+  const { overview, isLoading } = useProfiles();
+  if (!overview) return isLoading ? <AppLoading /> : <Navigate to={path.home} replace />;
   const names = new Set(overview.sets.map((set) => set.name));
 
   return (
@@ -28,6 +30,7 @@ const SetsPage: FC = () => {
         </p>
       </header>
       {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}
+      <SetProblems overview={overview} />
       {overview.sets.length > 0 && (
         <ul aria-label="Rule Sets" className="grid gap-4 lg:grid-cols-2">
           {overview.sets.map((set) => {

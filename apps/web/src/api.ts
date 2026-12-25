@@ -44,6 +44,16 @@ export type RuleSet = { name: string; is_default: boolean; rules: Rule[] };
 
 export type StoredSet = RuleSet & { filename: string; revision: string };
 
+export type SetProblem = {
+  filename: string;
+  name: string | null;
+  missing: boolean;
+  reason: string;
+  profiles: string[];
+};
+
+export type OrphanRules = { filename: string; rules: Rule[]; suggested_profiles: string[] };
+
 export type Coverage = { category: string; is_supported: boolean };
 
 export type SetupStep = "kernel" | "tools" | "service" | "helper";
@@ -65,6 +75,8 @@ export type Overview = {
   abstractions: string[];
   applications: { unprotected: Application[]; subjects: Record<string, Subject> };
   sets: StoredSet[];
+  set_problems: SetProblem[];
+  orphan_rules: OrphanRules[];
   home: string | null;
   setup: Setup;
 };

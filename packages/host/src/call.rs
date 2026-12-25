@@ -5,9 +5,9 @@ use palladium_domain::rule::Rule;
 use palladium_native::applications::Applications;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
-use palladium_native::desktop::Discovery;
+use palladium_native::desktop::{Discovery, OrphanRules};
 use palladium_native::mode::Switch;
-use palladium_native::sets::StoredSet;
+use palladium_native::sets::{SetProblem, StoredSet};
 use palladium_native::setup::{Check, Setup, Step};
 use palladium_native::{Error, System};
 use palladium_tools::Output;
@@ -75,6 +75,8 @@ struct Overview {
     abstractions: Vec<String>,
     applications: Applications,
     sets: Vec<StoredSet>,
+    set_problems: Vec<SetProblem>,
+    orphan_rules: Vec<OrphanRules>,
     setup: Setup,
     /// The person's own folder, for rules about private files.
     home: Option<PathBuf>,
@@ -137,12 +139,17 @@ impl Call {
 
 impl Overview {
     fn read(system: &System) -> Self {
+        let discovery = system.discover();
+        let set_problems = system.set_problems(&discovery.profiles);
+        let orphan_rules = system.orphan_rules(&discovery.profiles);
         Self {
-            discovery: system.discover(),
+            discovery,
             coverage: system.coverage().ok(),
             abstractions: system.abstractions(),
             applications: system.applications(),
             sets: system.sets(),
+            set_problems,
+            orphan_rules,
             setup: system.setup(),
             home: std::env::home_dir(),
         }
@@ -166,6 +173,8 @@ pub(crate) fn empty_overview(problem: &str) -> Result<Value, Failure> {
         abstractions: Vec::new(),
         applications: Applications::default(),
         sets: Vec::new(),
+        set_problems: Vec::new(),
+        orphan_rules: Vec::new(),
         setup,
         home: std::env::home_dir(),
     })

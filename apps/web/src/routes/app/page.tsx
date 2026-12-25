@@ -11,6 +11,7 @@ import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { BuiltInRules } from "@web/components/Rules/BuiltInRules";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
+import { SetProblems } from "@web/components/Sets/SetProblems";
 import path from "@web/routes/path";
 import { profileTitle } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
@@ -96,6 +97,7 @@ const AppView: FC = () => {
           isReviewing={location.state?.isReviewing === true}
         >
           <LimitsNotice status={profile.status} />
+          <SetProblems overview={overview} filename={profile.filename} />
           <RestartNotice filename={profile.filename} />
         </RulesEditor>
       )}

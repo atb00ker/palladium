@@ -830,6 +830,33 @@ fn check_program(system: &System, peer: u32) -> Outcome<Vec<String>> {
         .into_iter()
         .find(|profile| profile.app.as_deref() == Some(APP))
         .ok_or("the added program is not listed")?;
+    let set_file = system.profiles.join("abstractions/palladium/default-rules");
+    fs::remove_file(set_file)?;
+    let missing = system.set_problems(std::slice::from_ref(&profile));
+    if !missing
+        .iter()
+        .any(|set| set.missing && set.filename == "default-rules")
+    {
+        return Err("The missing rule set was not shown".into());
+    }
+    expect(
+        "set file missing, current rules",
+        &["read", "/srv/photos/one"],
+        false,
+    )?;
+    accept(&set(json!([photos]), None)?)?;
+    let filename = system.profiles.join(&profile.filename);
+    load(filename.to_str().ok_or("invalid profile path")?)?;
+    expect(
+        "set recovered and reloaded",
+        &["read", "/srv/photos/one"],
+        false,
+    )?;
+    expect(
+        "set recovered and reloaded",
+        &["socket", "inet", "stream"],
+        true,
+    )?;
     accept(&Change::Remove(Removal {
         filename: profile.filename,
         revision: profile.revision,

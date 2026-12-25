@@ -17,6 +17,10 @@ The desktop compares the kernel's reported mode with the saved mode. A label and
 
 ## Recover an Interrupted Change
 
+After a profile file disappears, the Apps page lists the saved local rules and suggests matching profiles. Choose the app and review the recovered rules as a normal draft. The local file stays available for inspection.
+
+Rule Sets lists damaged files and missing sets. If a set is missing, recreate its rules using a backup or your own review. Palladium verifies the affected profiles with the replacement and saves it for the next AppArmor reload. A currently running profile keeps its loaded policy until that reload. Ask an administrator to review a file edited outside Palladium.
+
 A filesystem update and a kernel load cannot form one atomic transaction. A crash or power loss in between can leave them out of sync. Stop editing, save a copy of the affected local and vendor files somewhere outside the policy tree, and check the exact application label with `sudo aa-status`. Compare the local file to the intended policy. Preserve any administrator content. The final managed section starts with `# Palladium rules v1`. If another editor changed that section, have an administrator reconcile it before retrying.
 
 An administrator can check a reviewed file without loading it, then intentionally reload that one complete profile. Replace the example filename with the actual vendor profile. Do not load a local fragment on its own.

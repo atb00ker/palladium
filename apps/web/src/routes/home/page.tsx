@@ -1,5 +1,6 @@
 import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
 import { AppChecklist } from "@web/components/Apps/AppChecklist";
+import { RecoveryNotices } from "@web/components/Apps/OrphanRules";
 import { ProposalList } from "@web/components/Assistant/ProposalList";
 import { BlockedCard } from "@web/components/Blocked/BlockedCard";
 import Button from "@web/components/Button/Button";
@@ -64,6 +65,7 @@ const HomePage: FC = () => {
         )}
       </Status>
       <RestartNotice />
+      <RecoveryNotices overview={overview} />
       <ProposalList />
       <BlockedCard />
       {(overview.profiles.length > 0 || !overview.problem) && (

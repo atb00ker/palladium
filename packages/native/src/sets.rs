@@ -1,5 +1,6 @@
 //! Rule sets that several programs share, kept in `abstractions/palladium`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -12,6 +13,7 @@ use palladium_domain::set::RuleSet;
 use serde::Serialize;
 
 use crate::change::{Removal, SavedSet, check_revision};
+use crate::desktop::Profile;
 use crate::files::{Trust, check_folder, read_policy};
 use crate::mode::{Mode, Running};
 use crate::plan::{FileChange, Load, Plan};
@@ -28,6 +30,21 @@ pub struct StoredSet {
     pub revision: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetProblem {
+    pub filename: String,
+    pub name: Option<String>,
+    pub missing: bool,
+    pub reason: String,
+    pub profiles: Vec<String>,
+}
+
+struct SetUpdate<'a> {
+    file: &'a str,
+    text: &'a str,
+    recovering: bool,
+}
+
 impl System {
     /// Every rule set that can be read, by name. Edited ones are left to an administrator.
     pub fn sets(&self) -> Vec<StoredSet> {
@@ -40,6 +57,40 @@ impl System {
             .collect();
         sets.sort_by_cached_key(|stored| stored.set.name.to_lowercase());
         sets
+    }
+
+    /// Includes broken files and the sets named by profiles even when their files are missing.
+    pub fn set_problems(&self, profiles: &[Profile]) -> Vec<SetProblem> {
+        let mut files = BTreeMap::<String, (Option<String>, Vec<String>)>::new();
+        for entry in fs::read_dir(self.set_folder())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(file) = entry.file_name().into_string()
+                && set_file(&file).is_ok_and(|normalized| normalized == file)
+            {
+                files.entry(file).or_default();
+            }
+        }
+        for profile in profiles {
+            for rule in &profile.rules {
+                if let palladium_domain::rule::Rule::Set(rule) = rule
+                    && let Ok(file) = set_file(&rule.name)
+                {
+                    let (name, users) = files.entry(file).or_default();
+                    name.get_or_insert_with(|| rule.name.clone());
+                    if !users.contains(&profile.filename) {
+                        users.push(profile.filename.clone());
+                    }
+                }
+            }
+        }
+        files.into_iter().filter_map(|(filename, (name, profiles))| {
+            let reason = self.read_set(&filename, Trust::Any).err()?.to_string();
+            let missing = matches!(fs::symlink_metadata(self.set_folder().join(&filename)), Err(error) if error.kind() == ErrorKind::NotFound);
+            Some(SetProblem { filename, name, missing, reason, profiles })
+        }).collect()
     }
 
     pub(crate) fn read_set(&self, file: &str, trust: Trust) -> Result<StoredSet, Error> {
@@ -58,8 +109,10 @@ impl System {
         let text = saved.set.text()?;
         let current = match self.read_set(&file, trust) {
             Ok(stored) => Some(stored),
-            Err(_) if !self.set_folder().join(&file).exists() => None,
-            Err(error) => return Err(error),
+            Err(error) => match fs::symlink_metadata(self.set_folder().join(&file)) {
+                Err(missing) if missing.kind() == ErrorKind::NotFound => None,
+                _ => return Err(error),
+            },
         };
         match (&current, &saved.revision) {
             (Some(current), Some(revision)) if current.set.name == saved.set.name => {
@@ -78,11 +131,16 @@ impl System {
         let mut plan = Plan::default();
         let duplicates = self.label_collisions();
         let running = self.running();
+        let update = SetUpdate {
+            file: &file,
+            text: &text,
+            recovering: current.is_none(),
+        };
         for (filename, local) in self.users(&saved.set.name, trust)? {
             if let Some(problem) = duplicates.get(&filename) {
                 return Err(Refusal::new(problem.clone()).into());
             }
-            match self.plan_set_user(&filename, &local, &file, &text, trust, running.as_ref()) {
+            match self.plan_set_user(&filename, &local, &update, trust, running.as_ref()) {
                 Ok(Some((changed, current))) => {
                     plan.load.push(changed);
                     plan.undo_load.push(current);
@@ -111,8 +169,7 @@ impl System {
         &self,
         filename: &str,
         local: &[u8],
-        file: &str,
-        text: &str,
+        update: &SetUpdate<'_>,
         trust: Trust,
         running: Option<&Running>,
     ) -> Result<Option<(Load, Load)>, Error> {
@@ -120,14 +177,17 @@ impl System {
             Ok(policy) => policy,
             Err(_) => {
                 let vendor = read_policy(&self.profiles.join(filename), trust)?;
-                let candidate = with_local(&vendor, filename, &inline(local, file, text))
-                    .ok_or_else(|| Error::refused("Cannot verify the local include offline."))?;
+                let candidate =
+                    with_local(&vendor, filename, &inline(local, update.file, update.text))
+                        .ok_or_else(|| {
+                            Error::refused("Cannot verify the local include offline.")
+                        })?;
                 // Verify a dependent we cannot safely reload before it next reads the set.
                 self.verify(&candidate)?;
                 return Ok(None);
             }
         };
-        self.verify(&policy.source.alone(text))?;
+        self.verify(&policy.source.alone(update.text))?;
         let mode = self.mode(filename, &policy.source);
         let compile = |text: &[u8]| -> Result<Load, Error> {
             Ok(Load {
@@ -138,8 +198,12 @@ impl System {
             })
         };
         let current = policy.preview(policy.local.as_deref());
-        let changed = compile(&inline(&current, file, text))?;
-        if mode == Mode::Off || running.is_some_and(|running| running.excludes(&policy.source.name))
+        let changed = compile(&inline(&current, update.file, update.text))?;
+        // A missing include has no previous binary to restore. Repair the disk policy for the
+        // next reload, without replacing the cache or any currently enforced policy.
+        if update.recovering
+            || mode == Mode::Off
+            || running.is_some_and(|running| running.excludes(&policy.source.name))
         {
             return Ok(None);
         }

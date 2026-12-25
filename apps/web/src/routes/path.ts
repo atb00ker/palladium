@@ -22,4 +22,8 @@ export function newSetPath(id: string): string {
   return `/rule-sets/new?from=${encodeURIComponent(id)}`;
 }
 
+export function restoreSetPath(filename: string): string {
+  return `${setPath(filename)}?restore=1`;
+}
+
 export default path;
