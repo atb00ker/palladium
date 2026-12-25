@@ -31,7 +31,7 @@ help:
 	@echo "  test-flatpak      Install FLATPAK, then the HELPER package. Only in a disposable virtual machine"
 	@echo "  install           Copy a finished build into DESTDIR (default /)"
 	@echo "  install-helper    Copy only the root helper and palladiumctl, for the AppImage and the Flatpak"
-	@echo "The desktop needs WebKitGTK (apps/dap/README.md)."
+	@echo "The desktop needs WebKitGTK (apps/dca/README.md)."
 
 install-deps:
 	pnpm install
@@ -44,7 +44,7 @@ dev-web:
 	pnpm --filter @palladium/web dev
 
 desktop-window:
-	pnpm --filter @palladium/dap tauri dev
+	pnpm --filter @palladium/dca tauri dev
 
 # Tauri embeds `apps/web/dist` at compile time, so the Rust targets need the folder to exist.
 web-dist:
@@ -52,7 +52,7 @@ web-dist:
 
 build: build-helper
 	pnpm --filter @palladium/web build
-	cargo build --release --locked -p palladium-dap --features tauri/custom-protocol
+	cargo build --release --locked -p palladium-dca --features tauri/custom-protocol
 
 build-helper:
 	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service
@@ -83,15 +83,15 @@ test-enforcement:
 install-helper:
 	install -D -m 755 $(RELEASE)/palladium-helper $(APP)/apply
 	install -D -m 755 $(RELEASE)/palladium-host-service $(APP)/host
-	install -D -m 644 apps/dap/packaging/io.github.atb00ker.PalladiumHost.service $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
+	install -D -m 644 apps/dca/packaging/io.github.atb00ker.PalladiumHost.service $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 	install -D -m 755 $(RELEASE)/palladiumctl $(DESTDIR)/usr/bin/palladiumctl
-	install -D -m 644 apps/dap/packaging/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
+	install -D -m 644 apps/dca/packaging/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
 
 install: install-helper
 	install -D -m 755 $(DESKTOP) $(DESTDIR)/usr/bin/palladium
-	install -D -m 644 apps/dap/packaging/palladium.desktop $(SHARE)/applications/palladium.desktop
-	install -D -m 644 apps/dap/icon.svg $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
-	for size in $(SIZES); do install -D -m 644 apps/dap/icons/$$size.png $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
+	install -D -m 644 apps/dca/packaging/palladium.desktop $(SHARE)/applications/palladium.desktop
+	install -D -m 644 apps/dca/icon.svg $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
+	for size in $(SIZES); do install -D -m 644 apps/dca/icons/$$size.png $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
 
 uninstall:
 	rm -rf $(APP)
@@ -107,29 +107,29 @@ licenses:
 	node scripts/licenses.mjs > $(LICENSES)
 
 deb: build licenses
-	apps/dap/packaging/deb.sh $(VERSION)
+	apps/dca/packaging/deb.sh $(VERSION)
 
 rpm: build licenses
-	apps/dap/packaging/rpm.sh $(VERSION)
+	apps/dca/packaging/rpm.sh $(VERSION)
 
 flatpak: build licenses
-	apps/dap/packaging/flatpak.sh $(VERSION)
+	apps/dca/packaging/flatpak.sh $(VERSION)
 
 # Puts the tools Tauri would download into its folder, so it uses exactly these.
 appimage-tools:
-	apps/dap/packaging/appimage-tools.sh target/.tauri
+	apps/dca/packaging/appimage-tools.sh target/.tauri
 
 # Bundles the WebKitGTK of this machine. The runtime is the program that the file starts with.
 appimage: licenses appimage-tools
 	pnpm --filter @palladium/web build
-	LDAI_RUNTIME_FILE=$(CURDIR)/target/.tauri/runtime-x86_64 pnpm --filter @palladium/dap tauri build --bundles appimage --config packaging/appimage.json -- --locked
-	@test "$$(find target/.tauri -type f | wc -l)" = 4 || (echo "Tauri added a tool without a checksum. Update apps/dap/packaging/appimage-tools.sh and empty target/.tauri." && false)
+	LDAI_RUNTIME_FILE=$(CURDIR)/target/.tauri/runtime-x86_64 pnpm --filter @palladium/dca tauri build --bundles appimage --config packaging/appimage.json -- --locked
+	@test "$$(find target/.tauri -type f | wc -l)" = 4 || (echo "Tauri added a tool without a checksum. Update apps/dca/packaging/appimage-tools.sh and empty target/.tauri." && false)
 	cp target/release/bundle/appimage/Palladium_$(VERSION)_amd64.AppImage target/packages/palladium-$(VERSION)-x86_64.AppImage
 
 # The same packages with an older version, for the upgrade test.
 previous-packages: build licenses
-	apps/dap/packaging/deb.sh 0.0.1
-	apps/dap/packaging/rpm.sh 0.0.1
+	apps/dca/packaging/deb.sh 0.0.1
+	apps/dca/packaging/rpm.sh 0.0.1
 	mkdir -p target/packages/previous
 	mv target/packages/palladium*[-_]0.0.1[-_]* target/packages/previous/
 

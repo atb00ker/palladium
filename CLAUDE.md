@@ -14,7 +14,7 @@ Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a
 | Rules and policy text | `packages/domain`, the [AppArmor guide](docs/apparmor.md) and the [coverage matrix](docs/coverage.md) |
 | Applying and recovery | `packages/native`, `apps/helper` and [verification and recovery](docs/verification.md) |
 | Screens | `apps/web`, [page titles](.claude/rules/document-titles.md), [shared styles](.claude/rules/shared-css-styles.md) and [import paths](.claude/rules/import-paths.md) |
-| Desktop window | [apps/dap](apps/dap/README.md) and [boundary checks](boundaries.config.mjs) |
+| Desktop window | [apps/dca](apps/dca/README.md) and [boundary checks](boundaries.config.mjs) |
 | Command line | `apps/ctl` and [palladiumctl](docs/palladiumctl.md) |
 | Flatpak | `packages/host`, `apps/host` and the [host service](docs/flatpak.md) |
 | AI | `packages/tools`, `packages/assistant`, [assistant](docs/assistant.md) and [MCP](docs/mcp.md) |
@@ -30,8 +30,8 @@ Select checks using [DotMCP's verification guidance](https://github.com/atb00ker
 | Change | Commands |
 | --- | --- |
 | Markdown or rules | `pnpm check:markdown`. Verify changed links and examples. |
-| Rust or web | `make check` formats files, runs lint, type checks, tests and boundaries. The Rust part needs WebKitGTK ([apps/dap/README.md](apps/dap/README.md)) |
-| A field or choice in a rule form | `pnpm --filter @palladium/web test -u` rewrites `apps/web/tests/fixtures/rules.json`, which `cargo test -p palladium-dap` gives to the engine. Review the difference |
+| Rust or web | `make check` formats files, runs lint, type checks, tests and boundaries. The Rust part needs WebKitGTK ([apps/dca/README.md](apps/dca/README.md)) |
+| A field or choice in a rule form | `pnpm --filter @palladium/web test -u` rewrites `apps/web/tests/fixtures/rules.json`, which `cargo test -p palladium-dca` gives to the engine. Review the difference |
 | What a rule renders to or how one is applied | `make test-enforcement` tries every kind of rule against a real kernel in a virtual machine (`KERNEL=<image>` picks one) |
 | Packaging | `make deb rpm flatpak appimage` builds into `target/packages` |
 | Dependencies | `make audit` checks advisories, licenses and sources against [`deny.toml`](deny.toml); the Security workflow runs it too |

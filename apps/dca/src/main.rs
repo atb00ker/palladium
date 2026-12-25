@@ -41,7 +41,7 @@ fn main() {
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {
-        tracing::error!(error = %error, "dap.app.failed");
+        tracing::error!(error = %error, "dca.app.failed");
         std::process::exit(1);
     }
 }

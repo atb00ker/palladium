@@ -69,7 +69,7 @@ status=0
 as_user timeout 20 xvfb-run -a palladium >/tmp/window.log 2>&1 || status=$?
 cat /tmp/window.log
 [[ "$status" == 124 ]]
-if grep -qE "dap\.app\.failed|panicked|error while loading" /tmp/window.log; then
+if grep -qE "dca\.app\.failed|panicked|error while loading" /tmp/window.log; then
   echo "The window failed" >&2
   exit 1
 fi

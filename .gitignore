@@ -7,4 +7,4 @@ CLAUDE.local.md
 # Web and desktop
 node_modules/
 dist/
-/apps/dap/gen/schemas/
+/apps/dca/gen/schemas/

@@ -111,7 +111,7 @@ pub async fn run<Output: Send + 'static>(
     work: impl FnOnce() -> Result<Output, Failure> + Send + 'static,
 ) -> Result<Output, Failure> {
     spawn_blocking(work).await.unwrap_or_else(|error| {
-        tracing::error!(error = %error, "dap.command.failed");
+        tracing::error!(error = %error, "dca.command.failed");
         Err(Failure::stopped())
     })
 }

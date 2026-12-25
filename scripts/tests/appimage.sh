@@ -50,7 +50,7 @@ start() {
     "$image" >/tmp/window.log 2>&1 || true
   cat /tmp/window.log
   grep -q '^SHOWN$' /tmp/window.log
-  if grep -qE "dap\.app\.failed|panicked|error while loading" /tmp/window.log; then
+  if grep -qE "dca\.app\.failed|panicked|error while loading" /tmp/window.log; then
     echo "The window failed" >&2
     exit 1
   fi

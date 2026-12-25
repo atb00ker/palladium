@@ -42,7 +42,7 @@ function everyRule(): Rule[] {
   });
 }
 
-// `apps/dap/tests/rules.rs` gives the same file to the engine.
+// `apps/dca/tests/rules.rs` gives the same file to the engine.
 test("the forms write the rules the engine is tested with", async () => {
   const categories = CHOICES.flatMap((choice) => choice.category ?? []);
   const content = `${JSON.stringify({ categories, rules: everyRule() }, null, 2)}\n`;

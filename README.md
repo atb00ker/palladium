@@ -61,7 +61,7 @@ The window of the packages uses the WebKitGTK of the distribution. The root help
 | Debian 13, Ubuntu 24.04 or newer and derivatives | `sudo apt install ./palladium_[0-9]*_amd64.deb` | AppArmor is on by default. |
 | Fedora | `sudo dnf install ./palladium-[0-9]*.x86_64.rpm` | Fedora uses SELinux and has no AppArmor packages. Practice mode works. Real changes need a kernel started with AppArmor. |
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./palladium-[0-9]*.x86_64.rpm` | New installations start with SELinux. Real changes need AppArmor. |
-| Arch and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dap/README.md), AppArmor 3 or newer and polkit. |
+| Arch and others | `make build && sudo make install` | Needs WebKitGTK 4.1, the [build tools](apps/dca/README.md), AppArmor 3 or newer and polkit. |
 
 [Tested distributions](docs/distributions.md) says what was tried where. To update, install the newer file the same way. Your rules stay.
 
@@ -123,8 +123,8 @@ Files, folders and network sockets come first. The window also guides running pr
 | `apps/host` | The service that answers the Flatpak, as the normal user |
 | `apps/ctl` | `palladiumctl` |
 | `apps/web` | The screens, in React |
-| `apps/dap` | The desktop window, in [Tauri](apps/dap/README.md), and the packages |
+| `apps/dca` | The desktop window, in [Tauri](apps/dca/README.md), and the packages |
 
-Install the [system libraries](apps/dap/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
+Install the [system libraries](apps/dca/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
 
 The original [MIT license](LICENSE) applies.
