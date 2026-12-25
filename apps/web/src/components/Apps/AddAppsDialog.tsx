@@ -113,6 +113,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
   return (
     <Dialog
       title="Add Apps"
+      details="Adding an app creates an AppArmor profile. Rules you add can limit what the app does."
       isLocked={isApplying}
       onClose={onClose}
       className="max-w-2xl"
@@ -134,10 +135,6 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
         </>
       }
     >
-      <p className="text-sm">
-        An added app keeps working as before. Your rules then take things away from it. You can undo
-        this at any time.
-      </p>
       <form onSubmit={addPath} className="flex flex-col gap-1.5">
         <label htmlFor={id} className="font-medium text-sm">
           Any Program or AppImage

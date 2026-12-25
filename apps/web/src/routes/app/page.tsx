@@ -1,4 +1,4 @@
-import { failureText, isCancelled } from "@web/api";
+import { failureText, isCancelled, type Overview, type Profile } from "@web/api";
 import { AppTabs, type Tab } from "@web/components/Apps/AppTabs";
 import { BlockedTab } from "@web/components/Blocked/BlockedTab";
 import Button from "@web/components/Button/Button";
@@ -14,8 +14,9 @@ import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import { SetProblems } from "@web/components/Sets/SetProblems";
 import path from "@web/routes/path";
-import { profilePath, profileTitle } from "@web/rules/names";
+import { profileOrigin, profilePath, profileTitle } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
+import { useAppGroups } from "@web/state/AppGroups";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useState } from "react";
 import { Navigate, useLocation, useParams } from "react-router-dom";
@@ -69,7 +70,10 @@ const AppView: FC = () => {
             </div>
           )}
         </div>
-        <p className="hint mt-1 [overflow-wrap:anywhere]">{programPath}</p>
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+          <p className="hint [overflow-wrap:anywhere]">{programPath}</p>
+          <AppGroupSelect overview={overview} profile={profile} />
+        </div>
         <AppTabs current={tab} blocked={blocked} onChange={setTab} />
       </header>
       {failure && (
@@ -116,6 +120,27 @@ const AppView: FC = () => {
         </div>
       )}
     </>
+  );
+};
+
+const AppGroupSelect: FC<{ overview: Overview; profile: Profile }> = ({ overview, profile }) => {
+  const groups = useAppGroups();
+  return (
+    <select
+      aria-label="App Group"
+      className="rounded border border-line bg-white px-2 py-1 text-xs dark:bg-slate-900"
+      value={groups.override(profile) ?? "automatic"}
+      onChange={(event) => {
+        const value = event.target.value;
+        groups.setGroup(profile, value === "user" || value === "system" ? value : undefined);
+      }}
+    >
+      <option value="automatic">
+        Auto · {profileOrigin(overview, profile) === "user" ? "Your Apps" : "System Apps"}
+      </option>
+      <option value="user">Your Apps</option>
+      <option value="system">System Apps</option>
+    </select>
   );
 };
 

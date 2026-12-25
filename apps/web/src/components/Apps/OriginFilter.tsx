@@ -4,9 +4,9 @@ import type { FC } from "react";
 export type OriginChoice = Origin | "all";
 
 const OPTIONS: { value: OriginChoice; label: string; title: string }[] = [
-  { value: "all", label: "All", title: "Every App" },
-  { value: "user", label: "Yours", title: "Apps You Installed" },
-  { value: "system", label: "System", title: "Apps That Came With Your System" },
+  { value: "user", label: "Yours", title: "Your Apps" },
+  { value: "system", label: "System", title: "System Apps" },
+  { value: "all", label: "All", title: "All App Groups" },
 ];
 
 type OriginFilterProps = {

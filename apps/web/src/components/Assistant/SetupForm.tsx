@@ -57,7 +57,7 @@ export const SetupForm: FC<SetupFormProps> = ({ onDone }) => {
   };
 
   return (
-    <form onSubmit={save} noValidate className="card flex max-w-xl flex-col gap-4">
+    <form onSubmit={save} noValidate className="card flex w-full flex-col gap-4">
       <div className="flex flex-col gap-1.5">
         <label htmlFor={`${id}-provider`} className="font-medium text-sm">
           Provider
@@ -119,9 +119,8 @@ export const SetupForm: FC<SetupFormProps> = ({ onDone }) => {
       {failure && <Notice kind="error">{failure}</Notice>}
       <Notice kind="info">
         <p>
-          Your questions, the names and paths of your apps and their rules go to this provider, and
-          nowhere else. The contents of your files are never sent. The key is kept in the password
-          store of your desktop.
+          This provider receives your questions, app names, paths, and rules. Palladium uses your
+          desktop password store for the key.
         </p>
       </Notice>
       <div className="flex justify-end gap-2">

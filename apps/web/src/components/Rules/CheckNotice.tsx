@@ -1,26 +1,40 @@
 import type { Mode, Status } from "@web/api";
 import { Notice } from "@web/components/Layout/Notice";
+import { InfoTip } from "@web/components/Learn/InfoTip";
 import type { FC } from "react";
+import { LuCircleCheck } from "react-icons/lu";
 
 export type CheckState =
   { state: "running" } | { state: "passed" } | { state: "failed"; reason: string };
 
 type CheckNoticeProps = {
   check: CheckState;
-  outcome: string;
+  outcome?: string;
   onRetry: () => void;
 };
 
 /** What the installed parser says about a change that is not loaded yet. */
 export const CheckNotice: FC<CheckNoticeProps> = ({ check, outcome, onRetry }) => {
   if (check.state === "running") {
-    return <Notice kind="info">Checking the change with AppArmor. Nothing is applied yet.</Notice>;
+    return (
+      <p role="status" className="hint">
+        Checking with AppArmor…
+      </p>
+    );
   }
   if (check.state === "passed") {
     return (
-      <Notice kind="success" title="AppArmor Accepts This Change">
-        <p>Applying asks for administrator authorization. {outcome}</p>
-      </Notice>
+      <div className="flex items-center justify-between gap-2">
+        <p role="status" className="hint flex items-center gap-2">
+          <LuCircleCheck aria-hidden className="text-green-700 dark:text-green-400" />
+          AppArmor Accepts This Change
+        </p>
+        {outcome && (
+          <InfoTip label="What Happens When You Apply" above>
+            Applying asks for administrator authorization. {outcome}
+          </InfoTip>
+        )}
+      </div>
     );
   }
   return (

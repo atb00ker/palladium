@@ -19,6 +19,13 @@ body {
   background-color: #f8fafc;
 }
 
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --line: var(--color-slate-700);
@@ -32,8 +39,20 @@ body {
 
 /* A layer, so utilities on an element win over these. */
 @layer components {
+  .page-body,
+  .sidebar-app-list {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+  }
+
+  /* A native modal traps focus, but its backdrop can still scroll the page in WebKit. */
+  :root:has(.dialog:modal) :is(.page-body, .sidebar-app-list) {
+    overflow-y: hidden;
+  }
+
   .page-body {
-    @apply flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5;
+    @apply flex min-h-0 flex-1 flex-col gap-4 px-6 py-5;
   }
 
   .row-list {
@@ -41,7 +60,7 @@ body {
   }
 
   .dialog {
-    @apply m-auto max-h-[calc(100vh-3rem)] w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-xl border border-line bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/50 open:flex dark:bg-slate-800 dark:text-slate-200;
+    @apply m-auto max-h-[calc(100dvh-3rem)] w-[calc(100vw-3rem)] flex-col overflow-hidden overscroll-contain rounded-xl border border-line bg-white p-0 text-slate-900 shadow-xl backdrop:bg-slate-950/50 open:flex dark:bg-slate-800 dark:text-slate-200;
   }
 
   .field {
