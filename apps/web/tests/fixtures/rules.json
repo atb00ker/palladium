@@ -769,6 +769,12 @@
     {
       "kind": "abstraction",
       "name": "org.example.Service"
+    },
+    {
+      "kind": "folder",
+      "path": "/srv/example",
+      "access": "block",
+      "protect_location": true
     }
   ]
 }

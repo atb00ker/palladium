@@ -210,14 +210,19 @@ impl Rule {
             | Self::Directory(rule)
             | Self::Children(rule)
             | Self::Folder(rule) => match rule.access {
+                PathAccess::Readonly | PathAccess::Block if rule.protect_location => {
+                    "Also restricts changes to the parent folder entries and mounts from these paths. Other paths to the same data may have different permissions."
+                }
                 PathAccess::Read => {
                     "The app can open and copy it. If the app could already change it, it still can."
                 }
                 PathAccess::Readonly => {
-                    "The app can open and copy it, but cannot change, rename or delete it."
+                    "Grants reading and denies writes, links and locks at this path. Other paths to the same data may have different permissions."
                 }
                 PathAccess::Write => "The app can open it, change it and delete it.",
-                PathAccess::Block => "The app cannot open, change, delete or run it.",
+                PathAccess::Block => {
+                    "Denies reading, changing and running at this path. Other paths to the same data may have different permissions."
+                }
             },
             Self::Execute(rule) => match rule.transition {
                 Transition::Inherit => {
@@ -229,7 +234,9 @@ impl Rule {
                 Transition::Unconfined => {
                     "The program runs with no AppArmor limits, so this app can use it to reach anything your account can."
                 }
-                Transition::Block => "Starting the program fails, even if another rule allows it.",
+                Transition::Block => {
+                    "Denies direct execution at this path. A separate copy or an interpreter is governed by its own rules."
+                }
             },
             Self::Network(_) => {
                 "Covers the internet, your home network and this machine itself. Another program that is already running can still go online for the app."
@@ -329,7 +336,12 @@ impl PathRule {
             PathAccess::Block => "Block",
         };
         let owner = if self.owner { ", owned files only" } else { "" };
-        format!("{access} {} ({scope}{owner})", self.path)
+        let location = if self.protect_location {
+            ", location protected"
+        } else {
+            ""
+        };
+        format!("{access} {} ({scope}{owner}{location})", self.path)
     }
 }
 

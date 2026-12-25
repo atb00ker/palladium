@@ -290,5 +290,6 @@ fn with_writing(rule: &Rule) -> Option<Rule> {
     };
     let is_readable = matches!(path.access, PathAccess::Read | PathAccess::Readonly);
     path.access = PathAccess::Write;
+    path.protect_location = false;
     is_readable.then_some(rule)
 }

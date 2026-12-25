@@ -59,7 +59,7 @@ impl Rule {
             Self::File(rule)
             | Self::Directory(rule)
             | Self::Children(rule)
-            | Self::Folder(rule) => check_path(&rule.path),
+            | Self::Folder(rule) => rule.check(),
             Self::Execute(rule) => check_execute(rule),
             Self::Unix(rule) => check_name(&rule.name, "/_.:+-", "socket name"),
             Self::Dbus(rule) => check_dbus(rule),
@@ -153,9 +153,21 @@ impl Access {
 }
 
 impl PathRule {
+    fn check(&self) -> Result<(), Refusal> {
+        check_path(&self.path)?;
+        if self.protect_location
+            && (self.owner || !matches!(self.access, PathAccess::Readonly | PathAccess::Block))
+        {
+            return Err(Refusal::new(
+                "Protecting the location requires Read Only or Block Access for all owners.",
+            ));
+        }
+        Ok(())
+    }
+
     fn lines(&self, suffixes: &[&str]) -> Vec<String> {
         let owner = if self.owner { "owner " } else { "" };
-        suffixes
+        let mut lines: Vec<String> = suffixes
             .iter()
             .flat_map(|suffix| {
                 let target = format!("{owner}\"{}{suffix}\"", self.path);
@@ -168,7 +180,24 @@ impl PathRule {
                     PathAccess::Block => vec![format!("audit deny {target} rwklmx,")],
                 }
             })
-            .collect()
+            .collect();
+        if self.protect_location {
+            let mut path = self.path.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                lines.push(format!("audit deny \"{parent}/\" w,"));
+                lines.push(format!("audit deny mount \"{parent}/\" -> /**,"));
+                path = parent;
+            }
+            lines.extend(
+                suffixes
+                    .iter()
+                    .map(|suffix| format!("audit deny mount \"{}{suffix}\" -> /**,", self.path)),
+            );
+        }
+        lines
     }
 }
 

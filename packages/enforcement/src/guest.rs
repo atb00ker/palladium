@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -469,6 +470,8 @@ fn check() -> Outcome<usize> {
         }
         failures += usize::from(!problems.is_empty());
     }
+    check_protected_location(&system)?;
+    writeln!(io::stdout(), "ok     protected folder location")?;
     check_cached_reload(&system)?;
     writeln!(io::stdout(), "ok     cached startup after clearing rules")?;
     failures += usize::from(!check_unsupported(&system)?);
@@ -482,7 +485,7 @@ fn check() -> Outcome<usize> {
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 4)
+    Ok(cases.len() + 5)
 }
 
 fn start_bus() -> Outcome {
@@ -531,6 +534,67 @@ fn run(system: &System, case: &Case) -> Outcome<Vec<String>> {
         problems.push("the profile still lists managed rules".to_owned());
     }
     Ok(problems)
+}
+
+/// Check the specific operations the optional location restriction promises.
+fn check_protected_location(system: &System) -> Outcome {
+    const FOLDER: &str = "/srv/location";
+    const FILE: &str = "/srv/location/report";
+    const SIBLING: &str = "/srv/location/notes";
+    fs::create_dir_all(FOLDER)?;
+    std::os::unix::fs::chown(FOLDER, Some(1000), Some(1000))?;
+    for path in [FILE, SIBLING] {
+        fs::write(path, "example")?;
+        std::os::unix::fs::chown(path, Some(1000), Some(1000))?;
+    }
+
+    install_profile(
+        "abi <abi/4.0>,",
+        "  /srv/location/ rw,\n  /srv/location/* rw,\n  mount,\n  capability sys_admin,\n",
+    )?;
+    let check_user = |verb: &str, path: &str, expected| -> Outcome {
+        let success = Command::new(PROBE)
+            .args([verb, path])
+            .uid(1000)
+            .gid(1000)
+            .status()?
+            .success();
+        if success != expected {
+            return Err(format!("{verb} {path}: expected {expected}, got {success}").into());
+        }
+        Ok(())
+    };
+    let check_mount = |source: &str, expected| -> Outcome {
+        let success = Command::new(PROBE)
+            .args(["bind", source, "/srv/mounted"])
+            .status()?
+            .success();
+        if success {
+            nix::mount::umount("/srv/mounted")?;
+        }
+        if success != expected {
+            return Err(format!("mount from {source}: expected {expected}, got {success}").into());
+        }
+        Ok(())
+    };
+
+    for enabled in [false, true, false] {
+        let rules = if enabled {
+            json!([{"kind": "file", "path": FILE, "access": "readonly", "protect_location": true}])
+        } else {
+            json!([])
+        };
+        if let Some(refusal) = apply(system, &rules)? {
+            return Err(refusal.into());
+        }
+        check_user("permissions", FOLDER, !enabled)?;
+        check_user("read", FILE, true)?;
+        check_user("write", FILE, !enabled)?;
+        check_user("write", SIBLING, true)?;
+        check_mount(FOLDER, !enabled)?;
+        check_mount("/srv/other", true)?;
+    }
+    Ok(())
 }
 
 /// Repeat the distribution loader's cached load after removing the last managed grant.
