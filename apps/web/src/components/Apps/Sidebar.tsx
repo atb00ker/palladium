@@ -72,7 +72,10 @@ export const Sidebar: FC = () => {
     <aside className="flex w-60 shrink-0 flex-col gap-3 border-line border-r bg-white py-4 lg:w-72 dark:bg-slate-900">
       <header className="flex items-center gap-2 px-4">
         <LuShieldCheck aria-hidden className="size-5 text-blue-600 dark:text-blue-400" />
-        <span className="flex-1 font-semibold text-lg">Palladium</span>
+        <div className="flex flex-1 flex-col">
+          <span className="font-semibold text-lg leading-tight">Palladium</span>
+          <span className="text-slate-600 text-xs dark:text-slate-300">AppArmor</span>
+        </div>
         {!isPractice && (
           <button
             type="button"
