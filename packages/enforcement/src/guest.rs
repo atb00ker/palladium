@@ -732,7 +732,13 @@ fn apply(system: &System, rules: &Value) -> Outcome<Option<String>> {
 
 /// Has the installed helper make a change. Returns its refusal, if any.
 fn send(change: &Change) -> Outcome<Option<String>> {
+    let summary = System::default().authorization_summary(change)?;
+    send_reviewed(change, &summary)
+}
+
+fn send_reviewed(change: &Change, summary: &str) -> Outcome<Option<String>> {
     let mut child = Command::new(HELPER)
+        .arg(summary)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -783,12 +789,25 @@ fn check_program(system: &System, peer: u32) -> Outcome<Vec<String>> {
     accept(&set(json!([photos, network]), None)?)?;
     let starting: Vec<Rule> =
         serde_json::from_value(json!([{"kind": "set", "name": "Default Rules"}]))?;
-    accept(&Change::Add(Addition {
+    let addition = Change::Add(Addition {
         paths: vec![APP.to_owned()],
         set_revisions: system.set_revisions(&starting)?,
         rules: starting,
         accept_high_impact: false,
-    }))?;
+    });
+    let unrelated = Change::Add(Addition {
+        paths: vec![PROBE.to_owned()],
+        rules: Vec::new(),
+        set_revisions: Default::default(),
+        accept_high_impact: false,
+    });
+    let summary = system.authorization_summary(&unrelated)?;
+    if !send_reviewed(&addition, &summary)?
+        .is_some_and(|error| error.contains("authorization summary changed"))
+    {
+        return Err("The helper accepted a summary for a different program".into());
+    }
+    accept(&addition)?;
     for (arguments, is_allowed) in [
         (&["label", &label][..], true),
         (&["run", "/srv/tool", "label", &label], true),

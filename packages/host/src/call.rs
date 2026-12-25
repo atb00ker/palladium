@@ -32,12 +32,19 @@ pub enum Call {
     Activity,
     Review(Vec<Rule>),
     Check(Request),
-    Apply(Request),
+    Authorization(Change),
+    Apply {
+        request: Request,
+        summary: String,
+    },
     CheckAddition(Addition),
     CheckSet(SavedSet),
     CheckSwitch(Switch),
     /// Asks for authorization, then changes programs or rule sets.
-    Change(Change),
+    Change {
+        change: Change,
+        summary: String,
+    },
     /// Shows the desktop's own file or folder picker. Nothing when the person cancelled.
     Pick(PathKind),
     /// The path of a file behind any links. Nothing when there is none.
@@ -116,11 +123,14 @@ impl Call {
             Self::Activity => value(&system.activity()),
             Self::Review(rules) => value(&system.preview(&rules).map_err(Error::from)?),
             Self::Check(request) => value(&system.check(&request)?),
-            Self::Apply(request) => value(&system.apply(&request)?),
+            Self::Authorization(change) => value(&system.authorization_summary(&change)?),
+            Self::Apply { request, summary } => value(&system.apply_reviewed(&request, &summary)?),
             Self::CheckAddition(addition) => value(&system.check_addition(&addition)?),
             Self::CheckSet(saved) => value(&system.check_set(&saved)?),
             Self::CheckSwitch(switch) => value(&system.check_switch(&switch)?),
-            Self::Change(change) => value(&system.authorize(&change)?),
+            Self::Change { change, summary } => {
+                value(&system.authorize_reviewed(&change, &summary)?)
+            }
             Self::Pick(kind) => value(&picker::pick(kind)?),
             Self::Resolve(path) => value(&resolve(&path)),
             Self::PathKind(path) => value(&path_kind(&path)),

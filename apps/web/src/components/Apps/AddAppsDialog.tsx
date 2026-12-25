@@ -5,6 +5,7 @@ import { StartingRules } from "@web/components/Apps/StartingRules";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { appPath } from "@web/routes/path";
 import { selectedSetRevisions } from "@web/rules/changes";
@@ -117,9 +118,13 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
       className="max-w-2xl"
       footer={
         <>
-          <p role="status" className="hint mr-auto">
-            {isApplying ? "Waiting for administrator authorization." : `${chosen.length} chosen`}
-          </p>
+          {isApplying ? (
+            <AuthorizationStatus />
+          ) : (
+            <p role="status" className="hint mr-auto">
+              {chosen.length} chosen
+            </p>
+          )}
           <Button variant="white" onClick={onClose} disabled={isApplying}>
             Cancel
           </Button>

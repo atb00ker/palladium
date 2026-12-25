@@ -6,7 +6,8 @@
   <vendor_url>https://github.com/atb00ker/palladium</vendor_url>
   <action id="io.github.atb00ker.palladium.apply">
     <description>Change an AppArmor profile</description>
-    <message>Authentication is required to change what a program may access</message>
+    <message>Authentication is required for this AppArmor change
+$(command_line)</message>
     <icon_name>palladium</icon_name>
     <defaults>
       <allow_any>no</allow_any>

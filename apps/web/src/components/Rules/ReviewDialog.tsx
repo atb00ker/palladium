@@ -10,6 +10,7 @@ import {
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { CheckNotice, type CheckState, editOutcome } from "@web/components/Rules/CheckNotice";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { PolicyText } from "@web/components/Rules/PolicyText";
@@ -94,11 +95,7 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
       className="max-w-3xl"
       footer={
         <>
-          {isApplying && (
-            <p role="status" className="hint mr-auto">
-              Waiting for administrator authorization.
-            </p>
-          )}
+          {isApplying && <AuthorizationStatus />}
           <Button variant="white" onClick={onClose} disabled={isApplying}>
             Keep Editing
           </Button>

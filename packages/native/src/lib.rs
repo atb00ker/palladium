@@ -10,6 +10,7 @@ pub mod mode;
 pub mod sets;
 pub mod setup;
 
+mod authorization;
 mod error;
 mod features;
 mod files;
@@ -23,7 +24,7 @@ pub use error::Error;
 pub use system::System;
 
 /// Change this when the host messages, helper requests or policy generation become incompatible.
-pub const FORMAT_VERSION: &str = "palladium-8";
+pub const FORMAT_VERSION: &str = "palladium-9";
 
 /// Guidance shared by desktop, Setup and Flatpak.
 pub const MATCH_HELPER: &str =

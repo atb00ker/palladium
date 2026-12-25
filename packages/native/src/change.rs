@@ -131,7 +131,7 @@ pub struct SavedSet {
 
 impl System {
     /// Makes a change read from the desktop. Only the root helper calls this.
-    pub fn apply_request(&self, payload: &[u8]) -> Result<(), Error> {
+    pub fn apply_request(&self, payload: &[u8], summary: &str) -> Result<(), Error> {
         if payload.len() > REQUEST_LIMIT {
             return Err(Error::refused("Request too large."));
         }
@@ -145,14 +145,16 @@ impl System {
             Err(rustix::io::Errno::WOULDBLOCK) => return Err(Error::Busy),
             result => result?,
         }
-        let result = match &change {
-            Change::Edit(request) => self.commit(request),
-            Change::Add(addition) => self.add_programs(addition),
-            Change::Remove(removal) => self.remove_program(removal),
-            Change::SaveSet(saved) => self.write_set(saved),
-            Change::RemoveSet(removal) => self.delete_set(removal),
-            Change::Switch(switch) => self.switch(switch),
-        };
+        let result = self
+            .require_summary(&change, summary, Trust::Administrator)
+            .and_then(|()| match &change {
+                Change::Edit(request) => self.commit(request),
+                Change::Add(addition) => self.add_programs(addition),
+                Change::Remove(removal) => self.remove_program(removal),
+                Change::SaveSet(saved) => self.write_set(saved),
+                Change::RemoveSet(removal) => self.delete_set(removal),
+                Change::Switch(switch) => self.switch(switch),
+            });
         // Closing alone would keep the lock while any process still shares the descriptor.
         rustix::fs::flock(&lock, FlockOperation::Unlock)?;
         result

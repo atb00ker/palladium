@@ -77,7 +77,10 @@ start
 echo "Changes"
 sudo install -D /usr/bin/cat "$folder/reader"
 echo private | sudo tee "$folder/secret" >/dev/null
-add='{"change":{"add":{"paths":["'$folder'/reader"],"rules":[{"kind":"file","path":"'$folder'/secret","access":"block"}]}}}'
+addition='{"add":{"paths":["'$folder'/reader"],"rules":[{"kind":"file","path":"'$folder'/secret","access":"block"}]}}'
+summary="Add AppArmor profiles for reader with 1 rule each"
+expect "$(ask '{"authorization":'"$addition"'}')" "\"answer\":\"$summary\""
+add='{"change":{"change":'"$addition"',"summary":"'"$summary"'"}}'
 
 # Nobody can answer a prompt here, so polkit refuses.
 expect "$(ask "$add")" "Authorization failed"

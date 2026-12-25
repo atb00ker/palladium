@@ -234,6 +234,15 @@ impl System {
     /// Applies a request and reads the result back.
     pub fn apply(&self, request: &Request) -> Result<Profile, Error> {
         self.authorize(&Change::Edit(request.clone()))?;
+        self.read_applied(request)
+    }
+
+    pub fn apply_reviewed(&self, request: &Request, summary: &str) -> Result<Profile, Error> {
+        self.authorize_reviewed(&Change::Edit(request.clone()), summary)?;
+        self.read_applied(request)
+    }
+
+    fn read_applied(&self, request: &Request) -> Result<Profile, Error> {
         let profile = self.show(&request.filename).map_err(|_| {
             Error::refused("Applied, but the file cannot be read back. Refresh before editing.")
         })?;
@@ -247,13 +256,20 @@ impl System {
 
     /// Asks for authorization and has the root helper make a change.
     pub fn authorize(&self, change: &Change) -> Result<(), Error> {
+        let summary = self.authorization_summary(change)?;
+        self.authorize_reviewed(change, &summary)
+    }
+
+    pub fn authorize_reviewed(&self, change: &Change, summary: &str) -> Result<(), Error> {
         if let Some(problem) = self.helper_problem() {
             return Err(Error::refused(problem));
         }
+        self.require_summary(change, summary, Trust::Any)?;
         let payload = serde_json::to_vec(change).map_err(|_| Error::refused("Invalid request."))?;
         let mut child = command(&self.pkexec)
             .arg("--disable-internal-agent")
             .arg(&self.helper)
+            .arg(summary)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

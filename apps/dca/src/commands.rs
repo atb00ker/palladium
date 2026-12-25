@@ -35,8 +35,13 @@ pub async fn check(request: Request) -> Answer {
 }
 
 #[tauri::command]
-pub async fn apply(request: Request) -> Answer {
-    ask(Call::Apply(request)).await
+pub async fn authorization(change: Change) -> Answer {
+    ask(Call::Authorization(change)).await
+}
+
+#[tauri::command]
+pub async fn apply(request: Request, summary: String) -> Answer {
+    ask(Call::Apply { request, summary }).await
 }
 
 #[tauri::command]
@@ -55,8 +60,8 @@ pub async fn check_switch(switch: Switch) -> Answer {
 }
 
 #[tauri::command]
-pub async fn change(change: Change) -> Answer {
-    ask(Call::Change(change)).await
+pub async fn change(change: Change, summary: String) -> Answer {
+    ask(Call::Change { change, summary }).await
 }
 
 #[tauri::command]

@@ -45,4 +45,4 @@ No tool changes anything. A proposal is checked by the installed AppArmor parser
 
 The name next to **Proposed by** is what the app calls itself, followed by "over MCP". Trust the listed rules, not the name. A changed rule set also lists the apps that follow it.
 
-An app that runs as your user can also write to that folder directly or run `palladiumctl apply`. The administrator password is what stops it, so read what you are authorizing. The app sends what it reads to its own AI provider.
+An app that runs as your user can also write to that folder. Review proposals before applying them. Compare the summary in the administrator prompt with the summary in Palladium's waiting window. The helper checks the summary against the request, and the full review in Palladium shows the rule paths. If your desktop agent hides the summary, cancel the prompt and check the change again. The app sends what it reads to its own AI provider.

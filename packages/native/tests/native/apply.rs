@@ -90,7 +90,7 @@ fn refuses_a_second_change_at_once() {
     rustix::fs::flock(&lock, FlockOperation::LockExclusive).unwrap();
     let payload = serde_json::to_vec(&Change::Edit(machine.request(report()))).unwrap();
     assert!(matches!(
-        machine.system.apply_request(&payload),
+        machine.system.apply_request(&payload, ""),
         Err(Error::Busy)
     ));
 }
@@ -283,16 +283,63 @@ fn refuses_untrusted_files() {
 fn refuses_malformed_requests() {
     let machine = Machine::new();
     for payload in ["", "[]", "{}", &"[".repeat(2000), &"x".repeat(200_000)] {
-        assert!(machine.system.apply_request(payload.as_bytes()).is_err());
+        assert!(
+            machine
+                .system
+                .apply_request(payload.as_bytes(), "")
+                .is_err()
+        );
     }
     let mut request = json!(machine.request(report()));
     request["command"] = json!("id");
     assert!(
         machine
             .system
-            .apply_request(request.to_string().as_bytes())
+            .apply_request(request.to_string().as_bytes(), "")
             .is_err()
     );
+}
+
+#[test]
+fn rejects_an_approval_description_for_a_different_app() {
+    let machine = Machine::new();
+    let change = |name| {
+        Change::Add(Addition {
+            paths: vec![machine.program(name)],
+            rules: Vec::new(),
+            set_revisions: Default::default(),
+            accept_high_impact: false,
+        })
+    };
+    let summary = machine
+        .system
+        .authorization_summary(&change("first"))
+        .unwrap();
+    let payload = serde_json::to_vec(&change("second")).unwrap();
+    for rejected in ["", &summary] {
+        let error = machine
+            .system
+            .apply_request(&payload, rejected)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("authorization summary changed"),
+            "{error}"
+        );
+        assert!(machine.loaded().is_empty());
+    }
+}
+
+#[test]
+fn describes_removing_limits_without_showing_rule_paths() {
+    let machine = Machine::new();
+    machine
+        .change(json!([{"kind":"file","path":"/srv/private/reports","access":"block"}]))
+        .unwrap();
+    let change = Change::Edit(machine.request(json!([])));
+    let summary = machine.system.authorization_summary(&change).unwrap();
+    assert!(summary.contains("notes"));
+    assert!(summary.contains("remove restrictions"));
+    assert!(!summary.contains("/srv/private"));
 }
 
 #[test]
