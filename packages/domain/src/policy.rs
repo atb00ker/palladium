@@ -84,7 +84,7 @@ pub struct Policy {
     /// The local text that Palladium does not manage.
     pub prefix: Vec<u8>,
     pub rules: Vec<Rule>,
-    /// Whether Palladium created the local file, and so removes it with its last rule.
+    /// Whether Palladium created the local file or appended to existing administrator text.
     is_created: bool,
 }
 
@@ -258,11 +258,12 @@ impl Policy {
         Ok(policy)
     }
 
-    /// The local file that holds `rules`, or nothing when the file should go.
+    /// The local file that holds `rules`. Keep an existing managed section, even when empty,
+    /// so the startup loader can invalidate policy cached with the previous rules.
     pub fn updated(&self, rules: &[Rule]) -> Result<Option<Vec<u8>>, Refusal> {
         let policy = render(rules)?;
-        if rules.is_empty() {
-            return Ok((!self.is_created).then(|| self.prefix.clone()));
+        if rules.is_empty() && self.local.as_deref().is_none_or(|text| text == self.prefix) {
+            return Ok(self.local.clone());
         }
         let origin: &[u8] = if self.is_created {
             b"new "

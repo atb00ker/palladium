@@ -37,10 +37,27 @@ fn keeps_administrator_text_byte_for_byte() {
         assert!(updated.starts_with(prefix));
         let edited = policy(Some(&updated)).expect("the section is intact");
         assert_eq!(edited.rules, rule());
-        assert_eq!(edited.updated(&[]), Ok(Some(prefix.to_vec())));
+        let empty = edited.updated(&[]).unwrap().unwrap();
+        assert_eq!(
+            empty,
+            [prefix, b"\n# Palladium rules v1 existing []\n"].concat()
+        );
+        let cleared = policy(Some(&empty)).unwrap();
+        assert_eq!(cleared.prefix, prefix);
+        assert!(cleared.rules.is_empty());
+        assert_eq!(cleared.updated(&[]), Ok(Some(empty)));
     }
     let created = policy(None).unwrap().updated(&rule()).unwrap().unwrap();
-    assert_eq!(policy(Some(&created)).unwrap().updated(&[]), Ok(None));
+    let empty = policy(Some(&created))
+        .unwrap()
+        .updated(&[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty, b"\n# Palladium rules v1 new []\n");
+    let cleared = policy(Some(&empty)).unwrap();
+    assert!(cleared.rules.is_empty());
+    assert_eq!(cleared.updated(&rule()), Ok(Some(created)));
+    assert_eq!(policy(None).unwrap().updated(&[]), Ok(None));
 }
 
 #[test]
