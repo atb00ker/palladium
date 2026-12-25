@@ -1,10 +1,8 @@
 import type { Origin, Overview, Profile } from "@web/api";
 import type { OriginChoice } from "@web/components/Apps/OriginFilter";
+import { type Catalog, FILTERS, initialCatalog } from "@web/rules/catalog";
 import { profileOrigin, profileTitle } from "@web/rules/names";
 import { createContext, type FC, type ReactNode, useContext, useEffect, useState } from "react";
-
-type Catalog = { query: string; rules: string; descending: boolean };
-const initialCatalog = { query: "", rules: "all", descending: false };
 
 type Preferences = {
   catalog?: Catalog;
@@ -30,10 +28,12 @@ function read(): Preferences {
       filter: saved?.filter === "all" || saved?.filter === "system" ? saved.filter : "user",
       groups,
       catalog: {
+        origin:
+          saved?.catalog?.origin === "all" || saved?.catalog?.origin === "system"
+            ? saved.catalog.origin
+            : "user",
         query: typeof saved?.catalog?.query === "string" ? saved.catalog.query.slice(0, 100) : "",
-        rules: ["all", "with", "without", "inactive"].includes(saved?.catalog?.rules)
-          ? saved.catalog.rules
-          : "all",
+        rules: Object.hasOwn(FILTERS, saved?.catalog?.rules) ? saved.catalog.rules : "all",
         descending: saved?.catalog?.descending === true,
       },
       appearance:

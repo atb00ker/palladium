@@ -33,7 +33,9 @@ const AppView: FC = () => {
   const { overview, isPractice, removeApp, isApplying } = useProfiles();
   const [isRemoving, setRemoving] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const [selectedTab, setTab] = useState<Tab>();
+  const [selectedTab, setTab] = useState<Tab | undefined>(() =>
+    location.state?.showBlocked ? "Blocked" : undefined
+  );
 
   if (!overview) return null;
   const profile = overview.profiles.find((item) => item.filename === filename);
