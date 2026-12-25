@@ -11,7 +11,7 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 | Running programs | `"/usr/bin/convert" Px -> "convert",` | `file/mask` with `exec` | Same profile, another profile, unconfined, or blocked | Run a copy of a small tool |
 | IP sockets | `network inet6 stream,` | `af_mask` in `network`, `network_v8` or `network_v9` | By address family and type. No addresses or ports | Create a socket without connecting |
 | Abstract Unix sockets | `unix (connect, send, receive) peer=(addr="@name"),` | `af_unix` in the same folders | Allow only. Sockets with a file path follow file rules | Connect to a test listener |
-| D-Bus | `dbus send bus=session peer=(name="org.example.App"),` | `dbus/mask` and Unix socket mediation | Enforced by the bus itself. Calling, receiving or owning a name | Ask the bus for its names |
+| D-Bus | `dbus send bus=session peer=(name="org.example.App"),` | `dbus/mask` and Unix socket mediation | Needs AppArmor mediation in the running bus. A name rule matches the addressed name. Object and interface blocks cover matching calls to any destination | Ask the bus for its names |
 | Signals | `signal send set=(term) peer="other",` | `signal/mask` | Both profiles must agree when both are confined | Send `SIGCONT` to a sleeping process |
 | Process inspection | `ptrace read peer="other",` | `ptrace/mask` | Reading and controlling are separate. Both sides must agree | Read another test process's environment |
 | Capabilities | `capability chown,` | `caps/mask` | Only limits a process that already holds the capability | Change the owner of a test file as root |

@@ -333,8 +333,19 @@ fn check_execute(rule: &Execute) -> Result<(), Refusal> {
 }
 
 fn check_dbus(rule: &Dbus) -> Result<(), Refusal> {
+    if rule.by_object
+        && (rule.action != DbusAction::Call
+            || rule.access != Access::Block
+            || rule.name.is_some()
+            || rule.path.is_none()
+            || rule.interface.is_none())
+    {
+        return Err(Refusal::new(
+            "Blocking by object requires an object path and interface, without a service name.",
+        ));
+    }
     let is_complete = match rule.action {
-        DbusAction::Call => rule.name.is_some(),
+        DbusAction::Call => rule.name.is_some() || rule.by_object,
         DbusAction::Receive => rule.interface.is_some() && rule.name.is_none(),
         DbusAction::Own => {
             rule.name.is_some()

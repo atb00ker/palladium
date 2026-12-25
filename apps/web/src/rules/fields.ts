@@ -157,6 +157,8 @@ const LIMITS: Option[] = [
 const isCall = (values: Values) => values.action === "call";
 const isReceive = (values: Values) => values.action === "receive";
 const isOwn = (values: Values) => values.action === "own";
+const canBlockObject = (values: Values) => isCall(values) && values.access === "block";
+const blocksObject = (values: Values) => canBlockObject(values) && values.by_object === true;
 
 /** The fields of each kind of rule, in the order a person fills them in. */
 export const FIELDS: Record<string, Field[]> = {
@@ -250,19 +252,29 @@ export const FIELDS: Record<string, Field[]> = {
         { value: "own", label: "Offer a Service" },
       ],
     },
+    ACCESS,
+    {
+      type: "check",
+      name: "by_object",
+      label: "Block by Object and Interface",
+      hint: "This covers every service with the same object and interface on this bus, regardless of destination name.",
+      isOptional: true,
+      when: canBlockObject,
+    },
     {
       type: "text",
       name: "name",
       label: "Service Name",
       placeholder: "org.example.Service",
-      when: (values) => isCall(values) || isOwn(values),
+      hint: "This matches calls addressed to the chosen service name.",
+      when: (values) => (isCall(values) && !blocksObject(values)) || isOwn(values),
     },
     {
       type: "text",
       name: "interface",
       label: "Interface",
       placeholder: "org.example.Interface",
-      when: isReceive,
+      when: (values) => isReceive(values) || blocksObject(values),
     },
     {
       type: "text",
@@ -270,7 +282,14 @@ export const FIELDS: Record<string, Field[]> = {
       label: "Interface",
       hint: "Leave empty to cover every interface.",
       isOptional: true,
-      when: isCall,
+      when: (values) => isCall(values) && !blocksObject(values),
+    },
+    {
+      type: "text",
+      name: "path",
+      label: "Object Path",
+      placeholder: "/org/example/Object",
+      when: blocksObject,
     },
     {
       type: "text",
@@ -278,7 +297,7 @@ export const FIELDS: Record<string, Field[]> = {
       label: "Object Path",
       hint: "Leave empty to cover every object.",
       isOptional: true,
-      when: (values) => !isOwn(values),
+      when: (values) => !isOwn(values) && !blocksObject(values),
     },
     {
       type: "text",
@@ -288,7 +307,6 @@ export const FIELDS: Record<string, Field[]> = {
       isOptional: true,
       when: (values) => !isOwn(values),
     },
-    ACCESS,
   ],
   signal: [
     {

@@ -68,7 +68,7 @@ Most desktop apps have no profile, or one with `flags=(unconfined)` that limits 
 The profile starts by allowing everything, because a safe list of what an unknown app needs cannot be guessed. Your blocks take things away from there. This keeps the app working and protects what you name. It does not contain a hostile program as tightly as a profile written for it.
 
 - Programs the app starts follow its rules too. For that reason an added app cannot start Snap apps, whose launcher needs a profile of its own.
-- The app can still ask a service that is already running to do something for it, for example over D-Bus. Block that service as well when it matters.
+- The app can still ask a service that is already running to do something for it, for example over D-Bus. For D-Bus, a service-name rule covers calls addressed to that name. **Block by Object and Interface** instead covers matching calls on the selected bus wherever they are addressed. Choose the exact object path and interface. This can affect multiple services that use the same selectors.
 - The path counts. Updating a program in place keeps the rules. A new AppImage with another file name is a new app.
 - Programs that run with extra privileges (setuid), `apparmor_parser` and the helper of Palladium are refused.
 - Snap and Flatpak apps have a sandbox of their own and are not listed.

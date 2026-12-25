@@ -253,8 +253,11 @@ impl Rule {
                 "This service starts programs outside the rules of this app, so the app can use it to reach anything your account can."
             }
             Self::Dbus(rule) => match rule.action {
+                DbusAction::Call if rule.by_object => {
+                    "Blocks this object and interface on the chosen bus, regardless of the destination name. Every service using the same selectors is affected."
+                }
                 DbusAction::Call => {
-                    "Covers messages to one service. The app also needs access to the bus itself. The service decides what a call may do."
+                    "Covers calls addressed to the specified service name. Calls to the same service through a different destination name can have different permissions."
                 }
                 DbusAction::Receive => "Covers messages from one interface, such as notifications.",
                 DbusAction::Own => {
