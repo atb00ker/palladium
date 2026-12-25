@@ -7,6 +7,7 @@ export type BlockedGroup = {
   title: string;
   /** Missing when Palladium has no page for the app. */
   filename: string | null;
+  label?: string;
   items: Blocked[];
 };
 
@@ -15,9 +16,12 @@ export function groupBlocked(overview: Overview, items: Blocked[]): BlockedGroup
   const groups = new Map<string, BlockedGroup>();
   for (const item of items) {
     const profile = overview.profiles.find(({ filename }) => filename === item.filename);
-    const key = profile?.filename ?? item.profile;
+    const entries = profile?.declarations?.filter((entry) => entry.label === item.profile);
+    const label = entries?.length === 1 ? item.profile : undefined;
+    const key = JSON.stringify([profile?.filename, label ?? (profile ? null : item.profile)]);
     const group = groups.get(key) ?? {
       key,
+      label,
       title: profile ? profileTitle(overview, profile) : item.program || item.profile,
       filename: profile?.filename ?? null,
       items: [],

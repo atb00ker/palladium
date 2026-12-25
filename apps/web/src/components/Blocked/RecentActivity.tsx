@@ -2,6 +2,7 @@ import type { Overview } from "@web/api";
 import { AppInitial } from "@web/components/Apps/AppLink";
 import path, { appPath } from "@web/routes/path";
 import { groupBlocked, timeAgo } from "@web/rules/blocked";
+import { visiblePath } from "@web/rules/names";
 import { useActivity } from "@web/state/ActivityProvider";
 import { useAppGroups } from "@web/state/AppGroups";
 import { LuChevronRight } from "react-icons/lu";
@@ -35,9 +36,10 @@ export function RecentActivity({ overview }: { overview: Overview }) {
         </p>
       )}
       <ul className="-mx-2 divide-y divide-line">
-        {recent.map(({ key, filename, title, items }) => {
+        {recent.map(({ key, filename, title, items, label }) => {
           const profile = overview.profiles.find((item) => item.filename === filename);
-          const name = profile ? groups.title(overview, profile) : title;
+          const application = profile ? groups.title(overview, profile) : title;
+          const name = label ? `${application} · ${visiblePath(label)}` : application;
           const image =
             profile &&
             (groups.icon(profile) ?? overview.applications.subjects[profile.filename]?.icon);
@@ -50,7 +52,7 @@ export function RecentActivity({ overview }: { overview: Overview }) {
             <li key={key}>
               <Link
                 className="nav-link gap-3 py-3"
-                to={profile ? appPath(profile.filename) : path.blocked}
+                to={profile ? appPath(profile.filename, label) : path.blocked}
                 state={{ showBlocked: true }}
               >
                 {image ? (

@@ -27,6 +27,8 @@ export const BlockedRow: FC<BlockedRowProps> = ({ item, app }) => {
   const choice = findChoice(item.kind);
   const Icon = choice?.icon ?? LuFileQuestion;
   const profile = overview?.profiles.find(({ filename }) => filename === item.filename);
+  const individual =
+    profile?.declarations?.filter((entry) => entry.label === item.profile).length === 1;
   const [first, ...others] = item.fixes;
 
   /** Puts the fix with the pending changes of the app and opens their review. */
@@ -59,7 +61,16 @@ export const BlockedRow: FC<BlockedRowProps> = ({ item, app }) => {
             .join(" · ")}
         </p>
         <p className="hint">
-          <CauseText cause={item.cause} />
+          {individual && item.filename ? (
+            <Link
+              className="font-medium text-blue-700 hover:underline dark:text-blue-300 [overflow-wrap:anywhere]"
+              to={appPath(item.filename, item.profile)}
+            >
+              Your Rules · {visiblePath(item.profile)}
+            </Link>
+          ) : (
+            <CauseText cause={item.cause} />
+          )}
         </p>
         {item.note && <p className="hint mt-1 max-w-2xl">{item.note}</p>}
       </div>

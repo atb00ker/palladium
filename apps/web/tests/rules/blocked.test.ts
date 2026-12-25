@@ -1,5 +1,6 @@
 import { expect, test } from "@rstest/core";
 import type { Blocked, Rule } from "@web/api";
+import { appPath } from "@web/routes/path";
 import { groupBlocked, timeAgo, withFix } from "@web/rules/blocked";
 import { PRACTICE, practiceActivity, switchLimits } from "@web/rules/practice";
 
@@ -53,4 +54,25 @@ test("switching keeps the rules", () => {
   const rules: Rule[] = profile.rules;
   const switched = switchLimits(PRACTICE, profile, "off").profiles[0];
   expect(switched).toMatchObject({ status: "off", rules });
+});
+
+test("activity opens the exact declaration even when two executables share a name", () => {
+  const item = first(practiceActivity(PRACTICE).blocked);
+  const labels = ["/bin/editor", "/opt/editor", "editor-versions"];
+  const declarations = labels.map((label) => ({
+    label,
+    attachments: [],
+    status: "on" as const,
+    text: "",
+  }));
+  const overview = {
+    ...PRACTICE,
+    profiles: PRACTICE.profiles.map((p) => ({ ...p, declarations })),
+  };
+  const rows = groupBlocked(
+    overview,
+    labels.map((profile) => ({ ...item, profile }))
+  );
+  expect(rows.map((row) => row.label)).toEqual(labels);
+  expect(appPath("sample", rows[1].label)).toBe("/apps/sample?profile=%2Fopt%2Feditor");
 });
