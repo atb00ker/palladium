@@ -92,7 +92,7 @@ export function AppOptions({ overview, profile }: { overview: Overview; profile:
               {([undefined, "user", "system"] as const).map((value) => (
                 <button
                   type="button"
-                  className="nav-link"
+                  className={`nav-link ${group === value ? "nav-link-active" : ""}`}
                   aria-pressed={group === value}
                   key={value ?? "auto"}
                   onClick={() => setGroup(value)}

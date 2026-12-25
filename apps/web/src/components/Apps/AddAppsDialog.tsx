@@ -34,7 +34,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
   const [chosen, setChosen] = useState(initial);
   const [extra, setExtra] = useState<Application[]>([]);
   const [path, setPath] = useState("");
-  const [origin, setOrigin] = useState<OriginChoice>("user");
+  const [origin, setOrigin] = useState<OriginChoice>(() => (initial.length ? "all" : "user"));
   const [sets, setSets] = useState(
     overview.sets.filter((set) => set.is_default).map((set) => set.name)
   );
@@ -53,9 +53,10 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
   const isReady = chosen.length > 0 && !isApplying && !!preview && (highImpact === 0 || isAccepted);
 
   const known = [...extra, ...overview.applications.unprotected];
-  const shown = known.filter(
-    (item) => extra.includes(item) || origin === "all" || item.origin === origin
-  );
+  const shown = [
+    ...known.filter((item) => initial.includes(item.path)),
+    ...known.filter((item) => !initial.includes(item.path)),
+  ].filter((item) => extra.includes(item) || origin === "all" || item.origin === origin);
   const fail = (error: unknown) =>
     setProblem({ isCancelled: isCancelled(error), text: failureText(error) });
 
@@ -175,7 +176,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
         <div className="flex gap-1">
           <button
             type="button"
-            className="nav-link"
+            className={`nav-link ${!showConfigured ? "nav-link-active" : ""}`}
             aria-pressed={!showConfigured}
             onClick={() => setShowConfigured(false)}
           >
@@ -183,7 +184,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
           </button>
           <button
             type="button"
-            className="nav-link"
+            className={`nav-link ${showConfigured ? "nav-link-active" : ""}`}
             aria-pressed={showConfigured}
             onClick={() => setShowConfigured(true)}
           >

@@ -267,7 +267,17 @@ export function practiceActivity(overview: Overview): Activity {
     const isGone = !profile || item.fixes.some((fix) => isApplied(fix, profile.rules));
     return isGone ? [] : [{ ...item, last: Date.now() - minutes * 60_000 }];
   });
-  return { blocked, log_problem: null, restart: [] };
+  const now = Date.now();
+  const timeline = Array.from({ length: 24 }, (_, index) => ({
+    start: now - (24 - index) * 3600000,
+    blocked: 0,
+    observed: 0,
+  }));
+  for (const item of blocked) {
+    const hour = timeline.find((hour) => item.last < hour.start + 3600000);
+    if (hour) hour[item.was_allowed ? "observed" : "blocked"] += item.count;
+  }
+  return { blocked, log_problem: null, restart: [], timeline };
 }
 
 function isApplied(fix: Fix, rules: Rule[]): boolean {
