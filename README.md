@@ -128,3 +128,7 @@ Files, folders and network sockets come first. The window also guides running pr
 Install the [system libraries](apps/dca/README.md#linux-setup), Rust and Node.js 22 with pnpm. Then run `make install-deps` once and `make dev` to start the window with hot reload. `make help` lists the other commands. `make test-enforcement` starts a disposable virtual machine and needs QEMU, `apparmor` and `dbus-daemon` on Debian or Ubuntu.
 
 The original [MIT license](LICENSE) applies.
+
+## License
+
+[MIT](LICENSE). The Palladium™ name and logo are trademarks of this project and are not covered by the license. See [TRADEMARKS.md](TRADEMARKS.md) before using them anywhere else.
