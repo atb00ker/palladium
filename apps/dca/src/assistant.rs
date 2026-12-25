@@ -76,7 +76,7 @@ pub async fn ask_assistant(
         };
         let on_step = |step: &str| {
             if let Err(error) = steps.send(step.to_owned()) {
-                tracing::warn!(error = %error, "dap.assistant.step-lost");
+                tracing::warn!(error = %error, "dca.assistant.step-lost");
             }
         };
         assistant

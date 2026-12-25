@@ -11,4 +11,4 @@ rpmbuild -bb --quiet \
   --define "_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
   --define "checkout $PWD" \
   --define "package_version $version" \
-  apps/dap/packaging/palladium.spec
+  apps/dca/packaging/palladium.spec

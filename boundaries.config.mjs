@@ -6,7 +6,7 @@
 // dependencies; dev-dependencies are only compiled for tests and are not checked).
 // `only` lists everything a crate may depend on, so a new dependency fails until it is approved.
 
-const DESKTOP = ["palladium-dap", "tauri", "tauri-plugin-dialog"];
+const DESKTOP = ["palladium-dca", "tauri", "tauri-plugin-dialog"];
 const BUS = ["palladium-host", "zbus"];
 const NETWORK = ["axum", "hyper", "keyring", "reqwest", "ureq"];
 
@@ -60,7 +60,7 @@ export default {
       name: "network-in-assistant-only",
       severity: "error",
       comment: "Only packages/assistant talks to a network, with the provider a person set up",
-      from: "palladium-dap",
+      from: "palladium-dca",
       to: NETWORK,
     },
   ],

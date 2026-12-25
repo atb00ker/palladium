@@ -15,7 +15,7 @@ fail() {
 check() {
   [[ "$1" == "v$version" ]] || fail "The tag is $1 and Cargo.toml has version $version."
   local file
-  for file in package.json apps/web/package.json apps/dap/package.json apps/dap/tauri.conf.json; do
+  for file in package.json apps/web/package.json apps/dca/package.json apps/dca/tauri.conf.json; do
     [[ "$(jq -r .version "$file")" == "$version" ]] || fail "$file has another version than Cargo.toml."
   done
 }

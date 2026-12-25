@@ -13,9 +13,9 @@ mkdir -p "$build/var"
 install -D -m 755 target/release/palladium "$build/files/bin/palladium"
 install -d "$build/files/share/licenses/$id"
 install -m 644 LICENSE target/packages/THIRD-PARTY-LICENSES "$build/files/share/licenses/$id/"
-install -D -m 644 apps/dap/icon.svg "$build/files/share/icons/hicolor/scalable/apps/$id.svg"
+install -D -m 644 apps/dca/icon.svg "$build/files/share/icons/hicolor/scalable/apps/$id.svg"
 install -d "$build/files/share/applications"
-sed "s/^Icon=.*/Icon=$id/" apps/dap/packaging/palladium.desktop >"$build/files/share/applications/$id.desktop"
+sed "s/^Icon=.*/Icon=$id/" apps/dca/packaging/palladium.desktop >"$build/files/share/applications/$id.desktop"
 
 # `flatpak build-init` writes the same file, but only with the runtime installed.
 cat >"$build/metadata" <<EOF

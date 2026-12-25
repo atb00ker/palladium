@@ -1,4 +1,4 @@
-// The window's commands (`apps/dap/src/commands.rs`). Every check runs again in the engine and,
+// The window's commands (`apps/dca/src/commands.rs`). Every check runs again in the engine and,
 // for a change, in the root helper.
 import { Channel, invoke } from "@tauri-apps/api/core";
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/ctl", "apps/dap", "apps/helper", "apps/host", "packages/*"]
+members = ["apps/ctl", "apps/dca", "apps/helper", "apps/host", "packages/*"]
 
 [workspace.package]
 version = "0.1.0"
