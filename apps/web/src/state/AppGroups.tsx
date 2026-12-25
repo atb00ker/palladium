@@ -3,7 +3,11 @@ import type { OriginChoice } from "@web/components/Apps/OriginFilter";
 import { profileOrigin, profileTitle } from "@web/rules/names";
 import { createContext, type FC, type ReactNode, useContext, useEffect, useState } from "react";
 
+type Catalog = { query: string; rules: string; descending: boolean };
+const initialCatalog = { query: "", rules: "all", descending: false };
+
 type Preferences = {
+  catalog?: Catalog;
   filter: OriginChoice;
   groups: [string, Origin][];
   appearance?: Record<string, { name?: string; icon?: string }>;
@@ -25,6 +29,13 @@ function read(): Preferences {
     return {
       filter: saved?.filter === "all" || saved?.filter === "system" ? saved.filter : "user",
       groups,
+      catalog: {
+        query: typeof saved?.catalog?.query === "string" ? saved.catalog.query.slice(0, 100) : "",
+        rules: ["all", "with", "without", "inactive"].includes(saved?.catalog?.rules)
+          ? saved.catalog.rules
+          : "all",
+        descending: saved?.catalog?.descending === true,
+      },
       appearance:
         saved?.appearance && typeof saved.appearance === "object" ? saved.appearance : undefined,
     };
@@ -38,7 +49,7 @@ const AppGroups = createContext<ReturnType<typeof usePreferences> | null>(null);
 function usePreferences(isPractice: boolean) {
   const [saved, setSaved] = useState(read);
   const [practice, setPractice] = useState(empty);
-  const { filter, groups, appearance } = isPractice ? practice : saved;
+  const { filter, groups, appearance, catalog = initialCatalog } = isPractice ? practice : saved;
   const set = isPractice ? setPractice : setSaved;
   const overrides = new Map(groups);
 
@@ -52,6 +63,8 @@ function usePreferences(isPractice: boolean) {
 
   return {
     filter,
+    catalog,
+    setCatalog: (next: Catalog) => set((current) => ({ ...current, catalog: next })),
     title: (overview: Overview, profile: Profile) => {
       const custom = appearance?.[profile.filename]?.name;
       return typeof custom === "string" && custom.trim() ? custom : profileTitle(overview, profile);
