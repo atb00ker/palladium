@@ -254,6 +254,42 @@ fn marks_rules_that_undo_confinement() {
 }
 
 #[test]
+fn reviews_dbus_services_that_can_start_other_programs() {
+    let make = |name, member, access| {
+        rules(json!([{"kind":"dbus","bus":"session","action":"call","name":name,"member":member,"access":access}]))
+            .pop().unwrap().review()
+    };
+    for service in [
+        "org.gnome.Terminal",
+        "org.kde.konsole",
+        "org.freedesktop.DBus",
+    ] {
+        assert_eq!(
+            make(service, None, "allow").impact,
+            Impact::High,
+            "{service}"
+        );
+        assert_eq!(
+            make(service, None, "block").impact,
+            Impact::Standard,
+            "{service}"
+        );
+    }
+    let metadata = make("org.freedesktop.DBus", Some("ListNames"), "allow");
+    assert_eq!(metadata.impact, Impact::Standard);
+    assert!(!metadata.effect.contains("recognize"));
+
+    let unknown = make("org.example.DocumentService", None, "allow");
+    assert_eq!(unknown.impact, Impact::Standard);
+    assert!(unknown.effect.contains("may start programs"));
+    assert!(
+        !make("org.example.DocumentService", None, "block")
+            .effect
+            .contains("may start programs")
+    );
+}
+
+#[test]
 fn follows_kernel_features() {
     let socket = rules(json!([{"kind": "network", "access": "block"}]));
     let bus = rules(json!([

@@ -26,10 +26,21 @@ const ADDITION_LIMIT: usize = 50;
 
 /// Programs that sign people in, start everything else or change the rules. What they start stays
 /// under their profile, so one block could reach the whole session and the way to undo it.
-const ESSENTIAL: [&str; 34] = [
+const ESSENTIAL: &[&str] = &[
+    "Hyprland",
+    "Xorg",
+    "Xwayland",
     "agetty",
     "bash",
+    "budgie-desktop",
+    "budgie-session",
+    "budgie-wm",
     "busybox",
+    "cinnamon",
+    "cinnamon-session",
+    "cosmic-comp",
+    "cosmic-greeter",
+    "cosmic-session",
     "dash",
     "dbus-broker",
     "dbus-broker-launch",
@@ -43,9 +54,17 @@ const ESSENTIAL: [&str; 34] = [
     "gnome-session",
     "gnome-session-binary",
     "gnome-shell",
+    "greetd",
     "ksh",
+    "kwin_wayland",
+    "kwin_x11",
+    "labwc",
     "lightdm",
     "login",
+    "lxqt-session",
+    "lxsession",
+    "mate-session",
+    "muffin",
     "palladium",
     "palladiumctl",
     "plasmashell",
@@ -58,8 +77,13 @@ const ESSENTIAL: [&str; 34] = [
     "sshd-session",
     "startplasma-wayland",
     "startplasma-x11",
+    "sway",
     "systemd",
     "systemd-executor",
+    "tcsh",
+    "weston",
+    "xfce4-session",
+    "xfwm4",
     "zsh",
 ];
 
@@ -301,4 +325,22 @@ pub(crate) fn is_essential(program: &Path) -> bool {
         .any(|folder| program.starts_with(folder));
     let name = program.file_name().and_then(|name| name.to_str());
     is_installed && name.is_some_and(|name| ESSENTIAL.contains(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::change::{ESSENTIAL, is_essential};
+
+    #[test]
+    fn protects_system_session_programs_and_accepts_home_programs_with_the_same_name() {
+        for name in ESSENTIAL {
+            assert!(is_essential(&Path::new("/usr/bin").join(name)), "{name}");
+            assert!(
+                !is_essential(&Path::new("/home/alex/Games").join(name)),
+                "{name}"
+            );
+        }
+    }
 }
