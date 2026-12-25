@@ -101,7 +101,7 @@ Real edits need AppArmor enabled in the kernel, mounted securityfs, readable pro
 
 Apply the smallest change, restart the app and retry the operation. **Changes affect every user of the machine.** An allow adds a grant. Existing denies, file permissions and other restrictions may still prevent access. A block can break an app. Prefer a specific file over an entire folder. Remove a rule and apply again to undo that addition.
 
-The editor handles one top-level profile per file with a matching final local include. Hats and child profiles inside it are shown and left alone. It leaves vendor files intact. It does not show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
+Open **Applications → Your Rules** to edit a profile. For simple administrator-written files with several profiles, choose a profile and use **Add Rule** under **Only This Profile**. Follow **Open Shared Rules** to change an included abstraction for all its users. Vendor files stay intact. Ordinary single-profile edits still use the matching final local include. It does not show a complete effective permission list. Read the [AppArmor guide](docs/apparmor.md) for diagnostics, setup and limitations. See [verification and recovery](docs/verification.md) before changing a critical service.
 
 Choose **Remove App** for added apps and remove unwanted rules before uninstalling. Uninstalling removes Palladium and keeps every rule in force.
 
