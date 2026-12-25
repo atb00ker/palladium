@@ -7,6 +7,7 @@ use palladium_native::applications::Applications;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::desktop::{Discovery, OrphanRules};
+use palladium_native::fragment::{FragmentEdit, Target};
 use palladium_native::mode::Switch;
 use palladium_native::sets::{SetProblem, StoredSet};
 use palladium_native::setup::{Check, Setup, Step};
@@ -32,6 +33,8 @@ pub enum Call {
     Activity,
     Review(Vec<Rule>),
     Abstraction(String),
+    Fragment(Target),
+    PreviewFragment(FragmentEdit),
     Check(Request),
     Authorization(Change),
     Apply {
@@ -122,6 +125,8 @@ impl Call {
         match self {
             Self::Overview => value(&Overview::read(&system)),
             Self::Activity => value(&system.activity()),
+            Self::Fragment(target) => value(&system.fragment(&target)?),
+            Self::PreviewFragment(edit) => value(&system.preview_fragment(&edit)?),
             Self::Abstraction(name) => value(&system.abstraction_source(&name)?),
             Self::Review(rules) => value(&system.preview(&rules).map_err(Error::from)?),
             Self::Check(request) => value(&system.check(&request)?),

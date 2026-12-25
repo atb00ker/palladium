@@ -6,6 +6,7 @@ pub mod denial;
 pub mod display;
 pub mod explain;
 pub mod features;
+pub mod fragment;
 pub mod policy;
 pub mod rule;
 pub mod set;

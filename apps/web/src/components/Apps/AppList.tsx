@@ -43,7 +43,9 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
             icon={icon(profile) ?? overview.applications.subjects[profile.filename]?.icon}
             programPath={profilePath(overview, profile)}
             status={profile.status}
-            isReadOnly={Boolean(overview.problem ?? profile.problem)}
+            isReadOnly={Boolean(
+              overview.problem || (profile.problem && !profile.declarations?.length)
+            )}
             hasChanges={profile.filename in drafts}
           />
         </li>

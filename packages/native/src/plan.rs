@@ -106,10 +106,11 @@ impl System {
             .iter()
             .map(|path| path.display().to_string())
             .collect();
-        let sets = self.profiles.join("abstractions/palladium");
+        let shared = self.profiles.join("abstractions");
         for profile in &plan.undo_load {
             let has_failed_input = incomplete.iter().any(|path| {
-                path.parent() == Some(&sets)
+                path.starts_with(&shared)
+                    || path.starts_with(self.profiles.join("local"))
                     || path
                         .file_name()
                         .is_some_and(|name| name == profile.filename.as_str())

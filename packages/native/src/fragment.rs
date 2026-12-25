@@ -1,0 +1,573 @@
+//! Reviewed edits of administrator files. Never infer a write target from the display graph.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use palladium_domain::Refusal;
+use palladium_domain::fragment::{Choice, PathChange, PathEntry, Permission, Scoped, Shared};
+use palladium_domain::policy::{
+    Policy, Source, check_filename, declarations, digest, is_loadable_profile_filename,
+};
+use palladium_domain::rule::{Rule, render};
+use serde::{Deserialize, Serialize};
+
+use crate::abstraction::includes;
+use crate::change::check_revision;
+use crate::files::{Trust, check_folder, read_policy};
+use crate::mode::Mode;
+use crate::plan::{FileChange, Load, Plan};
+use crate::system::command;
+use crate::{Error, System};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Target {
+    Profile { filename: String, label: String },
+    Shared { name: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FragmentEdit {
+    pub target: Target,
+    pub revision: String,
+    pub rules: Vec<Rule>,
+    pub paths: Vec<PathChange>,
+    pub accept_high_impact: bool,
+}
+
+#[derive(Serialize)]
+pub struct Fragment {
+    pub revision: String,
+    pub rules: Vec<Rule>,
+    pub paths: Vec<PathEntry>,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Serialize)]
+pub struct Preview {
+    pub files: Vec<Revision>,
+    pub users: Vec<Consumer>,
+    pub confirmations: usize,
+}
+
+#[derive(Serialize)]
+pub struct Revision {
+    name: String,
+    before: String,
+    after: String,
+}
+
+#[derive(Serialize)]
+pub struct Consumer {
+    filename: String,
+    label: String,
+    mode: Mode,
+}
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+struct Snapshot {
+    files: Files,
+    directories: BTreeSet<String>,
+    size: usize,
+    revision: String,
+}
+
+impl Snapshot {
+    fn get(&self, name: &str) -> Result<&[u8], Error> {
+        self.files
+            .get(name)
+            .map(Vec::as_slice)
+            .ok_or_else(|| Error::refused("This policy file is missing. Refresh the list."))
+    }
+
+    fn collect(&mut self, root: &Path, folder: &str, trust: Trust, depth: u8) -> Result<(), Error> {
+        let path = root.join(folder);
+        if trust == Trust::Administrator {
+            check_folder(&path)?;
+        }
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::refused("A policy filename is not valid UTF-8."))?;
+            let kind = entry.file_type()?;
+            if folder.is_empty() {
+                if kind.is_dir() {
+                    if !matches!(name.as_str(), "local" | "abstractions" | "tunables" | "abi") {
+                        continue;
+                    }
+                } else if !is_loadable_profile_filename(&name) {
+                    continue;
+                }
+            }
+            let key = if folder.is_empty() {
+                name
+            } else {
+                format!("{folder}/{name}")
+            };
+            if self.files.len() + self.directories.len() >= 4096 || depth > 12 {
+                return Err(Error::refused("This policy tree is too large to review."));
+            }
+            if kind.is_dir() {
+                self.directories.insert(key.clone());
+                self.collect(root, &key, trust, depth + 1)?;
+            } else {
+                let bytes = read_policy(&entry.path(), trust).map_err(|_| {
+                    Refusal::new(format!(
+                        "Cannot verify {key}. Check its permissions and links."
+                    ))
+                })?;
+                self.size += bytes.len();
+                if self.size > 32 * 1024 * 1024 {
+                    return Err(Error::refused("The policy tree exceeds 32 MiB."));
+                }
+                // A quoted or absolute include could resolve against the live tree while
+                // checking the candidate. Require dependencies inside the staged tree.
+                for line in text(&bytes)?.lines() {
+                    let directive = line.trim_start();
+                    let directive = directive.strip_prefix('#').unwrap_or(directive);
+                    if directive.starts_with("include")
+                        && includes(line.as_bytes()).next().is_none()
+                    {
+                        return Err(Refusal::new(format!("Cannot stage an include in {key}. Use a relative angle-bracket include.")).into());
+                    }
+                }
+                self.files.insert(key, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(system: &System, target: &Target, trust: Trust) -> Result<Self, Error> {
+        let mut snapshot = Self {
+            files: Files::new(),
+            directories: BTreeSet::new(),
+            size: 0,
+            revision: String::new(),
+        };
+        snapshot.collect(&system.profiles, "", trust, 0)?;
+        let mut input = format!("{target:?}{:?}", snapshot.directories);
+        for (name, bytes) in &snapshot.files {
+            let marker = if name.contains('/') {
+                None
+            } else {
+                Some(
+                    ["disable", "force-complain"]
+                        .map(|kind| system.profiles.join(kind).join(name).exists()),
+                )
+            };
+            input.push_str(&format!("{name:?}{marker:?}{}", digest(bytes)));
+        }
+        snapshot.revision = digest(input.as_bytes());
+        Ok(snapshot)
+    }
+
+    fn stage(&self, root: &Path, changed: &Files) -> Result<(), Error> {
+        for folder in &self.directories {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        for (name, bytes) in &self.files {
+            if !name.contains('/') {
+                continue;
+            }
+            fs::write(root.join(name), bytes)?;
+        }
+        for (name, bytes) in changed {
+            fs::write(root.join(name), bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Target {
+    fn file(&self) -> Result<String, Error> {
+        match self {
+            Target::Profile { filename, .. } => {
+                check_filename(filename)?;
+                if !is_loadable_profile_filename(filename) {
+                    return Err(Error::refused("Select an installed profile."));
+                }
+                Ok(filename.clone())
+            }
+            Target::Shared { name } => {
+                check_filename(name)?;
+                if name == "palladium" {
+                    return Err(Error::refused("Open this rule set in Shared Rules."));
+                }
+                Ok(format!("abstractions/{name}"))
+            }
+        }
+    }
+}
+
+// A missing owner is distinct from a broken or unavailable package database.
+fn administrator_file(system: &System, name: &str) -> Result<(), Error> {
+    let file = system.profiles.join(name);
+    let path = file
+        .to_str()
+        .ok_or_else(|| Error::refused("Invalid policy name."))?;
+    let (tool, options, missing) = if system.package_query.is_file() {
+        (
+            system.package_query.as_path(),
+            vec!["-S", "--"],
+            format!("dpkg-query: no path found matching pattern {path}"),
+        )
+    } else if Path::new("/usr/bin/rpm").is_file() {
+        (
+            Path::new("/usr/bin/rpm"),
+            vec!["-qf", "--"],
+            format!("file {path} is not owned by any package"),
+        )
+    } else if Path::new("/usr/bin/pacman").is_file() {
+        (
+            Path::new("/usr/bin/pacman"),
+            vec!["-Qo", "--"],
+            format!("error: No package owns {path}"),
+        )
+    } else {
+        return Err(Error::refused("Cannot check which package owns this file."));
+    };
+    let query = command(tool).args(options).arg(path).output()?;
+    if query.status.success() {
+        return Err(Error::refused(
+            "A system package owns this file. Its original rules are read only.",
+        ));
+    }
+    let message = [query.stdout, query.stderr].concat();
+    if query.status.code() != Some(1) || String::from_utf8_lossy(&message).trim() != missing {
+        return Err(Error::refused(
+            "Cannot confirm that this file is independent of system packages.",
+        ));
+    }
+    Ok(())
+}
+
+fn scoped(snapshot: &Snapshot, filename: &str, label: &str) -> Result<(Scoped, Policy), Error> {
+    let scoped = Scoped::parse(filename, snapshot.get(filename)?, label)?;
+    let local = snapshot
+        .files
+        .get(&format!("local/{}", scoped.local))
+        .cloned();
+    let policy = Policy::parse(scoped.source.clone(), local)?;
+    if scoped.installed != policy.owns_local() || !policy.prefix.is_empty() {
+        return Err(Error::refused(
+            "The private rules file is missing or already in use.",
+        ));
+    }
+    Ok((scoped, policy))
+}
+
+impl System {
+    pub fn fragment(&self, target: &Target) -> Result<Fragment, Error> {
+        let file = target.file()?;
+        administrator_file(self, &file)?;
+        let snapshot = Snapshot::read(self, target, Trust::Any)?;
+        let (rules, paths) = match target {
+            Target::Profile { filename, label } => {
+                self.check_unique_label(filename)?;
+                let (_, policy) = scoped(&snapshot, filename, label)?;
+                (policy.rules, Vec::new())
+            }
+            Target::Shared { .. } => {
+                let shared = Shared::parse(snapshot.get(&file)?)?;
+                (shared.rules, shared.paths)
+            }
+        };
+        Ok(Fragment {
+            rules,
+            paths,
+            choices: Permission::choices(),
+            revision: snapshot.revision,
+        })
+    }
+
+    pub fn preview_fragment(&self, edit: &FragmentEdit) -> Result<Preview, Error> {
+        self.plan_fragment(edit, Trust::Any)
+            .map(|(_, preview)| preview)
+    }
+
+    pub(crate) fn commit_fragment(&self, edit: &FragmentEdit) -> Result<(), Error> {
+        let (plan, _) = self.plan_fragment(edit, Trust::Administrator)?;
+        self.check_targets(&edit.rules)?;
+        administrator_file(self, &edit.target.file()?)?;
+        let current = Snapshot::read(self, &edit.target, Trust::Administrator)?;
+        check_revision(&current.revision, &edit.revision)?;
+        for profile in &plan.load {
+            self.check_loaded(&profile.name, profile.mode)?;
+        }
+        self.run(&plan)
+    }
+
+    fn plan_fragment(&self, edit: &FragmentEdit, trust: Trust) -> Result<(Plan, Preview), Error> {
+        let file = edit.target.file()?;
+        administrator_file(self, &file)?;
+        self.check_folders(trust)?;
+        let snapshot = Snapshot::read(self, &edit.target, trust)?;
+        check_revision(&snapshot.revision, &edit.revision)?;
+        render(&edit.rules)?;
+        if edit.rules.iter().any(|rule| matches!(rule, Rule::Set(_))) {
+            return Err(Error::refused(
+                "Choose individual rules or an installed abstraction here.",
+            ));
+        }
+        let mut changes = Files::new();
+        let mut confirmations = 0;
+        let mut path_rules = String::new();
+        let current = match &edit.target {
+            Target::Profile { filename, label } => {
+                let (scoped, policy) = scoped(&snapshot, filename, label)?;
+                if !edit.paths.is_empty() {
+                    return Err(Error::refused("Select rules from this profile."));
+                }
+                if !scoped.installed {
+                    changes.insert(filename.clone(), scoped.updated);
+                }
+                let local = policy
+                    .updated(&edit.rules)?
+                    .ok_or_else(|| Error::refused("Add a rule first."))?;
+                changes.insert(format!("local/{}", scoped.local), local);
+                policy.rules
+            }
+            Target::Shared { .. } => {
+                let shared = Shared::parse(snapshot.get(&file)?)?;
+                let updated = shared.updated(&edit.rules, &edit.paths)?;
+                for change in &edit.paths {
+                    let path = &shared.paths[change.index];
+                    if path.requires_confirmation(change.access) {
+                        confirmations += 1;
+                    }
+                }
+                path_rules = shared.changed_lines(&edit.paths)?;
+                changes.insert(file, updated);
+                shared.rules
+            }
+        };
+        if trust == Trust::Administrator {
+            if confirmations > 0 && !edit.accept_high_impact {
+                return Err(Error::refused(
+                    "Confirm the shared permission changes first.",
+                ));
+            }
+            self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
+        }
+        let stage = tempfile::tempdir()?;
+        snapshot.stage(stage.path(), &changes)?;
+        let mut plan = Plan::default();
+        let mut preview = Preview {
+            files: vec![],
+            users: vec![],
+            confirmations,
+        };
+        let loader = Loader {
+            system: self,
+            snapshot: &snapshot,
+            changes: &changes,
+            edit,
+            stage: stage.path(),
+            path_rules: &path_rules,
+            trust,
+        };
+        loader.prepare(&mut plan, &mut preview)?;
+        // Install a new private fragment before the profile which references it.
+        let mut changes: Vec<_> = changes.into_iter().collect();
+        changes.sort_by_key(|(name, _)| !name.starts_with("local/"));
+        for (name, after) in changes {
+            let before = snapshot.files.get(&name).cloned();
+            preview.files.push(Revision {
+                name: name.clone(),
+                before: text(before.as_deref().unwrap_or_default())?.to_owned(),
+                after: text(&after)?.to_owned(),
+            });
+            let path = self.profiles.join(name);
+            plan.files.push(if before.is_none() {
+                FileChange::create(path, Some(after))?
+            } else {
+                FileChange::replace(path, before, Some(after))?
+            });
+        }
+        Ok((plan, preview))
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| Error::refused("Cannot review non-UTF-8 policy."))
+}
+
+// A shared file can also have consumers with the ordinary, matching local include.
+// They are compiled in full, without editing their source or local overrides.
+struct Input {
+    source: Source,
+    original: Vec<u8>,
+}
+
+impl Input {
+    fn read(file: &str, bytes: &[u8], label: &str) -> Result<Self, Error> {
+        if let Ok(source) = Source::parse(file, bytes.to_owned())
+            && source.name == label
+        {
+            return Ok(Self {
+                source,
+                original: bytes.to_owned(),
+            });
+        }
+        let scoped = Scoped::parse(file, bytes, label)
+            .map_err(|error| Refusal::new(format!("{file} ({label}): {error}")))?;
+        Ok(Self {
+            source: scoped.source,
+            original: scoped.original,
+        })
+    }
+}
+
+struct Loader<'a> {
+    system: &'a System,
+    snapshot: &'a Snapshot,
+    changes: &'a Files,
+    stage: &'a Path,
+    path_rules: &'a str,
+    edit: &'a FragmentEdit,
+    trust: Trust,
+}
+
+impl Loader<'_> {
+    fn prepare(&self, plan: &mut Plan, preview: &mut Preview) -> Result<(), Error> {
+        let base = self
+            .stage
+            .to_str()
+            .ok_or_else(|| Error::refused("Cannot stage the policy."))?;
+        let staged = |text: &[u8]| self.system.parse(&["-Q", "-p", "-b", base], text);
+        let live = |text: &[u8]| self.system.parse(&["-Q", "-p"], text);
+        for (file, original) in &self.snapshot.files {
+            if file.contains('/') {
+                continue;
+            }
+            let candidate = self.changes.get(file).unwrap_or(original);
+            // Compare actual parser output across all loadable roots. In particular a
+            // directory include may pick up a new local file without naming it.
+            let before = live(original).map_err(|_| {
+                Refusal::new(format!("AppArmor could not resolve includes in {file}."))
+            })?;
+            let after = staged(candidate)
+                .map_err(|_| Refusal::new(format!("Check the included rules in {file}.")))?;
+            if before == after {
+                continue;
+            }
+            self.system.check_unique_label(file)?;
+            let mut labels = declarations(original)
+                .into_iter()
+                .map(|d| d.label)
+                .collect::<Vec<_>>();
+            labels.sort();
+            let mut previous = self.system.names(original)?;
+            previous.sort();
+            let mut proposed = text(&self.system.parse(&["-Q", "-N", "-b", base], candidate)?)?
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            proposed.sort();
+            if labels.is_empty()
+                || labels != previous
+                || labels != proposed
+                || labels.windows(2).any(|pair| pair[0] == pair[1])
+            {
+                return Err(Error::refused(
+                    "The parser found additional or changed profile names.",
+                ));
+            }
+            self.system.parse(&["-Q", "-S", "-b", base], candidate)?;
+            let initial = preview.users.len();
+            for label in labels {
+                let old = Input::read(file, original, &label)?;
+                let new = Input::read(file, candidate, &label)?;
+                if live(&old.original)? == staged(&new.original)? {
+                    continue;
+                }
+                if let Target::Profile {
+                    filename,
+                    label: chosen,
+                } = &self.edit.target
+                    && (filename != file || chosen != &label)
+                {
+                    return Err(Error::refused("Another profile uses these private rules."));
+                }
+                self.prepare_label(file, &old, &new, base, plan, preview)?;
+            }
+            if preview.users.len() == initial {
+                return Err(Error::refused("Cannot isolate the affected profiles."));
+            }
+        }
+        if preview.users.is_empty() {
+            return Err(Error::refused(
+                "No installed profile uses this change. Check the included rules.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_label(
+        &self,
+        file: &str,
+        old: &Input,
+        new: &Input,
+        base: &str,
+        plan: &mut Plan,
+        preview: &mut Preview,
+    ) -> Result<(), Error> {
+        let name = &old.source.name;
+        if self.system.names(&old.original)? != [name.as_str()]
+            || text(
+                &self
+                    .system
+                    .parse(&["-Q", "-N", "-b", base], &new.original)?,
+            )?
+            .trim()
+                != name
+        {
+            return Err(Error::refused("Could not isolate a single profile."));
+        }
+        self.system
+            .check_rules(&old.source, &self.edit.rules, &BTreeMap::new(), self.trust)?;
+        if !self.path_rules.is_empty() {
+            self.system.verify(&old.source.alone(self.path_rules))?;
+        }
+        let mode = self.system.mode(file, &old.source);
+        if self.trust == Trust::Administrator {
+            if mode == Mode::Off {
+                if self.system.is_loaded(name)? {
+                    return Err(Error::refused("A disabled profile is still loaded."));
+                }
+            } else {
+                self.system.check_loaded(name, mode)?;
+            }
+        }
+        let mut args = vec!["-Q", "-S", "-b", base];
+        if mode == Mode::Watch {
+            args.push("-C");
+        }
+        let binary = self.system.parse(&args, &new.original)?;
+        if binary.is_empty() {
+            return Err(Error::refused("AppArmor could not compile this profile."));
+        }
+        if mode != Mode::Off {
+            let load = |binary| Load {
+                filename: file.to_owned(),
+                name: name.clone(),
+                mode,
+                binary,
+            };
+            plan.undo_load
+                .push(load(self.system.compile(&old.original, mode)?));
+            plan.load.push(load(binary));
+        }
+        preview.users.push(Consumer {
+            filename: file.to_owned(),
+            label: name.clone(),
+            mode,
+        });
+        Ok(())
+    }
+}

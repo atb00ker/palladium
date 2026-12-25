@@ -21,6 +21,8 @@ fn main() {
             commands::activity,
             commands::review,
             commands::abstraction,
+            commands::fragment,
+            commands::preview_fragment,
             commands::check,
             commands::authorization,
             commands::apply,

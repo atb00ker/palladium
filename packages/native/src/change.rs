@@ -91,6 +91,7 @@ const ESSENTIAL: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum Change {
     Edit(Request),
+    Fragment(crate::fragment::FragmentEdit),
     Add(Addition),
     Remove(Removal),
     SaveSet(SavedSet),
@@ -137,7 +138,7 @@ impl System {
         }
         let change: Change =
             serde_json::from_slice(payload).map_err(|_| Error::refused(
-                "The installed Palladium helper does not know this change. Install the helper of the same version as this app.",
+                "The installed Palladium helper does not know this change. Install the helper of the same version as this application.",
             ))?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let lock = rustix::fs::open(&self.lock, flags, FileMode::RUSR | FileMode::WUSR)?;
@@ -149,6 +150,7 @@ impl System {
             .require_summary(&change, summary, Trust::Administrator)
             .and_then(|()| match &change {
                 Change::Edit(request) => self.commit(request),
+                Change::Fragment(edit) => self.commit_fragment(edit),
                 Change::Add(addition) => self.add_programs(addition),
                 Change::Remove(removal) => self.remove_program(removal),
                 Change::SaveSet(saved) => self.write_set(saved),
@@ -183,7 +185,7 @@ impl System {
             }
             if self.is_marked(&filename) {
                 return Err(Error::refused(
-                    "The limits of this app were turned off by hand earlier. Ask an administrator to clear that first.",
+                    "The limits of this application were turned off by hand earlier. Ask an administrator to clear that first.",
                 ));
             }
             let source = Source::parse(&filename, app.profile().into_bytes())?;
@@ -245,7 +247,7 @@ impl System {
         }
         if !policy.prefix.is_empty() {
             return Err(Error::refused(
-                "An administrator added other rules to this app. Ask them to remove it.",
+                "An administrator added other rules to this application. Ask them to remove it.",
             ));
         }
         let name = policy.source.name.clone();
