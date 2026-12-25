@@ -11,9 +11,11 @@ Only the owner releases. A tag builds and tests everything and leaves a **draft*
    git push origin v0.1.0
    ```
 
-4. Read the draft, change its notes and publish it.
+4. Compare the version and commit in `manifest.json` with the tag you pushed. Confirm that the tag still points to that commit, then review the notes and publish the draft.
 
-The workflow stops when the tag and the version files differ, when the tag is not on `main` or when the tag already has a release or draft. To try a tag again, delete the draft first.
+The workflow stops when the tag and version files differ, when the tag is outside `main` history or when the tag already has a release or draft. Before drafting, it checks that `manifest.json` names the commit built by the workflow and that the current tag still resolves to that commit. To try a tag again, delete the draft first.
+
+The repository owner configures required checks for `main`, prevents updates and deletions of `v*` tags, and enables Dependabot alerts and security updates in GitHub settings.
 
 ## What a Release Holds
 

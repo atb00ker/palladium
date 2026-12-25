@@ -2,6 +2,7 @@
 # What a release consists of. The workflows use it, and it changes nothing on GitHub.
 #   release.sh check TAG           Fails unless every version file and the tag agree
 #   release.sh collect FROM INTO   Checks the built packages in FROM and puts the release into INTO
+#   release.sh verify-draft TAG COMMIT MANIFEST   Rechecks the current tag and the built files
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -18,6 +19,27 @@ check() {
   for file in package.json apps/web/package.json apps/dca/package.json apps/dca/tauri.conf.json; do
     [[ "$(jq -r .version "$file")" == "$version" ]] || fail "$file has another version than Cargo.toml."
   done
+}
+
+verify_draft() {
+  local tag="$1" commit="$2" manifest="$3" object type sha
+  check "$tag"
+  jq -e --arg commit "$commit" --arg version "$version" \
+    '.commit == $commit and .version == $version' "$manifest" >/dev/null \
+    || fail 'The release manifest does not match the workflow commit and version.'
+
+  object="$(gh api "repos/${GH_REPO:?Set GH_REPO to the release repository}/git/ref/tags/$tag")" \
+    || fail "Could not resolve the current tag $tag."
+  while true; do
+    type="$(jq -er '.object.type' <<<"$object")" || fail "Could not identify the target of $tag."
+    sha="$(jq -er '.object.sha' <<<"$object")" || fail "Could not read the target of $tag."
+    case "$type" in
+      commit) break ;;
+      tag) object="$(gh api "repos/$GH_REPO/git/tags/$sha")" || fail "Could not read the annotated tag $tag." ;;
+      *) fail "The tag $tag does not name a commit." ;;
+    esac
+  done
+  [[ "$sha" == "$commit" ]] || fail "The tag $tag now names $sha. The release was built from $commit."
 }
 
 # Name, kind, what is inside and what it needs, in the order of the manifest.
@@ -61,5 +83,6 @@ collect() {
 case "${1-}" in
   check) check "$2" ;;
   collect) collect "$2" "$3" ;;
-  *) fail "Usage: scripts/release.sh check TAG | collect FROM INTO" ;;
+  verify-draft) verify_draft "$2" "$3" "$4" ;;
+  *) fail "Usage: scripts/release.sh check TAG | collect FROM INTO | verify-draft TAG COMMIT MANIFEST" ;;
 esac
