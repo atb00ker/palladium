@@ -1,8 +1,8 @@
 use serde::Serialize;
 
 use crate::rule::{
-    Access, Dbus, DbusAction, Family, IoUringAction, PathAccess, PathRule, Privilege, PtraceAction,
-    Resource, Rule, SignalAction, Transition, Transport, UnixAction,
+    Access, Bus, Dbus, DbusAction, Family, IoUringAction, PathAccess, PathRule, Privilege,
+    PtraceAction, Resource, Rule, SignalAction, Transition, Transport, UnixAction,
 };
 
 /// A plain-language account of one rule, shown before it is applied.
@@ -250,7 +250,10 @@ impl Rule {
                 }
             },
             Self::Dbus(rule) if rule.starts_programs() => {
-                "This service starts programs outside the rules of this app, so the app can use it to reach anything your account can."
+                "This service can start programs that have their own AppArmor rules. Review whether the app needs to start them."
+            }
+            Self::Dbus(rule) if rule.unknown_destination() => {
+                "Palladium does not recognize this D-Bus service. It may start programs outside this app's rules."
             }
             Self::Dbus(rule) => match rule.action {
                 DbusAction::Call if rule.by_object => {
@@ -320,12 +323,39 @@ impl Access {
 }
 
 impl Dbus {
-    /// Whether it opens a service that runs any command for its callers, without their rules.
+    /// Marks permission to call known launchers and to request activation from the session bus.
     fn starts_programs(&self) -> bool {
+        if self.access != Access::Allow || self.action != DbusAction::Call {
+            return false;
+        }
+        match self.name.as_deref() {
+            Some(
+                "org.freedesktop.systemd1"
+                | "org.freedesktop.Flatpak"
+                | "org.gnome.Terminal"
+                | "org.kde.konsole",
+            ) => true,
+            Some("org.freedesktop.DBus") if self.bus == Bus::Session => {
+                self.interface
+                    .as_deref()
+                    .is_none_or(|name| name == "org.freedesktop.DBus")
+                    && self
+                        .member
+                        .as_deref()
+                        .is_none_or(|member| member == "StartServiceByName")
+            }
+            _ => false,
+        }
+    }
+
+    fn unknown_destination(&self) -> bool {
         self.access == Access::Allow
             && self.action == DbusAction::Call
             && self.name.as_deref().is_some_and(|name| {
-                ["org.freedesktop.systemd1", "org.freedesktop.Flatpak"].contains(&name)
+                !matches!(
+                    name,
+                    "org.freedesktop.DBus" | "org.freedesktop.Notifications"
+                )
             })
     }
 }

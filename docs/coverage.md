@@ -26,7 +26,7 @@ What Palladium can write, what has to support it, and what it leaves out. The ke
 
 ## High-Impact Rules
 
-Some allow rules can undo much of a profile. These are running a program unconfined, controlling other processes, broad capabilities such as `sys_admin` or `dac_override`, mounts, user namespaces, io_uring options, abstractions, D-Bus calls to services that start programs (`org.freedesktop.systemd1`, `org.freedesktop.Flatpak`) and rule sets that hold any of these. They follow a longer path.
+Some allow rules can undo much of a profile. These are running a program unconfined, controlling other processes, broad capabilities such as `sys_admin` or `dac_override`, mounts, user namespaces, io_uring options, abstractions, and rule sets that hold any of these. D-Bus permissions for known launchers, terminal services and session-bus activation also get this review. A call to an unrecognized service gets a warning because the service may start another program under different rules.
 
 1. The form and the review mark them **High Impact** and explain the effect. `palladiumctl review` prints `high`.
 2. **Review Changes** or `palladiumctl check` compiles the change with the installed parser and loads nothing.
