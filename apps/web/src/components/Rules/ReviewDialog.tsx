@@ -90,6 +90,12 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
   return (
     <Dialog
       title="Review Changes"
+      details={
+        <>
+          <span className="mb-1 block font-medium">{programPath}</span>
+          Other rules the app came with still apply.
+        </>
+      }
       isLocked={isApplying}
       onClose={onClose}
       className="max-w-3xl"
@@ -105,11 +111,10 @@ export const ReviewDialog: FC<ReviewDialogProps> = ({
         </>
       }
     >
-      <p className="hint break-all">{programPath}</p>
       <p className="text-sm">
         {isPractice
           ? `Updates the example ${title} until you close Palladium.`
-          : `Changes what ${title} can do, for every user of this machine. Other rules it came with still apply.`}
+          : `Changes limits for ${title} for every user.`}
       </p>
       <ul className="row-list shrink-0" aria-label="Changes">
         {added.map((rule) => (

@@ -9,7 +9,7 @@ const CONFIGURATION = `{
 export const McpHelp: FC = () => (
   <details className="text-sm">
     <summary className="cursor-pointer font-medium">Use Another AI App Instead</summary>
-    <div className="mt-2 flex max-w-xl flex-col gap-2">
+    <div className="mt-2 flex flex-col gap-2">
       <p className="hint">
         Apps that speak MCP, such as Claude Code, can read your rules and propose changes too. Their
         proposals appear here and on the overview. Add this to the app's MCP settings.

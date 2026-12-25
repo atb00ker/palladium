@@ -1,7 +1,8 @@
 import type { Overview, Profile } from "@web/api";
 import { AppLink } from "@web/components/Apps/AppLink";
 import type { OriginChoice } from "@web/components/Apps/OriginFilter";
-import { isLimiting, profileOrigin, profilePath, profileTitle } from "@web/rules/names";
+import { isLimiting, profilePath, profileTitle } from "@web/rules/names";
+import { useAppGroups } from "@web/state/AppGroups";
 import type { Drafts } from "@web/state/drafts";
 import type { FC } from "react";
 
@@ -12,20 +13,19 @@ type AppListProps = {
   query: string;
 };
 
-/** The apps with rules: yours, the system's, and the profiles that limit nothing here. */
+/** The apps managed in the sidebar. */
 export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) => {
+  const { group } = useAppGroups();
   const words = query.trim().toLowerCase();
   const found = overview.profiles
+    .filter((profile) => isLimiting(overview, profile))
     .filter((profile) =>
       `${profileTitle(overview, profile)} ${profile.name} ${profile.filename}`
         .toLowerCase()
         .includes(words)
     )
-    .filter((profile) => origin === "all" || profileOrigin(overview, profile) === origin);
-  const active = found.filter((profile) => isLimiting(overview, profile));
-  const idle = found.filter((profile) => !isLimiting(overview, profile));
-  const of = (group: string) =>
-    active.filter((profile) => profileOrigin(overview, profile) === group);
+    .filter((profile) => origin === "all" || group(overview, profile) === origin);
+  const of = (origin: string) => found.filter((profile) => group(overview, profile) === origin);
   const groups = [
     { label: "Your Apps", profiles: of("user") },
     { label: "System Apps", profiles: of("system") },
@@ -49,7 +49,7 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
   );
 
   return (
-    <nav aria-label="Apps" className="min-h-0 flex-1 overflow-y-auto px-2">
+    <nav aria-label="Apps" className="sidebar-app-list min-h-0 flex-1 px-2">
       {groups.map((group) => (
         <section key={group.label} aria-label={group.label} className="mb-3">
           <h2 className="group-title">
@@ -58,17 +58,6 @@ export const AppList: FC<AppListProps> = ({ overview, drafts, origin, query }) =
           {links(group.profiles)}
         </section>
       ))}
-      {idle.length > 0 && (
-        <details className="mb-3" open={words !== "" || undefined}>
-          <summary className="group-title cursor-pointer">
-            Without Effect <span className="font-normal">{idle.length}</span>
-          </summary>
-          <p className="hint px-2 pb-2">
-            Rule files for apps you do not have, or that allow everything.
-          </p>
-          {links(idle)}
-        </details>
-      )}
       {found.length === 0 && (
         <p className="hint px-2 py-1">{words ? "No matching apps." : "No apps here yet."}</p>
       )}

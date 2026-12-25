@@ -12,8 +12,8 @@ test("enforcement warns when the audit history could not be read", () => {
       />
     </MemoryRouter>
   );
-  expect(view).toContain("Blocked Actions May Be Missing");
-  expect(view).toContain("Turning limits on may stop actions");
+  expect(view).toContain("Audit history is incomplete.");
+  expect(view).toContain("Turning limits on may block unlisted actions.");
   expect(view).toContain('href="/blocked"');
 });
 

@@ -15,17 +15,17 @@ import { Link } from "react-router-dom";
 const TEXTS: Record<Mode, { title: string; text: string; action: string }> = {
   enforce: {
     title: "Turn Limits On for",
-    text: "The app can then only do what its rules allow. Blocked Actions shows denials from the system log. You can go back at any time.",
+    text: "AppArmor will enforce the saved rules.",
     action: "Turn Limits On",
   },
   watch: {
     title: "Only Watch",
-    text: "AppArmor records access the rules do not allow. Explicit blocks can still apply. Review Blocked Actions before turning the limits on.",
+    text: "Watch Only logs activity. Explicit blocks can still apply.",
     action: "Only Watch",
   },
   off: {
     title: "Turn Limits Off for",
-    text: "This app stops using this profile. Turning limits on again reuses your saved rules.",
+    text: "This profile will stop limiting the app.",
     action: "Turn Limits Off",
   },
 };
@@ -85,13 +85,19 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({
   return (
     <Dialog
       title={`${text.title} ${title}?`}
+      details={
+        <>
+          <span className="mb-1 block font-medium">{programPath}</span>
+          {isPractice ? "This applies to the practice app." : switchOutcome(mode)}
+        </>
+      }
       isLocked={isApplying}
       onClose={onClose}
       footer={
         <>
           {isApplying && <AuthorizationStatus />}
           <Button variant="white" onClick={onClose} disabled={isApplying}>
-            Leave as It Is
+            Cancel
           </Button>
           <Button
             variant={mode === "enforce" ? "blue" : "red"}
@@ -103,12 +109,10 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({
         </>
       }
     >
-      <p className="hint break-all">{programPath}</p>
       <p className="text-sm">{text.text}</p>
       {mode === "enforce" && <EnforceLogWarning activity={activity} onClose={onClose} />}
       {missed.length > 0 && (
         <Notice kind="warning" title="This Will Be Blocked">
-          <p>The app did this in the last day, and its rules do not allow it.</p>
           <ul className="list-disc pl-4">
             {missed.slice(0, 5).map((item) => (
               <li key={item.title} className="[overflow-wrap:anywhere]">
@@ -119,9 +123,7 @@ export const SwitchDialog: FC<SwitchDialogProps> = ({
           {missed.length > 5 && <p>And {missed.length - 5} more.</p>}
         </Notice>
       )}
-      {!isPractice && !failure && (
-        <CheckNotice check={check} outcome={switchOutcome(mode)} onRetry={runCheck} />
-      )}
+      {!isPractice && !failure && <CheckNotice check={check} onRetry={runCheck} />}
       {failure && (
         <Notice kind={failure.isCancelled ? "info" : "error"}>
           <p>{failure.text}</p>
@@ -137,13 +139,10 @@ export const EnforceLogWarning: FC<{ activity: Activity | null; onClose: () => v
 }) => {
   if (activity?.blocked && !activity.log_problem) return null;
   return (
-    <Notice kind="warning" title="Blocked Actions May Be Missing">
-      <p>
-        The audit history is unavailable or incomplete. Turning limits on may stop actions you have
-        not seen here.
-      </p>
+    <Notice kind="warning">
+      <p>Audit history is incomplete. Turning limits on may block unlisted actions.</p>
       <Link to={path.blocked} onClick={onClose} className="font-medium underline">
-        See System Log Help
+        Log Help
       </Link>
     </Notice>
   );

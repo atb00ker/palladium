@@ -24,10 +24,6 @@ export const Conversation: FC<ConversationProps> = ({ onPick }) => {
   if (entries.length === 0) {
     return (
       <section aria-label="Ideas" className="flex flex-col items-start gap-2">
-        <p className="text-sm">
-          Ask about your apps in your own words. The assistant can look at your rules and propose
-          changes. You decide about each one.
-        </p>
         {IDEAS.map((idea) => (
           <Button key={idea} variant="white" onClick={() => onPick(idea)}>
             {idea}
@@ -60,10 +56,10 @@ const Line: FC<{ entry: Entry }> = ({ entry }) => {
   const isPerson = entry.from === "person";
   return (
     <p
-      className={`max-w-[85%] whitespace-pre-wrap rounded-xl px-4 py-2.5 text-sm [overflow-wrap:anywhere] ${
+      className={`whitespace-pre-wrap rounded-xl px-4 py-2.5 text-sm [overflow-wrap:anywhere] ${
         isPerson
-          ? "self-end bg-blue-600 text-white"
-          : "self-start border border-line bg-white dark:bg-slate-800"
+          ? "max-w-[85%] self-end bg-blue-600 text-white"
+          : "w-full border border-line bg-white dark:bg-slate-800"
       }`}
     >
       <span className="sr-only">{isPerson ? "You: " : "Assistant: "}</span>

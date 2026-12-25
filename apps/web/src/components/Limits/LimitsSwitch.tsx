@@ -1,4 +1,5 @@
 import type { Mode, Profile } from "@web/api";
+import { InfoTip } from "@web/components/Learn/InfoTip";
 import { SwitchDialog } from "@web/components/Limits/SwitchDialog";
 import { MODES, STATUS_OF } from "@web/rules/limits";
 import { useProfiles } from "@web/state/ProfilesProvider";
@@ -24,7 +25,6 @@ export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title, programPat
       >
         {MODES.map(({ mode, label, hint }) => {
           const isCurrent = profile.status === STATUS_OF[mode];
-          const text = isCurrent && mode === "enforce" ? "Enforce Mode" : label;
           return (
             <button
               key={mode}
@@ -39,11 +39,15 @@ export const LimitsSwitch: FC<LimitsSwitchProps> = ({ profile, title, programPat
                   : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
               }`}
             >
-              {text}
+              {label}
             </button>
           );
         })}
       </fieldset>
+      <InfoTip label="About Watch Only">
+        Try Watch Only, then review Blocked Actions before choosing Enforce. Explicit blocks can
+        still apply, and the log may be incomplete.
+      </InfoTip>
       {wanted && (
         <SwitchDialog
           profile={profile}

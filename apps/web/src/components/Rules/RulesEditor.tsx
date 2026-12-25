@@ -2,6 +2,7 @@ import type { Overview, Profile, Rule } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
+import { InfoTip } from "@web/components/Learn/InfoTip";
 import { EditableRule } from "@web/components/Rules/EditableRule";
 import { EditorNotices } from "@web/components/Rules/EditorNotices";
 import { EmptyRules } from "@web/components/Rules/EmptyRules";
@@ -78,20 +79,22 @@ export const RulesEditor: FC<RulesEditorProps> = ({
           }
           isPractice={isPractice}
         />
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="hint max-w-xl">
-            {profile.app
-              ? "This app can do everything except what you block here. Blocks also cover the programs it starts, for every user of this machine."
-              : "Rules you add on top of the ones this app came with. They apply to every user, and a block always wins over an allow."}
-          </p>
-          <Button
-            ref={addButton}
-            className="gap-1.5"
-            disabled={!isEditable}
-            onClick={() => setOpen({ dialog: "rule", index: null })}
-          >
-            <LuPlus aria-hidden /> Add Rule
-          </Button>
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <div className="flex items-center gap-2">
+            <InfoTip label="About Rules for This App">
+              {profile.app
+                ? "This app can do everything except what you block here. Blocks also cover the programs it starts, for every user of this machine."
+                : "These rules apply alongside built-in rules, for every user. A block wins over an allow."}
+            </InfoTip>
+            <Button
+              ref={addButton}
+              className="gap-1.5"
+              disabled={!isEditable}
+              onClick={() => setOpen({ dialog: "rule", index: null })}
+            >
+              <LuPlus aria-hidden /> Add Rule
+            </Button>
+          </div>
         </div>
         {refusal && <Notice kind="error">{refusal}</Notice>}
         <ul className="row-list" aria-label="Your Rules">

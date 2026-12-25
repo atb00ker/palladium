@@ -13,8 +13,8 @@ export const STATUS_OF: Record<Mode, Status> = { enforce: "on", watch: "watching
 export const MODES: { mode: Mode; label: string; hint: string }[] = [
   {
     mode: "enforce",
-    label: "On",
-    hint: "Ask AppArmor to reload the saved policy in enforce mode.",
+    label: "Enforce",
+    hint: "Block actions the rules do not allow.",
   },
   {
     mode: "watch",

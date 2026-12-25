@@ -1,15 +1,16 @@
 import { AddAppsDialog } from "@web/components/Apps/AddAppsDialog";
 import { AppList } from "@web/components/Apps/AppList";
-import { type OriginChoice, OriginFilter } from "@web/components/Apps/OriginFilter";
-import Button from "@web/components/Button/Button";
+import { OriginFilter } from "@web/components/Apps/OriginFilter";
 import path from "@web/routes/path";
 import { useActivity } from "@web/state/ActivityProvider";
+import { useAppGroups } from "@web/state/AppGroups";
 import { useAssistant } from "@web/state/AssistantProvider";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { type FC, useEffect, useRef, useState } from "react";
 import {
   LuActivity,
   LuBan,
+  LuEllipsis,
   LuGraduationCap,
   LuHouse,
   LuLayers,
@@ -41,7 +42,8 @@ export const Sidebar: FC = () => {
     [path.blocked]: { count: blocked, label: "blocked" },
   };
   const [query, setQuery] = useState("");
-  const [origin, setOrigin] = useState<OriginChoice>("all");
+  const { filter, setFilter } = useAppGroups();
+  const more = useRef<HTMLDetailsElement>(null);
   const [isAdding, setAdding] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
@@ -63,6 +65,7 @@ export const Sidebar: FC = () => {
   }, [isPractice, isLoading, isApplying, refresh]);
 
   const switchMode = () => {
+    if (more.current) more.current.open = false;
     setPractice(!isPractice);
     setQuery("");
     navigate(path.home);
@@ -88,6 +91,37 @@ export const Sidebar: FC = () => {
             <LuRefreshCw aria-hidden className={isLoading ? "animate-spin" : ""} />
           </button>
         )}
+        <details
+          ref={more}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || !event.currentTarget.open) return;
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }}
+          className="relative"
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget))
+              event.currentTarget.open = false;
+          }}
+        >
+          <summary
+            className="icon-button list-none"
+            aria-label="More Palladium Options"
+            title="More"
+          >
+            <LuEllipsis aria-hidden />
+          </summary>
+          <div className="absolute right-0 z-20 mt-1 min-w-44 rounded-md border border-line bg-white p-1 shadow-lg dark:bg-slate-900">
+            <button
+              type="button"
+              disabled={isApplying}
+              onClick={switchMode}
+              className="nav-link w-full"
+            >
+              <LuGraduationCap aria-hidden /> {isPractice ? "Leave Practice Mode" : "Practice Mode"}
+            </button>
+          </div>
+        </details>
       </header>
       <nav aria-label="Pages" className="px-2">
         {PAGES.map((page) => (
@@ -129,19 +163,25 @@ export const Sidebar: FC = () => {
             title="Find an App (Ctrl+F)"
           />
         </div>
-        <OriginFilter value={origin} onChange={setOrigin} />
+        <OriginFilter value={filter} onChange={setFilter} />
       </div>
       {overview ? (
-        <AppList overview={overview} drafts={drafts} origin={origin} query={query} />
+        <AppList overview={overview} drafts={drafts} origin={filter} query={query} />
       ) : (
         <div className="flex-1" />
       )}
-      <footer className="border-line border-t px-4 pt-3">
-        <Button variant="white" onClick={switchMode} disabled={isApplying} className="w-full gap-2">
-          {isPractice ? <LuUndo2 aria-hidden /> : <LuGraduationCap aria-hidden />}
-          {isPractice ? "Leave Practice Mode" : "Practice Mode"}
-        </Button>
-      </footer>
+      {isPractice && (
+        <footer className="border-line border-t px-4 pt-3">
+          <button
+            type="button"
+            className="nav-link w-full"
+            onClick={switchMode}
+            disabled={isApplying}
+          >
+            <LuUndo2 aria-hidden /> Leave Practice Mode
+          </button>
+        </footer>
+      )}
       {isAdding && overview && (
         <AddAppsDialog overview={overview} chosen={[]} onClose={() => setAdding(false)} />
       )}
