@@ -32,6 +32,25 @@ impl System {
 
     fn summarize(&self, change: &Change, trust: Trust) -> Result<String, Error> {
         Ok(match change {
+            Change::Fragment(edit) => {
+                let target = match &edit.target {
+                    crate::fragment::Target::Profile { filename, label } => {
+                        format!("profile {} in {}", short_name(label), short_name(filename))
+                    }
+                    crate::fragment::Target::Shared { name } => format!(
+                        "shared abstraction {} for all its profiles",
+                        short_name(name)
+                    ),
+                };
+                let bytes = serde_json::to_vec(edit)
+                    .map_err(|_| Error::refused("Invalid rule changes."))?;
+                let id = palladium_domain::policy::digest(&bytes);
+                format!(
+                    "Update {target} ({} in the editor, review {})",
+                    rules(edit.rules.len() + edit.paths.len()),
+                    &id[..12]
+                )
+            }
             Change::Edit(request) => {
                 let policy = self.inspect(&request.filename, trust)?;
                 let app = short_name(&policy.source.name);
@@ -95,10 +114,10 @@ fn short_name(name: &str) -> String {
     let name = Path::new(name)
         .file_name()
         .and_then(|part| part.to_str())
-        .unwrap_or("app");
+        .unwrap_or("application");
     let name = one_line(&name.replace(['<', '>', '&', '"', '\'', '`', '$'], "_"), 48);
     if name.is_empty() {
-        "the selected app".to_owned()
+        "the selected application".to_owned()
     } else {
         name
     }

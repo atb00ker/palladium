@@ -1,0 +1,816 @@
+//! Small, reversible changes to administrator-authored AppArmor files.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::Refusal;
+use crate::policy::{SIZE_LIMIT, Source, check_filename, declarations, digest};
+use crate::rule::{
+    Access, Family, Network, PathAccess, PathRule, Rule, Transport, check_path, render,
+};
+
+/// The complete file for disk and the one declaration to replace in the kernel.
+#[derive(Debug)]
+pub struct Scoped {
+    pub local: String,
+    pub installed: bool,
+    pub updated: Vec<u8>,
+    pub source: Source,
+    pub original: Vec<u8>,
+}
+
+fn unsupported() -> Refusal {
+    Refusal::new(
+        "Only simple, distinct profiles with no mode flags or nested blocks can be edited individually.",
+    )
+}
+
+fn local_name(filename: &str, label: &str) -> String {
+    let key = digest(format!("{filename}\0{label}").as_bytes());
+    format!("palladium-{key}")
+}
+
+fn checked_size(size: usize) -> Result<(), Refusal> {
+    if size > SIZE_LIMIT {
+        return Err(Refusal::new(
+            "This policy file is too large to edit safely.",
+        ));
+    }
+    Ok(())
+}
+
+impl Scoped {
+    pub fn parse(filename: &str, bytes: &[u8], label: &str) -> Result<Self, Refusal> {
+        check_filename(filename)?;
+        checked_size(bytes.len())?;
+        let text = std::str::from_utf8(bytes).map_err(|_| unsupported())?;
+        let preamble = gap(text, true);
+        let mut offset = preamble.len();
+        let mut labels = BTreeSet::new();
+        let mut selected = None;
+        for declaration in declarations(bytes) {
+            let block = std::str::from_utf8(declaration.text).map_err(|_| unsupported())?;
+            if !text[offset..].starts_with(block) || !labels.insert(declaration.label.clone()) {
+                return Err(unsupported());
+            }
+            let local = local_name(filename, &declaration.label);
+            let include = format!("    #include if exists <local/{local}>\n");
+            let (end, installed) = check_block(block, &include)?;
+            if declaration.label == label {
+                selected = Some((local, block, offset, offset + end, include, installed));
+            }
+            offset += block.len();
+            offset += gap(&text[offset..], false).len();
+        }
+        if offset != bytes.len() {
+            return Err(unsupported());
+        }
+        let (local, block, start, end, include, installed) = selected.ok_or_else(unsupported)?;
+        let insert = if installed { "" } else { &include };
+        checked_size(bytes.len() + insert.len())?;
+        let updated = [&bytes[..end], insert.as_bytes(), &bytes[end..]].concat();
+        let original = [preamble.as_bytes(), block.as_bytes()].concat();
+        let portion = &updated[start..start + block.len() + insert.len()];
+        let source = Source::parse(&local, [preamble.as_bytes(), portion].concat())?;
+        Ok(Self {
+            local,
+            installed,
+            updated,
+            source,
+            original,
+        })
+    }
+}
+
+/// Between declarations only blank lines and comments may be skipped.
+fn gap(text: &str, first: bool) -> &str {
+    let mut end = 0;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_matches([' ', '\t', '\n']);
+        let global = matches!(
+            line,
+            "#include <tunables/global>" | "include <tunables/global>"
+        );
+        if !(comment(line)
+            || first && (global || matches!(line, "abi <abi/3.0>," | "abi <abi/4.0>,")))
+        {
+            break;
+        }
+        end += raw.len();
+    }
+    &text[..end]
+}
+
+fn comment(line: &str) -> bool {
+    line.is_empty() || (line.starts_with('#') && !line.starts_with("#include"))
+}
+
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:/[a-zA-Z0-9_./+-]+|profile[ \t]+[a-zA-Z0-9_./+-]+(?:[ \t]+/[a-zA-Z0-9_./+-]+\*?)?)[ \t]+\{[ \t]*(?:#.*)?$").unwrap()
+});
+
+static ABSTRACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^#?include[ \t]+(?:if[ \t]+exists[ \t]+)?<abstractions/[a-zA-Z0-9_./+-]+>[ \t]*(?:#.*)?$",
+    )
+    .unwrap()
+});
+
+fn check_block(block: &str, include: &str) -> Result<(usize, bool), Refusal> {
+    let mut lines = block.split_inclusive('\n');
+    let header = lines.next().ok_or_else(unsupported)?;
+    if !HEADER.is_match(header.trim_ascii()) {
+        return Err(unsupported());
+    }
+    let close = lines.next_back().ok_or_else(unsupported)?;
+    let mut installed = false;
+    for raw in lines {
+        let line = raw.trim_ascii();
+        if comment(line) {
+            continue;
+        }
+        if installed {
+            return Err(unsupported());
+        }
+        if raw == include {
+            installed = true;
+        } else if !ABSTRACTION.is_match(line) && !plain_rule(line) {
+            return Err(unsupported());
+        }
+    }
+    Ok((block.len() - close.len(), installed))
+}
+
+fn plain_rule(line: &str) -> bool {
+    let code = line
+        .split_once('#')
+        .map_or(line, |(code, _)| code.trim_end());
+    code.ends_with(',') && !code.contains(['{', '}', '\\']) && !code.starts_with("include")
+}
+
+/// A handwritten abstraction. Only complete, independently understood statements get slots.
+#[derive(Debug)]
+pub struct Shared {
+    pub rules: Vec<Rule>,
+    /// Existing paths stay on the host. Requests identify a slot and a fixed permission.
+    pub paths: Vec<PathEntry>,
+    text: String,
+    slots: Vec<Slot>,
+}
+
+#[derive(Debug)]
+struct Slot {
+    code: Range<usize>,
+    removal: Range<usize>,
+    item: Item,
+}
+
+#[derive(Debug)]
+enum Item {
+    Rule(usize),
+    Path(usize),
+}
+
+// Each generated rule is checked independently. This lets one handwritten statement expand to
+// several lines without moving the comments and declarations on either side of it.
+const MARKER: &str = "# Palladium shared rule v1 ";
+
+fn damaged() -> Refusal {
+    Refusal::new("A generated shared rule changed outside Palladium. Review the abstraction first.")
+}
+
+fn managed(rule: &Rule) -> Result<String, Refusal> {
+    let json = serde_json::to_string(rule).map_err(|_| damaged())?;
+    let policy = render(std::slice::from_ref(rule))?;
+    Ok(format!("{MARKER}{json}\n{}", policy.trim_end_matches('\n')))
+}
+
+impl Shared {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        checked_size(bytes.len())?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Refusal::new("This abstraction is not UTF-8 text."))?;
+        let mut shared = Self {
+            rules: Vec::new(),
+            paths: Vec::new(),
+            text: text.to_owned(),
+            slots: Vec::new(),
+        };
+        let mut offset = 0;
+        let mut standalone = true;
+        while offset < text.len() {
+            let rest = &text[offset..];
+            let content = rest.trim_start_matches([' ', '\t']);
+            let start = text.len() - content.len();
+            let line = first_line(content);
+            if let Some(json) = line.strip_prefix(MARKER) {
+                let rule = serde_json::from_str(json).map_err(|_| damaged())?;
+                let expected = managed(&rule)?;
+                let tail = content.strip_prefix(&expected).ok_or_else(damaged)?;
+                let end = start + expected.len();
+                let suffix = first_line(tail);
+                if !safe_suffix(suffix) {
+                    return Err(damaged());
+                }
+                let item = shared.add(rule);
+                offset = shared.record(item, offset, start..end, suffix);
+            } else if standalone && let Some((code, item)) = shared.read_line(line) {
+                let end = start + code;
+                offset = shared.record(item, offset, start..end, &line[code..]);
+            } else {
+                // After an ambiguous statement or block, a line that looks like a grant may
+                // belong to a preceding qualifier or conditional. Keep the rest verbatim.
+                offset = start + line.len();
+                let line = line.trim_ascii();
+                standalone &= comment(line) || ABSTRACTION.is_match(line) || plain_rule(line);
+            }
+        }
+        render(&shared.rules)?;
+        Ok(shared)
+    }
+
+    fn add(&mut self, rule: Rule) -> Item {
+        let index = self.rules.len();
+        self.rules.push(rule);
+        Item::Rule(index)
+    }
+
+    fn record(&mut self, item: Item, start: usize, code: Range<usize>, suffix: &str) -> usize {
+        let end = code.end + suffix.len();
+        let removal = if suffix.trim_ascii().is_empty() {
+            start..end
+        } else {
+            code.clone()
+        };
+        self.slots.push(Slot {
+            code,
+            removal,
+            item,
+        });
+        end
+    }
+
+    fn read_line(&mut self, line: &str) -> Option<(usize, Item)> {
+        let code = line
+            .split('#')
+            .next()?
+            .trim_end_matches([' ', '\t', '\r', '\n']);
+        if !safe_suffix(&line[code.len()..]) {
+            return None;
+        }
+        let item = if let Some(rule) = literal(code) {
+            self.add(rule)
+        } else {
+            self.paths.push(PathEntry::parse(code)?);
+            Item::Path(self.paths.len() - 1)
+        };
+        Some((code.len(), item))
+    }
+
+    /// Verify changes in isolation so unrelated vendor warnings never hide a downgrade.
+    pub fn changed_lines(&self, edits: &[PathChange]) -> Result<String, Refusal> {
+        let mut lines = String::new();
+        for slot in &self.slots {
+            if let Item::Path(index) = slot.item
+                && let Some(access) = edits
+                    .iter()
+                    .find(|e| e.index == index)
+                    .and_then(|e| e.access)
+            {
+                let path = PathEntry {
+                    access,
+                    ..self.paths[index].clone()
+                };
+                lines.push_str(&path.replace(&self.text[slot.code.clone()]));
+                lines.push('\n');
+                checked_size(lines.len())?;
+            }
+        }
+        Ok(lines)
+    }
+
+    pub fn updated(&self, rules: &[Rule], edits: &[PathChange]) -> Result<Vec<u8>, Refusal> {
+        render(rules)?;
+        let mut indices = BTreeSet::new();
+        let mut kept = self.paths.iter().cloned().map(Some).collect::<Vec<_>>();
+        for edit in edits {
+            if !indices.insert(edit.index) || edit.index >= kept.len() {
+                return Err(Refusal::new("Review the selected shared path rules again."));
+            }
+            kept[edit.index] = edit.access.map(|access| PathEntry {
+                access,
+                ..self.paths[edit.index].clone()
+            });
+        }
+        let mut text = String::new();
+        let mut offset = 0;
+        let mut pending = rules;
+        for slot in &self.slots {
+            let replacement = match slot.item {
+                Item::Path(index) if !indices.contains(&index) => continue,
+                Item::Path(index) => kept[index]
+                    .as_ref()
+                    .map(|path| path.replace(&self.text[slot.code.clone()])),
+                Item::Rule(index) => self.replacement(slot, index, &mut pending)?,
+            };
+            let range = if replacement.is_some() {
+                &slot.code
+            } else {
+                &slot.removal
+            };
+            text.push_str(&self.text[offset..range.start]);
+            if let Some(code) = replacement {
+                text.push_str(&code);
+            }
+            offset = range.end;
+        }
+        text.push_str(&self.text[offset..]);
+        for rule in pending {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&managed(rule)?);
+            text.push('\n');
+        }
+        let result = Self::parse(text.as_bytes())?;
+        if result.rules != rules || !kept.iter().flatten().eq(&result.paths) {
+            return Err(Refusal::new(
+                "Cannot preserve the other shared rules in this file.",
+            ));
+        }
+        Ok(text.into_bytes())
+    }
+
+    /// Unchanged rules anchor a run of edits, so removing the first rule does not reformat
+    /// every rule after it or detach them from their comments.
+    fn replacement(
+        &self,
+        slot: &Slot,
+        index: usize,
+        pending: &mut &[Rule],
+    ) -> Result<Option<String>, Refusal> {
+        let Some(first) = pending.first() else {
+            return Ok(None);
+        };
+        if self.rules[index + 1..].contains(first) {
+            return Ok(None);
+        }
+        if let Some(count) = pending.iter().position(|rule| *rule == self.rules[index]) {
+            let mut code = String::new();
+            for added in &pending[..count] {
+                code.push_str(&managed(added)?);
+                code.push('\n');
+            }
+            code.push_str(&self.text[slot.code.clone()]);
+            *pending = &pending[count + 1..];
+            return Ok(Some(code));
+        }
+        *pending = &pending[1..];
+        let code = render(std::slice::from_ref(first))?;
+        let code = code.trim_end_matches('\n');
+        if !self.text[slot.code.clone()].starts_with(MARKER)
+            && !code.contains('#')
+            && literal(code).as_ref() == Some(first)
+        {
+            return Ok(Some(code.to_owned()));
+        }
+        managed(first).map(Some)
+    }
+}
+
+// Removing a rule must never turn its trailing comment into a live include or metadata.
+fn safe_suffix(suffix: &str) -> bool {
+    let suffix = suffix.trim_ascii();
+    comment(suffix) && !suffix.starts_with("# Palladium shared rule")
+}
+
+fn first_line(text: &str) -> &str {
+    text.split_inclusive('\n').next().unwrap_or("")
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Read,
+    Write,
+    Lock,
+    Map,
+    Run,
+    MapRun,
+    WriteRun,
+    DenyRead,
+    DenyWrite,
+    DenyBoth,
+}
+
+#[derive(Serialize)]
+pub struct Choice {
+    access: Permission,
+    title: &'static str,
+}
+
+// These are the only tokens that may replace a permission in an existing statement.
+const CHOICES: [(Permission, &str, &str, &str); 10] = [
+    (Permission::Read, "allow", "r", "Read"),
+    (Permission::Write, "allow", "rw", "Read and write"),
+    (Permission::Lock, "allow", "rwk", "Read, write and lock"),
+    (
+        Permission::Map,
+        "allow",
+        "rm",
+        "Read and map executable code",
+    ),
+    (Permission::Run, "allow", "ix", "Run under this profile"),
+    (
+        Permission::MapRun,
+        "allow",
+        "mix",
+        "Map and run under this profile",
+    ),
+    (
+        Permission::WriteRun,
+        "allow",
+        "rwixk",
+        "Read, write, lock and run under this profile",
+    ),
+    (Permission::DenyRead, "deny", "r", "Block reading"),
+    (Permission::DenyWrite, "deny", "w", "Block writing"),
+    (
+        Permission::DenyBoth,
+        "deny",
+        "rw",
+        "Block reading and writing",
+    ),
+];
+
+impl Permission {
+    pub fn choices() -> Vec<Choice> {
+        CHOICES
+            .iter()
+            .map(|&(access, _, _, title)| Choice { access, title })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathChange {
+    pub index: usize,
+    pub access: Option<Permission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PathEntry {
+    pub path: String,
+    pub owner: bool,
+    pub access: Permission,
+}
+
+static PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:(allow|deny)[ \t]+)?((?:owner[ \t]+)?(?:"(/[^"\\]+)"|(/[a-zA-Z0-9_./+*-]+))[ \t]+)([rwmixk]+),$"#).unwrap()
+});
+
+impl PathEntry {
+    fn parse(code: &str) -> Option<Self> {
+        let parts = PATH.captures(code)?;
+        let path = parts.get(3).or_else(|| parts.get(4))?.as_str();
+        let stem = path
+            .strip_suffix("/**")
+            .or_else(|| path.strip_suffix("/*"))
+            .or_else(|| path.strip_suffix('/'))
+            .or_else(|| path.strip_suffix('*'))
+            .unwrap_or(path);
+        check_path(stem).ok()?;
+        let kind = parts.get(1).map_or("allow", |p| p.as_str());
+        let &(access, _, _, _) = CHOICES
+            .iter()
+            .find(|(_, k, bits, _)| *k == kind && *bits == &parts[5])?;
+        Some(Self {
+            path: path.to_owned(),
+            owner: parts[2].starts_with("owner"),
+            access,
+        })
+    }
+
+    fn replace(&self, code: &str) -> String {
+        let parts = PATH.captures(code).expect("a parsed path slot");
+        let &(_, kind, bits, _) = CHOICES
+            .iter()
+            .find(|(access, ..)| *access == self.access)
+            .expect("known permission");
+        let space = parts.get(1).map_or(" ", |prefix| {
+            &code[prefix.end()..parts.get(2).unwrap().start()]
+        });
+        format!("{kind}{space}{}{bits},", &parts[2])
+    }
+
+    pub fn requires_confirmation(&self, next: Option<Permission>) -> bool {
+        use crate::fragment::Permission::{DenyBoth, DenyRead, DenyWrite};
+        match next {
+            Some(DenyBoth) => false,
+            Some(DenyRead) => matches!(self.access, DenyBoth | DenyWrite),
+            Some(DenyWrite) => matches!(self.access, DenyBoth | DenyRead),
+            None => matches!(self.access, DenyBoth | DenyRead | DenyWrite),
+            Some(_) => true,
+        }
+    }
+}
+
+fn literal(code: &str) -> Option<Rule> {
+    if let Some(network) = network(code) {
+        return Some(network);
+    }
+    if code.starts_with("allow") || code.starts_with("deny") {
+        return None;
+    }
+    let entry = PathEntry::parse(code)?;
+    let access = match entry.access {
+        Permission::Read => PathAccess::Read,
+        Permission::Lock => PathAccess::Write,
+        _ => return None,
+    };
+    let path = entry.path.strip_suffix('/').unwrap_or(&entry.path);
+    check_path(path).ok()?;
+    let rule = PathRule {
+        path: path.to_owned(),
+        access,
+        owner: entry.owner,
+        protect_location: false,
+    };
+    Some(if entry.path.ends_with('/') {
+        Rule::Directory(rule)
+    } else {
+        Rule::File(rule)
+    })
+}
+
+fn network(code: &str) -> Option<Rule> {
+    let code = code.strip_suffix(',')?;
+    let (access, code) = code
+        .strip_prefix("audit deny ")
+        .map_or((Access::Allow, code), |body| (Access::Block, body));
+    let mut parts = code.strip_prefix("network ")?.split_ascii_whitespace();
+    let family = match parts.next()? {
+        "inet" => Family::Ipv4,
+        "inet6" => Family::Ipv6,
+        _ => return None,
+    };
+    let transport = match parts.next() {
+        Some("stream") => Some(Transport::Stream),
+        Some("dgram") => Some(Transport::Datagram),
+        Some("raw") => Some(Transport::Raw),
+        None => None,
+        _ => return None,
+    };
+    parts.next().is_none().then_some(Rule::Network(Network {
+        access,
+        family: Some(family),
+        transport,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Policy, declared_labels};
+
+    const PREAMBLE: &str = "# vim:syntax=apparmor\n#include <tunables/global>\n\n";
+    const CLAUDE: &str = "/usr/bin/claude-desktop {
+    #include <abstractions/cursor>
+}
+
+/usr/lib/claude-desktop/claude-desktop {
+    #include <abstractions/cursor>
+}
+
+/home/example/.local/bin/claude {
+    #include <abstractions/cursor>
+}
+
+profile claude-versions /home/example/.local/share/claude/versions/* {
+    #include <abstractions/cursor>
+}";
+
+    #[test]
+    fn each_declaration_has_its_own_persistent_include_and_isolated_reload() {
+        let mut bytes = format!("{PREAMBLE}{CLAUDE}").into_bytes();
+        let labels = declared_labels(&bytes);
+        assert_eq!(labels.len(), 4);
+        let mut names = BTreeSet::new();
+        for (label, original) in labels.iter().zip(CLAUDE.split("\n\n")) {
+            let scoped = Scoped::parse("claude", &bytes, label).unwrap();
+            assert!(!scoped.installed);
+            assert!(names.insert(scoped.local.clone()));
+            assert_eq!(declared_labels(&scoped.updated), labels);
+            assert_eq!(
+                declared_labels(&scoped.source.text),
+                std::slice::from_ref(label)
+            );
+            assert!(scoped.source.text.starts_with(PREAMBLE.as_bytes()));
+            assert_eq!(
+                scoped.original.trim_ascii_end(),
+                format!("{PREAMBLE}{original}").as_bytes()
+            );
+            let include = format!("    #include if exists <local/{}>\n", scoped.local);
+            assert_eq!(
+                String::from_utf8_lossy(&scoped.updated)
+                    .replace(&include, "")
+                    .as_bytes(),
+                bytes
+            );
+            let reopened = Scoped::parse("claude", &scoped.updated, label).unwrap();
+            assert!(reopened.installed);
+            assert_eq!(reopened.updated, scoped.updated);
+            assert_eq!(reopened.original, scoped.source.text);
+            let policy = Policy::parse(reopened.source, None).unwrap();
+            let preview = policy.preview(Some(b"/tmp/per-profile r,"));
+            assert_eq!(declared_labels(&preview), std::slice::from_ref(label));
+            assert!(String::from_utf8_lossy(&preview).contains("/tmp/per-profile r,"));
+            bytes = scoped.updated;
+        }
+    }
+
+    #[test]
+    fn scoped_edits_decline_ambiguous_shapes_and_unrelated_includes() {
+        for text in [
+            "/bin/a {\n}\n/bin/a {\n}\n",
+            "/bin/a flags=(complain) {\n}\n",
+            "/bin/a {\n  profile child {\n  }\n}\n",
+            "/bin/a {\n  if $foo {\n  }\n}\n",
+            "/bin/a {\n  #include <local/foo>\n}\n",
+            "/bin/a {\n}\n#include <other>\n",
+            "/bin/a {\n}\nprofile other flags=(kill) {\n}\n",
+            "/bin/b {\n}\n",
+        ] {
+            assert!(
+                Scoped::parse("sample", text.as_bytes(), "/bin/a").is_err(),
+                "{text}"
+            );
+        }
+        let text = b"/bin/a {\n /tmp/example r,\n}\n";
+        let first = Scoped::parse("sample", text, "/bin/a").unwrap();
+        let other = Scoped::parse("other", text, "/bin/a").unwrap();
+        assert_ne!(first.local, other.local);
+        let edited = String::from_utf8(first.updated)
+            .unwrap()
+            .replace("\n}", "\n /tmp/extra r,\n}");
+        assert!(Scoped::parse("sample", edited.as_bytes(), "/bin/a").is_err());
+    }
+
+    #[test]
+    fn handwritten_edits_preserve_unrelated_bytes_and_comments() {
+        let text = b"#include <abstractions/base>\n  /tmp/a r,  # first\n  owner \"/tmp/space here/\" rwk,\ncapability chown,\nnetwork inet6 stream, # net\nnetwork,\n";
+        let original = Shared::parse(text).unwrap();
+        assert_eq!(original.updated(&original.rules, &[]).unwrap(), text);
+        let [
+            Rule::File(_),
+            Rule::Directory(directory),
+            Rule::Network(net),
+        ] = original.rules.as_slice()
+        else {
+            panic!()
+        };
+        assert!(directory.owner);
+        assert_eq!(net.family, Some(Family::Ipv6));
+        let mut changed = original.rules.clone();
+        let Rule::File(file) = &mut changed[0] else {
+            panic!()
+        };
+        file.access = PathAccess::Write;
+        let updated = original.updated(&changed, &[]).unwrap();
+        assert_eq!(
+            updated,
+            String::from_utf8_lossy(text)
+                .replace("/tmp/a r,", "\"/tmp/a\" rwk,")
+                .as_bytes()
+        );
+        assert_eq!(Shared::parse(&updated).unwrap().rules, changed);
+        let removed = original.updated(&changed[1..], &[]).unwrap();
+        assert_eq!(
+            removed,
+            String::from_utf8_lossy(text)
+                .replace("/tmp/a r,", "")
+                .as_bytes()
+        );
+    }
+
+    #[test]
+    fn multiline_replacement_keeps_other_rules_and_preserves_order() {
+        let text = b"/tmp/a r, # before\n# note\nnetwork inet,\n/tmp/b r,";
+        let source = Shared::parse(text).unwrap();
+        let mut rules = source.rules.clone();
+        let Rule::File(file) = &mut rules[0] else {
+            panic!()
+        };
+        file.access = PathAccess::Readonly;
+        let edited = source.updated(&rules, &[]).unwrap();
+        assert!(edited.ends_with(b" # before\n# note\nnetwork inet,\n/tmp/b r,"));
+        let reopened = Shared::parse(&edited).unwrap();
+        assert_eq!(reopened.rules, rules);
+        assert_eq!(
+            reopened.updated(&rules[1..], &[]).unwrap(),
+            b" # before\n# note\nnetwork inet,\n/tmp/b r,"
+        );
+    }
+
+    #[test]
+    fn paths_with_different_scope_require_an_explicit_removal() {
+        let text = b"# keep\n/usr/share/example/** r,\nowner /tmp/b/* rw, # keep this\n/tmp/a rw,\n/tmp/c* rw,\n";
+        let original = Shared::parse(text).unwrap();
+        assert!(original.rules.is_empty());
+        assert_eq!(original.paths.len(), 4);
+        let remove = |index| PathChange {
+            index,
+            access: None,
+        };
+        assert!(original.updated(&[], &[remove(4)]).is_err());
+        assert!(original.updated(&[], &[remove(0), remove(0)]).is_err());
+        assert_eq!(original.updated(&[], &[]).unwrap(), text);
+        assert_eq!(
+            original.updated(&[], &[remove(1), remove(0)]).unwrap(),
+            b"# keep\n # keep this\n/tmp/a rw,\n/tmp/c* rw,\n"
+        );
+    }
+
+    #[test]
+    fn long_shared_policy_keeps_wildcards_qualifiers_and_unknown_rules() {
+        let mut text = String::from(
+            "  abi <abi/3.0>,\n  include if exists <abstractions/base>\n  deny /home/example/private/** rw, # keep\n  allow  owner \"/tmp/My files/*\"  rwixk,\n",
+        );
+        for i in 0..143 {
+            text.push_str(&format!("  allow /opt/tool{i}* ix,\n"));
+        }
+        text.push_str("  ptrace (trace) peer=@{profile_name},\n  network,\n");
+        let shared = Shared::parse(text.as_bytes()).unwrap();
+        assert_eq!(shared.paths.len(), 145);
+        assert!(shared.paths[0].requires_confirmation(None));
+        assert_eq!(shared.updated(&[], &[]).unwrap(), text.as_bytes());
+        for choice in Permission::choices() {
+            let changes = [PathChange {
+                index: 1,
+                access: Some(choice.access),
+            }];
+            let updated = shared.updated(&[], &changes).unwrap();
+            let parsed = Shared::parse(&updated).unwrap();
+            assert_eq!(parsed.paths[1].access, choice.access);
+            assert!(parsed.paths[1].owner);
+            assert_eq!(
+                parsed
+                    .updated(
+                        &[],
+                        &[PathChange {
+                            index: 1,
+                            access: Some(Permission::WriteRun)
+                        }]
+                    )
+                    .unwrap(),
+                text.as_bytes()
+            );
+        }
+        let changed = shared
+            .updated(
+                &[],
+                &[
+                    PathChange {
+                        index: 0,
+                        access: None,
+                    },
+                    PathChange {
+                        index: 144,
+                        access: Some(Permission::Read),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            changed,
+            text.replace("deny /home/example/private/** rw,", "")
+                .replace("tool142* ix,", "tool142* r,")
+                .as_bytes()
+        );
+    }
+
+    #[test]
+    fn standalone_only_and_integrity_checked_managed_rules() {
+        let text = b"/tmp/b r, #include <abstractions/stray>\naudit deny\n/tmp/a r,\nif $flag {\n /tmp/c/** rw,\n}";
+        let original = Shared::parse(text).unwrap();
+        assert!(original.rules.is_empty() && original.paths.is_empty());
+        let rules = [Rule::Folder(PathRule {
+            path: "/tmp/example".into(),
+            access: PathAccess::Readonly,
+            owner: false,
+            protect_location: false,
+        })];
+        let updated = original.updated(&rules, &[]).unwrap();
+        assert!(updated.starts_with(text));
+        let parsed = Shared::parse(&updated).unwrap();
+        assert_eq!(parsed.rules, rules);
+        assert_eq!(parsed.updated(&rules, &[]).unwrap(), updated);
+        let edited = String::from_utf8(updated).unwrap().replace(" r,", " rwk,");
+        assert!(Shared::parse(edited.as_bytes()).is_err());
+    }
+}

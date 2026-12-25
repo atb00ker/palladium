@@ -71,12 +71,25 @@ pub struct OrphanRules {
 impl System {
     pub fn orphan_rules(&self, profiles: &[Profile]) -> Vec<OrphanRules> {
         let local = self.profiles.join("local");
-        let used: BTreeSet<String> = self.loadable_profile_names().collect();
+        let mut used: BTreeSet<String> = self.loadable_profile_names().collect();
         let source = Source::parse(
             "recovery",
             b"profile recovery {\n  include if exists <local/recovery>\n}\n".to_vec(),
         )
         .expect("static profile for reading a local fragment");
+        for filename in self.loadable_profile_names() {
+            if let Ok(text) = read_policy(&self.profiles.join(filename), Trust::Any) {
+                for line in String::from_utf8_lossy(&text).lines() {
+                    if let Some(local) = line
+                        .trim()
+                        .strip_prefix("#include if exists <local/")
+                        .and_then(|s| s.strip_suffix('>'))
+                    {
+                        used.insert(local.to_owned());
+                    }
+                }
+            }
+        }
         let mut orphans: Vec<_> = names(&local, |kind| kind.is_file())
             .filter(|file| is_loadable_profile_filename(file) && !used.contains(file))
             .filter_map(|filename| {

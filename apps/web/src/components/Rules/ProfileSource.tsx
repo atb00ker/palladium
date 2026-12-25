@@ -14,15 +14,7 @@ export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
   const declarations = labels.filter(({ label }) => counts.get(label) === 1);
   const declaration = declarations.find(({ label }) => label === params.get("profile"));
   const source = declaration?.text ?? profile.sources;
-  const includes = [
-    ...new Set(
-      [
-        ...source.matchAll(
-          /^\s*#?include\s+(?:if\s+exists\s+)?<abstractions\/([a-zA-Z0-9._+/-]+)>/gm
-        ),
-      ].map((entry) => entry[1])
-    ),
-  ];
+  const includes = sharedIncludes(source);
   return (
     <div className="page-body">
       {declarations.length > 0 && (
@@ -85,3 +77,15 @@ export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
     </div>
   );
 };
+
+export function sharedIncludes(source: string) {
+  return [
+    ...new Set(
+      [
+        ...source.matchAll(
+          /^\s*#?include\s+(?:if\s+exists\s+)?<abstractions\/([a-zA-Z0-9._+/-]+)>/gm
+        ),
+      ].map((entry) => entry[1])
+    ),
+  ];
+}

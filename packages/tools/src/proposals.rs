@@ -128,6 +128,9 @@ impl Proposals {
 fn read(path: &Path) -> Option<Proposal> {
     let mut proposal: Proposal = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     (path.file_stem()?.to_str()? == proposal.id).then_some(())?;
+    if matches!(proposal.change, Change::Fragment(_)) {
+        return None;
+    }
     proposal.source = one_line(&proposal.source, SOURCE_LENGTH);
     proposal.reason = one_line(&proposal.reason, REASON_LENGTH);
     proposal.change = unconfirmed(proposal.change);
@@ -137,6 +140,7 @@ fn read(path: &Path) -> Option<Proposal> {
 /// Only a person can confirm a high-impact rule.
 fn unconfirmed(mut change: Change) -> Change {
     match &mut change {
+        Change::Fragment(edit) => edit.accept_high_impact = false,
         Change::Edit(request) => request.accept_high_impact = false,
         Change::Add(addition) => addition.accept_high_impact = false,
         Change::SaveSet(saved) => saved.accept_high_impact = false,
@@ -150,6 +154,7 @@ fn describe(system: &System, sets: &[StoredSet], proposal: Proposal) -> Describe
     let stale = || Refusal::new("These rules changed after this was proposed. Ask again.");
     let set = |filename: &str| sets.iter().find(|set| set.filename == filename);
     let (title, before, after, problem) = match &proposal.change {
+        Change::Fragment(_) => gone("Open this file in Your Rules.".to_owned()),
         Change::Edit(request) => match system.show(&request.filename) {
             Ok(profile) => (
                 format!("Change the rules of {}", app_name(&profile)),

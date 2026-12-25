@@ -122,7 +122,9 @@ export default function AppsPage() {
                 <Link className={style} to={appPath(row.profile.filename)}>
                   <Row
                     row={row}
-                    readOnly={Boolean(row.profile.problem ?? overview.problem)}
+                    readOnly={Boolean(
+                      overview.problem || (row.profile.problem && !row.profile.declarations?.length)
+                    )}
                     pending={row.profile.filename in drafts}
                   />
                   <LuChevronRight

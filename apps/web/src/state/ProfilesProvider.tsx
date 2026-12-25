@@ -2,6 +2,7 @@ import {
   type Addition,
   api,
   type Change,
+  type FragmentEdit,
   failureText,
   type Mode,
   type Overview,
@@ -37,6 +38,8 @@ type ProfilesContextValue = {
   failure: string | null;
   authorization: string | null;
   drafts: Drafts;
+  fragments: Record<string, FragmentEdit>;
+  saveFragment: (key: string, edit?: FragmentEdit) => void;
   refresh: () => Promise<void>;
   saveDraft: (profile: Profile, rules: Rule[]) => void;
   discardDraft: (filename: string) => void;
@@ -64,6 +67,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
   const [practice, setPracticeOverview] = useState(PRACTICE);
   const [system, setSystemOverview] = useState<Overview | null>(null);
   const [practiceDrafts, setPracticeDrafts] = useState<Drafts>({});
+  const [fragments, setFragments] = useState<Record<string, FragmentEdit>>({});
   const [systemDrafts, setSystemDrafts] = useState<Drafts>({});
   const [isLoading, setLoading] = useState(true);
   const [isApplying, setApplying] = useState(false);
@@ -181,7 +185,16 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
           sets: current.sets.filter((item) => item.filename !== set.filename),
         })),
       applyChange: (request) => change(request, (current) => current),
-      hasPendingWork: isApplying || Object.keys(systemDrafts).length > 0,
+      fragments,
+      saveFragment: (key, edit) =>
+        setFragments((current) => {
+          const next = { ...current };
+          if (edit) next[key] = edit;
+          else delete next[key];
+          return next;
+        }),
+      hasPendingWork:
+        isApplying || Object.keys(fragments).length > 0 || Object.keys(systemDrafts).length > 0,
       isApplying,
     };
   }, [
@@ -192,6 +205,7 @@ export const ProfilesProvider: FC<{ children: ReactNode }> = ({ children }) => {
     authorization,
     drafts,
     systemDrafts,
+    fragments,
     refresh,
     isApplying,
     setDrafts,

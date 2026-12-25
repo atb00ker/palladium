@@ -39,6 +39,9 @@ install_program /usr/bin/dbus-send
 
 cp -R /etc/apparmor.d/{abi,abstractions,tunables} "$root/etc/apparmor.d/"
 install -D /etc/apparmor/parser.conf "$root/etc/apparmor/parser.conf"
+if [[ -f /usr/share/apparmor-features/features ]]; then
+  install -D /usr/share/apparmor-features/features "$root/usr/share/apparmor-features/features"
+fi
 cp scripts/tests/bus.conf "$root/etc/bus.conf"
 echo 'root:x:0:0::/:/bin/false' >"$root/etc/passwd"
 install "target/$target/debug/guest" "$root/init"

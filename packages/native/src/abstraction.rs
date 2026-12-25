@@ -32,7 +32,7 @@ fn policy_name(path: &str) -> bool {
         })
 }
 
-fn includes(text: &[u8]) -> impl Iterator<Item = &str> {
+pub(crate) fn includes(text: &[u8]) -> impl Iterator<Item = &str> {
     std::str::from_utf8(text)
         .unwrap_or_default()
         .lines()

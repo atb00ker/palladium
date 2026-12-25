@@ -129,7 +129,29 @@ export type Switch = {
 type Removal = { filename: string; revision: string };
 
 /** What the root helper can do. */
+export type FragmentTarget =
+  { profile: { filename: string; label: string } } | { shared: { name: string } };
+export type Fragment = {
+  revision: string;
+  rules: Rule[];
+  paths: { path: string; owner: boolean; access: string }[];
+  choices: { access: string; title: string }[];
+};
+export type FragmentEdit = {
+  target: FragmentTarget;
+  revision: string;
+  rules: Rule[];
+  paths: { index: number; access: string | null }[];
+  accept_high_impact: boolean;
+};
+export type FragmentPreview = {
+  confirmations: number;
+  files: { name: string; before: string; after: string }[];
+  users: { filename: string; label: string; mode: Mode }[];
+};
+
 export type Change =
+  | { fragment: FragmentEdit }
   | { edit: Request }
   | { add: Addition }
   | { remove: Removal }
@@ -221,6 +243,8 @@ export function isCancelled(error: unknown): boolean {
 }
 
 export const api = {
+  fragment: (target: FragmentTarget) => invoke<Fragment>("fragment", { target }),
+  previewFragment: (edit: FragmentEdit) => invoke<FragmentPreview>("preview_fragment", { edit }),
   abstraction: (name: string) => invoke<AbstractionSource>("abstraction", { name }),
   overview: () => invoke<Overview>("overview"),
   activity: () => invoke<Activity>("activity"),

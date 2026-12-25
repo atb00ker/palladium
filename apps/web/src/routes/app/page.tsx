@@ -11,6 +11,7 @@ import { LimitsNotice } from "@web/components/Limits/LimitsNotice";
 import { LimitsSwitch } from "@web/components/Limits/LimitsSwitch";
 import { RestartNotice } from "@web/components/Limits/RestartNotice";
 import { BuiltInRules } from "@web/components/Rules/BuiltInRules";
+import { ProfileFragments } from "@web/components/Rules/ProfileFragments";
 import { ProfileSource } from "@web/components/Rules/ProfileSource";
 import { RulesEditor } from "@web/components/Rules/RulesEditor";
 import { SetProblems } from "@web/components/Sets/SetProblems";
@@ -41,7 +42,8 @@ const AppView: FC = () => {
   const profile = overview.profiles.find((item) => item.filename === filename);
   if (!profile) return <Navigate to={path.home} replace />;
   const problem = profile.problem ?? overview.problem;
-  const tab = selectedTab ?? (profile.declarations?.length ? "Source Text" : "Your Rules");
+  const tab = selectedTab ?? "Your Rules";
+  const hasDeclarations = Boolean(profile.declarations?.length);
   const title = groups.title(overview, profile);
   const programPath = profilePath(overview, profile);
   const blocked = activity?.blocked?.filter((item) => item.filename === filename).length ?? 0;
@@ -63,7 +65,7 @@ const AppView: FC = () => {
       <header className="border-line border-b bg-white px-6 pt-5 dark:bg-slate-900">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <h1 className="font-semibold text-xl [overflow-wrap:anywhere]">{title}</h1>
-          {problem && <span className="badge">Read Only</span>}
+          {problem && !hasDeclarations && <span className="badge">Read Only</span>}
           {!problem && (
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <LimitsSwitch profile={profile} title={title} programPath={programPath} />
@@ -100,7 +102,8 @@ const AppView: FC = () => {
           onConfirm={remove}
         />
       )}
-      {tab === "Your Rules" && (
+      {tab === "Your Rules" && hasDeclarations && <ProfileFragments profile={profile} />}
+      {tab === "Your Rules" && !hasDeclarations && (
         <RulesEditor
           key={String(isPractice)}
           overview={overview}

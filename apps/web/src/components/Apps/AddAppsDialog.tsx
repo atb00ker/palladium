@@ -216,7 +216,7 @@ export const AddAppsDialog: FC<AddAppsDialogProps> = ({ overview, chosen: initia
                     programPath={profilePath(overview, profile)}
                     status={profile.status}
                     hasChanges={false}
-                    isReadOnly={Boolean(profile.problem)}
+                    isReadOnly={Boolean(profile.problem && !profile.declarations?.length)}
                     icon={
                       groups.icon(profile) ?? overview.applications.subjects[profile.filename]?.icon
                     }

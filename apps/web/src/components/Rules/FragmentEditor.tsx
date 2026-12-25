@@ -1,0 +1,345 @@
+import {
+  api,
+  type Fragment,
+  type FragmentEdit,
+  type FragmentPreview,
+  type FragmentTarget,
+  failureText,
+  type Rule,
+} from "@web/api";
+import Button from "@web/components/Button/Button";
+import { Dialog } from "@web/components/Dialog/Dialog";
+import { Notice } from "@web/components/Layout/Notice";
+import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
+import { EditableRule } from "@web/components/Rules/EditableRule";
+import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
+import { PolicyText } from "@web/components/Rules/PolicyText";
+import { RuleDialog } from "@web/components/Rules/RuleDialog";
+import { RuleRow } from "@web/components/Rules/RuleRow";
+import { permission, SharedPaths } from "@web/components/Rules/SharedPaths";
+import { findChanges, ruleKey } from "@web/rules/changes";
+import { MODES } from "@web/rules/limits";
+import { visiblePath } from "@web/rules/names";
+import { useProfiles } from "@web/state/ProfilesProvider";
+import { usePreview } from "@web/state/usePreview";
+import { useEffect, useState } from "react";
+import { LuChevronRight, LuPlus } from "react-icons/lu";
+
+type Props = { target: FragmentTarget; onApplied?: () => void };
+
+export function FragmentEditor({ target, onApplied }: Props) {
+  const { overview, isPractice, fragments, saveFragment } = useProfiles();
+  const [fragment, setFragment] = useState<Fragment>();
+  const [problem, setProblem] = useState("");
+  const [version, setVersion] = useState(0);
+  const key = JSON.stringify(target);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a refresh or save invalidates the original policy
+  useEffect(() => {
+    if (isPractice) return;
+    let current = true;
+    api.fragment(JSON.parse(key)).then(
+      (value) => {
+        if (current) {
+          setFragment(value);
+          setProblem("");
+        }
+      },
+      (reason) => {
+        if (current) setProblem(failureText(reason));
+      }
+    );
+    return () => {
+      current = false;
+    };
+  }, [key, version, isPractice, overview]);
+  if (!overview || isPractice) return null;
+  const draft = fragments[key];
+  const stale = draft && fragment && draft.revision !== fragment.revision;
+  if (problem || stale)
+    return (
+      <Notice kind="warning">
+        {problem || "The file changed. Discard this draft to read the current rules."}
+        {draft && (
+          <Button variant="white" onClick={() => saveFragment(key)}>
+            Discard Draft
+          </Button>
+        )}
+      </Notice>
+    );
+  if (!fragment) return <p className="hint">Reading rules…</p>;
+  return (
+    <Editor
+      target={target}
+      fragment={fragment}
+      onApplied={() => {
+        setFragment(undefined);
+        setVersion((v) => v + 1);
+        onApplied?.();
+      }}
+    />
+  );
+}
+
+function section(target: FragmentTarget) {
+  return "profile" in target
+    ? { title: "Only This Profile", empty: "No additional rules for this profile." }
+    : { title: "Shared Permissions", empty: "No individually editable rules." };
+}
+
+function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment }) {
+  const { overview, fragments, saveFragment, isApplying } = useProfiles();
+  const [editing, setEditing] = useState<number>();
+  const [reviewing, setReviewing] = useState(false);
+  const key = JSON.stringify(target);
+  const draft = fragments[key];
+  const rules = draft?.rules ?? fragment.rules;
+  const paths = draft?.paths ?? [];
+  const { preview, problem } = usePreview(rules);
+  const { preview: original } = usePreview(fragment.rules);
+  if (!overview) return null;
+  const disabled = !!overview.problem || isApplying;
+  const changes = findChanges(fragment.rules, rules);
+  const update = (next: Rule[], edits = paths) => {
+    const diff = findChanges(fragment.rules, next);
+    const changed = diff.added.length + diff.removed.length + edits.length;
+    saveFragment(
+      key,
+      changed
+        ? {
+            target,
+            revision: fragment.revision,
+            rules: next,
+            paths: edits,
+            accept_high_impact: false,
+          }
+        : undefined
+    );
+  };
+  const count = rules.length + changes.removed.length;
+  const { title, empty } = section(target);
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold text-sm">{title}</h2>
+        <Button className="gap-2" disabled={disabled} onClick={() => setEditing(-1)}>
+          <LuPlus aria-hidden />
+          Add Rule
+        </Button>
+      </div>
+      {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}
+      {problem && <Notice kind="error">{problem}</Notice>}
+      {(!fragment.paths.length || count > 0) && (
+        <ul className="row-list">
+          {count === 0 && <li className="hint px-4 py-5">{empty}</li>}
+          {rules.map((rule, i) => (
+            <EditableRule
+              key={ruleKey(rule)}
+              rule={rule}
+              review={preview?.rules[i]}
+              isNew={changes.added.includes(rule)}
+              isDisabled={disabled}
+              onEdit={() => setEditing(i)}
+              onRemove={() => update(rules.filter((_, index) => index !== i))}
+            />
+          ))}
+          {changes.removed.map((rule) => (
+            <RuleRow
+              key={ruleKey(rule)}
+              rule={rule}
+              review={original?.rules[fragment.rules.indexOf(rule)]}
+              change="removed"
+            />
+          ))}
+        </ul>
+      )}
+      {fragment.paths.length > 0 && (
+        <SharedPaths
+          fragment={fragment}
+          edits={paths}
+          disabled={disabled}
+          change={(next) => update(rules, next)}
+        />
+      )}
+      {draft && (
+        <div className="sticky bottom-0 flex shrink-0 items-center justify-end gap-2 rounded-lg border border-line bg-white p-2 shadow-md dark:bg-slate-800">
+          <Button variant="white" disabled={isApplying} onClick={() => saveFragment(key)}>
+            Discard
+          </Button>
+          <Button disabled={disabled || !preview || !original} onClick={() => setReviewing(true)}>
+            Review Changes
+          </Button>
+        </div>
+      )}
+      {editing !== undefined && (
+        <RuleDialog
+          overview={overview}
+          isSet
+          isOpen={false}
+          original={rules[editing] ?? null}
+          others={rules.filter((_, index) => index !== editing)}
+          onClose={() => setEditing(undefined)}
+          onSave={(rule) => {
+            update(
+              editing === -1
+                ? [...rules, rule]
+                : rules.map((item, i) => (i === editing ? rule : item))
+            );
+            setEditing(undefined);
+          }}
+        />
+      )}
+      {draft && reviewing && (
+        <Review
+          edit={draft}
+          original={fragment}
+          onClose={() => setReviewing(false)}
+          onApplied={() => {
+            saveFragment(key);
+            setReviewing(false);
+            onApplied?.();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function Review({
+  edit,
+  original,
+  onClose,
+  onApplied,
+}: {
+  edit: FragmentEdit;
+  original: Fragment;
+  onClose: () => void;
+  onApplied: () => void;
+}) {
+  const { applyChange, isApplying } = useProfiles();
+  const [plan, setPlan] = useState<FragmentPreview>();
+  const [error, setError] = useState("");
+  const [accepted, setAccepted] = useState(false);
+  const { added, removed } = findChanges(original.rules, edit.rules);
+  const { preview } = usePreview([...added, ...removed]);
+  const high =
+    (preview?.rules.slice(0, added.length).filter((item) => item.impact === "high").length ?? 0) +
+    (plan?.confirmations ?? 0);
+  useEffect(() => {
+    let current = true;
+    api.previewFragment(edit).then(
+      (result) => {
+        if (current) setPlan(result);
+      },
+      (reason) => {
+        if (current) setError(failureText(reason));
+      }
+    );
+    return () => {
+      current = false;
+    };
+  }, [edit]);
+  const apply = async () => {
+    setError("");
+    try {
+      await applyChange({ fragment: { ...edit, accept_high_impact: accepted } });
+      onApplied();
+    } catch (reason) {
+      setError(failureText(reason));
+    }
+  };
+  return (
+    <Dialog
+      title="Review Changes"
+      className="max-w-2xl"
+      isLocked={isApplying}
+      onClose={onClose}
+      footer={
+        <>
+          {isApplying && <AuthorizationStatus />}
+          <Button variant="white" disabled={isApplying} onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            disabled={isApplying || !plan || !preview || (high > 0 && !accepted)}
+            onClick={apply}
+          >
+            Apply Changes
+          </Button>
+        </>
+      }
+    >
+      {"shared" in edit.target && (
+        <p className="font-medium text-sm">Shared rules · {edit.target.shared.name}</p>
+      )}
+      {!plan && !error && (
+        <p role="status" className="hint">
+          Checking profiles with AppArmor…
+        </p>
+      )}
+      {plan && (
+        <section>
+          <h3 className="mb-2 font-medium text-sm">Affected Profiles ({plan.users.length})</h3>
+          <ul className="row-list">
+            {plan.users.map((user) => (
+              <li
+                key={user.label}
+                className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
+              >
+                <span className="[overflow-wrap:anywhere]">{visiblePath(user.label)}</span>
+                <span className="badge shrink-0">
+                  {MODES.find((item) => item.mode === user.mode)?.label}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <ul className="row-list">
+        {[...added, ...removed].map((rule, index) => (
+          <RuleRow
+            key={ruleKey(rule)}
+            rule={rule}
+            review={preview?.rules[index]}
+            change={index < added.length ? "added" : "removed"}
+          />
+        ))}
+        {edit.paths.map(({ index, access }) => (
+          <li key={index} className="px-4 py-3 text-sm">
+            <p className="[overflow-wrap:anywhere]">
+              {original.paths[index].owner && "Owner only · "}
+              {visiblePath(original.paths[index].path)}
+            </p>
+            <p className="hint">
+              {permission(original, original.paths[index].access)} → {permission(original, access)}
+            </p>
+          </li>
+        ))}
+      </ul>
+      {high > 0 && (
+        <ImpactConfirmation
+          count={high}
+          isAccepted={accepted}
+          isDisabled={isApplying}
+          onChange={setAccepted}
+        />
+      )}
+      {plan?.files.map((file) => (
+        <details key={file.name}>
+          <summary className="nav-link group cursor-pointer list-none [overflow-wrap:anywhere]">
+            <LuChevronRight className="size-4 shrink-0 group-open:rotate-90" aria-hidden />
+            {visiblePath(file.name)}
+          </summary>
+          {file.before && (
+            <>
+              <p className="hint">Current</p>
+              <PolicyText label="Current Policy" text={file.before} />
+            </>
+          )}
+          <p className="hint">Proposed</p>
+          <PolicyText label="Proposed Policy" text={file.after} />
+        </details>
+      ))}
+      {error && <Notice kind="error">{error}</Notice>}
+    </Dialog>
+  );
+}
