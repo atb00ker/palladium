@@ -1,6 +1,6 @@
 //! The unprivileged side. The helper rechecks every decision when a change is applied.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, FileType};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -10,7 +10,7 @@ use palladium_domain::Refusal;
 use palladium_domain::app::App;
 use palladium_domain::features::Coverage;
 use palladium_domain::policy::{
-    declared_labels, is_loadable_profile_filename, is_profile_filename,
+    Policy, Source, declared_labels, is_loadable_profile_filename, is_profile_filename,
 };
 use palladium_domain::rule::Rule;
 use serde::Serialize;
@@ -47,7 +47,54 @@ pub struct Discovery {
     pub problem: Option<String>,
 }
 
+/// Saved rules whose original profile file disappeared. These rules can be copied into a draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrphanRules {
+    pub filename: String,
+    pub rules: Vec<Rule>,
+    pub suggested_profiles: Vec<String>,
+}
+
 impl System {
+    pub fn orphan_rules(&self, profiles: &[Profile]) -> Vec<OrphanRules> {
+        let local = self.profiles.join("local");
+        let used: BTreeSet<String> = self.loadable_profile_names().collect();
+        let source = Source::parse(
+            "recovery",
+            b"profile recovery {\n  include if exists <local/recovery>\n}\n".to_vec(),
+        )
+        .expect("static profile for reading a local fragment");
+        let mut orphans: Vec<_> = names(&local, |kind| kind.is_file())
+            .filter(|file| is_loadable_profile_filename(file) && !used.contains(file))
+            .filter_map(|filename| {
+                let text = read_policy(&local.join(&filename), Trust::Any).ok()?;
+                let policy = Policy::parse(source.clone(), Some(text)).ok()?;
+                if policy.rules.is_empty() {
+                    return None;
+                }
+                let program = filename.rsplit('.').next()?;
+                let suggested_profiles = profiles
+                    .iter()
+                    .filter(|profile| {
+                        profile.problem.is_none()
+                            && (profile.filename == program
+                                || profile.name.rsplit('/').next() == Some(program)
+                                || profile.name.trim_start_matches('/').replace('/', ".")
+                                    == filename)
+                    })
+                    .map(|profile| profile.filename.clone())
+                    .collect();
+                Some(OrphanRules {
+                    filename,
+                    rules: policy.rules,
+                    suggested_profiles,
+                })
+            })
+            .collect();
+        orphans.sort_by(|left, right| left.filename.cmp(&right.filename));
+        orphans
+    }
+
     pub fn discover(&self) -> Discovery {
         if !self.profiles.is_dir() {
             return Discovery {

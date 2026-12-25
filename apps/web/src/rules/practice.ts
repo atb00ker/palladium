@@ -97,6 +97,8 @@ export const PRACTICE: Overview = {
   sets: templates(HOME)
     .slice(0, 1)
     .map(({ set }) => practiceSet(set)),
+  set_problems: [],
+  orphan_rules: [],
   profiles,
   applications: {
     subjects: Object.fromEntries(

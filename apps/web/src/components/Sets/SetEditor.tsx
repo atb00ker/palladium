@@ -26,9 +26,10 @@ type SetEditorProps = {
   /** The saved set, or nothing for a new one. */
   stored: StoredSet | null;
   start: RuleSet;
+  isRestoring?: boolean;
 };
 
-export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start }) => {
+export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start, isRestoring }) => {
   const { saveSet, removeSet, isApplying, isPractice } = useProfiles();
   const [name, setName] = useState(start.name);
   const [isDefault, setDefault] = useState(start.is_default);
@@ -39,7 +40,7 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start }) => {
   const { preview, problem } = usePreview(rules);
   const navigate = useNavigate();
 
-  const title = stored?.name ?? "New Rule Set";
+  const { title, action } = editorLabels(start.name, Boolean(stored), Boolean(isRestoring));
   const users = stored ? setUsers(overview, stored) : [];
   const added = missingRules(rules, stored?.rules ?? []);
   const highImpact = added.filter((rule) => preview?.rules[rules.indexOf(rule)]?.impact === "high");
@@ -81,7 +82,7 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start }) => {
           )}
         </header>
         {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}
-        {!stored && <NameField value={name} onChange={setName} />}
+        {!stored && <SetIdentity isRestoring={isRestoring} value={name} onChange={setName} />}
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"
@@ -124,7 +125,7 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start }) => {
           Cancel
         </Link>
         <Button disabled={!isReady} onClick={save}>
-          Save Rule Set
+          {action}
         </Button>
       </footer>
       {isRemoving && stored && (
@@ -144,7 +145,24 @@ export const SetEditor: FC<SetEditorProps> = ({ overview, stored, start }) => {
   );
 };
 
+function editorLabels(name: string, isExisting: boolean, isRestoring: boolean) {
+  if (isRestoring) return { title: `Recreate ${name}`, action: "Recreate Rule Set" };
+  return { title: isExisting ? name : "New Rule Set", action: "Save Rule Set" };
+}
+
 type NameFieldProps = { value: string; onChange: (value: string) => void };
+
+const SetIdentity: FC<NameFieldProps & { isRestoring?: boolean }> = ({ isRestoring, ...name }) =>
+  isRestoring ? (
+    <Notice kind="warning" title="Enter the Rules Again">
+      <p>
+        Add the rules this set should contain. The saved set takes effect the next time AppArmor
+        reloads the affected profiles.
+      </p>
+    </Notice>
+  ) : (
+    <NameField {...name} />
+  );
 
 const NameField: FC<NameFieldProps> = ({ value, onChange }) => {
   const id = useId();

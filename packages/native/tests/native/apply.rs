@@ -695,6 +695,82 @@ fn reuses_only_a_palladium_owned_orphan() {
 }
 
 #[test]
+fn finds_saved_rules_after_a_profile_rename() {
+    let machine = Machine::new();
+    machine.change(report()).unwrap();
+    let bytes = fs::read(machine.local()).unwrap();
+    fs::remove_file(machine.system.profiles.join(FILENAME)).unwrap();
+    fs::write(
+        machine.system.profiles.join("notes"),
+        BASE.replace("local/usr.bin.notes", "local/notes"),
+    )
+    .unwrap();
+    fs::write(
+        machine.system.profiles.join("local/administrator"),
+        "# Custom rules\n",
+    )
+    .unwrap();
+    let discovery = machine.system.discover();
+    let found = machine.system.orphan_rules(&discovery.profiles);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].filename, FILENAME);
+    assert_eq!(found[0].rules.len(), 1);
+    assert_eq!(found[0].suggested_profiles, ["notes"]);
+    assert_eq!(fs::read(machine.local()).unwrap(), bytes);
+}
+
+#[test]
+fn reports_and_recreates_a_missing_set_without_reloading() {
+    let machine = Machine::new();
+    let set = json!({"name":"Shared Files","rules":[{"kind":"file","path":"/srv/report","access":"read"}]});
+    machine.save(set.clone(), None).unwrap();
+    machine
+        .change(json!([{"kind":"set","name":"Shared Files"}]))
+        .unwrap();
+    let file = machine
+        .system
+        .profiles
+        .join("abstractions/palladium/shared-files");
+    fs::remove_file(&file).unwrap();
+    let discovery = machine.system.discover();
+    let problems = machine.system.set_problems(&discovery.profiles);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].filename, "shared-files");
+    assert!(problems[0].missing);
+    assert_eq!(problems[0].profiles, [FILENAME]);
+
+    machine.hook("#!/bin/sh\nif [ \"$1\" = compile ]; then ! grep -q 'include <abstractions/palladium/shared-files>' .input; fi\n");
+    let loaded = machine.loaded();
+    machine.save(set, None).unwrap();
+    assert!(fs::read_to_string(file).unwrap().contains("/srv/report"));
+    assert_eq!(loaded, machine.loaded());
+    assert!(machine.system.set_problems(&discovery.profiles).is_empty());
+}
+
+#[test]
+fn explains_an_externally_edited_set() {
+    let machine = Machine::new();
+    machine
+        .save(json!({"name":"Shared Files","rules":[]}), None)
+        .unwrap();
+    let file = machine
+        .system
+        .profiles
+        .join("abstractions/palladium/shared-files");
+    fs::write(&file, "# Administrator's rules\n").unwrap();
+    let problems = machine.system.set_problems(&[]);
+    assert!(machine.system.sets().is_empty());
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].filename, "shared-files");
+    assert!(!problems[0].missing);
+    assert!(problems[0].reason.contains("edited outside"));
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "# Administrator's rules\n"
+    );
+}
+
+#[test]
 fn checks_an_uneditable_set_consumer_before_saving() {
     let machine = Machine::new();
     let set = |path| json!({"name":"Shared","rules":[{"kind":"file","path":path,"access":"read"}]});
