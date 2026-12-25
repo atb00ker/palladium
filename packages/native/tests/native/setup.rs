@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 use palladium_native::change::Change;
+use palladium_native::mode::Status;
 use palladium_native::setup::{Family, Step};
 use serde_json::json;
 
@@ -209,4 +210,45 @@ fn distinguishes_unavailable_status_and_keeps_other_loaded_entries() {
         machine.system.show(filename).unwrap().status,
         Some(Status::Unknown)
     );
+}
+
+#[test]
+fn describes_each_label_in_a_hand_written_policy_file() {
+    let machine = Machine::new();
+    let file = machine.system.profiles.join("claude");
+    let policy = include_str!("../fixtures/claude.apparmor");
+    fs::write(&file, policy).unwrap();
+    fs::write(
+        machine.system.security.join("profiles"),
+        "/usr/bin/claude-desktop (enforce)\nclaude-versions (complain)\n",
+    )
+    .unwrap();
+
+    let entries = machine.system.discover().profiles;
+    let profile = entries
+        .iter()
+        .find(|profile| profile.filename == "claude")
+        .unwrap();
+    assert_eq!(profile.declarations.len(), 4);
+    assert_eq!(profile.sources, policy);
+    assert!(profile.problem.is_some());
+    assert_eq!(profile.declarations[0].status, Status::On);
+    assert_eq!(profile.declarations[1].status, Status::Inactive);
+    let versions = &profile.declarations[3];
+    assert_eq!(versions.status, Status::Watching);
+    assert_eq!(versions.label, "claude-versions");
+    assert_eq!(
+        versions.attachments,
+        ["/home/example/.local/share/claude/versions/*"]
+    );
+    for declaration in &profile.declarations {
+        assert_eq!(
+            declaration
+                .text
+                .matches("#include <abstractions/cursor>")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), policy);
 }

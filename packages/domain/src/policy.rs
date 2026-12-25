@@ -156,6 +156,7 @@ impl Source {
 struct Header {
     name: String,
     range: Range<usize>,
+    end: usize,
 }
 
 /// Substitutes the matching local include for offline checks of an uneditable vendor file.
@@ -186,6 +187,24 @@ pub fn declared_labels(text: &[u8]) -> Vec<String> {
     })
 }
 
+/// A top-level declaration for display. It is not a validated policy fragment.
+pub struct Declaration<'a> {
+    pub label: String,
+    pub text: &'a [u8],
+}
+
+pub fn declarations(text: &[u8]) -> Vec<Declaration<'_>> {
+    top_level_headers(text).map_or_else(Vec::new, |headers| {
+        headers
+            .into_iter()
+            .map(|header| Declaration {
+                label: header.name,
+                text: &text[header.range.start..header.end],
+            })
+            .collect()
+    })
+}
+
 fn find_header(text: &[u8]) -> Result<Header, Refusal> {
     let unsupported = || {
         Refusal::new(
@@ -198,7 +217,7 @@ fn find_header(text: &[u8]) -> Result<Header, Refusal> {
 }
 
 fn top_level_headers(text: &[u8]) -> Option<Vec<Header>> {
-    let mut headers = Vec::new();
+    let mut headers: Vec<Header> = Vec::new();
     let mut depth = 0_usize;
     let mut offset = 0;
     for line in text.split_inclusive(|byte| *byte == b'\n') {
@@ -210,6 +229,9 @@ fn top_level_headers(text: &[u8]) -> Option<Vec<Header>> {
         }
         if BLOCK_END.is_match(line) {
             depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                headers.last_mut()?.end = offset;
+            }
         } else if BLOCK_START.is_match(line) {
             if depth == 0 {
                 let header = HEADER.captures(line)?;
@@ -220,6 +242,7 @@ fn top_level_headers(text: &[u8]) -> Option<Vec<Header>> {
                 headers.push(Header {
                     name: String::from_utf8_lossy(name.as_bytes()).into_owned(),
                     range: start..start + line.len(),
+                    end: 0,
                 });
             }
             depth += 1;

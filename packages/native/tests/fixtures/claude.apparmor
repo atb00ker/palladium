@@ -1,0 +1,18 @@
+# vim:syntax=apparmor
+#include <tunables/global>
+
+/usr/bin/claude-desktop {
+    #include <abstractions/cursor>
+}
+
+/usr/lib/claude-desktop/claude-desktop {
+    #include <abstractions/cursor>
+}
+
+/home/example/.local/bin/claude {
+    #include <abstractions/cursor>
+}
+
+profile claude-versions /home/example/.local/share/claude/versions/* {
+    #include <abstractions/cursor>
+}

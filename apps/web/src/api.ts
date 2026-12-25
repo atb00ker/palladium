@@ -11,6 +11,13 @@ export type Mode = "enforce" | "watch" | "off";
 /** `inactive` when the kernel does something else than what is saved. */
 export type Status = "on" | "watching" | "off" | "inactive" | "unknown";
 
+export type ProfileDeclaration = {
+  label: string;
+  attachments: string[];
+  status: Status;
+  text: string;
+};
+
 export type Profile = {
   filename: string;
   name: string;
@@ -21,6 +28,7 @@ export type Profile = {
   /** Rules outside Palladium, in plain language. */
   existing: string[];
   sources: string;
+  declarations?: ProfileDeclaration[];
   /** The program, when Palladium added this profile. */
   app: string | null;
   /** Missing when the profile cannot be edited. */
