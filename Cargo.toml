@@ -39,7 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 unicode-properties = "0.1.4"
 url = "2.5.7"
 ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls"] }
-zbus = "5.19.0"
+zbus = "5.19.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
