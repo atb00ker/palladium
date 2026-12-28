@@ -1,6 +1,7 @@
 //! Readable shared policy and the profiles that reference it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use palladium_domain::policy::declarations;
 use serde::Serialize;
@@ -21,7 +22,7 @@ pub struct AbstractionUser {
     pub label: String,
 }
 
-fn policy_name(path: &str) -> bool {
+pub(crate) fn policy_name(path: &str) -> bool {
     path.len() <= 255
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -32,30 +33,68 @@ fn policy_name(path: &str) -> bool {
         })
 }
 
-pub(crate) fn includes(text: &[u8]) -> impl Iterator<Item = &str> {
+/// The include token in an AppArmor directive, including its delimiters.
+pub(crate) fn include_token(line: &str) -> Result<Option<&str>, ()> {
+    let rule = line.trim_start();
+    let directive = rule.strip_prefix('#').unwrap_or(rule);
+    let Some(rest) = directive.strip_prefix("include") else {
+        return Ok(None);
+    };
+    if !rule.starts_with('#') && !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return Ok(None);
+    }
+    let rest = rest.trim_start();
+    let token = if let Some(rest) = rest
+        .strip_prefix("if")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+    {
+        rest.trim_start()
+            .strip_prefix("exists")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .ok_or(())?
+            .trim_start()
+    } else {
+        rest
+    };
+    let end = match token.as_bytes().first() {
+        Some(b'<') => token[1..].find('>').ok_or(())? + 2,
+        Some(b'"') => token[1..].find('"').ok_or(())? + 2,
+        Some(_) => token.find(char::is_whitespace).unwrap_or(token.len()),
+        None => return Err(()),
+    };
+    let suffix = token[end..].trim_start();
+    if !suffix.is_empty() && !suffix.starts_with('#') {
+        return Err(());
+    }
+    Ok(Some(&token[..end]))
+}
+
+pub(crate) fn include_name<'a>(root: &Path, token: &'a str) -> Option<&'a str> {
+    let path = if let Some(path) = token
+        .strip_prefix('<')
+        .and_then(|path| path.strip_suffix('>'))
+    {
+        path
+    } else {
+        let path = token
+            .strip_prefix('"')
+            .and_then(|path| path.strip_suffix('"'))
+            .unwrap_or(token);
+        if path.starts_with('/') {
+            let root = root.to_str()?.trim_end_matches('/');
+            path.strip_prefix(root)?.strip_prefix('/')?
+        } else {
+            path
+        }
+    };
+    policy_name(path).then_some(path)
+}
+
+pub(crate) fn includes<'a>(text: &'a [u8], root: &Path) -> impl Iterator<Item = &'a str> {
     std::str::from_utf8(text)
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| {
-            let rule = line
-                .trim_start()
-                .strip_prefix('#')
-                .unwrap_or(line.trim_start());
-            let mut words = rule.split_whitespace();
-            if words.next()? != "include" {
-                return None;
-            }
-            let target = match words.next()? {
-                "if" if words.next()? == "exists" => words.next()?,
-                path => path,
-            };
-            let path = target.strip_prefix('<')?.strip_suffix('>')?;
-            (policy_name(path)
-                && ["abstractions/", "local/", "tunables/"]
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix)))
-            .then_some(path)
-        })
+        .filter_map(move |line| include_name(root, include_token(line).ok()??))
 }
 
 impl System {
@@ -67,7 +106,7 @@ impl System {
         let bytes = self.shared_source(&target)?;
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::refused("This abstraction is not UTF-8 text."))?;
-        let nested = includes(text.as_bytes())
+        let nested = includes(text.as_bytes(), &self.profiles)
             .filter_map(|path| path.strip_prefix("abstractions/").map(str::to_owned))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -79,7 +118,7 @@ impl System {
                 continue;
             };
             for declaration in declarations(&source) {
-                if self.references(includes_in(declaration.text), &target, &mut graph) {
+                if self.references(self.includes_in(declaration.text), &target, &mut graph) {
                     users.push(AbstractionUser {
                         filename: filename.clone(),
                         label: declaration.label,
@@ -147,7 +186,7 @@ impl System {
                                     .collect();
                             }
                             self.shared_source(&path)
-                                .map_or_else(|_| Vec::new(), |text| includes_in(&text))
+                                .map_or_else(|_| Vec::new(), |text| self.includes_in(&text))
                         })
                         .iter()
                         .cloned(),
@@ -156,8 +195,7 @@ impl System {
         }
         false
     }
-}
-
-fn includes_in(text: &[u8]) -> Vec<String> {
-    includes(text).map(str::to_owned).collect()
+    fn includes_in(&self, text: &[u8]) -> Vec<String> {
+        includes(text, &self.profiles).map(str::to_owned).collect()
+    }
 }

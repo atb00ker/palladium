@@ -12,7 +12,7 @@ use palladium_domain::policy::{
 use palladium_domain::rule::{Rule, render};
 use serde::{Deserialize, Serialize};
 
-use crate::abstraction::includes;
+use crate::abstraction::{include_name, include_token, includes};
 use crate::change::check_revision;
 use crate::files::{Trust, check_folder, read_policy};
 use crate::mode::Mode;
@@ -75,6 +75,8 @@ struct Snapshot {
     revision: String,
 }
 
+const MAX_ENTRIES: usize = 4096;
+
 impl Snapshot {
     fn get(&self, name: &str) -> Result<&[u8], Error> {
         self.files
@@ -109,7 +111,7 @@ impl Snapshot {
             } else {
                 format!("{folder}/{name}")
             };
-            if self.files.len() + self.directories.len() >= 4096 || depth > 12 {
+            if self.files.len() + self.directories.len() >= MAX_ENTRIES || depth > 12 {
                 return Err(Error::refused("This policy tree is too large to review."));
             }
             if kind.is_dir() {
@@ -125,17 +127,6 @@ impl Snapshot {
                 if self.size > 32 * 1024 * 1024 {
                     return Err(Error::refused("The policy tree exceeds 32 MiB."));
                 }
-                // A quoted or absolute include could resolve against the live tree while
-                // checking the candidate. Require dependencies inside the staged tree.
-                for line in text(&bytes)?.lines() {
-                    let directive = line.trim_start();
-                    let directive = directive.strip_prefix('#').unwrap_or(directive);
-                    if directive.starts_with("include")
-                        && includes(line.as_bytes()).next().is_none()
-                    {
-                        return Err(Refusal::new(format!("Cannot stage an include in {key}. Use a relative angle-bracket include.")).into());
-                    }
-                }
                 self.files.insert(key, bytes);
             }
         }
@@ -150,6 +141,7 @@ impl Snapshot {
             revision: String::new(),
         };
         snapshot.collect(&system.profiles, "", trust, 0)?;
+        snapshot.collect_include_folders(&system.profiles, trust)?;
         let mut input = format!("{target:?}{:?}", snapshot.directories);
         for (name, bytes) in &snapshot.files {
             let marker = if name.contains('/') {
@@ -166,21 +158,91 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    fn stage(&self, root: &Path, changed: &Files) -> Result<(), Error> {
+    fn collect_include_folders(&mut self, root: &Path, trust: Trust) -> Result<(), Error> {
+        loop {
+            let folders = self
+                .files
+                .values()
+                .flat_map(|bytes| includes(bytes, root))
+                .map(|name| name.split('/').next().unwrap_or(name))
+                .filter(|name| !self.directories.contains(*name))
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            let mut added = false;
+            for folder in folders {
+                match fs::symlink_metadata(root.join(&folder)) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        if self.files.len() + self.directories.len() >= MAX_ENTRIES {
+                            return Err(Error::refused("This policy tree is too large to review."));
+                        }
+                        self.directories.insert(folder.clone());
+                        self.collect(root, &folder, trust, 1)?;
+                        added = true;
+                    }
+                    Ok(metadata) if metadata.is_file() && self.files.contains_key(&folder) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        return Err(Refusal::new(format!("Cannot verify include {folder}.")).into());
+                    }
+                }
+            }
+            if !added {
+                return Ok(());
+            }
+        }
+    }
+
+    fn stage(&self, live: &Path, root: &Path, changed: &Files) -> Result<(), Error> {
         for folder in &self.directories {
             fs::create_dir_all(root.join(folder))?;
         }
-        for (name, bytes) in &self.files {
-            if !name.contains('/') {
-                continue;
-            }
-            fs::write(root.join(name), bytes)?;
-        }
         for (name, bytes) in changed {
-            fs::write(root.join(name), bytes)?;
+            fs::write(root.join(name), staged_source(live, name, bytes)?)?;
+        }
+        for (name, bytes) in &self.files {
+            if !changed.contains_key(name) {
+                fs::write(root.join(name), staged_source(live, name, bytes)?)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Rewrite only the parser's disposable copy. The saved include syntax stays intact.
+fn staged_source(root: &Path, file: &str, bytes: &[u8]) -> Result<String, Error> {
+    let mut source = String::new();
+    let invalid = || {
+        Refusal::new(format!(
+            "{file} has an include Palladium cannot resolve inside {}.",
+            root.display()
+        ))
+    };
+    for line in text(bytes)?.split_inclusive('\n') {
+        if let Some(token) = include_token(line).map_err(|()| invalid())? {
+            let name = include_name(root, token).ok_or_else(invalid)?;
+            let (before, after) = line.split_once(token).ok_or_else(invalid)?;
+            source.push_str(before);
+            source.push('<');
+            source.push_str(name);
+            source.push('>');
+            source.push_str(after);
+        } else {
+            // The parser also accepts inline includes. Refuse any spelling that is
+            // not staged explicitly so it cannot read the live tree during review.
+            let (code, comment) = line.split_once('#').unwrap_or((line, ""));
+            if comment.starts_with("include")
+                || code
+                    .split(|character: char| {
+                        character.is_ascii_whitespace() || ",{".contains(character)
+                    })
+                    .any(|word| word == "include")
+            {
+                return Err(invalid().into());
+            }
+            source.push_str(line);
+        }
+    }
+    Ok(source)
 }
 
 impl Target {
@@ -354,8 +416,19 @@ impl System {
             }
             self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
         }
+        let new_rules = edit
+            .rules
+            .iter()
+            .filter(|rule| !current.contains(rule))
+            .cloned()
+            .collect::<Vec<_>>();
         let stage = tempfile::tempdir()?;
-        snapshot.stage(stage.path(), &changes)?;
+        let previous = stage.path().join("original");
+        let proposed = stage.path().join("proposed");
+        fs::create_dir(&previous)?;
+        fs::create_dir(&proposed)?;
+        snapshot.stage(&self.profiles, &previous, &Files::new())?;
+        snapshot.stage(&self.profiles, &proposed, &changes)?;
         let mut plan = Plan::default();
         let mut preview = Preview {
             files: vec![],
@@ -367,8 +440,10 @@ impl System {
             snapshot: &snapshot,
             changes: &changes,
             edit,
-            stage: stage.path(),
+            stage: &proposed,
+            previous: &previous,
             path_rules: &path_rules,
+            new_rules: &new_rules,
             trust,
         };
         loader.prepare(&mut plan, &mut preview)?;
@@ -428,7 +503,9 @@ struct Loader<'a> {
     snapshot: &'a Snapshot,
     changes: &'a Files,
     stage: &'a Path,
+    previous: &'a Path,
     path_rules: &'a str,
+    new_rules: &'a [Rule],
     edit: &'a FragmentEdit,
     trust: Trust,
 }
@@ -439,8 +516,15 @@ impl Loader<'_> {
             .stage
             .to_str()
             .ok_or_else(|| Error::refused("Cannot stage the policy."))?;
-        let staged = |text: &[u8]| self.system.parse(&["-Q", "-p", "-b", base], text);
-        let live = |text: &[u8]| self.system.parse(&["-Q", "-p"], text);
+        let previous = self
+            .previous
+            .to_str()
+            .ok_or_else(|| Error::refused("Cannot stage the previous policy."))?;
+        let process = |file, bytes: &[u8], root| {
+            let staged = staged_source(&self.system.profiles, file, bytes)?;
+            self.system
+                .parse(&["-Q", "-p", "-b", root], staged.as_bytes())
+        };
         for (file, original) in &self.snapshot.files {
             if file.contains('/') {
                 continue;
@@ -448,10 +532,10 @@ impl Loader<'_> {
             let candidate = self.changes.get(file).unwrap_or(original);
             // Compare actual parser output across all loadable roots. In particular a
             // directory include may pick up a new local file without naming it.
-            let before = live(original).map_err(|_| {
+            let before = process(file, original, previous).map_err(|_| {
                 Refusal::new(format!("AppArmor could not resolve includes in {file}."))
             })?;
-            let after = staged(candidate)
+            let after = process(file, candidate, base)
                 .map_err(|_| Refusal::new(format!("Check the included rules in {file}.")))?;
             if before == after {
                 continue;
@@ -462,15 +546,20 @@ impl Loader<'_> {
                 .map(|d| d.label)
                 .collect::<Vec<_>>();
             labels.sort();
-            let mut previous = self.system.names(original)?;
-            previous.sort();
-            let mut proposed = text(&self.system.parse(&["-Q", "-N", "-b", base], candidate)?)?
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let mut previous_labels = self.system.names(original)?;
+            previous_labels.sort();
+            let staged_candidate = staged_source(&self.system.profiles, file, candidate)?;
+            let mut proposed = text(
+                &self
+                    .system
+                    .parse(&["-Q", "-N", "-b", base], staged_candidate.as_bytes())?,
+            )?
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
             proposed.sort();
             if labels.is_empty()
-                || labels != previous
+                || labels != previous_labels
                 || labels != proposed
                 || labels.windows(2).any(|pair| pair[0] == pair[1])
             {
@@ -478,12 +567,13 @@ impl Loader<'_> {
                     "The parser found additional or changed profile names.",
                 ));
             }
-            self.system.parse(&["-Q", "-S", "-b", base], candidate)?;
+            self.system
+                .parse(&["-Q", "-S", "-b", base], staged_candidate.as_bytes())?;
             let initial = preview.users.len();
             for label in labels {
                 let old = Input::read(file, original, &label)?;
                 let new = Input::read(file, candidate, &label)?;
-                if live(&old.original)? == staged(&new.original)? {
+                if process(file, &old.original, previous)? == process(file, &new.original, base)? {
                     continue;
                 }
                 if let Target::Profile {
@@ -518,11 +608,12 @@ impl Loader<'_> {
         preview: &mut Preview,
     ) -> Result<(), Error> {
         let name = &old.source.name;
+        let candidate = staged_source(&self.system.profiles, file, &new.original)?;
         if self.system.names(&old.original)? != [name.as_str()]
             || text(
                 &self
                     .system
-                    .parse(&["-Q", "-N", "-b", base], &new.original)?,
+                    .parse(&["-Q", "-N", "-b", base], candidate.as_bytes())?,
             )?
             .trim()
                 != name
@@ -530,7 +621,7 @@ impl Loader<'_> {
             return Err(Error::refused("Could not isolate a single profile."));
         }
         self.system
-            .check_rules(&old.source, &self.edit.rules, &BTreeMap::new(), self.trust)?;
+            .check_rules(&old.source, self.new_rules, &BTreeMap::new(), self.trust)?;
         if !self.path_rules.is_empty() {
             self.system.verify(&old.source.alone(self.path_rules))?;
         }
@@ -548,7 +639,7 @@ impl Loader<'_> {
         if mode == Mode::Watch {
             args.push("-C");
         }
-        let binary = self.system.parse(&args, &new.original)?;
+        let binary = self.system.parse(&args, candidate.as_bytes())?;
         if binary.is_empty() {
             return Err(Error::refused("AppArmor could not compile this profile."));
         }
