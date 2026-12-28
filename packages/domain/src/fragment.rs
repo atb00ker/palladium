@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::Refusal;
 use crate::policy::{SIZE_LIMIT, Source, check_filename, declarations, digest};
 use crate::rule::{
-    Access, Family, Network, PathAccess, PathRule, Rule, Transport, check_path, render,
+    Access, Family, Network, PathAccess, PathRule, Rule, Transport, Userns, check_path, render,
 };
 
 /// The complete file for disk and the one declaration to replace in the kernel.
@@ -146,10 +146,14 @@ fn check_block(block: &str, include: &str) -> Result<(usize, bool), Refusal> {
 }
 
 fn plain_rule(line: &str) -> bool {
+    static VARIABLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@\{[a-zA-Z_][a-zA-Z0-9_]*\}").unwrap());
     let code = line
         .split_once('#')
         .map_or(line, |(code, _)| code.trim_end());
-    code.ends_with(',') && !code.contains(['{', '}', '\\']) && !code.starts_with("include")
+    code.ends_with(',')
+        && !code.starts_with("include")
+        && !VARIABLE.replace_all(code, "").contains(['{', '}', '\\'])
 }
 
 /// A handwritten abstraction. Only complete, independently understood statements get slots.
@@ -524,6 +528,19 @@ fn literal(code: &str) -> Option<Rule> {
     if let Some(network) = network(code) {
         return Some(network);
     }
+    match code {
+        "userns," | "userns create," => {
+            return Some(Rule::Userns(Userns {
+                access: Access::Allow,
+            }));
+        }
+        "audit deny userns create," | "deny userns create," => {
+            return Some(Rule::Userns(Userns {
+                access: Access::Block,
+            }));
+        }
+        _ => {}
+    }
     if code.starts_with("allow") || code.starts_with("deny") {
         return None;
     }
@@ -791,6 +808,27 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             text.replace("deny /home/example/private/** rw,", "")
                 .replace("tool142* ix,", "tool142* r,")
                 .as_bytes()
+        );
+    }
+
+    #[test]
+    fn handwritten_user_namespace_rule_can_be_changed_in_place() {
+        let text =
+            b"  ptrace (trace) peer=@{profile_name},\n  userns, # Sandbox startup\n  network,\n  capability,\n";
+        let shared = Shared::parse(text).unwrap();
+        assert_eq!(
+            shared.rules,
+            vec![Rule::Userns(Userns {
+                access: Access::Allow
+            })]
+        );
+        assert_eq!(shared.updated(&shared.rules, &[]).unwrap(), text);
+        let block = Rule::Userns(Userns {
+            access: Access::Block,
+        });
+        assert_eq!(
+            shared.updated(&[block], &[]).unwrap(),
+            b"  ptrace (trace) peer=@{profile_name},\n  audit deny userns create, # Sandbox startup\n  network,\n  capability,\n"
         );
     }
 

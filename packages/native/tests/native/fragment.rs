@@ -132,3 +132,68 @@ fn ambiguous_or_package_owned_targets_are_not_editable() {
     write_script(&system.package_query, "#!/bin/sh\nexit 1\n");
     assert!(system.fragment(&shared()).is_err());
 }
+
+#[test]
+fn distribution_include_directories_are_discovered_and_revision_checked() {
+    let machine = machine();
+    let system = &machine.system;
+    let shares = system.profiles.join("samba");
+    fs::create_dir(&shares).unwrap();
+    fs::write(
+        system.profiles.join("usr.sbin.smbd"),
+        format!(
+            "/usr/sbin/smbd {{\n  #include if exists {}/smbd-shares\n}}\n",
+            shares.display()
+        ),
+    )
+    .unwrap();
+    let optional = draft(&machine, shared());
+    fs::write(
+        shares.join("smbd-shares"),
+        "  include \"abstractions/cursor\"\n",
+    )
+    .unwrap();
+    assert_ne!(draft(&machine, shared()).revision, optional.revision);
+    let source = system.abstraction_source("cursor").unwrap();
+    assert_eq!(source.users.len(), 5);
+    assert!(
+        source
+            .users
+            .iter()
+            .any(|user| user.filename == "usr.sbin.smbd")
+    );
+
+    let edit = draft(&machine, shared());
+    fs::write(shares.join("smbd-shares"), "# Changed on disk\n").unwrap();
+    assert!(
+        system
+            .preview_fragment(&edit)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("changed")
+    );
+}
+
+#[test]
+fn outside_include_allows_inspection_but_blocks_policy_review() {
+    let machine = machine();
+    let system = &machine.system;
+    fs::write(
+        system.profiles.join("usr.sbin.smbd"),
+        "/usr/sbin/smbd {\n  include if exists \"/outside/shares\"\n}\n",
+    )
+    .unwrap();
+    let mut edit = draft(&machine, shared());
+    edit.paths.push(PathChange {
+        index: 1,
+        access: Some(Permission::Read),
+    });
+    let message = system.preview_fragment(&edit).err().unwrap().to_string();
+    assert!(message.contains("usr.sbin.smbd"));
+    assert!(message.contains("include"));
+    assert_eq!(
+        fs::read_to_string(system.profiles.join("abstractions/cursor")).unwrap(),
+        SHARED
+    );
+}
