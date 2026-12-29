@@ -11,6 +11,7 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -25,6 +26,10 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -34,10 +39,13 @@ public final class VpnProbe {
     private static final String LAUNCH = "am start -W -n " + PACKAGE + "/.MainActivity";
     private static final String PERMITTED = "198.51.100.41";
     private static final String UNLISTED = "198.51.100.42";
+    private static final String DIRECT = "198.51.100.43";
+    private static final String PALLADIUM_VPN = "198.18.0.1";
     private static final String FIXTURE = "Palladium Emulator Fixture";
     private final UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
 
-    @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws IOException {
+    @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws Exception {
+        assertTrue("The direct probe must echo before enabling protection", connects(DIRECT));
         shell(LAUNCH);
         click("Add Rule");
         UiObject2 search = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 15_000);
@@ -56,6 +64,9 @@ public final class VpnProbe {
         assertTrue("The allowed destination should echo through Palladium", connects(PERMITTED));
         assertFalse("The unlisted destination should be blocked", connects(UNLISTED));
         click("Activity");
+        click("Allowed");
+        assertNotNull("Activity should identify the allowed destination", find(PERMITTED));
+        click("Blocked");
         assertNotNull("Activity should identify the unlisted destination", find(UNLISTED));
 
         click("Firewall");
@@ -66,6 +77,7 @@ public final class VpnProbe {
         clickRuleSave();
         assertFalse("The updated rule should block the previously allowed destination", connects(PERMITTED));
         click("Activity");
+        click("Blocked");
         assertNotNull("Activity should identify the destination blocked by the new rule", find(PERMITTED));
 
         shell("am force-stop " + PACKAGE);
@@ -73,6 +85,7 @@ public final class VpnProbe {
         activate("Turn On");
         assertFalse("The saved block rule should still apply after restarting", connects(PERMITTED));
         click("Activity");
+        click("Blocked");
         assertNotNull("The restarted firewall should record the blocked destination", find(PERMITTED));
         click("Firewall");
 
@@ -83,16 +96,40 @@ public final class VpnProbe {
         assertTrue("Android should grant the competing VPN consent", VpnService.prepare(context) == null);
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         long deadline = SystemClock.elapsedRealtime() + 15_000;
-        while (!fixtureIsActive(manager) && SystemClock.elapsedRealtime() < deadline) {
+        while (!hasAddress(manager, "198.19.0.2") && SystemClock.elapsedRealtime() < deadline) {
             SystemClock.sleep(200);
         }
-        assertTrue("The competing VPN should establish a real interface", fixtureIsActive(manager));
+        assertTrue("The competing VPN should establish a real interface", hasAddress(manager, "198.19.0.2"));
 
         shell(LAUNCH);
         assertNotNull("Palladium should explain the takeover",
             find("Another VPN took over or Android revoked access"));
         activate("Take Back VPN");
         assertFalse("The block rule should apply again after taking back the VPN", connects(PERMITTED));
+
+        click("Activity");
+        click("Activity Settings");
+        click(By.res("activity-record-allowed"));
+        assertNotNull("Allowed capture can be turned off", find("Blocked only. Firewall and network changes are still recorded."));
+        saveBlockedOnlyWithoutBypass(manager);
+        click("Firewall");
+        scrollTo(fixture);
+        click(fixture);
+        scrollTo(By.text("Remove Rule"));
+        click("Remove Rule");
+        deadline = SystemClock.elapsedRealtime() + 15_000;
+        while (hasAddress(manager, PALLADIUM_VPN) && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(200);
+        }
+        assertFalse("An app without a rule should bypass Palladium in Blocked only mode",
+            hasAddress(manager, PALLADIUM_VPN));
+        assertTrue("The app without a rule should reach the direct echo server", connects(DIRECT));
+        assertNotNull("Palladium should remain active", find("Protection active"));
+
+        click("Activity");
+        click("Clear Activity");
+        click("Clear");
+        assertNotNull("Clear should remove the activity history", find("No matching Activity."));
     }
 
     private void activate(String button) {
@@ -101,11 +138,57 @@ public final class VpnProbe {
         assertNotNull("Palladium should report an active VPN", find("Protection active"));
     }
 
-    private boolean fixtureIsActive(ConnectivityManager manager) {
-        Network current = manager.getActiveNetwork();
+    private void saveBlockedOnlyWithoutBypass(ConnectivityManager manager) throws Exception {
+        Network original = awaitPalladium(manager, null);
+        assertNotNull("The blocked app should start on the Palladium VPN", original);
+        var finished = new AtomicBoolean();
+        var probing = new CountDownLatch(1);
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var bypassed = executor.submit(() -> {
+                probing.countDown();
+                do {
+                    if (connects(DIRECT, 250)) return true;
+                } while (!finished.get());
+                return false;
+            });
+            assertTrue("The direct-path probe should start before saving", probing.await(5, TimeUnit.SECONDS));
+            click("Save");
+            assertTrue("Activity settings should finish saving",
+                Boolean.TRUE.equals(device.wait(Until.gone(By.text("Save")), 15_000)));
+            assertNotNull("The blocked app must still use Palladium", awaitPalladium(manager, original));
+            assertFalse("The blocked app must not reach the direct echo server", connects(DIRECT));
+            finished.set(true);
+            assertFalse("Changing Activity capture must not give the blocked app a direct path",
+                bypassed.get(5, TimeUnit.SECONDS));
+        } finally {
+            finished.set(true);
+            executor.shutdownNow();
+        }
+    }
+
+    private Network awaitPalladium(ConnectivityManager manager, Network replaced) {
+        // Android 10 replaces its NetworkAgent when the application's VPN allowlist changes.
+        long deadline = SystemClock.elapsedRealtime() + 15_000;
+        do {
+            Network current = manager.getActiveNetwork();
+            if ((replaced == null || Build.VERSION.SDK_INT != 29 || !replaced.equals(current))
+                    && hasAddress(manager, current, PALLADIUM_VPN)) {
+                return current;
+            }
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return null;
+    }
+
+    private boolean hasAddress(ConnectivityManager manager, String expected) {
+        return hasAddress(manager, manager.getActiveNetwork(), expected);
+    }
+
+    private boolean hasAddress(ConnectivityManager manager, Network current, String expected) {
         LinkProperties properties = current == null ? null : manager.getLinkProperties(current);
         return properties != null && properties.getLinkAddresses().stream().map(LinkAddress::getAddress)
-            .anyMatch(address -> "198.19.0.2".equals(address.getHostAddress()));
+            .anyMatch(address -> expected.equals(address.getHostAddress()));
     }
 
     private void acceptConsent() {
@@ -151,9 +234,13 @@ public final class VpnProbe {
     }
 
     private static boolean connects(String destination) {
+        return connects(destination, 6_000);
+    }
+
+    private static boolean connects(String destination, int timeout) {
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(destination, 8765), 6_000);
-            socket.setSoTimeout(6_000);
+            socket.connect(new InetSocketAddress(destination, 8765), timeout);
+            socket.setSoTimeout(timeout);
             socket.getOutputStream().write("ping".getBytes(StandardCharsets.US_ASCII));
             return socket.getInputStream().read() == 'p';
         } catch (IOException ignored) {

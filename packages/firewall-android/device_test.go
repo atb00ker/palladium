@@ -358,6 +358,11 @@ func TestFirewallOnly(t *testing.T) {
 			t.Errorf("Activity has no %s entry: %+v", want, activity)
 		}
 	}
+	allowed := fw.ActivityView(ActivityFilter{Kind: ActivityAllowed, Search: "www.example.com"}).Entries
+	if len(allowed) != 1 || allowed[0].Destination != netip.MustParseAddr("198.51.100.7") ||
+		allowed[0].Network != WiFi || allowed[0].Domain != "www.example.com" {
+		t.Errorf("Activity did not record the allowed domain, address, and network: %+v", allowed)
+	}
 }
 
 func TestCloseCancelsPendingDial(t *testing.T) {

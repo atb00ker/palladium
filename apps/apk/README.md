@@ -7,7 +7,7 @@ add a rule for an app. **VPN Settings** opens Android's controls for
 over, use **Take Back VPN** to request the VPN slot again. After an explicit
 Android force stop, reopen Palladium and turn protection on again.
 
-Rules and blocked activity live on the device. **Export Rules** saves a
+Rules and Activity live on the device. **Export Rules** saves a
 versioned JSON document containing the rules. **Import Rules** replaces the
 current rules after validation. Android Private DNS and app-managed encrypted
 DNS stay under their existing configuration. Domain rules use DNS answers
@@ -17,6 +17,25 @@ directly.
 The firewall needs broad package visibility to attribute traffic to installed
 apps, including apps without launcher activities. Google Play publication
 would require a declaration for `QUERY_ALL_PACKAGES`.
+
+## Activity
+
+Activity shows allowed internet connections, blocked attempts, and changes
+to rules, the VPN, or the physical network. Repeated entries show a count.
+Use the filters to select a type or show today's history. Search can find an
+app, address, or visible domain.
+
+**Activity Settings** controls retention from 1 through 30 days, with seven
+days by default. The log keeps up to 2,000 allowed entries, 1,000 blocked
+entries, and 256 changes. Turn off **Record allowed connections** for
+Blocked only mode. In that mode, the Android VPN carries apps with rules.
+Android lockdown keeps full routing so other apps can still connect. Use
+**Clear Activity** to delete the history.
+
+Activity uses private, atomic snapshots outside Android device backups and
+the rules export. Activity usually saves a batch every five seconds. A sudden
+process exit can discard the pending batch. Palladium shows when it recovers
+from damaged storage.
 
 ## Build and test
 

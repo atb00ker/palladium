@@ -25,6 +25,13 @@ func TestRuleBackupRoundTrip(t *testing.T) {
 	if err := engine.ImportRules(backup); err != nil {
 		t.Fatal(err)
 	}
+	if err := engine.RecordVpn(true); err != nil {
+		t.Fatal(err)
+	}
+	activity, err := engine.Activity("change", "")
+	if err != nil || !strings.Contains(activity, "vpn_up") {
+		t.Fatalf("Activity did not capture the VPN change: %s, %v", activity, err)
+	}
 	for _, invalid := range []string{
 		strings.Replace(backup, `"version":1`, `"version":2`, 1),
 		strings.Replace(backup, `"limit"`, `"invalid"`, 1),
