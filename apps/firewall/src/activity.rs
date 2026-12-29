@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use palladium_firewall::contract::{
     Activity as View, ActivityChange, ActivityEntry, ActivityFilter, ActivityKind,
@@ -30,6 +30,7 @@ const MAX_PAGE: u32 = 2048;
 const MAX_APP_BYTES: usize = 256;
 const MAX_DOMAIN_BYTES: usize = 253;
 const POLL: Duration = Duration::from_millis(100);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAVAILABLE: &str = "Firewall activity storage is unavailable.";
 
 const SCHEMA: &str = "
@@ -127,6 +128,7 @@ enum Command {
     #[cfg(target_os = "linux")]
     ClearChecked {
         expected: u64,
+        deadline: Instant,
         permitted: Box<dyn FnOnce() -> bool + Send>,
         reply: Reply<ClearResult>,
     },
@@ -134,6 +136,12 @@ enum Command {
     History(ActivityFilter, bool, Reply<HistorySnapshot>),
     #[cfg(target_os = "linux")]
     HistoryMark(Reply<HistoryMark>),
+    #[cfg(target_os = "linux")]
+    HistoryCheck {
+        mark: HistoryMark,
+        permitted: Box<dyn FnOnce() -> bool + Send>,
+        reply: Reply<HistoryAccess>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -146,6 +154,14 @@ pub struct HistoryMark {
 #[cfg(target_os = "linux")]
 pub enum ClearResult {
     Cleared(u64),
+    Stale,
+    Denied,
+    Expired,
+}
+
+#[cfg(target_os = "linux")]
+pub enum HistoryAccess {
+    Allowed,
     Stale,
     Denied,
 }
@@ -249,6 +265,27 @@ impl Activity {
         self.request(Command::HistoryMark)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn check_history(
+        &self,
+        mark: HistoryMark,
+        permitted: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<HistoryAccess, String> {
+        self.request(|reply| Command::HistoryCheck {
+            mark,
+            permitted: Box::new(permitted),
+            reply,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn settings(&self) -> ActivitySettings {
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn set_settings(&self, settings: ActivitySettings) -> Result<(), String> {
         save_settings(&self.directory, settings).map_err(|_| UNAVAILABLE.to_owned())?;
         *self
@@ -275,6 +312,7 @@ impl Activity {
     ) -> Result<ClearResult, String> {
         self.request(|reply| Command::ClearChecked {
             expected,
+            deadline: Instant::now() + REQUEST_TIMEOUT,
             permitted: Box::new(permitted),
             reply,
         })
@@ -286,7 +324,7 @@ impl Activity {
             .try_send(command(reply))
             .map_err(|_| UNAVAILABLE.to_owned())?;
         result
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(REQUEST_TIMEOUT)
             .map_err(|_| UNAVAILABLE.to_owned())?
     }
 }
@@ -403,6 +441,7 @@ impl Worker {
             #[cfg(target_os = "linux")]
             Command::ClearChecked {
                 expected,
+                deadline,
                 permitted,
                 reply,
             } => {
@@ -412,6 +451,9 @@ impl Worker {
                     }
                     if !permitted() {
                         return Ok(ClearResult::Denied);
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(ClearResult::Expired);
                     }
                     self.clear_records().map(ClearResult::Cleared)
                 });
@@ -424,6 +466,23 @@ impl Worker {
             #[cfg(target_os = "linux")]
             Command::HistoryMark(reply) => {
                 let _ = reply.send(self.history_mark());
+            }
+            #[cfg(target_os = "linux")]
+            Command::HistoryCheck {
+                mark,
+                permitted,
+                reply,
+            } => {
+                let result = self.history_mark().map(|current| {
+                    if current != mark {
+                        HistoryAccess::Stale
+                    } else if permitted() {
+                        HistoryAccess::Allowed
+                    } else {
+                        HistoryAccess::Denied
+                    }
+                });
+                let _ = reply.send(result);
             }
         }
     }
@@ -837,6 +896,18 @@ mod tests {
         assert!(matches!(
             activity.clear_checked(before.generation, || false).unwrap(),
             ClearResult::Denied
+        ));
+        assert_eq!(activity.history_mark().unwrap(), before);
+        assert!(matches!(
+            activity
+                .request(|reply| Command::ClearChecked {
+                    expected: before.generation,
+                    deadline: Instant::now() - Duration::from_secs(1),
+                    permitted: Box::new(|| true),
+                    reply,
+                })
+                .unwrap(),
+            ClearResult::Expired
         ));
         assert_eq!(activity.history_mark().unwrap(), before);
         assert!(matches!(

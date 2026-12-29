@@ -158,6 +158,7 @@ pub enum Operation {
         cursor: String,
         limit: Option<u16>,
     },
+    ActivitySettings {},
     SetActivity {
         settings: ActivitySettings,
     },
@@ -185,7 +186,9 @@ impl Operation {
             | Self::Confirm { .. }
             | Self::Rollback { .. } => &[PolicyManage],
             Self::Activity { .. } | Self::ActivityChanges { .. } => &[ActivityRead],
-            Self::SetActivity { .. } | Self::ClearActivity { .. } => &[ActivityManage],
+            Self::ActivitySettings {} | Self::SetActivity { .. } | Self::ClearActivity { .. } => {
+                &[ActivityManage]
+            }
         }
     }
 }
@@ -246,6 +249,10 @@ impl<T> Reply<T> {
             result: Some(result),
             error: None,
         }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.ok
     }
 
     pub fn failure(code: ErrorCode, message: impl Into<String>) -> Self {

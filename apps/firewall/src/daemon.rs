@@ -453,6 +453,13 @@ pub fn run(options: Options) -> Result<(), String> {
         let sessions = Arc::clone(&sessions);
         move || timer_loop(&shared, &grants, &sessions, group)
     });
+    spawn("history-expiry", {
+        let activity = lock(&shared).activity.clone();
+        let history = Arc::clone(&history);
+        let grants = Arc::clone(&grants);
+        let sessions = Arc::clone(&sessions);
+        move || history_expiry(&activity, &history, &grants, &sessions, group)
+    });
     crate::linux::notify_ready().map_err(|error| error.to_string())?;
 
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1024,20 +1031,26 @@ fn serve(
                         filter,
                         destinations: scopes.contains(&Grant::DestinationsRead),
                     };
-                    let response = serve_history(shared, history, access, before.as_deref(), limit);
-                    let current = refresh_grants(grants, group);
-                    let authorized_now = if administrator {
-                        authorized(uid, group)
-                    } else {
-                        current.generation() == generation && current.current_on_disk()
-                    };
-                    if authorized_now && session_live(token) {
-                        response
-                    } else {
-                        v2::Reply::failure(
-                            ErrorCode::PermissionDenied,
-                            "Activity permissions changed. Open a new authorized session.",
-                        )
+                    let (activity, page) =
+                        serve_history(shared, history, access, before.as_deref(), limit);
+                    let token = token.to_owned();
+                    let grants = Arc::clone(grants);
+                    let sessions = Arc::clone(sessions);
+                    let result = page.and_then(|page| {
+                        api::history::still_retained(&activity, page, move || {
+                            activity_granted(
+                                &grants,
+                                &sessions,
+                                group,
+                                owner,
+                                &token,
+                                Grant::ActivityRead,
+                            )
+                        })
+                    });
+                    match result {
+                        Ok(page) => v2::Reply::success(page),
+                        Err(error) => v2::Reply::failure(error.code, error.message),
                     }
                 }
                 _ => v2::Reply::failure(
@@ -1048,7 +1061,10 @@ fn serve(
             let _ = control::write_versioned_response(stream, &response);
         }
         Ok(Incoming::Versioned(Ok(v2::Request {
-            operation: operation @ (Operation::SetActivity { .. } | Operation::ClearActivity { .. }),
+            operation:
+                operation @ (Operation::ActivitySettings {}
+                | Operation::SetActivity { .. }
+                | Operation::ClearActivity { .. }),
             session,
             ..
         }))) => {
@@ -1067,7 +1083,7 @@ fn serve(
                             Grant::ActivityManage,
                         )
                     };
-                    manage_activity(shared, activity_controls, operation, permitted)
+                    manage_activity(shared, activity_controls, history, operation, permitted)
                 }
                 _ => v2::Reply::failure(
                     ErrorCode::PermissionDenied,
@@ -1095,7 +1111,17 @@ fn serve(
                             }
                         },
                     };
-                    api::serve(&mut lock(shared), caller, &mut sessions, request)
+                    let ending = matches!(request.operation, Operation::CloseSession {})
+                        .then(|| request.session.clone())
+                        .flatten();
+                    let reply = api::serve(&mut lock(shared), caller, &mut sessions, request);
+                    if reply.is_ok()
+                        && let Some(token) = ending
+                        && let Ok(mut history) = history.try_lock()
+                    {
+                        history.end_session(&token);
+                    }
+                    reply
                 }
                 Ok(_) => v2::Reply::failure(
                     ErrorCode::PermissionDenied,
@@ -1134,13 +1160,48 @@ fn serve(
             } else {
                 match request {
                     Ok(Incoming::Legacy(request)) => {
-                        serve_legacy(request, shared, activity_controls, pid, uid)
+                        serve_legacy(request, shared, activity_controls, history, pid, uid)
                     }
                     Ok(Incoming::Versioned(_)) => unreachable!("versioned requests handled above"),
                     Err(error) => Response::failure(format!("unreadable request: {error}")),
                 }
             };
             let _ = control::write_response(stream, &response);
+        }
+    }
+}
+
+fn history_expiry(
+    activity: &activity::Activity,
+    history: &Mutex<api::history::History>,
+    grants: &Mutex<Store>,
+    sessions: &Mutex<Sessions>,
+    group: Option<Gid>,
+) -> io::Result<()> {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        if !history.try_lock().is_ok_and(|history| !history.is_empty()) {
+            continue;
+        }
+        let mark = activity.history_mark().ok();
+        let store = refresh_grants(grants, group);
+        let sessions = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(mut history) = history.try_lock() {
+            let now = Instant::now();
+            history.prune(mark, now, |token, owner| {
+                sessions.valid_for(token, owner, now)
+                    && match owner.grant_generation {
+                        None => authorized(owner.uid, group),
+                        Some(generation) => {
+                            generation == store.generation()
+                                && store
+                                    .grants_for(owner.uid)
+                                    .is_some_and(|grants| grants.contains(&Grant::ActivityRead))
+                        }
+                    }
+            });
         }
     }
 }
@@ -1174,6 +1235,7 @@ fn activity_granted(
 fn manage_activity(
     shared: &Shared,
     controls: &Mutex<()>,
+    history: &Mutex<api::history::History>,
     operation: Operation,
     permitted: impl Fn() -> bool + Send + 'static,
 ) -> v2::Reply<Value> {
@@ -1190,11 +1252,28 @@ fn manage_activity(
         return denied();
     }
     match operation {
-        Operation::SetActivity { settings } => match set_activity(shared, settings, &permitted) {
-            _ if !permitted() => denied(),
-            Ok(view) => v2::Reply::success(json!({"settings": view.settings})),
-            Err(error) => v2::Reply::failure(ErrorCode::Unavailable, error),
-        },
+        Operation::ActivitySettings {} => {
+            let state = lock(shared);
+            let mut settings = state.activity.settings();
+            settings.allowed &= state.enforcer.allowed_activity;
+            drop(state);
+            if permitted() {
+                v2::Reply::success(json!({"settings": settings}))
+            } else {
+                denied()
+            }
+        }
+        Operation::SetActivity { settings } => {
+            let settings = match settings.validate() {
+                Ok(settings) => settings,
+                Err(error) => return v2::Reply::failure(ErrorCode::InvalidRequest, error),
+            };
+            match set_activity(shared, settings, &permitted) {
+                _ if !permitted() => denied(),
+                Ok(settings) => v2::Reply::success(json!({"settings": settings})),
+                Err(error) => v2::Reply::failure(ErrorCode::Unavailable, error),
+            }
+        }
         Operation::ClearActivity {
             expected_generation,
             confirm,
@@ -1220,12 +1299,21 @@ fn manage_activity(
                 return stale();
             };
             match activity.clear_checked(expected, permitted) {
-                Ok(activity::ClearResult::Cleared(generation)) => v2::Reply::success(json!({
-                    "cleared": true,
-                    "generation": api::history::generation(&epoch, generation),
-                })),
+                Ok(activity::ClearResult::Cleared(generation)) => {
+                    if let Ok(mut history) = history.try_lock() {
+                        history.clear();
+                    }
+                    v2::Reply::success(json!({
+                        "cleared": true,
+                        "generation": api::history::generation(&epoch, generation),
+                    }))
+                }
                 Ok(activity::ClearResult::Stale) => stale(),
                 Ok(activity::ClearResult::Denied) => denied(),
+                Ok(activity::ClearResult::Expired) => v2::Reply::failure(
+                    ErrorCode::Unavailable,
+                    "Activity clear timed out before deleting any records.",
+                ),
                 Err(error) => v2::Reply::failure(ErrorCode::Unavailable, error),
             }
         }
@@ -1239,7 +1327,10 @@ fn serve_history(
     access: api::history::Access<'_>,
     before: Option<&str>,
     limit: Option<u16>,
-) -> v2::Reply<Value> {
+) -> (
+    activity::Activity,
+    Result<api::history::RenderedPage, v2::Error>,
+) {
     let (activity, epoch) = {
         let state = lock(shared);
         (state.activity.clone(), state.api_epoch().to_owned())
@@ -1247,16 +1338,15 @@ fn serve_history(
     let mut history = history
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match history.read(&activity, &epoch, access, before, limit) {
-        Ok(result) => v2::Reply::success(result),
-        Err(error) => v2::Reply::failure(error.code, error.message),
-    }
+    let page = history.read(&activity, &epoch, access, before, limit);
+    (activity, page)
 }
 
 fn serve_legacy(
     request: Request,
     shared: &Shared,
     activity_controls: &Mutex<()>,
+    history: &Mutex<api::history::History>,
     pid: u32,
     uid: u32,
 ) -> Response {
@@ -1267,13 +1357,23 @@ fn serve_legacy(
         }
         Request::ClearActivity => {
             let activity = lock(shared).activity.clone();
-            activity_response(shared, activity.clear())
+            let cleared = activity.clear();
+            if cleared.is_ok()
+                && let Ok(mut history) = history.try_lock()
+            {
+                history.clear();
+            }
+            activity_response(shared, cleared)
         }
         Request::SetActivity { settings } => {
             let _control = activity_controls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            activity_response(shared, set_activity(shared, settings, || true))
+            let result = set_activity(shared, settings, || true).and_then(|_| {
+                let activity = lock(shared).activity.clone();
+                activity.list(ActivityFilter::default())
+            });
+            activity_response(shared, result)
         }
         request => {
             let local = system::local_caller(pid, uid);
@@ -1299,8 +1399,8 @@ fn set_activity(
     shared: &Shared,
     settings: palladium_firewall::contract::ActivitySettings,
     permitted: impl Fn() -> bool,
-) -> Result<palladium_firewall::contract::Activity, String> {
-    let settings = settings.validate()?;
+) -> Result<palladium_firewall::contract::ActivitySettings, String> {
+    let mut settings = settings.validate()?;
     if !permitted() {
         return Err("The caller cannot manage firewall Activity.".into());
     }
@@ -1328,7 +1428,10 @@ fn set_activity(
         Err("Activity permissions changed before saving.".into())
     };
     match saved {
-        Ok(()) => activity.list(ActivityFilter::default()),
+        Ok(()) => {
+            settings.allowed &= lock(shared).enforcer.allowed_activity;
+            Ok(settings)
+        }
         Err(error) => {
             let mut state = lock(shared);
             let restore = previous && state.enforcer.capture_available;
