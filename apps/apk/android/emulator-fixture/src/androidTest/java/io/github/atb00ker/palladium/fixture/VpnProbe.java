@@ -103,7 +103,7 @@ public final class VpnProbe {
         openFixtureRuleEditor();
         assertEquals("The fixture app must start with its saved site rule", "limit", savedFixtureMode());
         clickVisibleRuleControl("Block Everything");
-        clickVisibleRuleControl("Save Rule");
+        clickRuleSave();
         assertTrue("Saving the rule should return to Palladium's Firewall screen", awaitFirewallScreen());
         assertEquals("The fixture app must have its saved block rule", "block", savedFixtureMode());
         assertFalse("The updated rule should block the previously allowed destination", connects(PERMITTED));
