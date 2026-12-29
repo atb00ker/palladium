@@ -29,15 +29,15 @@ import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Rule;
@@ -56,6 +56,9 @@ public final class VpnProbe {
     private static final String PALLADIUM_VPN = "198.18.0.1";
     private static final String FIXTURE = "Palladium Emulator Fixture";
     private static final String FIXTURE_PACKAGE = PACKAGE + ".fixture";
+    private static final String PEER_PACKAGE = FIXTURE_PACKAGE + ".peer";
+    private static final String LAN = "10.0.2.2";
+    private static final String UNLISTED_LAN = "10.0.2.222";
     private static final String EDIT_TEXT = "android.widget.EditText";
     private final UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
 
@@ -76,6 +79,115 @@ public final class VpnProbe {
             InstrumentationRegistry.getInstrumentation().sendStatus(2, status);
         }
     };
+
+    @Test public void filtersPrivateAndPublicDestinationsByRealAppUid() throws Exception {
+        assertEquals(1, savedPolicyVersion());
+
+        shell("svc wifi enable");
+        shell("svc data enable");
+        shell(LAUNCH);
+        activate("Turn On");
+        BySelector review = By.text("Review version 2").pkg(PACKAGE);
+        scrollTo(review);
+        assertNotNull("Version 1 should leave LAN traffic accessible", find("Review version 2"));
+        assertTrue("Version 1 preserves private access for the peer UID", peerConnects(LAN));
+        screenshot("legacy");
+        click(review);
+        assertNotNull("Review must show confirmation", find("Enable version 2"));
+        screenshot("preview");
+        click("Cancel");
+        assertEquals("Cancel must preserve legacy rules", 1, savedPolicyVersion());
+        click(review);
+        click("Enable version 2");
+        assertEquals(2, savedPolicyVersion());
+        assertNotNull("Activated coverage should be visible", find("Review restore of version 1"));
+        screenshot("active");
+        assertOppositeCoverage();
+
+        click("Add Rule");
+        enterText(FIXTURE_PACKAGE);
+        openFixtureRuleEditor();
+        assertNotNull("The rule editor should describe the version 2 scope",
+            find("Applies to public and private destinations reached through the VPN."));
+        screenshot("editor");
+        click("Back");
+        click("Firewall");
+
+        shell("svc wifi disable");
+        try {
+            awaitNetwork("mobile");
+            assertFalse("The peer cannot use a permitted address over mobile data", peerConnects(UNLISTED));
+            assertTrue("The other UID permits mobile data and the listed LAN", connects(LAN));
+
+            shell("am force-stop " + PACKAGE);
+            shell(LAUNCH);
+            activate("Turn On");
+            assertEquals("Version 2 should survive a VPN reconnect", 2, savedPolicyVersion());
+            assertTrue("The first UID permits the same LAN after reconnecting", connects(LAN));
+            assertFalse("The second UID remains restricted over mobile after reconnecting", peerConnects(UNLISTED));
+            BySelector rollback = By.text("Review restore of version 1").pkg(PACKAGE);
+            scrollTo(rollback);
+            click(rollback);
+            screenshot("rollback");
+            click("Restore version 1");
+            assertEquals("Restore should apply the original policy", 1, savedPolicyVersion());
+            assertTrue("Restored legacy policy preserves private access for the peer UID", peerConnects(LAN));
+        } finally {
+            shell("svc wifi enable");
+        }
+    }
+
+    private void assertOppositeCoverage() throws Exception {
+        assertTrue("The first UID permits the listed LAN peer", connects(LAN));
+        assertFalse("The second UID excludes the same LAN peer", peerConnects(LAN));
+        assertTrue("The first UID permits the listed public peer", connects(PERMITTED));
+        assertFalse("The second UID excludes the same public peer", peerConnects(PERMITTED));
+        assertFalse("A LAN flow with no visible name is denied by Only These Sites", connects(UNLISTED_LAN));
+        assertTrue("A LAN flow with no visible name is permitted by Everything Except These Sites",
+            peerConnects(UNLISTED_LAN));
+        assertFalse("A public flow with no visible name is denied by Only These Sites", connects(UNLISTED));
+        assertTrue("A public flow with no visible name is permitted by Everything Except These Sites",
+            peerConnects(UNLISTED));
+    }
+
+    private boolean peerConnects(String address) throws IOException {
+        String output = shellOutput("am broadcast -n " + PEER_PACKAGE + "/" + FIXTURE_PACKAGE
+            + ".TrafficProbe --include-stopped-packages --es address " + address);
+        boolean allowed = output.contains("result=" + TrafficProbe.ECHO_ALLOWED);
+        assertTrue("The second fixture should return a network result (" + output + ")",
+            allowed || output.contains("result=" + TrafficProbe.ECHO_BLOCKED));
+        return allowed;
+    }
+
+    private void awaitNetwork(String medium) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 30_000;
+        do {
+            String activity = shellOutput("run-as " + PACKAGE
+                + " cat no_backup/firewall/firewall-activity.json");
+            if (!activity.trim().isEmpty()) {
+                var entries = new JSONArray(activity);
+                for (int i = 0; i < entries.length(); i++) {
+                    var entry = entries.getJSONObject(i);
+                    if ("network".equals(entry.optString("change")) && medium.equals(entry.optString("network"))) {
+                        return;
+                    }
+                }
+            }
+            SystemClock.sleep(500);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("The firewall should record the switch to " + medium);
+    }
+
+    private static int savedPolicyVersion() throws Exception {
+        String json = shellOutput("run-as " + PACKAGE + " cat no_backup/firewall/firewall.json");
+        return new JSONObject(json).optInt("version", 1);
+    }
+
+    private void screenshot(String name) {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        assertTrue("The emulator should save the " + name + " screen",
+            device.takeScreenshot(new File(context.getFilesDir(), "destination-" + name + ".png")));
+    }
 
     @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws Exception {
         assertTrue("The direct probe must echo before enabling protection", connects(DIRECT));
@@ -169,8 +281,13 @@ public final class VpnProbe {
 
     private void activate(String button) {
         click(button);
-        acceptConsent();
-        assertNotNull("Palladium should report an active VPN", find("Protection active"));
+        BySelector consent = By.res("android:id/button1").pkg("com.android.vpndialogs");
+        BySelector active = By.text("Protection active").pkg(PACKAGE);
+        assertTrue("Android should request consent or show active protection",
+            Boolean.TRUE.equals(device.wait(current -> current.hasObject(consent) || current.hasObject(active), 30_000)));
+        UiObject2 accept = device.findObject(consent);
+        if (accept != null) accept.click();
+        assertNotNull("Palladium should report an active VPN", device.wait(Until.findObject(active), 30_000));
     }
 
     private Network saveBlockedOnlyWithoutBypass(ConnectivityManager manager) throws Exception {
@@ -225,11 +342,6 @@ public final class VpnProbe {
         LinkProperties properties = current == null ? null : manager.getLinkProperties(current);
         return properties != null && properties.getLinkAddresses().stream().map(LinkAddress::getAddress)
             .anyMatch(address -> expected.equals(address.getHostAddress()));
-    }
-
-    private void acceptConsent() {
-        UiObject2 accept = device.wait(Until.findObject(By.res("android:id/button1")), 5_000);
-        if (accept != null) accept.click();
     }
 
     private void acceptTakeoverConsent(Context context) {
@@ -357,7 +469,7 @@ public final class VpnProbe {
 
     private static String savedFixtureMode() throws IOException, JSONException {
         // This instrumentation runs against a debuggable build in a disposable emulator.
-        String json = shellOutput("run-as " + PACKAGE + " cat no_backup/firewall/firewall.json 2>&1");
+        String json = shellOutput("run-as " + PACKAGE + " cat no_backup/firewall/firewall.json");
         var apps = new JSONObject(json).getJSONArray("apps");
         for (int i = 0; i < apps.length(); i++) {
             var rule = apps.getJSONObject(i);
@@ -419,13 +531,6 @@ public final class VpnProbe {
     }
 
     private static boolean connects(String destination, int timeout) {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(destination, 8765), timeout);
-            socket.setSoTimeout(timeout);
-            socket.getOutputStream().write("ping".getBytes(StandardCharsets.US_ASCII));
-            return socket.getInputStream().read() == 'p';
-        } catch (IOException ignored) {
-            return false;
-        }
+        return TrafficProbe.connects(destination, timeout);
     }
 }

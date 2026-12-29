@@ -58,9 +58,10 @@ func Open(dir string, platform Platform) (*Engine, error) {
 	if platform == nil {
 		return nil, errors.New("Android platform callbacks are required")
 	}
-	fw, err := firewall.New(dir, host{platform}, firewall.Options{Protect: func(fd int) bool {
-		return platform.Protect(int32(fd))
-	}})
+	fw, err := firewall.New(dir, host{platform}, firewall.Options{
+		DestinationPolicyV2: true,
+		Protect:             func(fd int) bool { return platform.Protect(int32(fd)) },
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -69,8 +70,8 @@ func Open(dir string, platform Platform) (*Engine, error) {
 
 // Start wraps a nonblocking TUN descriptor owned by Android. The Go engine
 // closes its own duplicate, while Android retains its original descriptor.
-func (e *Engine) Start(fd int32, network string) error {
-	routes, err := parseRoutes(network)
+func (e *Engine) Start(fd int32, network, scope string) error {
+	routes, err := parseRoutes(network, scope)
 	if err != nil {
 		return err
 	}
@@ -110,8 +111,8 @@ func (e *Engine) Stop() error {
 }
 
 // SetNetwork refreshes the local networks after Android switches interfaces.
-func (e *Engine) SetNetwork(network string) error {
-	routes, err := parseRoutes(network)
+func (e *Engine) SetNetwork(network, scope string) error {
+	routes, err := parseRoutes(network, scope)
 	if err != nil {
 		return err
 	}
@@ -123,8 +124,8 @@ func (e *Engine) SetNetwork(network string) error {
 	return nil
 }
 
-func parseRoutes(network string) (firewall.Routes, error) {
-	var routes firewall.Routes
+func parseRoutes(network, scope string) (firewall.Routes, error) {
+	routes := firewall.Routes{LinkLocalInterface: scope}
 	for _, field := range strings.Fields(network) {
 		prefix, err := netip.ParsePrefix(field)
 		if err != nil {
@@ -142,10 +143,40 @@ func (e *Engine) Rules() string { return string(e.fw.Rules()) }
 
 // SetRules validates and persists a replacement for the rule document.
 func (e *Engine) SetRules(document string) error {
-	if len(document) > maxDocumentSize {
+	_, policy, err := parsePolicy(document)
+	if err != nil {
+		return err
+	}
+	previous := e.Rules()
+	_, current, err := parsePolicy(previous)
+	if err != nil {
+		return err
+	}
+	if policy.Version() != current.Version() {
+		return errors.New("review and confirm the destination coverage change")
+	}
+	return e.ConfirmRules(previous, document)
+}
+
+// ConfirmRules applies the exact policy reviewed against the current document.
+func (e *Engine) ConfirmRules(previous, document string) error {
+	if len(previous) > maxDocumentSize || len(document) > maxDocumentSize {
 		return errors.New("the rule document exceeds 1 MiB")
 	}
-	return e.fw.SetRules([]byte(document))
+	return e.fw.ConfirmRules([]byte(previous), []byte(document))
+}
+
+// LegacyRules returns the saved original for a local rollback preview.
+func (e *Engine) LegacyRules() (string, error) {
+	data, err := e.fw.LegacyRules()
+	return string(data), err
+}
+
+func parsePolicy(document string) (firewall.PolicyDocument, *firewall.VersionedPolicy, error) {
+	if len(document) > maxDocumentSize {
+		return firewall.PolicyDocument{}, nil, errors.New("the rule document exceeds 1 MiB")
+	}
+	return firewall.ParsePolicyDocument([]byte(document))
 }
 
 // Status returns the engine status as JSON.
@@ -184,27 +215,39 @@ func (e *Engine) ExportRules() (string, error) {
 	return serialize(ruleBackup{Version: backupVersion, Rules: e.fw.Rules()})
 }
 
-// ImportRules accepts the same versioned rules backup as the Linux service.
+// ImportRules accepts a rules backup using the active policy version.
 func (e *Engine) ImportRules(document string) error {
+	rules, err := e.ReadBackup(document)
+	if err != nil {
+		return err
+	}
+	return e.SetRules(rules)
+}
+
+// ReadBackup validates a backup without applying it.
+func (e *Engine) ReadBackup(document string) (string, error) {
 	if len(document) > maxDocumentSize {
-		return errors.New("the rules backup exceeds 1 MiB")
+		return "", errors.New("the rules backup exceeds 1 MiB")
 	}
 	var backup ruleBackup
 	decoder := json.NewDecoder(strings.NewReader(document))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&backup); err != nil {
-		return fmt.Errorf("invalid rules backup: %w", err)
+		return "", fmt.Errorf("invalid rules backup: %w", err)
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
-		return errors.New("the rules backup contains trailing data")
+		return "", errors.New("the rules backup contains trailing data")
 	}
 	if backup.Version != backupVersion {
-		return fmt.Errorf("unsupported rules backup version %d", backup.Version)
+		return "", fmt.Errorf("unsupported rules backup version %d", backup.Version)
 	}
 	if backup.Rules == nil || string(backup.Rules) == "null" {
-		return errors.New("the backup has no rule document")
+		return "", errors.New("the backup has no rule document")
 	}
-	return e.SetRules(string(backup.Rules))
+	if _, _, err := parsePolicy(string(backup.Rules)); err != nil {
+		return "", err
+	}
+	return string(backup.Rules), nil
 }
 
 type ruleBackup struct {

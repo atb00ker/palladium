@@ -4,9 +4,11 @@
 package firewall
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -43,6 +45,8 @@ type Routes struct {
 	Bypass []netip.Prefix
 	// LAN holds the directly connected subnets of the underlying network.
 	LAN []netip.Prefix
+	// LinkLocalInterface scopes IPv6 link-local sockets on the direct path.
+	LinkLocalInterface string
 	// SplitAllow and Split are the inherited split tunnelling list: while
 	// the firewall is on, the apps it keeps off the VPN skip the exit node
 	// instead. With SplitAllow the list names the apps that use the VPN.
@@ -80,12 +84,14 @@ var (
 
 // Firewall decides each flow apps send into the VPN.
 type Firewall struct {
-	dir      string
-	host     Host
-	dial     dialContext
-	exitDial dialContext
-	logf     func(string, ...any)
-	now      func() time.Time
+	dir                 string
+	host                Host
+	dial                dialContext
+	exitDial            dialContext
+	tailnetDial         dialContext
+	destinationPolicyV2 bool
+	logf                func(string, ...any)
+	now                 func() time.Time
 
 	activity *Activity
 
@@ -99,8 +105,8 @@ type Firewall struct {
 	generation  uint64
 	flowContext context.Context
 	cancelFlows context.CancelFunc
-	rules       Rules
-	policy      *Policy
+	rules       PolicyDocument
+	policy      *VersionedPolicy
 	routes      Routes
 	split       map[string]bool
 	flows       map[flow]decision
@@ -130,13 +136,17 @@ type decision struct {
 
 type dialContext func(context.Context, string, string) (net.Conn, error)
 
-const reasonExitUnavailable Reason = "exit_unavailable"
+const (
+	reasonExitUnavailable    Reason = "exit_unavailable"
+	reasonTailnetUnavailable Reason = "tailnet_unavailable"
+)
 
 type sitePolicy struct {
-	rule       *App
+	rules      []*App
 	connection Connection
 	generation uint64
-	exit       bool
+	action     Action
+	path       Path
 }
 
 type appInfo struct {
@@ -152,6 +162,7 @@ const activityFile = "firewall-activity.json"
 const (
 	goodFile   = "firewall.json.good"
 	brokenFile = "firewall.json.broken"
+	legacyFile = "firewall.json.v1"
 )
 
 // offFile exists while the member keeps the firewall off.
@@ -159,6 +170,10 @@ const offFile = "firewall-off"
 
 // Options supplies the platform networking and diagnostic callbacks.
 type Options struct {
+	// DestinationPolicyV2 enables confirmed version 2 documents. The host
+	// must feed IPv4 and IPv6 workload routes, including local and VPN peers,
+	// into Wrap and keep its own transport outside the packet device.
+	DestinationPolicyV2 bool
 	// DialContext opens a connected TCP or UDP socket for an allowed flow.
 	// The address is a numeric IP and port. UDP connections must preserve
 	// datagram boundaries and support deadlines. The dialer must honor
@@ -172,6 +187,10 @@ type Options struct {
 	// configured exit node. If absent, those flows are denied rather than
 	// sent directly or put into the raw tunnel before a decision.
 	ExitDialContext func(context.Context, string, string) (net.Conn, error)
+	// TailnetDialContext opens validated hostname-filtered TCP flows to
+	// tailnet and subnet-route peers. It must use the secondary VPN, never
+	// the physical network. Explicit address rules use the raw packet route.
+	TailnetDialContext func(context.Context, string, string) (net.Conn, error)
 	// Logf receives diagnostics. It defaults to discarding them.
 	Logf func(string, ...any)
 }
@@ -188,22 +207,28 @@ func New(dir string, host Host, options Options) (*Firewall, error) {
 		options.Logf = func(string, ...any) {}
 	}
 	f := &Firewall{
-		dir:      dir,
-		host:     host,
-		dial:     options.DialContext,
-		exitDial: options.ExitDialContext,
-		logf:     options.Logf,
-		now:      time.Now,
-		flows:    make(map[flow]decision),
-		frags:    make(map[fragKey]decision),
-		apps:     make(map[int]appInfo),
-		stopSave: make(chan struct{}),
-		saveDone: make(chan struct{}),
+		dir:                 dir,
+		host:                host,
+		dial:                options.DialContext,
+		exitDial:            options.ExitDialContext,
+		tailnetDial:         options.TailnetDialContext,
+		destinationPolicyV2: options.DestinationPolicyV2,
+		logf:                options.Logf,
+		now:                 time.Now,
+		flows:               make(map[flow]decision),
+		frags:               make(map[fragKey]decision),
+		apps:                make(map[int]appInfo),
+		stopSave:            make(chan struct{}),
+		saveDone:            make(chan struct{}),
 	}
 	f.flowContext, f.cancelFlows = context.WithCancel(context.Background())
 	f.activity = loadActivity(filepath.Join(dir, activityFile), f.now())
-	f.policy = &Policy{}
+	f.policy = &VersionedPolicy{version: PolicyV1, policy: &Policy{}}
 	f.load()
+	if err := f.checkVersion(f.policy.Version()); err != nil {
+		f.cancelFlows()
+		return nil, err
+	}
 	if _, err := os.Stat(filepath.Join(dir, offFile)); err == nil {
 		f.off = true
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -213,7 +238,6 @@ func New(dir string, host Host, options Options) (*Firewall, error) {
 	return f, nil
 }
 
-// listed reports whether some rule lists a name.
 func (f *Firewall) load() {
 	rules, policy, err := readRules(filepath.Join(f.dir, rulesFile))
 	switch {
@@ -238,12 +262,12 @@ func (f *Firewall) load() {
 	f.rules, f.policy = rules, policy
 }
 
-func readRules(path string) (Rules, *Policy, error) {
+func readRules(path string) (PolicyDocument, *VersionedPolicy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Rules{}, nil, err
+		return PolicyDocument{}, nil, err
 	}
-	return ParseRules(data)
+	return ParsePolicyDocument(data)
 }
 
 // StopForwarding releases protected sockets and cached decisions after the
@@ -300,7 +324,7 @@ func (f *Firewall) Enabled() bool {
 }
 
 func (f *Firewall) enabledLocked() bool {
-	return !f.off && len(f.policy.Apps) > 0
+	return !f.off && len(f.policy.Policy().Apps) > 0
 }
 
 // SetOn saves the member's switch. Off keeps the rules and enforces none.
@@ -339,23 +363,52 @@ func (f *Firewall) SetOn(on bool) error {
 func (f *Firewall) Rules() []byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	rules := f.rules
-	if rules.Apps == nil {
-		rules.Apps = []AppRule{}
-	}
-	data, _ := json.Marshal(rules)
+	return f.rulesLocked()
+}
+
+func (f *Firewall) rulesLocked() []byte {
+	data, _ := json.Marshal(f.rules)
 	return data
 }
 
-// SetRules validates a rule document, saves it, and applies it to new and
-// open flows. On an error the rules in force stay.
+// LegacyRules returns the document that was active before switching to v2.
+func (f *Firewall) LegacyRules() ([]byte, error) {
+	rules, policy, err := readRules(filepath.Join(f.dir, legacyFile))
+	if err != nil {
+		return nil, err
+	}
+	if policy.Version() != PolicyV1 {
+		return nil, errors.New("the saved original is not a version 1 policy")
+	}
+	return json.Marshal(rules)
+}
+
+// SetRules validates, saves and applies a document to new and open flows.
+// Hosts enabling version 2 must preview and confirm before using SetRules.
 func (f *Firewall) SetRules(data []byte) error {
-	rules, policy, err := ParseRules(data)
+	return f.setRules(nil, data)
+}
+
+// ConfirmRules applies the reviewed document only if the active policy
+// still matches the one used for preview.
+func (f *Firewall) ConfirmRules(previous, data []byte) error {
+	return f.setRules(previous, data)
+}
+
+func (f *Firewall) checkVersion(version PolicyVersion) error {
+	if version == PolicyV2 && !f.destinationPolicyV2 {
+		return errors.New("this VPN host has not enabled version 2 destination coverage")
+	}
+	return nil
+}
+
+func (f *Firewall) setRules(previous, data []byte) error {
+	rules, policy, err := ParsePolicyDocument(data)
 	if err != nil {
 		return err
 	}
-	if rules.Apps == nil {
-		rules.Apps = []AppRule{}
+	if err := f.checkVersion(policy.Version()); err != nil {
+		return err
 	}
 	saved, err := json.Marshal(rules)
 	if err != nil {
@@ -364,8 +417,20 @@ func (f *Firewall) SetRules(data []byte) error {
 	f.settingsMu.Lock()
 	defer f.settingsMu.Unlock()
 
+	f.mu.Lock()
+	current := f.rulesLocked()
+	currentVersion := f.policy.Version()
+	f.mu.Unlock()
+	if previous != nil && !bytes.Equal(previous, current) {
+		return errors.New("the active rules changed; review the new preview")
+	}
 	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		return err
+	}
+	if currentVersion == PolicyV1 && policy.Version() == PolicyV2 {
+		if err := writeFile(filepath.Join(f.dir, legacyFile), current); err != nil {
+			return fmt.Errorf("save the version 1 rules: %w", err)
+		}
 	}
 	if err := writeFile(filepath.Join(f.dir, rulesFile), saved); err != nil {
 		return err
@@ -475,7 +540,7 @@ func (f *Firewall) forwarder() *forwarder {
 		return nil
 	}
 	if f.fwd == nil {
-		fwd, err := newForwarder(f.dial, f.uidOf, f.tcpRoute, f.checkSite)
+		fwd, err := newForwarder(f.dialOnNetwork, f.uidOf, f.forwardRoute, f.checkSite)
 		if err != nil {
 			f.logf("firewall: forwarder: %v", err)
 			return nil
@@ -494,11 +559,21 @@ func (f *Firewall) decide(p packet) Action {
 func (f *Firewall) decidePacket(p packet) (Action, uint64) {
 	now := f.now()
 	key := p.flow()
-	synUID := -1
-	if p.startsTCP() {
-		synUID = f.host.Owner(p.proto, key.src, key.dst)
-	}
+	uid, lookup := -1, p.startsTCP()
 	f.mu.Lock()
+	if p.proto == protoUDP && !p.later && !f.off && f.policy.Version() == PolicyV2 {
+		lookup = true
+	}
+	if lookup {
+		generation := f.generation
+		f.mu.Unlock()
+		uid = f.host.Owner(p.proto, key.src, key.dst)
+		f.mu.Lock()
+		if generation != f.generation {
+			f.mu.Unlock()
+			return Drop, generation
+		}
+	}
 	if now.Sub(f.swept) > time.Minute {
 		f.sweepLocked(now)
 	}
@@ -506,15 +581,15 @@ func (f *Firewall) decidePacket(p packet) (Action, uint64) {
 		d, ok := f.frags[p.fragKey()]
 		generation := f.generation
 		f.mu.Unlock()
-		if ok && (d.expires.IsZero() || now.Before(d.expires)) {
+		if ok && (d.expires.IsZero() || now.Before(d.expires)) && (d.ctx == nil || d.ctx.Err() == nil) {
 			return d.action, generation
 		}
 		return Drop, generation
 	}
 	if d, ok := f.flows[key]; ok {
 		expired := !d.expires.IsZero() && !now.Before(d.expires)
-		newTCP := p.startsTCP() && (!d.syn || d.synSequence != p.tcpSequence || d.uid != synUID)
-		if expired || newTCP {
+		newTCP := p.startsTCP() && (!d.syn || d.synSequence != p.tcpSequence || d.uid != uid)
+		if expired || newTCP || (lookup && p.proto == protoUDP && d.uid != uid) {
 			f.dropFlowLocked(key, d)
 		} else {
 			d.last = now
@@ -529,11 +604,11 @@ func (f *Firewall) decidePacket(p packet) (Action, uint64) {
 	}
 	routes, policy, generation := f.routes, f.policy, f.generation
 	if f.off {
-		policy = &Policy{}
+		policy = &VersionedPolicy{version: PolicyV1, policy: &Policy{}}
 	}
 	f.mu.Unlock()
 
-	action, uid, owned, event, site := f.newFlow(p, routes, policy, now, generation, synUID)
+	action, uid, owned, event, site := f.newFlow(p, routes, policy, now, generation, uid, lookup)
 
 	f.mu.Lock()
 	// Discard this packet when the rules or routes changed during lookup.
@@ -546,7 +621,7 @@ func (f *Firewall) decidePacket(p packet) (Action, uint64) {
 		f.activity.add(event, now)
 	}
 	d := decision{action: action, uid: uid, last: now, site: site, syn: p.startsTCP(), synSequence: p.tcpSequence}
-	if p.proto == protoTCP && action == Forward {
+	if (p.proto == protoTCP || p.proto == protoUDP) && action == Forward {
 		d.ctx, d.cancel = context.WithCancel(f.flowContext)
 	}
 	if !owned {
@@ -629,75 +704,101 @@ func (f *Firewall) sweepLocked(now time.Time) {
 
 // newFlow decides a flow. It also returns the UID that owns it, or -1, and
 // reports whether Android named its owner.
-func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Time, generation uint64, synUID int) (Action, int, bool, Entry, *sitePolicy) {
+func (f *Firewall) newFlow(p packet, routes Routes, policy *VersionedPolicy, now time.Time, generation uint64, uid int, lookup bool) (Action, int, bool, Entry, *sitePolicy) {
+	v2 := policy.Version() == PolicyV2
 	path := classify(p, routes)
 	viaTailscale := routes.Connected && (path == Tailnet || inAny(routes.Tailscale, p.dst))
 	if p.proto != protoTCP && p.proto != protoUDP {
-		// Android names owners of TCP and UDP only; ICMP to the tailnet goes
-		// to Tailscale, and the forwarder carries no ICMP.
-		if viaTailscale {
+		// Android can identify TCP and UDP owners. Protected VPN transport
+		// never traverses this device.
+		if viaTailscale && !(v2 && policy.Policy().restrictive) {
 			return ToTailscale, -1, true, Entry{}, nil
 		}
 		return Drop, -1, true, Entry{}, nil
 	}
 
-	uid := synUID
-	if !p.startsTCP() {
+	if !lookup {
 		key := p.flow()
 		uid = f.host.Owner(p.proto, key.src, key.dst)
 	}
 	packages, owned := f.owner(uid, now, generation)
-	if path == Internet && !owned && policy.restrictive {
+	if (v2 || path == Internet) && !owned && policy.Policy().restrictive {
 		return Drop, uid, false, Entry{}, nil
 	}
-	rule := policy.findAny(packages)
+
 	conn := Connection{Destination: p.dst, Path: path}
-	if path == Internet {
+	if v2 && path == LAN && (p.dst.IsLinkLocalUnicast() || p.dst.IsLinkLocalMulticast()) {
+		conn.Path = LinkLocal
+	}
+	if v2 || path == Internet {
 		conn.Network = f.host.Network()
 	}
-	verdict := policy.verdictFor(rule, conn)
-	skip := verdict.Exit == ExitSkip || (rule != nil && rule.SkipExit) || f.splitSkips(routes, packages)
-	useExit := routes.Connected && routes.Exit && !skip
-	if path == Internet && p.proto == protoTCP && rule != nil && rule.NeedsFlowName(p.dst) && (verdict.Reason == nil || *verdict.Reason != ReasonNetwork) {
-		site := &sitePolicy{rule: rule, connection: conn, generation: generation, exit: useExit}
-		return Forward, uid, owned, Entry{}, site
+	var rules []*App
+	if v2 {
+		// Packages sharing a UID cannot be independently attributed. Enforce
+		// each applicable rule so a permissive sibling cannot bypass a denial.
+		rules = policy.Policy().findAll(packages)
+	} else if rule := policy.Policy().findAny(packages); rule != nil {
+		rules = []*App{rule}
 	}
-	event := Entry{Destination: p.dst, Network: conn.Network, Domain: conn.Domain}
-	if !verdict.Allow {
-		event.Kind, event.App, event.Reason = ActivityBlocked, rule.App, *verdict.Reason
-	} else if path == Internet && len(packages) != 0 && f.activity.recordsAllowed() {
-		event.Kind, event.App = ActivityAllowed, slices.Min(packages)
-		if rule != nil {
-			event.App = rule.App
+	canInspect := p.proto == protoTCP && (path == Internet || (v2 && path != DNS))
+	skip := f.splitSkips(routes, packages)
+	var pending []*App
+	for _, candidate := range rules {
+		verdict := policy.VerdictFor(candidate, conn)
+		skip = skip || verdict.Exit == ExitSkip || candidate.SkipExit
+		needsName := verdict.DestinationMatch == DestinationUnresolved ||
+			(!v2 && candidate.NeedsFlowName(p.dst) && (verdict.Reason == nil || *verdict.Reason != ReasonNetwork))
+		if canInspect && needsName {
+			pending = append(pending, candidate)
+			continue
+		}
+		if !verdict.Allow {
+			event := Entry{Kind: ActivityBlocked, App: candidate.App, Destination: p.dst, Network: conn.Network, Reason: *verdict.Reason}
+			return Drop, uid, owned, event, nil
 		}
 	}
-	if !verdict.Allow {
-		return Drop, uid, owned, event, nil
+	action := routeFlow(p, routes, path, viaTailscale, skip)
+	if action == Drop {
+		return Drop, uid, owned, Entry{}, nil
 	}
+	if len(pending) > 0 {
+		return Forward, uid, owned, Entry{}, &sitePolicy{rules: pending, connection: conn, generation: generation, action: action, path: path}
+	}
+	var event Entry
+	if (v2 || path == Internet) && len(packages) != 0 && f.activity.recordsAllowed() {
+		event = Entry{Kind: ActivityAllowed, App: slices.Min(packages), Destination: p.dst, Network: conn.Network}
+		if len(rules) != 0 {
+			event.App = rules[0].App
+		}
+	}
+	return action, uid, owned, event, nil
+}
+
+func routeFlow(p packet, routes Routes, path Path, viaTailscale, skip bool) Action {
+	useExit := routes.Connected && routes.Exit && !skip
 	switch path {
 	case Tailnet:
 		if routes.Connected {
-			return ToTailscale, uid, owned, event, nil
+			return ToTailscale
 		}
-		return Drop, uid, owned, Entry{}, nil
+		return Drop
 	case LAN:
 		// Whether the LAN goes through the exit node stays Tailscale's
 		// Local Network Access setting (the bypass routes).
-		if routes.Connected && routes.Exit && !skip && !inAny(routes.Bypass, p.dst) &&
-			!p.dst.IsLinkLocalUnicast() && !p.dst.IsMulticast() {
-			return ToTailscale, uid, owned, event, nil
+		if useExit && !inAny(routes.Bypass, p.dst) && !p.dst.IsLinkLocalUnicast() && !p.dst.IsMulticast() {
+			return ToTailscale
 		}
-		return Forward, uid, owned, event, nil
 	case DNS:
 		if viaTailscale || (routes.Connected && routes.Exit && !inAny(routes.Bypass, p.dst)) {
-			return ToTailscale, uid, owned, event, nil
+			return ToTailscale
 		}
-		return Forward, uid, owned, event, nil
+	default:
+		if useExit {
+			return ToTailscale
+		}
 	}
-	if routes.Connected && routes.Exit && !skip {
-		return ToTailscale, uid, owned, event, nil
-	}
-	return Forward, uid, owned, event, nil
+	return Forward
 }
 
 // owner returns any packages of the UID and whether Android resolved its identity. Only a confirmed system UID is resolved with no packages.
@@ -738,6 +839,16 @@ func (p *Policy) findAny(packages []string) *App {
 		}
 	}
 	return nil
+}
+
+func (p *Policy) findAll(packages []string) []*App {
+	var rules []*App
+	for i := range p.Apps {
+		if slices.Contains(packages, p.Apps[i].App) {
+			rules = append(rules, &p.Apps[i])
+		}
+	}
+	return rules
 }
 
 func (f *Firewall) splitSkips(routes Routes, packages []string) bool {
@@ -792,12 +903,13 @@ func inAny(prefixes []netip.Prefix, addr netip.Addr) bool {
 // Status is what the screens and the control path show.
 type Status struct {
 	// On is the member's switch, Enabled whether there is something to enforce.
-	On        bool `json:"on"`
-	Enabled   bool `json:"enabled"`
-	Apps      int  `json:"apps"`
-	Flows     int  `json:"flows"`
-	Connected bool `json:"connected"`
-	Exit      bool `json:"exit"`
+	On            bool          `json:"on"`
+	Enabled       bool          `json:"enabled"`
+	Apps          int           `json:"apps"`
+	Flows         int           `json:"flows"`
+	Connected     bool          `json:"connected"`
+	Exit          bool          `json:"exit"`
+	PolicyVersion PolicyVersion `json:"policy_version"`
 	// Damaged is true while the saved rules could not be read.
 	Damaged bool `json:"damaged,omitempty"`
 }
@@ -807,19 +919,19 @@ func (f *Firewall) Status() Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return Status{
-		On:        !f.off,
-		Enabled:   f.enabledLocked(),
-		Apps:      len(f.policy.Apps),
-		Flows:     len(f.flows),
-		Connected: f.routes.Connected,
-		Exit:      f.routes.Exit,
-		Damaged:   f.damaged,
+		On:            !f.off,
+		Enabled:       f.enabledLocked(),
+		Apps:          len(f.policy.Policy().Apps),
+		Flows:         len(f.flows),
+		Connected:     f.routes.Connected,
+		Exit:          f.routes.Exit,
+		PolicyVersion: f.policy.Version(),
+		Damaged:       f.damaged,
 	}
 }
 
-// tcpRoute distinguishes a cached ordinary flow from a decision that was
-// invalidated before gVisor finished its local handshake.
-func (f *Firewall) tcpRoute(key flow) (*sitePolicy, context.Context, bool) {
+// forwardRoute returns the current forwarding decision and its lifetime.
+func (f *Firewall) forwardRoute(key flow) (*sitePolicy, context.Context, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	current, ok := f.flows[key]
@@ -835,18 +947,17 @@ func (f *Firewall) checkSite(key flow, site *sitePolicy, name string) dialContex
 	}
 	connection := site.connection
 	connection.Domain = name
-	verdict := f.policy.verdictFor(site.rule, connection)
-	entry := Entry{App: site.rule.App, Destination: connection.Destination, Domain: name, Network: connection.Network}
-	if !verdict.Allow {
-		entry.Kind, entry.Reason = ActivityBlocked, *verdict.Reason
-		f.activity.add(entry, f.now())
-		current.action = Drop
-		f.flows[key] = current
-		return nil
+	entry := Entry{App: site.rules[0].App, Destination: connection.Destination, Domain: name, Network: connection.Network}
+	dial, reason := f.siteDial(site)
+	for _, rule := range site.rules {
+		verdict := f.policy.VerdictFor(rule, connection)
+		if !verdict.Allow {
+			entry.App, reason = rule.App, *verdict.Reason
+			break
+		}
 	}
-	if site.exit && f.exitDial == nil {
-		// This host cannot carry a pre-verified flow through its exit node.
-		entry.Kind, entry.Reason = ActivityBlocked, reasonExitUnavailable
+	if reason != "" {
+		entry.Kind, entry.Reason = ActivityBlocked, reason
 		f.activity.add(entry, f.now())
 		current.action = Drop
 		f.flows[key] = current
@@ -856,8 +967,38 @@ func (f *Firewall) checkSite(key flow, site *sitePolicy, name string) dialContex
 		entry.Kind = ActivityAllowed
 		f.activity.add(entry, f.now())
 	}
-	if site.exit {
-		return f.exitDial
+	return dial
+}
+
+func (f *Firewall) siteDial(site *sitePolicy) (dialContext, Reason) {
+	if site.action == Forward {
+		return f.dialOnNetwork, ""
 	}
-	return f.dial
+	if site.path == Tailnet {
+		if f.tailnetDial == nil {
+			return nil, reasonTailnetUnavailable
+		}
+		return f.tailnetDial, ""
+	}
+	if f.exitDial == nil {
+		return nil, reasonExitUnavailable
+	}
+	return f.exitDial, ""
+}
+
+func (f *Firewall) dialOnNetwork(ctx context.Context, network, address string) (net.Conn, error) {
+	destination, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ip := destination.Addr()
+	if ip.Is6() && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+		f.mu.Lock()
+		scope := f.routes.LinkLocalInterface
+		f.mu.Unlock()
+		if scope != "" {
+			address = netip.AddrPortFrom(ip.WithZone(scope), destination.Port()).String()
+		}
+	}
+	return f.dial(ctx, network, address)
 }

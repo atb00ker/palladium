@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -36,6 +37,7 @@ fun FirewallScreens(state: FirewallState, actions: FirewallActions, modifier: Mo
     BackHandler(enabled = editing != null || page != "Firewall") {
         if (editing != null) editing = null else page = "Firewall"
     }
+    state.policyReview?.let { review -> PolicyReviewDialog(state, review, actions) }
     Column(modifier.fillMaxSize()) {
         if (editing == null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
@@ -51,6 +53,7 @@ fun FirewallScreens(state: FirewallState, actions: FirewallActions, modifier: Mo
         state.error?.let { error -> Warning(error) }
         if (state.privateDnsConfigured && state.rules.any { it.mode.hasSites }) {
             Text("Private DNS is active. Hidden site names use your address rules.",
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.bodySmall)
         }
         val app = editing
@@ -91,6 +94,9 @@ private fun FirewallScreen(
             }
         }
         item { ProtectionCard(state, actions) }
+        state.destinationPolicyVersion?.let { version ->
+            item { DestinationCoverage(version, state.supportsExit, actions) }
+        }
         if (state.damaged) {
             item { Warning("Saved rules could not be read. Review the current rules before relying on them.") }
         }
@@ -145,6 +151,61 @@ private fun ProtectionCard(state: FirewallState, actions: FirewallActions) {
             }
         }
     }
+}
+
+@Composable
+private fun DestinationCoverage(version: Int, supportsExit: Boolean, actions: FirewallActions) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Destination coverage", style = MaterialTheme.typography.titleMedium)
+        if (version == 2) {
+            val peers = if (supportsExit) " and VPN peers" else ""
+            Text("Version 2 rules apply to TCP and UDP routed through this VPN, including public, private and link-local addresses$peers.")
+            TextButton(onClick = actions::reviewLegacyPolicy) { Text("Review restore of version 1") }
+        } else {
+            Text("Version 1 rules apply to public internet traffic. Review version 2 to include private destinations.")
+            TextButton(onClick = actions::reviewDestinationPolicy) { Text("Review version 2") }
+        }
+        Text("Android can keep loopback, system services and traffic from other profiles outside this VPN.",
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun PolicyReviewDialog(state: FirewallState, review: PolicyReview, actions: FirewallActions) {
+    AlertDialog(
+        onDismissRequest = actions::cancelPolicyReview,
+        title = { Text(review.title) },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Text("These examples compare the saved rules on Wi-Fi and mobile data. Review access to local services and DNS resolvers before applying.")
+                }
+                if (review.changes.isEmpty()) {
+                    item { Text("The example destinations have the same verdicts.") }
+                }
+                items(review.changes, key = { it.app }) { change ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(state.name(change.app), style = MaterialTheme.typography.titleSmall)
+                        change.examples.forEach { example ->
+                            val before = if (example.before) "Allowed" else "Blocked"
+                            val after = if (example.after) "Allowed" else "Blocked"
+                            Text("${example.label}: $before → $after", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                if (review.additionalChanges > 0) {
+                    item { Text("Other apps with changed verdicts for these examples (${review.additionalChanges})") }
+                }
+                state.error?.let { error -> item { Warning(error) } }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = actions::confirmPolicy) { Text(review.confirmation) }
+        },
+        dismissButton = {
+            TextButton(onClick = actions::cancelPolicyReview) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable

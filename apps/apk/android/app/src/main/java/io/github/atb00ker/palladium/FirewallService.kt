@@ -66,7 +66,7 @@ internal class FirewallService : VpnService() {
             val tunnel = builder.establish() ?: error("Android declined the VPN interface.")
             descriptor = tunnel
             FirewallRuntime.service = this
-            engine.start(tunnel.fd, underlying?.routes.orEmpty())
+            engine.start(tunnel.fd, underlying?.routes.orEmpty(), underlying?.interfaceName.orEmpty())
             manager.registerNetworkCallback(
                 NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), changes,
@@ -93,7 +93,7 @@ internal class FirewallService : VpnService() {
                 setUnderlyingNetworks(next?.let { arrayOf(it.network) })
                 try {
                     val engine = FirewallRuntime.engine(this)
-                    engine.setNetwork(next?.routes.orEmpty())
+                    engine.setNetwork(next?.routes.orEmpty(), next?.interfaceName.orEmpty())
                     if (next?.network != previous?.network || next?.medium != previous?.medium) {
                         engine.recordNetwork(next?.medium.orEmpty())
                     }

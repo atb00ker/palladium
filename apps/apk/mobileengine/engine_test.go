@@ -63,7 +63,7 @@ func TestStopLeavesAndroidDescriptorOpen(t *testing.T) {
 	defer unix.Close(fds[0])
 	defer unix.Close(fds[1])
 	for range 2 {
-		if err := engine.Start(int32(fds[0]), "192.168.0.1/24"); err != nil {
+		if err := engine.Start(int32(fds[0]), "192.168.0.1/24", "wlan0"); err != nil {
 			t.Fatal(err)
 		}
 		if err := engine.Stop(); err != nil {
@@ -72,5 +72,48 @@ func TestStopLeavesAndroidDescriptorOpen(t *testing.T) {
 		if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); err != nil {
 			t.Fatalf("engine closed Android's descriptor: %v", err)
 		}
+	}
+}
+
+func TestVersion2PreviewConfirmationAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	engine, err := Open(dir, testPlatform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(engine.fw.Close)
+	original := `{"apps":[{"app":"com.example.test","mode":"limit","sites":["198.51.100.41"]}]}`
+	candidate := `{"version":2,"apps":[{"app":"com.example.test","mode":"limit","sites":["198.51.100.41"]}]}`
+	if err := engine.SetRules(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.SetRules(candidate); err == nil {
+		t.Fatal("enabled version 2 without a reviewed confirmation")
+	}
+	preview, err := engine.PolicyPreview(candidate)
+	if err != nil || !strings.Contains(preview, "Private IPv4 (Wi-Fi)") || engine.Rules() != original {
+		t.Fatalf("preview = %s, error = %v, rules = %s", preview, err, engine.Rules())
+	}
+	if err := engine.ConfirmRules(`{"apps":[]}`, candidate); err == nil || engine.Rules() != original {
+		t.Fatal("a stale preview changed the active rules")
+	}
+	if err := engine.ConfirmRules(original, candidate); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := engine.ExportRules()
+	if err != nil || !strings.Contains(backup, candidate) {
+		t.Fatalf("export = %s, error = %v", backup, err)
+	}
+	reopened, err := Open(dir, testPlatform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reopened.fw.Close)
+	saved, err := reopened.LegacyRules()
+	if err != nil || saved != original || reopened.Rules() != candidate {
+		t.Fatalf("after reopening, original = %s, active = %s, error = %v", saved, reopened.Rules(), err)
+	}
+	if err := reopened.ConfirmRules(candidate, saved); err != nil || reopened.Rules() != original {
+		t.Fatalf("restored rules = %s, error = %v", reopened.Rules(), err)
 	}
 }

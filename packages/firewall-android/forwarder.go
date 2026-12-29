@@ -311,14 +311,22 @@ func relayTCP(ctx context.Context, client *gonet.TCPConn, server net.Conn, prefi
 func (f *forwarder) acceptUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	dst := addrPort(id.LocalAddress, id.LocalPort)
+	key := flow{protoUDP, addrPort(id.RemoteAddress, id.RemotePort), dst}
+	_, epoch, known := f.route(key)
+	if !known || epoch.Err() != nil {
+		return false
+	}
 	// Connecting a UDP socket sends nothing and returns at once. Where the
 	// network cannot reach the destination, as with IPv6 on one that has none,
 	// the stack answers the app with "port unreachable", so it tries another
 	// address without waiting.
-	ctx, cancel := context.WithTimeout(f.ctx, dialTimeout)
+	ctx, cancel := context.WithTimeout(epoch, dialTimeout)
 	defer cancel()
 	server, err := f.dial(ctx, "udp", dst.String())
-	if err != nil {
+	if err != nil || epoch.Err() != nil {
+		if server != nil {
+			_ = server.Close()
+		}
 		return false
 	}
 	var wq waiter.Queue
@@ -337,7 +345,7 @@ func (f *forwarder) acceptUDP(r *udp.ForwarderRequest) bool {
 			_ = server.Close()
 		})
 	}
-	place := f.udp.add(f.uid(flow{protoUDP, addrPort(id.RemoteAddress, id.RemotePort), dst}), true, shut)
+	place := f.udp.add(f.uid(key), true, shut)
 	idle := udpIdle
 	if dst.Port() == 53 {
 		idle = dnsIdle
@@ -347,7 +355,9 @@ func (f *forwarder) acceptUDP(r *udp.ForwarderRequest) bool {
 		defer shut()
 		cancel := context.AfterFunc(f.ctx, shut)
 		defer cancel()
-		relayUDP(&wq, ep, client, server, idle, place.touch, stop, shut)
+		cancelEpoch := context.AfterFunc(epoch, shut)
+		defer cancelEpoch()
+		relayUDP(epoch, &wq, ep, client, server, idle, place.touch, stop, shut)
 	}()
 	return true
 }
@@ -358,7 +368,7 @@ var datagrams = sync.Pool{New: func() any { return new([65535]byte) }}
 
 // relayUDP copies datagrams until either relay finishes or the connections
 // are closed. It calls used for each forwarded datagram.
-func relayUDP(wq *waiter.Queue, ep tcpip.Endpoint, client, server net.Conn, idle time.Duration, used func(), stop <-chan struct{}, shut func()) {
+func relayUDP(epoch context.Context, wq *waiter.Queue, ep tcpip.Endpoint, client, server net.Conn, idle time.Duration, used func(), stop <-chan struct{}, shut func()) {
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
@@ -384,6 +394,9 @@ func relayUDP(wq *waiter.Queue, ep tcpip.Endpoint, client, server net.Conn, idle
 			buf := datagrams.Get().(*[65535]byte)
 			n, err := client.Read(buf[:])
 			if err == nil {
+				err = epoch.Err()
+			}
+			if err == nil {
 				err = writeDatagram(server, buf[:n], idle)
 			}
 			datagrams.Put(buf)
@@ -401,6 +414,9 @@ func relayUDP(wq *waiter.Queue, ep tcpip.Endpoint, client, server net.Conn, idle
 				return
 			}
 			buf, n, err := readDatagram(server)
+			if err == nil {
+				err = epoch.Err()
+			}
 			if err == nil {
 				err = writeDatagram(client, buf[:n], idle)
 			}

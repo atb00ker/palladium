@@ -105,6 +105,20 @@ class MainActivity : ComponentActivity(), FirewallActions {
     override fun clearActivity(): Boolean =
         guarded("Activity could not be cleared.") { FirewallRuntime.clearActivity(this) }
 
+    override fun reviewDestinationPolicy() {
+        guarded(null) { FirewallRuntime.reviewDestinationPolicy(this) }
+    }
+
+    override fun reviewLegacyPolicy() {
+        guarded(null) { FirewallRuntime.reviewLegacyPolicy(this) }
+    }
+
+    override fun confirmPolicy() {
+        guarded(null) { FirewallRuntime.confirmPolicy(this) }
+    }
+
+    override fun cancelPolicyReview() { FirewallRuntime.cancelPolicyReview() }
+
     override fun exportRules() { createBackup.launch("palladium-firewall-rules.json") }
     override fun importRules() { chooseBackup.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) }
 
@@ -128,7 +142,7 @@ class MainActivity : ComponentActivity(), FirewallActions {
                 }
                 output.toByteArray()
             }
-            FirewallRuntime.importRules(this, data.toString(Charsets.UTF_8))
+            FirewallRuntime.reviewBackup(this, data.toString(Charsets.UTF_8))
         }
     }
 

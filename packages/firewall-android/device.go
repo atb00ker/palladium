@@ -89,7 +89,7 @@ func (d *device) handle(b []byte) {
 		case <-d.closed:
 		}
 	case Forward:
-		if d.fwd != nil {
+		if d.fwd != nil && d.fw.currentGeneration(generation) {
 			d.fwd.inject(b)
 		}
 	}
