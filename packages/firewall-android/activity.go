@@ -79,15 +79,17 @@ type ActivityView struct {
 }
 
 type activityKey struct {
-	kind   ActivityKind
-	app    string
-	dst    netip.Addr
-	reason Reason
-	change ActivityChange
+	kind    ActivityKind
+	app     string
+	dst     netip.Addr
+	domain  string
+	network Medium
+	reason  Reason
+	change  ActivityChange
 }
 
 func (e Entry) key() activityKey {
-	return activityKey{e.Kind, e.App, e.Destination, e.Reason, e.Change}
+	return activityKey{e.Kind, e.App, e.Destination, e.Domain, e.Network, e.Reason, e.Change}
 }
 
 var activityLimits = map[ActivityKind]int{
@@ -283,6 +285,7 @@ func (a *Activity) recordLocked(e Entry) {
 func compareActivity(a, b Entry) int {
 	return cmp.Or(cmp.Compare(b.Last, a.Last), cmp.Compare(b.Kind, a.Kind),
 		cmp.Compare(a.App, b.App), a.Destination.Compare(b.Destination),
+		cmp.Compare(a.Domain, b.Domain), cmp.Compare(a.Network, b.Network),
 		cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Change, b.Change))
 }
 

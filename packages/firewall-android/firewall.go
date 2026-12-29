@@ -80,13 +80,13 @@ var (
 
 // Firewall decides each flow apps send into the VPN.
 type Firewall struct {
-	dir  string
-	host Host
-	dial func(context.Context, string, string) (net.Conn, error)
-	logf func(string, ...any)
-	now  func() time.Time
+	dir      string
+	host     Host
+	dial     dialContext
+	exitDial dialContext
+	logf     func(string, ...any)
+	now      func() time.Time
 
-	names    *names
 	activity *Activity
 
 	settingsMu sync.Mutex // Orders settings writes and their publication.
@@ -96,20 +96,22 @@ type Firewall struct {
 	damaged bool
 	// generation counts the changes that made the decisions stale, so that
 	// one made before a change is not kept after it.
-	generation uint64
-	rules      Rules
-	policy     *Policy
-	routes     Routes
-	split      map[string]bool
-	flows      map[flow]decision
-	frags      map[fragKey]decision
-	apps       map[int]appInfo
-	swept      time.Time
-	fwd        *forwarder
-	closeOnce  sync.Once
-	stopSave   chan struct{}
-	saveDone   chan struct{}
-	closed     bool
+	generation  uint64
+	flowContext context.Context
+	cancelFlows context.CancelFunc
+	rules       Rules
+	policy      *Policy
+	routes      Routes
+	split       map[string]bool
+	flows       map[flow]decision
+	frags       map[fragKey]decision
+	apps        map[int]appInfo
+	swept       time.Time
+	fwd         *forwarder
+	closeOnce   sync.Once
+	stopSave    chan struct{}
+	saveDone    chan struct{}
+	closed      bool
 }
 
 type decision struct {
@@ -118,7 +120,23 @@ type decision struct {
 	uid  int
 	last time.Time
 	// expires is set when the owner was unknown.
-	expires time.Time
+	expires     time.Time
+	site        *sitePolicy
+	ctx         context.Context
+	cancel      context.CancelFunc
+	syn         bool
+	synSequence uint32
+}
+
+type dialContext func(context.Context, string, string) (net.Conn, error)
+
+const reasonExitUnavailable Reason = "exit_unavailable"
+
+type sitePolicy struct {
+	rule       *App
+	connection Connection
+	generation uint64
+	exit       bool
 }
 
 type appInfo struct {
@@ -150,6 +168,10 @@ type Options struct {
 	// Protect is Android's VpnService.protect. The default dialer uses it
 	// before connecting each socket. Without either callback, dialing fails.
 	Protect func(fd int) bool
+	// ExitDialContext opens validated hostname-filtered TCP flows through the
+	// configured exit node. If absent, those flows are denied rather than
+	// sent directly or put into the raw tunnel before a decision.
+	ExitDialContext func(context.Context, string, string) (net.Conn, error)
 	// Logf receives diagnostics. It defaults to discarding them.
 	Logf func(string, ...any)
 }
@@ -169,6 +191,7 @@ func New(dir string, host Host, options Options) (*Firewall, error) {
 		dir:      dir,
 		host:     host,
 		dial:     options.DialContext,
+		exitDial: options.ExitDialContext,
 		logf:     options.Logf,
 		now:      time.Now,
 		flows:    make(map[flow]decision),
@@ -177,7 +200,7 @@ func New(dir string, host Host, options Options) (*Firewall, error) {
 		stopSave: make(chan struct{}),
 		saveDone: make(chan struct{}),
 	}
-	f.names = newNames(f.listed)
+	f.flowContext, f.cancelFlows = context.WithCancel(context.Background())
 	f.activity = loadActivity(filepath.Join(dir, activityFile), f.now())
 	f.policy = &Policy{}
 	f.load()
@@ -191,20 +214,6 @@ func New(dir string, host Host, options Options) (*Firewall, error) {
 }
 
 // listed reports whether some rule lists a name.
-func (f *Firewall) listed(name string) bool {
-	f.mu.Lock()
-	policy := f.policy
-	f.mu.Unlock()
-	for i := range policy.Apps {
-		if policy.Apps[i].Lists(name) {
-			return true
-		}
-	}
-	return false
-}
-
-// load reads the saved rules. Where they cannot be read, the last good copy
-// holds, or no rule at all, and the next document saved repairs them.
 func (f *Firewall) load() {
 	rules, policy, err := readRules(filepath.Join(f.dir, rulesFile))
 	switch {
@@ -234,17 +243,7 @@ func readRules(path string) (Rules, *Policy, error) {
 	if err != nil {
 		return Rules{}, nil, err
 	}
-	return androidRules(data)
-}
-
-// androidRules keeps the shared format available for validation without
-// installing a mode until the Android transport can enforce it.
-func androidRules(data []byte) (Rules, *Policy, error) {
-	rules, policy, err := ParseRules(data)
-	if err == nil && slices.ContainsFunc(rules.Apps, func(rule AppRule) bool { return rule.Mode == Except }) {
-		return Rules{}, nil, errors.New("Everything Except These Sites requires Android site filtering support")
-	}
-	return rules, policy, err
+	return ParseRules(data)
 }
 
 // StopForwarding releases protected sockets and cached decisions after the
@@ -351,7 +350,7 @@ func (f *Firewall) Rules() []byte {
 // SetRules validates a rule document, saves it, and applies it to new and
 // open flows. On an error the rules in force stay.
 func (f *Firewall) SetRules(data []byte) error {
-	rules, policy, err := androidRules(data)
+	rules, policy, err := ParseRules(data)
 	if err != nil {
 		return err
 	}
@@ -410,6 +409,8 @@ func (f *Firewall) Reset() {
 
 func (f *Firewall) resetLocked() {
 	f.generation++
+	f.cancelFlows()
+	f.flowContext, f.cancelFlows = context.WithCancel(context.Background())
 	clear(f.flows)
 	clear(f.frags)
 	clear(f.apps)
@@ -474,7 +475,7 @@ func (f *Firewall) forwarder() *forwarder {
 		return nil
 	}
 	if f.fwd == nil {
-		fwd, err := newForwarder(f.dial, f.uidOf)
+		fwd, err := newForwarder(f.dial, f.uidOf, f.tcpRoute, f.checkSite)
 		if err != nil {
 			f.logf("firewall: forwarder: %v", err)
 			return nil
@@ -486,28 +487,45 @@ func (f *Firewall) forwarder() *forwarder {
 
 // decide is called for every packet an app sends into the VPN.
 func (f *Firewall) decide(p packet) Action {
+	action, _ := f.decidePacket(p)
+	return action
+}
+
+func (f *Firewall) decidePacket(p packet) (Action, uint64) {
 	now := f.now()
+	key := p.flow()
+	synUID := -1
+	if p.startsTCP() {
+		synUID = f.host.Owner(p.proto, key.src, key.dst)
+	}
 	f.mu.Lock()
 	if now.Sub(f.swept) > time.Minute {
 		f.sweepLocked(now)
 	}
 	if p.later {
 		d, ok := f.frags[p.fragKey()]
+		generation := f.generation
 		f.mu.Unlock()
 		if ok && (d.expires.IsZero() || now.Before(d.expires)) {
-			return d.action
+			return d.action, generation
 		}
-		return Drop
+		return Drop, generation
 	}
-	key := p.flow()
-	if d, ok := f.flows[key]; ok && (d.expires.IsZero() || now.Before(d.expires)) {
-		d.last = now
-		f.flows[key] = d
-		if p.fragged {
-			f.frags[p.fragKey()] = d
+	if d, ok := f.flows[key]; ok {
+		expired := !d.expires.IsZero() && !now.Before(d.expires)
+		newTCP := p.startsTCP() && (!d.syn || d.synSequence != p.tcpSequence || d.uid != synUID)
+		if expired || newTCP {
+			f.dropFlowLocked(key, d)
+		} else {
+			d.last = now
+			f.flows[key] = d
+			if p.fragged {
+				f.frags[p.fragKey()] = d
+			}
+			generation := f.generation
+			f.mu.Unlock()
+			return d.action, generation
 		}
-		f.mu.Unlock()
-		return d.action
 	}
 	routes, policy, generation := f.routes, f.policy, f.generation
 	if f.off {
@@ -515,25 +533,34 @@ func (f *Firewall) decide(p packet) Action {
 	}
 	f.mu.Unlock()
 
-	action, uid, owned, event := f.newFlow(p, routes, policy, now, generation)
+	action, uid, owned, event, site := f.newFlow(p, routes, policy, now, generation, synUID)
 
 	f.mu.Lock()
 	// Discard this packet when the rules or routes changed during lookup.
 	// The next packet of the flow is evaluated against the current state.
 	if generation != f.generation {
 		f.mu.Unlock()
-		return Drop
+		return Drop, generation
 	}
 	if event.Kind != "" {
 		f.activity.add(event, now)
 	}
-	d := decision{action: action, uid: uid, last: now}
+	d := decision{action: action, uid: uid, last: now, site: site, syn: p.startsTCP(), synSequence: p.tcpSequence}
+	if p.proto == protoTCP && action == Forward {
+		d.ctx, d.cancel = context.WithCancel(f.flowContext)
+	}
 	if !owned {
 		d.expires = now.Add(ownerRetry)
 	}
 	if p.proto == protoTCP || p.proto == protoUDP {
+		if old, exists := f.flows[key]; exists {
+			f.dropFlowLocked(key, old)
+		}
 		if len(f.flows) >= maxFlows {
-			dropOne(f.flows)
+			for evicted, older := range f.flows {
+				f.dropFlowLocked(evicted, older)
+				break
+			}
 		}
 		f.flows[key] = d
 	}
@@ -544,7 +571,20 @@ func (f *Firewall) decide(p packet) Action {
 		f.frags[p.fragKey()] = d
 	}
 	f.mu.Unlock()
-	return action
+	return action, generation
+}
+
+func (f *Firewall) dropFlowLocked(key flow, decision decision) {
+	if decision.cancel != nil {
+		decision.cancel()
+	}
+	delete(f.flows, key)
+}
+
+func (f *Firewall) currentGeneration(generation uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.closed && f.generation == generation
 }
 
 // maxFlows caps the decisions kept. Dropping one only means that its flow is
@@ -572,7 +612,7 @@ func (f *Firewall) sweepLocked(now time.Time) {
 	f.swept = now
 	for k, d := range f.flows {
 		if now.Sub(d.last) > flowIdle {
-			delete(f.flows, k)
+			f.dropFlowLocked(k, d)
 		}
 	}
 	for k, d := range f.frags {
@@ -589,21 +629,26 @@ func (f *Firewall) sweepLocked(now time.Time) {
 
 // newFlow decides a flow. It also returns the UID that owns it, or -1, and
 // reports whether Android named its owner.
-func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Time, generation uint64) (Action, int, bool, Entry) {
+func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Time, generation uint64, synUID int) (Action, int, bool, Entry, *sitePolicy) {
 	path := classify(p, routes)
 	viaTailscale := routes.Connected && (path == Tailnet || inAny(routes.Tailscale, p.dst))
 	if p.proto != protoTCP && p.proto != protoUDP {
 		// Android names owners of TCP and UDP only; ICMP to the tailnet goes
 		// to Tailscale, and the forwarder carries no ICMP.
 		if viaTailscale {
-			return ToTailscale, -1, true, Entry{}
+			return ToTailscale, -1, true, Entry{}, nil
 		}
-		return Drop, -1, true, Entry{}
+		return Drop, -1, true, Entry{}, nil
 	}
 
-	packages, uid, owned := f.owner(p, now, generation)
+	uid := synUID
+	if !p.startsTCP() {
+		key := p.flow()
+		uid = f.host.Owner(p.proto, key.src, key.dst)
+	}
+	packages, owned := f.owner(uid, now, generation)
 	if path == Internet && !owned && policy.restrictive {
-		return Drop, uid, false, Entry{}
+		return Drop, uid, false, Entry{}, nil
 	}
 	rule := policy.findAny(packages)
 	conn := Connection{Destination: p.dst, Path: path}
@@ -611,19 +656,11 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Tim
 		conn.Network = f.host.Network()
 	}
 	verdict := policy.verdictFor(rule, conn)
-	var names []string
-	if !verdict.Allow && rule != nil && rule.Mode == Limit && *verdict.Reason == ReasonSites {
-		names = f.names.lookup(p.dst, now)
-		for _, name := range names {
-			conn.Domain = name
-			if v := policy.verdictFor(rule, conn); v.Allow {
-				verdict = v
-				break
-			}
-		}
-		if !verdict.Allow {
-			conn.Domain = ""
-		}
+	skip := verdict.Exit == ExitSkip || (rule != nil && rule.SkipExit) || f.splitSkips(routes, packages)
+	useExit := routes.Connected && routes.Exit && !skip
+	if path == Internet && p.proto == protoTCP && rule != nil && rule.NeedsFlowName(p.dst) && (verdict.Reason == nil || *verdict.Reason != ReasonNetwork) {
+		site := &sitePolicy{rule: rule, connection: conn, generation: generation, exit: useExit}
+		return Forward, uid, owned, Entry{}, site
 	}
 	event := Entry{Destination: p.dst, Network: conn.Network, Domain: conn.Domain}
 	if !verdict.Allow {
@@ -634,67 +671,56 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Tim
 			event.App = rule.App
 		}
 	}
-	if event.Kind != "" && event.Domain == "" {
-		if names == nil {
-			names = f.names.lookup(p.dst, now)
-		}
-		if len(names) == 1 {
-			event.Domain = names[0]
-		}
-	}
 	if !verdict.Allow {
-		return Drop, uid, owned, event
+		return Drop, uid, owned, event, nil
 	}
-	skip := verdict.Exit == ExitSkip || (rule != nil && rule.SkipExit) || f.splitSkips(routes, packages)
 	switch path {
 	case Tailnet:
 		if routes.Connected {
-			return ToTailscale, uid, owned, event
+			return ToTailscale, uid, owned, event, nil
 		}
-		return Drop, uid, owned, Entry{}
+		return Drop, uid, owned, Entry{}, nil
 	case LAN:
 		// Whether the LAN goes through the exit node stays Tailscale's
 		// Local Network Access setting (the bypass routes).
 		if routes.Connected && routes.Exit && !skip && !inAny(routes.Bypass, p.dst) &&
 			!p.dst.IsLinkLocalUnicast() && !p.dst.IsMulticast() {
-			return ToTailscale, uid, owned, event
+			return ToTailscale, uid, owned, event, nil
 		}
-		return Forward, uid, owned, event
+		return Forward, uid, owned, event, nil
 	case DNS:
 		if viaTailscale || (routes.Connected && routes.Exit && !inAny(routes.Bypass, p.dst)) {
-			return ToTailscale, uid, owned, event
+			return ToTailscale, uid, owned, event, nil
 		}
-		return Forward, uid, owned, event
+		return Forward, uid, owned, event, nil
 	}
 	if routes.Connected && routes.Exit && !skip {
-		return ToTailscale, uid, owned, event
+		return ToTailscale, uid, owned, event, nil
 	}
-	return Forward, uid, owned, event
+	return Forward, uid, owned, event, nil
 }
 
-// owner returns the UID, any packages it owns, and whether Android resolved
-// its identity. Only a confirmed system UID is resolved with no packages.
-func (f *Firewall) owner(p packet, now time.Time, generation uint64) ([]string, int, bool) {
-	uid := f.host.Owner(p.proto, netip.AddrPortFrom(p.src, p.sport), netip.AddrPortFrom(p.dst, p.dport))
+// owner returns any packages of the UID and whether Android resolved its identity. Only a confirmed system UID is resolved with no packages.
+func (f *Firewall) owner(uid int, now time.Time, generation uint64) ([]string, bool) {
 	if uid < 0 {
-		return nil, -1, false
+		return nil, false
 	}
 	if uid%100000 < firstAppUID {
-		return nil, uid, true
+		return nil, true
 	}
 	f.mu.Lock()
 	info, ok := f.apps[uid]
 	f.mu.Unlock()
 	if ok {
-		return info.packages, uid, true
+		return info.packages, true
 	}
 	packages := slices.Clone(f.host.Packages(uid))
 	if len(packages) == 0 {
-		return nil, uid, false
+		return nil, false
 	}
 	for _, name := range packages {
 		if !validApp(name) || name[0] == '/' {
-			return nil, uid, false
+			return nil, false
 		}
 	}
 	f.mu.Lock()
@@ -702,7 +728,7 @@ func (f *Firewall) owner(p packet, now time.Time, generation uint64) ([]string, 
 		f.apps[uid] = appInfo{packages: packages, at: now}
 	}
 	f.mu.Unlock()
-	return packages, uid, true
+	return packages, true
 }
 
 func (p *Policy) findAny(packages []string) *App {
@@ -791,20 +817,47 @@ func (f *Firewall) Status() Status {
 	}
 }
 
-// snoop records DNS answers on their way to apps. Only the answer to a flow
-// from this device counts: anyone on the tailnet can send a packet from port 53.
-func (f *Firewall) snoop(b []byte) {
-	if len(b) < 28 {
-		return
-	}
-	p, ok := parse(b)
-	if !ok || p.sport != 53 || p.later {
-		return
-	}
+// tcpRoute distinguishes a cached ordinary flow from a decision that was
+// invalidated before gVisor finished its local handshake.
+func (f *Firewall) tcpRoute(key flow) (*sitePolicy, context.Context, bool) {
 	f.mu.Lock()
-	_, asked := f.flows[p.reply()]
-	f.mu.Unlock()
-	if asked {
-		f.names.snoop(p, f.now())
+	defer f.mu.Unlock()
+	current, ok := f.flows[key]
+	return current.site, current.ctx, ok && current.action == Forward && current.ctx != nil
+}
+
+func (f *Firewall) checkSite(key flow, site *sitePolicy, name string) dialContext {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	current, ok := f.flows[key]
+	if !ok || current.site != site || site.generation != f.generation || f.closed || current.ctx.Err() != nil {
+		return nil
 	}
+	connection := site.connection
+	connection.Domain = name
+	verdict := f.policy.verdictFor(site.rule, connection)
+	entry := Entry{App: site.rule.App, Destination: connection.Destination, Domain: name, Network: connection.Network}
+	if !verdict.Allow {
+		entry.Kind, entry.Reason = ActivityBlocked, *verdict.Reason
+		f.activity.add(entry, f.now())
+		current.action = Drop
+		f.flows[key] = current
+		return nil
+	}
+	if site.exit && f.exitDial == nil {
+		// This host cannot carry a pre-verified flow through its exit node.
+		entry.Kind, entry.Reason = ActivityBlocked, reasonExitUnavailable
+		f.activity.add(entry, f.now())
+		current.action = Drop
+		f.flows[key] = current
+		return nil
+	}
+	if f.activity.recordsAllowed() {
+		entry.Kind = ActivityAllowed
+		f.activity.add(entry, f.now())
+	}
+	if site.exit {
+		return f.exitDial
+	}
+	return f.dial
 }

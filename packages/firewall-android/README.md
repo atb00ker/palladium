@@ -26,3 +26,9 @@ The engine and its tests are derived from [ZTNET's firewall package at
 `d3b6858`](https://github.com/host39/ztnet/tree/d3b6858888ca794633d4df7006173e808d889f16/apps/apk/libtailscale/firewall).
 The move uses the [owner-approved MIT
 license grant](https://github.com/atb00ker/palladium/issues/102). See [LICENSE](LICENSE).
+
+## Site Rules
+
+Only These Sites allows an explicit IP range or a listed visible name in the connection's TLS ClientHello. Everything Except These Sites blocks matches. The engine cannot identify a hidden name, and an app can claim a visible name. DNS answers are not used to authorize connections because several sites can share one address. A connection without a visible name uses the address rules. Without an address match, Only These Sites denies it and Everything Except These Sites permits it.
+
+The Android packet forwarder completes the local TCP handshake before checking a bounded initial TLS message. It keeps the original bytes and opens the upstream connection only after a decision. Name-filtered TCP traffic using an exit node requires the host's `ExitDialContext` callback. If it is unavailable, those flows stop at the device. Explicit address rules and private-network traffic keep their normal routes. Private DNS and encrypted ClientHello remain unchanged.
