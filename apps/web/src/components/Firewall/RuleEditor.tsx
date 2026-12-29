@@ -1,6 +1,11 @@
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
-import { type FirewallMode, type FirewallRule, useFirewall } from "@web/state/FirewallProvider";
+import {
+  type FirewallMode,
+  type FirewallRule,
+  type FirewallStatusView,
+  useFirewall,
+} from "@web/state/FirewallProvider";
 import { useState } from "react";
 
 export const MODES: Record<FirewallMode, string> = {
@@ -27,9 +32,8 @@ export default function RuleEditor({
   const [mode, setMode] = useState(rule?.mode ?? "allow");
   const [sites, setSites] = useState(rule?.sites?.join("\n") ?? "");
   const [review, setReview] = useState<FirewallRule | null>(null);
-  const isLocked =
-    isBusy ||
-    (isWindows && snapshot?.status.kind === "available" && snapshot.status.pending !== undefined);
+  const { accessLabel, hint, pending } = editorScope(snapshot?.status, isWindows);
+  const isLocked = isBusy || pending;
   const addresses = Array.from(new Set(sites.split(/[\s,]+/).filter(Boolean)));
   const usesSites = mode === "limit" || mode === "except";
   const changed =
@@ -46,7 +50,7 @@ export default function RuleEditor({
       }}
     >
       <label className="flex flex-col gap-1">
-        <span className="font-medium">Internet Access</span>
+        <span className="font-medium">{accessLabel}</span>
         <select
           className="field max-w-sm"
           value={mode}
@@ -78,7 +82,7 @@ export default function RuleEditor({
           <span className="hint">{sitesHint(mode, isWindows)}</span>
         </label>
       )}
-      <p className="hint">Local and private network access stays available.</p>
+      <p className="hint">{hint}</p>
       <div className="flex flex-wrap gap-2">
         <Button type="submit" disabled={!canReview}>
           Review Change
@@ -89,7 +93,7 @@ export default function RuleEditor({
       </div>
       {review && (
         <ConfirmDialog
-          title={`Change Internet Access for ${name}?`}
+          title={`Change ${accessLabel} for ${name}?`}
           description={[MODES[review.mode], review.sites?.join(", ")].filter(Boolean).join(" · ")}
           action="Apply Rule"
           isLocked={isBusy}
@@ -101,6 +105,20 @@ export default function RuleEditor({
       )}
     </form>
   );
+}
+
+function editorScope(status: FirewallStatusView | undefined, isWindows: boolean) {
+  const available = status?.kind === "available" ? status : undefined;
+  const privateRules = !isWindows && available?.policy_version === 2;
+  return {
+    accessLabel: privateRules ? "Network Access" : "Internet Access",
+    hint: privateRules
+      ? "This rule applies to private and public destinations."
+      : "Local and private network access stays available.",
+    pending:
+      available?.pending !== undefined &&
+      (isWindows || available.policy_version !== available.saved_policy_version),
+  };
 }
 
 function sitesHint(mode: FirewallMode, isWindows: boolean) {

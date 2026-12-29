@@ -93,6 +93,7 @@ fn daemon_options(words: &[&str]) -> Result<daemon::Options, String> {
             "--state" => options.firewall.state = PathBuf::from(value),
             "--socket" => options.socket = PathBuf::from(value),
             "--grants" => options.grants = PathBuf::from(value),
+            "--host-control" => options.host_control = PathBuf::from(value),
             "--confirm-seconds" => {
                 let seconds = value.parse::<u64>().map_err(|error| error.to_string())?;
                 if seconds == 0 || seconds > 60 {

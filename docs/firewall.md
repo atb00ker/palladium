@@ -29,7 +29,7 @@ including their subdomains. A rule uses a
 desktop application ID or the full path of a program. Terminal programs can
 use their own scope with `palladium-firewalld run <app> -- <command>`.
 
-The current Linux service uses version 1. Loopback, DNS, DHCP, local LAN,
+Linux keeps existing policies on version 1 until you change the network scope. Loopback, DNS, DHCP, local LAN,
 private-network routes and system services have exemptions under these rules.
 AppArmor's **No Internet** permission also covers IPv4 and IPv6 loopback and
 LAN sockets. With a Tailscale exit node active, **Skip Exit
@@ -41,8 +41,7 @@ stay available. Physical exit-node verification is tracked in
 Use `palladium-firewalld status` for current enforcement and confirmation
 status, `palladium-firewalld export > firewall.json` for a rules-only backup,
 and `palladium-firewalld import firewall.json` to replace the current rules.
-Changes from outside a local session roll back after 60 seconds unless an
-authorized user runs `palladium-firewalld confirm`.
+For a version 2 rules-only backup, use the [versioned CLI](firewall-local-api.md#cli-parity) with `export`. Changes from outside a local session roll back after 60 seconds unless an authorized user confirms the pending change.
 
 ## Version 2 Destination Rules
 
@@ -55,22 +54,51 @@ well as a public one. DNS uses the same rules as other application traffic.
 An app without a rule is allowed. Turning off the firewall keeps saved rules
 and lets applications connect.
 
-Before upgrading, keep a backup and review the preview for each restrictive
-rule. For example, an app limited to a public site may use a private DNS
-resolver today. Add that resolver's address to the app's Only These Sites
-list if the app still needs it. Add individual addresses, narrow ranges or
-names of other needed peers, then confirm the edited policy. Use the original
-backup to restore version 1. Keep a local recovery session available during
-remote changes, which remain subject to timed confirmation.
+In the Linux **Firewall** page, open **Change Network Scope** to review how
+your rules will apply to private destinations. An app limited to a public
+site may use a private DNS resolver today. Add the resolver's address if
+that access should continue. Palladium tries the new scope for up to 60
+seconds. Check the connections you need and select **Keep Scope**. Choosing
+**Restore Previous Scope** or letting the trial expire restores access under
+the previously confirmed policy. Use the same control to return to the
+legacy exemptions.
 
-Loopback and other host-local paths depend on each platform's ability to see
-and identify the connection. Android's VPN sees traffic routed into its
-tunnel, so a connection that stays on the device may be outside its reach.
-Inspect platform support before activating a version 2 policy. The shared
-policy is available for adapter integration. Activation is tracked for
-[Linux #134](https://github.com/atb00ker/palladium/issues/134),
-[Android #132](https://github.com/atb00ker/palladium/issues/132) and
-[Windows #133](https://github.com/atb00ker/palladium/issues/133).
+For headless use, send the same operations through the [versioned CLI](firewall-local-api.md#cli-parity).
+Open a session, read the current rules revision, and export the rules-only
+backup. Set its nested `policy.version` to `2`, then send `validate_replace`
+and `replace` using the reviewed rules revision. Use the same session token
+to send `confirm` or `rollback` with the pending revision. A versioned backup
+with policy version 1 can restore legacy semantics. The service retains the
+last confirmed policy if it stops during a trial.
+
+### Management and network maintenance
+
+Version 2 applies workload rules to DNS and loopback. It permits kernel
+IPv6 neighbor discovery and multicast membership needed to deliver allowed
+IPv6 traffic. If your host relies on SSH or DHCP, you can reserve the
+necessary service traffic explicitly before activating the new scope.
+Create `/etc/palladium/firewall-host-control.json` as root. Use your actual
+system service names and ports.
+
+```json
+{
+  "management": [{ "service": "sshd.service", "port": 22 }],
+  "dhcp": ["systemd-networkd.service"]
+}
+```
+
+Restart `palladium-firewalld` after saving the file and test usage from a
+local recovery session. SSH allowances cover replies from the configured
+listener in the named service, including its initial handshake. The
+listener must belong to that cgroup. A socket held by another service or by
+systemd itself does not qualify. DHCP allowances cover the assigned client
+and server port pairs in the configured cgroup. The service refreshes
+these allowances when the cgroups appear or change. Keep a working console
+session when testing remote access.
+
+Android applies rules to traffic captured by its VPN. Connections that stay
+outside the VPN can fall outside Android enforcement. Windows activation
+is tracked in [#133](https://github.com/atb00ker/palladium/issues/133).
 
 ## Site Rules and Activity
 
