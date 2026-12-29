@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::activity::Activity;
+use crate::api::inventory::Inventory;
 use crate::control::{Changed, Damage, Request, Response, Status};
 use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
@@ -109,6 +110,7 @@ pub struct State<E> {
     status_generation: u64,
     pub enforcer: E,
     pub activity: Activity,
+    pub inventory: Inventory,
 }
 
 pub type Shared<E> = Arc<Mutex<State<E>>>;
@@ -249,6 +251,7 @@ impl<E: Enforcer> State<E> {
             status_generation: 0,
             enforcer,
             activity,
+            inventory: Inventory::default(),
         };
         state.load()?;
         tracing::info!(apps = state.policy.apps.len(), "firewall.rules.loaded");

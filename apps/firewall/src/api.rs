@@ -1,9 +1,10 @@
 pub mod history;
+pub mod inventory;
 
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use palladium_firewall::contract::v2::{self, ErrorCode, Grant, Operation};
+use palladium_firewall::contract::v2::{self, ErrorCode, Grant, Operation, Target, WorkloadKind};
 use serde_json::{Value, json};
 
 use crate::sessions::{Principal, Sessions};
@@ -100,7 +101,16 @@ fn dispatch<E: Enforcer>(
             Ok(json!({"closed": true}))
         }
         Operation::Status {} => Ok(state.api_status()),
-        Operation::Workloads {} => Ok(state.api_workloads()),
+        Operation::Workloads {} => {
+            let mut workloads = state.api_workloads();
+            if let Some(inventory) = state.inventory.snapshot()
+                && let Some(rows) = workloads["workloads"].as_array_mut()
+            {
+                rows.extend(inventory.workloads());
+                workloads["inventory_revision"] = json!(inventory.revision());
+            }
+            Ok(workloads)
+        }
         Operation::Export {} => serde_json::to_value(state.api_export())
             .map_err(|message| error(ErrorCode::Unavailable, message.to_string())),
         Operation::Rules {} => {
@@ -113,6 +123,13 @@ fn dispatch<E: Enforcer>(
             rule,
         } => {
             state.check_revision(&expected_revision)?;
+            if target.kind == WorkloadKind::Container {
+                confirm_container(state, &target, expected_incarnation.as_deref())?;
+                return Ok(json!({
+                    "can_activate": false,
+                    "reason": "first_packet_unverified",
+                }));
+            }
             match state.app_candidate(target, expected_incarnation.as_deref(), Some(rule)) {
                 Ok(_) => Ok(json!({"can_activate": true})),
                 Err(error) if error.code == ErrorCode::Unsupported => Ok(json!({
@@ -130,6 +147,13 @@ fn dispatch<E: Enforcer>(
         } => {
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
+            if target.kind == WorkloadKind::Container {
+                confirm_container(state, &target, expected_incarnation.as_deref())?;
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "First-packet enforcement for this container is unverified.",
+                ));
+            }
             let candidate =
                 state.app_candidate(target, expected_incarnation.as_deref(), Some(rule))?;
             state.api_change(
@@ -213,6 +237,20 @@ fn dispatch<E: Enforcer>(
     }
 }
 
+fn confirm_container<E: Enforcer>(
+    state: &State<E>,
+    target: &Target,
+    incarnation: Option<&str>,
+) -> Result<(), v2::Error> {
+    let inventory = state.inventory.snapshot().ok_or_else(|| {
+        error(
+            ErrorCode::Unavailable,
+            "A fresh local container inventory is unavailable.",
+        )
+    })?;
+    inventory.verify(target, incarnation)
+}
+
 fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     let mut revisions = json!({});
     if caller.scopes.contains(&Grant::PolicyRead) || caller.scopes.contains(&Grant::PolicyManage) {
@@ -220,6 +258,13 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     }
     if caller.scopes.contains(&Grant::StatusRead) {
         revisions["status_revision"] = json!(state.status_revision());
+    }
+    let mut workload_kinds = vec!["application"];
+    if caller.scopes.contains(&Grant::PolicyRead)
+        && let Some(inventory) = state.inventory.snapshot()
+    {
+        workload_kinds.push("container");
+        revisions["inventory_revision"] = json!(inventory.revision());
     }
     let mut operations = vec!["capabilities", "open_session", "close_session"];
     if caller.scopes.contains(&Grant::StatusRead) {
@@ -258,7 +303,7 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         "device": state.api_device(),
         "permissions": caller.scopes,
         "grant_generation": format!("{}:grants:{}", state.api_epoch(), caller.generation),
-        "workload_kinds": ["application"],
+        "workload_kinds": workload_kinds,
         "policy_versions": [1],
         "operations": operations,
         "revisions": revisions,
