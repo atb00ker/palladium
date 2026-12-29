@@ -123,8 +123,7 @@ public final class VpnProbe {
         var instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
         context.startActivity(new Intent(context, TakeoverActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        acceptConsent();
-        assertTrue("Android should grant the competing VPN consent", VpnService.prepare(context) == null);
+        acceptTakeoverConsent(context);
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
         long deadline = SystemClock.elapsedRealtime() + 15_000;
         while (!hasAddress(manager, "198.19.0.2") && SystemClock.elapsedRealtime() < deadline) {
@@ -231,6 +230,18 @@ public final class VpnProbe {
     private void acceptConsent() {
         UiObject2 accept = device.wait(Until.findObject(By.res("android:id/button1")), 5_000);
         if (accept != null) accept.click();
+    }
+
+    private void acceptTakeoverConsent(Context context) {
+        String dialogs = "com.android.vpndialogs";
+        BySelector prompt = By.res(dialogs, "warning").pkg(dialogs).textStartsWith(FIXTURE);
+        BySelector approval = By.res("android:id/button1").pkg(dialogs).clickable(true).enabled(true);
+        UiObject2 accept = device.wait(current -> current.hasObject(prompt) ? current.findObject(approval) : null,
+            15_000);
+        assertNotNull("Android should show the competing fixture VPN consent prompt", accept);
+        accept.click();
+        assertTrue("Android should grant the competing VPN consent",
+            Boolean.TRUE.equals(device.wait(current -> VpnService.prepare(context) == null, 15_000)));
     }
 
     private void clickRuleSave() {
