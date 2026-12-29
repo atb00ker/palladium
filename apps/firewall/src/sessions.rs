@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use palladium_firewall::contract::v2::Grant;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -15,6 +17,7 @@ pub struct Principal {
 struct Session {
     owner: Principal,
     expires: Instant,
+    grants: Option<BTreeSet<Grant>>,
 }
 
 #[derive(Default)]
@@ -32,6 +35,7 @@ impl Sessions {
         owner: Principal,
         current_generation: u64,
         now: Instant,
+        grants: Option<BTreeSet<Grant>>,
     ) -> Result<String, String> {
         self.live.retain(|_, session| {
             session.expires > now
@@ -60,6 +64,7 @@ impl Sessions {
             Session {
                 owner,
                 expires: now + LIFETIME,
+                grants,
             },
         );
         Ok(token)
@@ -69,6 +74,34 @@ impl Sessions {
         self.live
             .get(token)
             .is_some_and(|session| session.owner == owner && session.expires > now)
+    }
+
+    pub fn effective(
+        &self,
+        token: &str,
+        owner: Principal,
+        now: Instant,
+        current: &BTreeSet<Grant>,
+    ) -> Option<BTreeSet<Grant>> {
+        let session = self.live.get(token)?;
+        if session.owner != owner || session.expires <= now {
+            return None;
+        }
+        Some(session.grants.as_ref().map_or_else(
+            || current.clone(),
+            |grants| current.intersection(grants).copied().collect(),
+        ))
+    }
+
+    pub fn permits(&self, token: &str, owner: Principal, now: Instant, grant: Grant) -> bool {
+        self.live.get(token).is_some_and(|session| {
+            session.owner == owner
+                && session.expires > now
+                && session
+                    .grants
+                    .as_ref()
+                    .is_none_or(|grants| grants.contains(&grant))
+        })
     }
 
     pub fn close(&mut self, token: &str, owner: Principal, now: Instant) -> bool {
@@ -88,7 +121,7 @@ mod tests {
             grant_generation: Some(1),
         };
         let mut sessions = Sessions::default();
-        let token = sessions.open(owner, 1, now).unwrap();
+        let token = sessions.open(owner, 1, now, None).unwrap();
         assert!(sessions.valid_for(&token, owner, now));
         assert!(!sessions.valid_for(&token, Principal { uid: 1202, ..owner }, now));
         assert!(!sessions.valid_for(

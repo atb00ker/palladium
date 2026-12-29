@@ -539,6 +539,21 @@
       }
     },
     {
+      "name": "open_scoped_reader_session",
+      "request": {
+        "version": 2,
+        "op": "open_scoped_session",
+        "grants": ["policy.read", "status.read"]
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "session": "reader-session-1"
+        }
+      },
+      "actor": "admin"
+    },
+    {
       "name": "close_management_session",
       "actor": "remote_admin",
       "request": {
