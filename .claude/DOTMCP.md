@@ -4,6 +4,8 @@ A copy of release 1 of the development guidance in DotMCP (`atb00ker/dotmcp`), f
 
 Do not edit the files listed here. Change them in DotMCP, which refreshes this copy. Skills that are not listed belong to this repository.
 
+The release 1 import on the default branch is the baseline for #100. Public documentation uses local links and names for the copied guidance. Private security audit material is excluded.
+
 ## Versions
 
 | Item | Version |
