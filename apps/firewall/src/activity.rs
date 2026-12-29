@@ -1298,7 +1298,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[cfg(target_os = "linux")]
     #[test]
     fn migrates_a_large_existing_history_without_dropping_records() {
         let directory = tempfile::tempdir().unwrap();
@@ -1343,6 +1342,7 @@ mod tests {
         assert_eq!(read_count("activity_journal"), 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn clear_of_an_empty_store_resets_its_journal_and_revision() {
         let directory = tempfile::tempdir().unwrap();
