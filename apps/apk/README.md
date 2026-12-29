@@ -7,10 +7,40 @@ add a rule for an app. **VPN Settings** opens Android's controls for
 over, use **Take Back VPN** to request the VPN slot again. After an explicit
 Android force stop, reopen Palladium and turn protection on again.
 
-Rules and Activity live on the device. **Export Rules** saves a
-versioned JSON document containing the rules. **Import Rules** replaces the
-current rules after validation. Android Private DNS and app-managed encrypted
-DNS stay under their existing configuration. Site rules use visible names in the initial TLS connection or explicit IP addresses and CIDR ranges. For a hidden name, an address rule takes precedence. Otherwise, Only These Sites denies the connection and Everything Except These Sites allows it.
+## Destination coverage
+
+Existing installs and new rule sets start with version 1. Its per-app rules
+apply to public internet traffic. Open **Review version 2** to see how
+current rules would change for example public, private, link-local, VPN and
+DNS destinations on Wi-Fi and mobile data. Review services that apps need and
+add their addresses or ranges to allowlists before confirming. **Enable version
+2** keeps the original rules on the device. **Review restore of version 1**
+shows the rollback before restoring that original. Export any version 2 edits
+you want to keep before restoring.
+
+Version 2 applies the same per-app rules to IPv4 and IPv6 TCP and UDP sent
+through the VPN, including traffic to the LAN. Android can keep on-device
+loopback, traffic from other profiles, system or explicitly exempt sockets,
+and some scoped multicast or broadcast traffic outside the VPN. The service
+cannot control those paths. Android allows one VPN per profile. Palladium
+standalone and a separate tailnet VPN cannot occupy the slot together. An
+embedded host can apply the rules to the peers and subnet routes it captures.
+Android identifies TCP and UDP by UID. Apps sharing a UID have to satisfy
+every applicable rule on that UID. Confirmed Android system UIDs retain
+their service access. Captured traffic with unresolved ownership is dropped
+while restrictive version 2 rules are active.
+
+Android Private DNS and app-managed encrypted DNS stay under their existing
+configuration. App-owned resolver connections receive the same verdict as
+other destinations. A DNS question or reply supplies no name for a separate
+connection. Site rules use visible names in the initial TLS connection and
+explicit IP addresses or CIDR ranges. For hidden names and protocols without
+a visible TLS name, Only These Sites needs an address match. Everything
+Except These Sites permits a hidden name when its address is outside the list.
+
+Rules and Activity live on the device. **Export Rules** saves the active
+policy version with its rules. **Import Rules** validates the backup and
+shows a preview for confirmation before replacing the rules.
 
 The firewall needs broad package visibility to attribute traffic to installed
 apps, including apps without launcher activities. Google Play publication
@@ -18,7 +48,7 @@ would require a declaration for `QUERY_ALL_PACKAGES`.
 
 ## Activity
 
-Activity shows allowed internet connections, blocked attempts, and changes
+Activity shows allowed connections in the active coverage, blocked attempts, and changes
 to rules, the VPN, or the physical network. Repeated entries show a count.
 Use the filters to select a type or show today's history. Search can find an
 app, address, or visible domain.
@@ -45,14 +75,18 @@ Use JDK 21, the Go version in [go.mod](go.mod), and the Android SDK with
 ```bash
 cd apps/apk/android
 ./gradlew :app:assembleDebug :app:assembleRelease \
-  :emulator-fixture:assembleDebug :emulator-fixture:assembleDebugAndroidTest
+  :emulator-fixture:assembleDebug :emulator-fixture:assemblePeer \
+  :emulator-fixture:assembleDebugAndroidTest
 ```
 
 The output includes a debug APK for testing and an unsigned release APK. Both
 include the engine for ARM, ARM64, x86, and x86-64. Run `apps/apk/test-emulator.sh` from the
 repository root with a disposable, root-capable Android 10 x86-64 emulator
 connected to `adb`. The test uses a local echo server and clears app data on
-that emulator. GitHub Actions builds both APKs and runs the same emulator test.
+that emulator. It uses two separately installed app UIDs to exercise opposite
+rules for the same private and public destinations. Set
+`PALLADIUM_SCREENSHOT_DIR` to collect the coverage, preview, editor and rollback
+screens. GitHub Actions builds both APKs and runs the same emulator test.
 
 ## Reuse the screens in another host
 
@@ -62,3 +96,6 @@ Palladium checkout, use `FirewallScreens` in its Compose theme, pass a
 `FirewallState`, and implement `FirewallActions` for its own persistence,
 VPN lifecycle, and document picker. A host with an exit node can enable
 `supportsExit` in its state.
+
+An optional embedded VPN host can reuse the version 2 route fixtures and
+activation requirements in the [engine integration guide](../../packages/firewall-android/README.md#version-2-host-integration).

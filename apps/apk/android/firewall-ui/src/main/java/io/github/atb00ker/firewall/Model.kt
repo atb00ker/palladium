@@ -40,6 +40,7 @@ internal fun blockedReason(reason: String): String = when (reason) {
         "sites" -> "Destination outside the rule"
         "except" -> "Destination excluded by the rule"
         "exit_unavailable" -> "Exit node cannot carry this site rule"
+    "tailnet_unavailable" -> "The VPN host cannot carry this site rule"
         else -> "Blocked"
 }
 
@@ -71,6 +72,17 @@ data class ActivityData(
     val recovered: Boolean,
 )
 
+data class PolicyExample(val label: String, val before: Boolean, val after: Boolean)
+
+data class PolicyChange(val app: String, val examples: List<PolicyExample>)
+
+data class PolicyReview(
+    val title: String,
+    val confirmation: String,
+    val changes: List<PolicyChange>,
+    val additionalChanges: Int,
+)
+
 data class FirewallState(
     val apps: List<InstalledApp> = emptyList(),
     val rules: List<AppRule> = emptyList(),
@@ -83,6 +95,8 @@ data class FirewallState(
     val supportsExit: Boolean = false,
     val privateDnsConfigured: Boolean = false,
     val activity: ActivityData? = null,
+    val destinationPolicyVersion: Int? = null,
+    val policyReview: PolicyReview? = null,
 ) {
     fun rule(id: String): AppRule? = rules.find { it.app == id }
     fun name(id: String): String = apps.find { it.id == id }?.name ?: id
@@ -118,4 +132,8 @@ interface FirewallActions {
     fun importRules()
     fun saveActivitySettings(settings: ActivitySettings): Boolean = false
     fun clearActivity(): Boolean = false
+    fun reviewDestinationPolicy() {}
+    fun reviewLegacyPolicy() {}
+    fun confirmPolicy() {}
+    fun cancelPolicyReview() {}
 }

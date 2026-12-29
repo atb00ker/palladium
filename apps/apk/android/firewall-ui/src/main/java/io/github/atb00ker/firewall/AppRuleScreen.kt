@@ -43,6 +43,13 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
         TextButton(onClick = back) { Text("Back") }
         Text(state.name(app), style = MaterialTheme.typography.headlineMedium)
         if (state.name(app) != app) Text(app)
+        state.destinationPolicyVersion?.let { version ->
+            Text(
+                if (version == 2) "Applies to public and private destinations reached through the VPN."
+                else "Version 1 applies this rule to public internet traffic.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
         AccessMode.entries.forEach { option ->
             Row(
                 Modifier.fillMaxWidth().selectable(mode == option, onClick = { mode = option }, role = Role.RadioButton)
@@ -60,7 +67,12 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
                 onValueChange = { sites = it },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text(if (mode == AccessMode.Except) "Blocked Destinations" else "Allowed Destinations") },
-                supportingText = { Text("Enter one domain, IP address or CIDR range per line.") },
+                supportingText = {
+                    val explanation = if (state.destinationPolicyVersion == 2) {
+                        "Enter one domain, IP address or CIDR range per line. Use an address or range for peers without a visible TLS name."
+                    } else "Enter one domain, IP address or CIDR range per line."
+                    Text(explanation)
+                },
                 minLines = 4,
             )
         }

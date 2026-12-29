@@ -4,6 +4,11 @@ The shared Rust and Go evaluators consume the same [legacy vectors](vectors.json
 and [version 2 and migration vectors](policy-v2.json). The policy has no device
 I/O. It takes an app rule and facts about a connection and produces a decision.
 
+The Android adapter also consumes [Android route fixtures](android-routes-v2.json).
+They associate package rules with Android UIDs and describe direct, raw VPN,
+name-validated VPN, and denied outcomes for captured traffic. The Android
+engine and optional embedded hosts can run the same cases.
+
 ## Rules Document
 
 The optional top-level `version` field has integer values `1` or `2`. A document

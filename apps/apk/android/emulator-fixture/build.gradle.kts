@@ -9,6 +9,14 @@ android {
         minSdk = 29
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["fixtureLabel"] = "Palladium Emulator Fixture"
+    }
+    buildTypes {
+        create("peer") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".peer"
+            manifestPlaceholders["fixtureLabel"] = "Palladium Peer Fixture"
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

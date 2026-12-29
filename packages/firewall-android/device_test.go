@@ -646,7 +646,7 @@ func TestEncryptedDNSFollowsPolicy(t *testing.T) {
 	if got := fw.decide(p); got != Forward {
 		t.Errorf("unlisted app destination must be held for an explicit decision, got %v", got)
 	}
-	site, _, ok := fw.tcpRoute(p.flow())
+	site, _, ok := fw.forwardRoute(p.flow())
 	if !ok || site == nil || fw.checkSite(p.flow(), site, "") != nil {
 		t.Error("unlisted app destination with no observed name was allowed")
 	}

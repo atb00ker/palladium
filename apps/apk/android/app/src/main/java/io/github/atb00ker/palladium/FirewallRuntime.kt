@@ -14,6 +14,9 @@ import io.github.atb00ker.firewall.ActivityKind
 import io.github.atb00ker.firewall.ActivitySettings
 import io.github.atb00ker.firewall.FirewallState
 import io.github.atb00ker.firewall.InstalledApp
+import io.github.atb00ker.firewall.PolicyChange
+import io.github.atb00ker.firewall.PolicyExample
+import io.github.atb00ker.firewall.PolicyReview
 import io.github.atb00ker.firewall.VpnState
 import io.github.atb00ker.palladium.mobileengine.Engine
 import io.github.atb00ker.palladium.mobileengine.Mobileengine
@@ -30,6 +33,9 @@ internal object FirewallRuntime {
     @Volatile var service: FirewallService? = null
     @Volatile private var opened: Engine? = null
     private var activityRevision = -1L
+    private var pendingPolicy: PendingPolicy? = null
+
+    private data class PendingPolicy(val previous: String, val candidate: String)
 
     @Synchronized
     fun engine(context: Context): Engine {
@@ -114,11 +120,14 @@ internal object FirewallRuntime {
             state.update { it.copy(activity = data) }
             activityRevision = snapshot.getLong("revision")
         }
-        val damaged = JSONObject(engine.status()).optBoolean("damaged")
+        val status = JSONObject(engine.status())
         val privateDnsConfigured = service?.underlying?.privateDnsConfigured
             ?: context.getSystemService(ConnectivityManager::class.java)
                 .physicalNetwork()?.privateDnsConfigured ?: false
-        state.update { it.copy(rules = rules, damaged = damaged, privateDnsConfigured = privateDnsConfigured) }
+        state.update {
+            it.copy(rules = rules, damaged = status.optBoolean("damaged"),
+                privateDnsConfigured = privateDnsConfigured, destinationPolicyVersion = status.getInt("policy_version"))
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -136,13 +145,53 @@ internal object FirewallRuntime {
         val apps = JSONArray()
         objects(current.getJSONArray("apps")).filter { it.getString("app") != app }.forEach { apps.put(it) }
         if (replacement != null) apps.put(replacement.toJson())
-        engine.setRules(JSONObject().put("apps", apps).toString())
+        engine.setRules(current.put("apps", apps).toString())
         refresh(context)
     }
 
-    fun importRules(context: Context, backup: String) {
-        engine(context).importRules(backup)
+    fun reviewBackup(context: Context, backup: String) {
+        val engine = engine(context)
+        reviewPolicy(engine, engine.readBackup(backup), "Review imported rules", "Import rules")
+    }
+
+    fun reviewDestinationPolicy(context: Context) {
+        val engine = engine(context)
+        val candidate = JSONObject(engine.rules()).put("version", 2).toString()
+        reviewPolicy(engine, candidate, "Review version 2", "Enable version 2")
+    }
+
+    fun reviewLegacyPolicy(context: Context) {
+        val engine = engine(context)
+        reviewPolicy(engine, engine.legacyRules(), "Review saved version 1", "Restore version 1")
+    }
+
+    @Synchronized
+    private fun reviewPolicy(engine: Engine, candidate: String, title: String, confirmation: String) {
+        val preview = JSONObject(engine.policyPreview(candidate))
+        val changes = objects(preview.getJSONArray("changes")).map { change ->
+            val examples = objects(change.getJSONArray("examples")).map { example ->
+                PolicyExample(example.getString("label"), example.getJSONObject("before").getBoolean("allow"),
+                    example.getJSONObject("after").getBoolean("allow"))
+            }
+            PolicyChange(change.getString("app"), examples)
+        }
+        pendingPolicy = PendingPolicy(preview.getString("previous"), candidate)
+        val additionalChanges = preview.getInt("additional_changes")
+        state.update { it.copy(policyReview = PolicyReview(title, confirmation, changes, additionalChanges)) }
+    }
+
+    @Synchronized
+    fun confirmPolicy(context: Context) {
+        val pending = pendingPolicy ?: return
+        engine(context).confirmRules(pending.previous, pending.candidate)
+        cancelPolicyReview()
         refresh(context)
+    }
+
+    @Synchronized
+    fun cancelPolicyReview() {
+        pendingPolicy = null
+        state.update { it.copy(policyReview = null, error = null) }
     }
 
     fun saveActivitySettings(context: Context, settings: ActivitySettings) {
@@ -200,6 +249,7 @@ internal data class UnderlyingNetwork(
     val network: Network,
     val medium: String,
     val routes: String,
+    val interfaceName: String,
     val privateDnsConfigured: Boolean,
 )
 
@@ -224,5 +274,5 @@ internal fun ConnectivityManager.physicalNetwork(): UnderlyingNetwork? {
     val routes = properties?.linkAddresses.orEmpty().joinToString(" ") { address ->
         "${address.address.hostAddress?.substringBefore('%')}/${address.prefixLength}"
     }
-    return UnderlyingNetwork(network, medium, routes, properties?.privateDnsServerName != null)
+    return UnderlyingNetwork(network, medium, routes, properties?.interfaceName.orEmpty(), properties?.privateDnsServerName != null)
 }

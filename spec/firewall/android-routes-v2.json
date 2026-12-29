@@ -1,0 +1,192 @@
+{
+  "rules": {
+    "version": 2,
+    "apps": [
+      {
+        "app": "org.example.allowlist",
+        "mode": "limit",
+        "sites": [
+          "10.0.0.8",
+          "fd00::8",
+          "fe80::8",
+          "100.64.0.8",
+          "10.42.0.8",
+          "198.51.100.8",
+          "peer.example"
+        ],
+        "networks": { "wifi": true, "mobile": false }
+      },
+      {
+        "app": "org.example.denylist",
+        "mode": "except",
+        "sites": [
+          "10.0.0.8",
+          "fd00::8",
+          "fe80::8",
+          "100.64.0.8",
+          "10.42.0.8",
+          "198.51.100.8",
+          "peer.example"
+        ]
+      }
+    ]
+  },
+  "uids": {
+    "10001": ["org.example.allowlist"],
+    "10002": ["org.example.denylist"],
+    "10003": ["org.example.unmatched"],
+    "10004": ["org.example.unmatched", "org.example.denylist", "org.example.allowlist"]
+  },
+  "cases": [
+    { "name": "listed LAN", "uid": 10001, "destination": "10.0.0.8:443", "expect": "direct" },
+    {
+      "name": "same LAN peer is excepted",
+      "uid": 10002,
+      "destination": "10.0.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "listed public",
+      "uid": 10001,
+      "destination": "198.51.100.8:443",
+      "expect": "direct"
+    },
+    {
+      "name": "same public peer is excepted",
+      "uid": 10002,
+      "destination": "198.51.100.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "listed private IPv6",
+      "uid": 10001,
+      "destination": "[fd00::8]:443",
+      "expect": "direct"
+    },
+    {
+      "name": "listed link-local IPv6 is excepted",
+      "uid": 10002,
+      "destination": "[fe80::8]:443",
+      "expect": "drop"
+    },
+    { "name": "listed tailnet", "uid": 10001, "destination": "100.64.0.8:443", "expect": "vpn" },
+    {
+      "name": "same tailnet peer is excepted",
+      "uid": 10002,
+      "destination": "100.64.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "listed subnet route",
+      "uid": 10001,
+      "destination": "10.42.0.8:443",
+      "expect": "vpn"
+    },
+    {
+      "name": "listed subnet route is excepted",
+      "uid": 10002,
+      "destination": "10.42.0.8:443",
+      "expect": "drop"
+    },
+    { "name": "unknown LAN name", "uid": 10001, "destination": "10.0.0.9:443", "expect": "drop" },
+    {
+      "name": "unknown LAN name outside denylist",
+      "uid": 10002,
+      "destination": "10.0.0.9:443",
+      "expect": "direct"
+    },
+    {
+      "name": "visible LAN name",
+      "uid": 10001,
+      "destination": "10.0.0.9:443",
+      "name_on_flow": "sub.peer.example",
+      "expect": "direct"
+    },
+    {
+      "name": "visible tailnet name",
+      "uid": 10001,
+      "destination": "100.64.0.9:443",
+      "name_on_flow": "peer.example",
+      "expect": "vpn_dial"
+    },
+    {
+      "name": "visible tailnet name on denylist",
+      "uid": 10002,
+      "destination": "100.64.0.9:443",
+      "name_on_flow": "peer.example",
+      "expect": "drop"
+    },
+    {
+      "name": "name rule may not bypass missing VPN dialer",
+      "uid": 10001,
+      "destination": "100.64.0.9:443",
+      "name_on_flow": "peer.example",
+      "no_vpn_dial": true,
+      "expect": "drop"
+    },
+    {
+      "name": "listed LAN denied on mobile",
+      "uid": 10001,
+      "destination": "10.0.0.8:443",
+      "medium": "mobile",
+      "expect": "drop"
+    },
+    {
+      "name": "listed tailnet denied on mobile",
+      "uid": 10001,
+      "destination": "100.64.0.8:443",
+      "medium": "mobile",
+      "expect": "drop"
+    },
+    {
+      "name": "known app without rule",
+      "uid": 10003,
+      "destination": "10.0.0.8:443",
+      "expect": "direct"
+    },
+    {
+      "name": "resolved system resolver",
+      "uid": 1051,
+      "destination": "10.0.0.9:853",
+      "expect": "direct"
+    },
+    {
+      "name": "application encrypted DNS has its own verdict",
+      "uid": 10001,
+      "destination": "10.0.0.9:853",
+      "expect": "drop"
+    },
+    {
+      "name": "listed UDP resolver",
+      "uid": 10001,
+      "destination": "10.0.0.8:53",
+      "udp": true,
+      "expect": "direct"
+    },
+    {
+      "name": "unlisted UDP resolver",
+      "uid": 10001,
+      "destination": "10.0.0.9:53",
+      "udp": true,
+      "expect": "drop"
+    },
+    {
+      "name": "an unresolved UID fails closed on LAN",
+      "uid": -1,
+      "destination": "10.0.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "an unresolved UID fails closed on the VPN",
+      "uid": -1,
+      "destination": "100.64.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "partially permissive shared UID still denies",
+      "uid": 10004,
+      "destination": "10.0.0.8:443",
+      "expect": "drop"
+    }
+  ]
+}
