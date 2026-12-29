@@ -26,6 +26,11 @@ pub async fn firewall_snapshot() -> Answer {
 }
 
 #[tauri::command]
+pub async fn firewall_activity(filter: palladium_host::ActivityFilter) -> Answer {
+    ask(Call::FirewallActivity(filter)).await
+}
+
+#[tauri::command]
 pub async fn firewall_change(operation: FirewallOperation) -> Answer {
     ask(Call::FirewallChange(operation)).await
 }

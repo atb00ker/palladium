@@ -1,6 +1,7 @@
 //! The nftables ruleset for a policy, as text for `nft -f`. The whole `inet palladium` table is
 //! replaced in one transaction; nothing outside it is touched (ADR-003).
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::IpAddr;
 
@@ -9,12 +10,13 @@ use crate::state::{MIN_TTL, Resolved, Routes, TAILNET};
 use palladium_firewall::rules::{App, Mode, Network, Policy};
 
 pub const TABLE: &str = "inet palladium";
-/// Packets of user processes whose cgroup the table does not know yet; no `bypass`, so they
-/// wait (and are dropped) while the helper is down.
+/// Packets of user processes whose cgroup the table does not know yet. A restrictive
+/// policy drops them while the helper is down.
 pub const CLASSIFY_QUEUE: u16 = 43100;
 /// DNS answers; with `bypass`, so DNS keeps working while the helper is down.
 pub const DNS_QUEUE: u16 = 43101;
 pub const LOG_GROUP: u16 = 43100;
+pub const ALLOWED_LOG_GROUP: u16 = 43101;
 /// The cgroup levels the table matches on. A deeper cgroup is matched by its ancestor at the
 /// deepest level.
 pub const LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
@@ -30,6 +32,8 @@ pub struct Inputs<'a> {
     pub resolved: &'a [Resolved],
     /// The first user ID of people (`UID_MIN`); lower IDs are system services.
     pub uid_min: u32,
+    pub allowed_activity: bool,
+    pub activity_apps: &'a BTreeMap<u64, (String, String)>,
 }
 
 /// The cgroup path the table keys a cgroup on, and its level; `None` when nftables cannot
@@ -162,11 +166,63 @@ fn networks(list: &[Network], ipv4: bool) -> Vec<String> {
         .collect()
 }
 
+const ALLOWED_LOG: &str = "log prefix \"palladium allowed";
+
+fn activity_chain(text: &mut String, inputs: &Inputs<'_>) {
+    let mut maps: Vec<Vec<String>> = vec![Vec::new(); *LEVELS.end() + 1];
+    for (&id, (path, _)) in inputs.activity_apps {
+        if let Some((path, level)) = key(path) {
+            maps[level].push(format!("\"{path}\" : jump capture{id}"));
+            let _ = writeln!(
+                text,
+                "\tchain capture{id} {{ {ALLOWED_LOG} {id}\" group {ALLOWED_LOG_GROUP} snaplen 128 queue-threshold 1 accept; }}"
+            );
+        }
+    }
+    for level in LEVELS {
+        let _ = writeln!(
+            text,
+            "\tmap activity{level} {{\n\t\ttype cgroupsv2 : verdict"
+        );
+        if !maps[level].is_empty() {
+            let _ = writeln!(text, "\t\telements = {{ {} }}", maps[level].join(", "));
+        }
+        text.push_str("\t}\n");
+    }
+    let _ = writeln!(
+        text,
+        "\tchain activity {{\n\t\ttype filter hook output priority filter + 1; policy accept;\n\t\tmeta skuid >= {} ct state new ct direction original ct original packets 1 jump capture\n\t}}\n\tchain capture {{",
+        inputs.uid_min
+    );
+    for level in LEVELS.rev() {
+        let _ = writeln!(
+            text,
+            "\t\tsocket cgroupv2 level {level} vmap @activity{level}"
+        );
+    }
+    let _ = writeln!(
+        text,
+        "\t\t{ALLOWED_LOG}\" group {ALLOWED_LOG_GROUP} snaplen 128 queue-threshold 1\n\t}}"
+    );
+}
+
+pub fn add_activity_app(path: &str, id: u64) -> Option<String> {
+    let (path, level) = key(path)?;
+    Some(format!(
+        "add chain {TABLE} capture{id}\nadd rule {TABLE} capture{id} {ALLOWED_LOG} {id}\" group {ALLOWED_LOG_GROUP} snaplen 128 queue-threshold 1 accept\nadd element {TABLE} activity{level} {{ \"{path}\" : jump capture{id} }}\n"
+    ))
+}
+
 /// The whole table. It first creates the table, so the delete always finds one, then replaces
 /// it; `nft -f` runs the file as one transaction.
 pub fn generate(inputs: &Inputs<'_>) -> String {
     let policy = inputs.policy;
     let mut text = format!("table {TABLE}\ndelete table {TABLE}\ntable {TABLE} {{\n");
+    if inputs.allowed_activity {
+        // The later hook sees new connections still standing after filtering. NFLOG never
+        // pauses a packet for userspace, even when the daemon has gone away.
+        activity_chain(&mut text, inputs);
+    }
     if !needs_attribution(policy) {
         text.push_str("}\n");
         return text;
@@ -245,7 +301,7 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
     for (index, app) in policy.apps.iter().enumerate() {
         app_chain(&mut text, index, app);
     }
-    output_chain(&mut text, inputs.uid_min);
+    output_chain(&mut text, inputs.uid_min, restrictive(policy));
     if needs_dns(policy) {
         text.push_str(concat!(
             "\tchain dns {\n",
@@ -328,7 +384,7 @@ fn app_chain(text: &mut String, index: usize, app: &App) {
 
 /// The filter: always-open traffic first, then each cgroup level's verdict map, then the queue
 /// for user processes in cgroups the table does not know yet.
-fn output_chain(text: &mut String, uid_min: u32) {
+fn output_chain(text: &mut String, uid_min: u32, restrictive: bool) {
     text.push_str(concat!(
         "\tchain output {\n",
         "\t\ttype filter hook output priority filter; policy accept;\n",
@@ -350,9 +406,10 @@ fn output_chain(text: &mut String, uid_min: u32) {
     for level in LEVELS.rev() {
         let _ = writeln!(text, "\t\tsocket cgroupv2 level {level} vmap @apps{level}");
     }
+    let bypass = if restrictive { "" } else { " bypass" };
     let _ = writeln!(
         text,
-        "\t\tmeta skuid >= {uid_min} queue num {CLASSIFY_QUEUE}"
+        "\t\tmeta skuid >= {uid_min} queue num {CLASSIFY_QUEUE}{bypass}"
     );
     text.push_str("\t}\n");
 }
@@ -419,6 +476,8 @@ mod tests {
             cgroups: &[],
             resolved: &[],
             uid_min: 1000,
+            allowed_activity: false,
+            activity_apps: &BTreeMap::new(),
         });
         assert_eq!(
             text,
@@ -473,6 +532,8 @@ mod tests {
             cgroups: &cgroups,
             resolved: &resolved,
             uid_min: 1000,
+            allowed_activity: false,
+            activity_apps: &BTreeMap::new(),
         });
         assert!(
             text.contains("elements = { 100.64.0.0/10, 10.20.0.0/16 }"),

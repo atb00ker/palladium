@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
+use palladium_firewall::contract::ActivityChange;
 use palladium_firewall::packet::Answer;
 use palladium_firewall::rules::{Network, Policy, Reason, Rules, same_app};
 
@@ -19,7 +20,6 @@ use palladium_firewall::rules::{Network, Policy, Reason, Rules, same_app};
 const MAX_RESOLVED: usize = 8192;
 /// Domain entries live at least this long, whatever the record's TTL.
 pub const MIN_TTL: u64 = 60;
-const ACTIVITY: &str = "activity.json";
 /// The tailnet's own addresses.
 pub const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
 
@@ -89,7 +89,7 @@ pub struct State<E> {
     damaged: Option<Damage>,
     resolved: HashMap<(IpAddr, String), Instant>,
     pub enforcer: E,
-    activity: Activity,
+    pub activity: Activity,
 }
 
 pub type Shared<E> = Arc<Mutex<State<E>>>;
@@ -199,7 +199,7 @@ impl<E: Enforcer> State<E> {
         let (SavedPolicy { rules, on }, damaged) = saved_policy(&options.rules)?;
         let policy = enforced(&rules, on)
             .map_err(|error| format!("{}: {error}", options.rules.display()))?;
-        let activity = Activity::load(&options.state.join(ACTIVITY), unix_now());
+        let activity = Activity::open(&options.state);
         let mut state = Self {
             options,
             rules,
@@ -274,24 +274,28 @@ impl<E: Enforcer> State<E> {
     /// Applies a change. One made at the device is saved at once; one from a remote session is
     /// undone after the confirmation window unless confirmed.
     fn change(&mut self, rules: Rules, on: bool, local: bool) -> Result<Changed, String> {
-        let previous = (self.rules.clone(), self.on);
+        let previous_at_start = (self.rules.clone(), self.on);
         self.apply(rules, on)?;
         if local {
             if let Err(error) = self.save() {
-                return match self.apply(previous.0, previous.1) {
+                return match self.apply(previous_at_start.0, previous_at_start.1) {
                     Ok(()) => Err(error),
                     Err(restore) => Err(format!(
                         "{error}. Restoring the previous kernel policy also failed: {restore}"
                     )),
                 };
             }
-            self.dropped |= self.pending.take().is_some();
+            let previous = self
+                .pending
+                .take()
+                .map(|pending| (pending.previous, pending.previous_on));
+            self.dropped |= previous.is_some();
+            self.record_change(previous.as_ref().unwrap_or(&previous_at_start));
             return Ok(Changed { pending: None });
         }
-        let (previous, previous_on) = self
-            .pending
-            .take()
-            .map_or(previous, |pending| (pending.previous, pending.previous_on));
+        let (previous, previous_on) = self.pending.take().map_or(previous_at_start, |pending| {
+            (pending.previous, pending.previous_on)
+        });
         self.dropped = false;
         self.pending = Some(Pending {
             previous,
@@ -320,6 +324,19 @@ impl<E: Enforcer> State<E> {
         self.save()
     }
 
+    fn record_change(&self, previous: &(Rules, bool)) {
+        if previous.0 != self.rules {
+            self.activity.change(ActivityChange::Rules);
+        }
+        if previous.1 != self.on {
+            self.activity.change(if self.on {
+                ActivityChange::FirewallOn
+            } else {
+                ActivityChange::FirewallOff
+            });
+        }
+    }
+
     fn confirm(&mut self) -> Result<(), String> {
         if self.pending.is_none() {
             return Err(if self.dropped {
@@ -329,7 +346,9 @@ impl<E: Enforcer> State<E> {
             });
         }
         self.save()?;
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            self.record_change(&(pending.previous, pending.previous_on));
+        }
         Ok(())
     }
 
@@ -417,7 +436,9 @@ impl<E: Enforcer> State<E> {
                 Ok(()) => Response::success(Changed { pending: None }),
                 Err(error) => Response::failure(error),
             },
-            Request::Activity => Response::success(self.activity.list(unix_now())),
+            Request::Activity { .. } | Request::SetActivity { .. } | Request::ClearActivity => {
+                Response::failure("Activity requests are handled by the storage worker.")
+            }
         }
     }
 
@@ -464,15 +485,7 @@ impl<E: Enforcer> State<E> {
         };
         let domain = self.domain(destination);
         self.activity
-            .record(&app, destination, domain, reason, unix_now());
-    }
-
-    pub fn save_activity(&mut self) {
-        if self.activity.changed
-            && let Err(error) = self.activity.save(&self.options.state.join(ACTIVITY))
-        {
-            tracing::warn!(%error, "firewall.activity.save_failed");
-        }
+            .connection(&app, destination, domain, Some(reason));
     }
 
     pub fn forget_expired(&mut self) {

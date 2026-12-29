@@ -1,6 +1,7 @@
 //! What the helper reads from and runs on the host: `nft`, `ip`, the kernel and cgroup
 //! requirements, `UID_MIN`, and logind's view of the caller's session.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -158,6 +159,47 @@ fn ip(arguments: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// A local snapshot for reporting default network changes. Activity only stores the event type.
+pub fn default_routes() -> Option<[BTreeSet<String>; 2]> {
+    Some([
+        route_identity(&ip(&["-4", "-j", "route", "show", "default"]))?,
+        route_identity(&ip(&["-6", "-j", "route", "show", "default"]))?,
+    ])
+}
+
+fn route_identity(json: &str) -> Option<BTreeSet<String>> {
+    let routes = serde_json::from_str::<Vec<serde_json::Value>>(json).ok()?;
+    routes
+        .into_iter()
+        .map(|route| {
+            // A router advertisement's lifetime counts down while its route stays the same.
+            let route = route.as_object()?;
+            let next_hop = [
+                "type", "gateway", "via", "dev", "metric", "nhid", "nexthops",
+            ]
+            .map(|field| route.get(field));
+            serde_json::to_string(&next_hop).ok()
+        })
+        .collect()
+}
+
+pub fn vpn_links() -> Option<BTreeSet<String>> {
+    let links = ip(&["-j", "-details", "link", "show", "up"]);
+    let links = serde_json::from_str::<Vec<serde_json::Value>>(&links).ok()?;
+    Some(
+        links
+            .iter()
+            .filter(|link| {
+                matches!(
+                    link["linkinfo"]["info_kind"].as_str(),
+                    Some("tun" | "wireguard" | "xfrm" | "ipsec" | "ovpn")
+                )
+            })
+            .filter_map(|link| link["ifname"].as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
 /// The subnet of every address in `ip -j address`, with its interface.
 pub fn parse_addresses(json: &str) -> Vec<(String, Network)> {
     let Ok(serde_json::Value::Array(links)) = serde_json::from_str::<serde_json::Value>(json)
@@ -277,6 +319,15 @@ pub fn local_session(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_lifetime_refresh_is_not_a_network_change() {
+        let first = r#"[{"gateway":"fe80::1","dev":"eth0","protocol":"ra","expires":600}]"#;
+        let refresh = r#"[{"gateway":"fe80::1","dev":"eth0","protocol":"ra","expires":400}]"#;
+        let replaced = r#"[{"gateway":"fe80::2","dev":"eth0","protocol":"ra","expires":600}]"#;
+        assert_eq!(route_identity(first), route_identity(refresh));
+        assert_ne!(route_identity(first), route_identity(replaced));
+    }
 
     #[test]
     fn kernel_versions() {

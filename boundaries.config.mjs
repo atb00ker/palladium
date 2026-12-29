@@ -29,6 +29,7 @@ export default {
       only: [
         "palladium-firewall",
         "nix",
+        "rusqlite",
         "serde",
         "serde_json",
         "tempfile",

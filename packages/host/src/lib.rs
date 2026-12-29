@@ -11,6 +11,7 @@ mod service;
 pub use call::{Call, Failure, PathKind};
 pub use client::{ask, is_sandboxed};
 pub use firewall::Operation as FirewallOperation;
+pub use palladium_firewall::contract::ActivityFilter;
 pub use service::serve;
 
 const NAME: &str = "io.github.atb00ker.PalladiumHost";

@@ -1,189 +1,769 @@
-//! Blocked attempts for the Activity list: repeats of the same app, destination and reason fold
-//! into one entry; at most 1000 entries and 7 days; kept on the device only.
+//! Private, bounded Activity storage. Packet handling offers events without waiting for the
+//! database. A single worker owns SQLite and reserves space for blocks separately.
 
+use std::borrow::Cow;
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use palladium_firewall::contract::ActivityEntry as Entry;
-
+use palladium_firewall::contract::{
+    Activity as View, ActivityChange, ActivityEntry, ActivityFilter, ActivityKind,
+    ActivitySettings, ConnectionEntry,
+};
 use palladium_firewall::rules::Reason;
+use rusqlite::{Connection, Error, ErrorCode, params};
 
-pub const MAX_ENTRIES: usize = 1000;
-pub const MAX_AGE: u64 = 7 * 24 * 60 * 60;
+use crate::state::unix_now;
 
-#[derive(Debug, Default)]
+const DATABASE: &str = "activity.sqlite";
+const LEGACY_DATABASE: &str = "activity.json";
+const SETTINGS: &str = "activity-settings.json";
+const MAX_BLOCKED: i64 = 1000;
+const MAX_ALLOWED: i64 = 2000;
+const MAX_CHANGES: i64 = 256;
+const MAX_PAGE: u32 = 2048;
+const MAX_APP_BYTES: usize = 256;
+const MAX_DOMAIN_BYTES: usize = 253;
+const POLL: Duration = Duration::from_millis(100);
+const UNAVAILABLE: &str = "Firewall activity storage is unavailable.";
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS events (
+        kind INTEGER NOT NULL,
+        app TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        domain TEXT,
+        count INTEGER NOT NULL,
+        first INTEGER NOT NULL,
+        last INTEGER NOT NULL,
+        PRIMARY KEY (kind, app, destination, detail)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS events_recent ON events(kind, last DESC);
+";
+
+#[derive(Clone, Debug)]
 pub struct Activity {
-    entries: Vec<Entry>,
-    pub changed: bool,
+    important: SyncSender<Stamped>,
+    allowed: SyncSender<Stamped>,
+    commands: SyncSender<(Command, SyncSender<Result<View, String>>)>,
+    generation: Arc<AtomicU64>,
+    settings: Arc<Mutex<ActivitySettings>>,
+    directory: PathBuf,
+}
+
+#[derive(Debug)]
+struct Stamped {
+    generation: u64,
+    event: Event,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyEntry {
+    #[serde(flatten)]
+    connection: ConnectionEntry,
+    reason: Reason,
+}
+
+#[derive(Debug)]
+enum Event {
+    Allowed(ConnectionEntry),
+    Blocked(ConnectionEntry, Reason),
+    Change(ActivityChange, u64),
+}
+
+enum Command {
+    List(ActivityFilter),
+    Clear,
 }
 
 impl Activity {
-    pub fn load(path: &Path, now: u64) -> Self {
-        let entries = fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes).ok())
-            .unwrap_or_default();
-        let mut activity = Self {
-            entries,
-            changed: false,
-        };
-        activity.trim(now);
-        activity
+    pub fn open(directory: &Path) -> Self {
+        let (important, important_rx) = mpsc::sync_channel(1024);
+        let (allowed, allowed_rx) = mpsc::sync_channel(512);
+        let (commands, commands_rx) = mpsc::sync_channel(16);
+        let generation = Arc::new(AtomicU64::new(0));
+        let current = Arc::clone(&generation);
+        let settings = Arc::new(Mutex::new(settings_from(directory)));
+        let current_settings = Arc::clone(&settings);
+        let directory = directory.to_owned();
+        let db_path = directory.clone();
+        let _ = std::thread::Builder::new()
+            .name("activity-db".into())
+            .spawn(move || {
+                Worker::new(db_path, current, current_settings).run(
+                    &important_rx,
+                    &allowed_rx,
+                    &commands_rx,
+                );
+            });
+
+        Self {
+            important,
+            allowed,
+            commands,
+            generation,
+            settings,
+            directory,
+        }
     }
 
-    pub fn record(
-        &mut self,
+    fn send(&self, sender: &SyncSender<Stamped>, event: Event) {
+        let _ = sender.try_send(Stamped {
+            generation: self.generation.load(Ordering::Acquire),
+            event,
+        });
+    }
+
+    pub fn connection(
+        &self,
         app: &str,
         destination: IpAddr,
         domain: Option<String>,
-        reason: Reason,
-        now: u64,
+        reason: Option<Reason>,
     ) {
-        self.changed = true;
-        if let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry.app == app && entry.destination == destination && entry.reason == reason
-        }) {
-            entry.count += 1;
-            entry.last = now;
-            if domain.is_some() {
-                entry.domain = domain;
-            }
-        } else {
-            self.entries.push(Entry {
-                app: app.into(),
-                destination,
-                domain,
-                reason,
-                count: 1,
-                first: now,
-                last: now,
-            });
-        }
-        self.trim(now);
-    }
-
-    /// Moves entries to the program an app runs now, so they stay with its rule.
-    #[cfg(any(windows, test))]
-    pub fn rename(&mut self, current: impl Fn(&str) -> Option<String>) {
-        for mut entry in std::mem::take(&mut self.entries) {
-            if let Some(app) = current(&entry.app)
-                && app != entry.app
-            {
-                entry.app = app;
-                self.changed = true;
-            }
-            let same = self.entries.iter_mut().find(|one| {
-                one.app == entry.app
-                    && one.destination == entry.destination
-                    && one.reason == entry.reason
-            });
-            if let Some(one) = same {
-                one.count += entry.count;
-                one.first = one.first.min(entry.first);
-                one.last = one.last.max(entry.last);
-                one.domain = one.domain.take().or(entry.domain);
-            } else {
-                self.entries.push(entry);
-            }
+        let now = unix_now();
+        let connection = ConnectionEntry {
+            app: limited(app, MAX_APP_BYTES).to_owned(),
+            destination,
+            domain: domain.map(|mut name| {
+                name.truncate(name.floor_char_boundary(MAX_DOMAIN_BYTES));
+                name
+            }),
+            count: 1,
+            first: now,
+            last: now,
+        };
+        match reason {
+            Some(reason) => self.send(&self.important, Event::Blocked(connection, reason)),
+            None => self.send(&self.allowed, Event::Allowed(connection)),
         }
     }
 
-    /// Drops entries older than seven days, then the least recent ones beyond the cap.
-    fn trim(&mut self, now: u64) {
-        self.entries
-            .retain(|entry| now.saturating_sub(entry.last) <= MAX_AGE);
-        if self.entries.len() > MAX_ENTRIES {
-            self.entries
-                .sort_by_key(|entry| std::cmp::Reverse(entry.last));
-            self.entries.truncate(MAX_ENTRIES);
+    pub fn change(&self, change: ActivityChange) {
+        self.send(&self.important, Event::Change(change, unix_now()));
+    }
+
+    pub fn list(&self, filter: ActivityFilter) -> Result<View, String> {
+        if filter
+            .search
+            .as_ref()
+            .is_some_and(|search| search.len() > 256)
+        {
+            return Err("Use fewer than 257 bytes to filter firewall activity.".into());
         }
+        self.request(Command::List(filter))
     }
 
-    /// Most recent first.
-    pub fn list(&mut self, now: u64) -> Vec<Entry> {
-        self.trim(now);
-        let mut entries = self.entries.clone();
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last));
-        entries
-    }
-
-    /// Writes the list with a rename, so a crash leaves the old or the new file.
-    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, serde_json::to_vec(&self.entries)?)?;
-        fs::rename(&temporary, path)?;
-        self.changed = false;
+    pub fn set_settings(&self, settings: ActivitySettings) -> Result<(), String> {
+        save_settings(&self.directory, settings).map_err(|_| UNAVAILABLE.to_owned())?;
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
         Ok(())
     }
+
+    pub fn clear(&self) -> Result<View, String> {
+        self.request(Command::Clear)
+    }
+
+    fn request(&self, command: Command) -> Result<View, String> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.commands
+            .try_send((command, reply))
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| UNAVAILABLE.to_owned())?
+    }
+}
+
+pub fn settings_from(directory: &Path) -> ActivitySettings {
+    match fs::read(directory.join(SETTINGS)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ActivitySettings::default(),
+        result => result
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ActivitySettings>(&bytes).ok())
+            .and_then(|settings| settings.validate().ok())
+            .unwrap_or(ActivitySettings {
+                allowed: false,
+                ..ActivitySettings::default()
+            }),
+    }
+}
+
+fn save_settings(directory: &Path, settings: ActivitySettings) -> std::io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(&serde_json::to_vec(&settings)?)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(directory.join(SETTINGS))?;
+    Ok(())
+}
+
+struct Worker {
+    directory: PathBuf,
+    database: Option<Connection>,
+    generation: Arc<AtomicU64>,
+    settings: Arc<Mutex<ActivitySettings>>,
+    recovered: bool,
+}
+
+impl Worker {
+    fn new(
+        directory: PathBuf,
+        generation: Arc<AtomicU64>,
+        settings: Arc<Mutex<ActivitySettings>>,
+    ) -> Self {
+        Self {
+            settings,
+            directory,
+            database: None,
+            generation,
+            recovered: false,
+        }
+    }
+
+    fn settings(&self) -> ActivitySettings {
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn run(
+        mut self,
+        important: &Receiver<Stamped>,
+        allowed: &Receiver<Stamped>,
+        commands: &Receiver<(Command, SyncSender<Result<View, String>>)>,
+    ) {
+        let mut last_trim = std::time::Instant::now();
+        loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            let events = important
+                .try_iter()
+                .take(128)
+                .chain(allowed.try_iter().take(128))
+                .filter(|item| item.generation == generation)
+                .map(|item| item.event)
+                .collect::<Vec<_>>();
+            if !events.is_empty() || last_trim.elapsed() >= Duration::from_secs(60) {
+                let settings = self.settings();
+                let _ = self.use_db(|db| store(db, events, settings, unix_now(), false));
+                last_trim = std::time::Instant::now();
+            }
+            match commands.recv_timeout(POLL) {
+                Ok((command, reply)) => {
+                    let _ = reply.send(self.command(command));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Result<View, String> {
+        let filter = match command {
+            Command::List(filter) => filter,
+            Command::Clear => {
+                self.use_db(|db| {
+                    db.execute_batch("DELETE FROM events;")?;
+                    Ok(())
+                })?;
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                ActivityFilter::default()
+            }
+        };
+
+        let settings = self.settings();
+        let entries = self.use_db(|db| {
+            trim(db, settings, unix_now())?;
+            list(db, &filter)
+        })?;
+        Ok(View {
+            entries,
+            settings,
+            recovered: self.recovered,
+        })
+    }
+
+    fn use_db<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, String> {
+        if self.database.is_none() {
+            let damaged = self.directory.join("activity.sqlite.damaged");
+            self.recovered |= damaged.exists();
+            let path = self.directory.join(DATABASE);
+            match self.open_database(&path) {
+                Ok(database) => self.database = Some(database),
+                Err(error) if corrupt(&error) => {
+                    // Preserve one damaged copy. Rollback files contain the same private data.
+                    fs::rename(&path, damaged).map_err(|_| UNAVAILABLE.to_owned())?;
+                    match fs::remove_file(self.directory.join("activity.sqlite-journal")) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(_) => return Err(UNAVAILABLE.to_owned()),
+                    }
+                    self.recovered = true;
+                    self.database = self.open_database(&path).ok();
+                }
+                Err(_) => return Err(UNAVAILABLE.into()),
+            }
+        }
+        let Some(database) = &mut self.database else {
+            return Err(UNAVAILABLE.into());
+        };
+        match operation(database) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if corrupt(&error) {
+                    self.database = None;
+                }
+                Err(UNAVAILABLE.into())
+            }
+        }
+    }
+
+    fn open_database(&self, path: &Path) -> rusqlite::Result<Connection> {
+        let mut database = open(path)?;
+        let legacy = self.directory.join(LEGACY_DATABASE);
+        let version: u32 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            let entries = fs::File::open(&legacy)
+                .ok()
+                .filter(|file| {
+                    file.metadata()
+                        .is_ok_and(|metadata| metadata.len() <= 8 * 1024 * 1024)
+                })
+                .and_then(|file| serde_json::from_reader::<_, Vec<LegacyEntry>>(file).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .take(MAX_BLOCKED as usize)
+                .map(|entry| Event::Blocked(entry.connection, entry.reason))
+                .collect();
+            store(&mut database, entries, self.settings(), unix_now(), true)?;
+        }
+        let _ = fs::remove_file(legacy);
+        Ok(database)
+    }
+}
+
+fn corrupt(error: &Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
+        return Err(Error::InvalidPath(path.to_owned()));
+    }
+    db.execute_batch(
+        "PRAGMA page_size = 4096; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+    )?;
+    db.pragma_update(None, "max_page_count", MAX_PAGE)?;
+    let check: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if check != "ok" {
+        return Err(Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+    }
+    db.execute_batch(SCHEMA)?;
+    Ok(db)
+}
+
+fn kind_id(kind: ActivityKind) -> i64 {
+    match kind {
+        ActivityKind::Allowed => 0,
+        ActivityKind::Blocked => 1,
+        ActivityKind::Change => 2,
+    }
+}
+
+fn json_name(value: impl serde::Serialize) -> rusqlite::Result<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or(Error::InvalidQuery)
+}
+
+fn store(
+    db: &mut Connection,
+    events: Vec<Event>,
+    settings: ActivitySettings,
+    now: u64,
+    migrate: bool,
+) -> rusqlite::Result<()> {
+    let transaction = db.transaction()?;
+    {
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(kind, app, destination, detail) DO UPDATE SET
+                 count = min(count + excluded.count, 2147483647),
+                 first = min(first, excluded.first),
+                 last = max(last, excluded.last),
+                 domain = coalesce(excluded.domain, domain)",
+        )?;
+        for event in events {
+            let (kind, connection, detail) = match event {
+                Event::Allowed(connection) if settings.allowed => {
+                    (ActivityKind::Allowed, connection, String::new())
+                }
+                Event::Allowed(_) => continue,
+                Event::Blocked(connection, reason) => {
+                    (ActivityKind::Blocked, connection, json_name(reason)?)
+                }
+                Event::Change(change, at) => {
+                    insert.execute(params![
+                        kind_id(ActivityKind::Change),
+                        "",
+                        "",
+                        json_name(change)?,
+                        None::<String>,
+                        1,
+                        db_time(at),
+                        db_time(at)
+                    ])?;
+                    continue;
+                }
+            };
+            let app = display_text(&connection.app, MAX_APP_BYTES);
+            let domain = connection
+                .domain
+                .as_deref()
+                .map(|domain| display_text(domain, MAX_DOMAIN_BYTES));
+            insert.execute(params![
+                kind_id(kind),
+                app.as_ref(),
+                connection.destination.to_string(),
+                detail,
+                domain.as_deref(),
+                db_time(connection.count.min(2147483647)),
+                db_time(connection.first),
+                db_time(connection.last)
+            ])?;
+        }
+    }
+    trim(&transaction, settings, now)?;
+    if migrate {
+        transaction.pragma_update(None, "user_version", 1)?;
+    }
+    transaction.commit()
+}
+
+fn limited(value: &str, max: usize) -> &str {
+    &value[..value.floor_char_boundary(max)]
+}
+
+fn display_text(value: &str, max: usize) -> Cow<'_, str> {
+    let value = limited(value, max);
+    if value.chars().any(char::is_control) {
+        // Process names and imported records reach terminals as well as the desktop.
+        let mut escaped = value.replace(char::is_control, "�");
+        escaped.truncate(escaped.floor_char_boundary(max));
+        Cow::Owned(escaped)
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+fn trim(db: &Connection, settings: ActivitySettings, now: u64) -> rusqlite::Result<()> {
+    let earliest = now.saturating_sub(u64::from(settings.retention_days) * 86_400);
+    db.execute("DELETE FROM events WHERE last < ?1", [db_time(earliest)])?;
+    for (kind, max) in [
+        (ActivityKind::Blocked, MAX_BLOCKED),
+        (ActivityKind::Allowed, MAX_ALLOWED),
+        (ActivityKind::Change, MAX_CHANGES),
+    ] {
+        db.execute(
+            "DELETE FROM events WHERE (kind, app, destination, detail) IN (
+                SELECT kind, app, destination, detail FROM events
+                    WHERE kind = ?1 ORDER BY last DESC, app, destination, detail
+                    LIMIT -1 OFFSET ?2
+            )",
+            params![kind_id(kind), max],
+        )?;
+    }
+    Ok(())
+}
+
+fn list(db: &Connection, filter: &ActivityFilter) -> rusqlite::Result<Vec<ActivityEntry>> {
+    let mut query = db.prepare_cached(
+        "SELECT kind, app, destination, detail, domain, count, first, last FROM events
+         WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR
+            instr(lower(app), lower(?2)) OR instr(destination, ?2) OR
+            instr(lower(coalesce(domain, '')), lower(?2)) OR instr(detail, lower(?2)))
+         ORDER BY last DESC, kind DESC, app, destination LIMIT 512",
+    )?;
+    let records = query.query_map(params![filter.kind.map(kind_id), filter.search], |row| {
+        let kind: i64 = row.get(0)?;
+        let detail: String = row.get(3)?;
+        let count = number(row, 5)?;
+        let first = number(row, 6)?;
+        let last = number(row, 7)?;
+        if kind == kind_id(ActivityKind::Change) {
+            return Ok(ActivityEntry::Change {
+                change: from_name(detail)?,
+                count,
+                first,
+                last,
+            });
+        }
+        let connection = ConnectionEntry {
+            app: row.get(1)?,
+            destination: row
+                .get::<_, String>(2)?
+                .parse()
+                .map_err(|_| Error::InvalidQuery)?,
+            domain: row.get(4)?,
+            count,
+            first,
+            last,
+        };
+        if kind == kind_id(ActivityKind::Allowed) {
+            Ok(ActivityEntry::Allowed { connection })
+        } else {
+            Ok(ActivityEntry::Blocked {
+                connection,
+                reason: from_name(detail)?,
+            })
+        }
+    })?;
+    records.collect()
+}
+
+fn from_name<T: serde::de::DeserializeOwned>(name: String) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(name)).map_err(|_| Error::InvalidQuery)
+}
+
+fn db_time(seconds: u64) -> i64 {
+    i64::try_from(seconds).unwrap_or(i64::MAX)
+}
+
+fn number(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(row.get::<_, i64>(column)?).map_err(|_| Error::InvalidQuery)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command as Process, Stdio};
+    use std::time::Instant;
 
-    #[test]
-    fn follows_an_app_to_its_new_path() {
-        let mut activity = Activity::default();
-        let address: IpAddr = "192.0.2.1".parse().expect("ip");
-        activity.record("/app-1/chat", address, None, Reason::App, 10);
-        activity.record("/app-2/chat", address, None, Reason::App, 20);
-        activity.rename(|_| Some("/app-2/chat".into()));
-        let list = activity.list(20);
-        assert_eq!(list.len(), 1);
-        assert_eq!((list[0].app.as_str(), list[0].count), ("/app-2/chat", 2));
+    fn entry(app: &str, destination: IpAddr, at: u64) -> ConnectionEntry {
+        ConnectionEntry {
+            app: app.into(),
+            destination,
+            domain: Some("example.test".into()),
+            count: 1,
+            first: at,
+            last: at,
+        }
     }
 
     #[test]
-    fn folds_repeats_and_keeps_limits() {
-        let mut activity = Activity::default();
-        let address: IpAddr = "192.0.2.1".parse().expect("ip");
-        activity.record("firefox", address, None, Reason::Sites, 10);
-        activity.record(
-            "firefox",
-            address,
-            Some("example.com".into()),
-            Reason::Sites,
-            20,
-        );
-        activity.record("firefox", address, None, Reason::App, 30);
-        let list = activity.list(30);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[1].count, 2);
-        assert_eq!((list[1].first, list[1].last), (10, 20));
-        assert_eq!(list[1].domain.as_deref(), Some("example.com"));
+    fn display_text_replaces_controls_without_exceeding_the_byte_limit() {
+        assert_eq!(display_text("/app/\u{1b}[1m", 256), "/app/�[1m");
+        assert_eq!(display_text("a\u{1b}\u{1b}", 4), "a�");
+    }
 
-        for index in 0..1100u32 {
-            activity.record(
-                "app",
-                IpAddr::from(index.to_be_bytes()),
-                None,
-                Reason::App,
-                100 + u64::from(index),
+    #[test]
+    fn folds_repeats_and_bounds_allowed_separately_from_blocks() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join(DATABASE);
+        let mut db = open(&path).expect("database");
+        let (old, now) = (1, 2 * 86_400);
+        let destination = "192.0.2.17".parse().expect("address");
+        let settings = ActivitySettings::default();
+        let events = [
+            Event::Blocked(entry("blocked", destination, old), Reason::App),
+            Event::Allowed(entry("allowed", destination, old)),
+            Event::Allowed(entry("allowed", destination, now)),
+        ];
+        store(&mut db, Vec::from(events), settings, now, false).expect("store");
+        let filter = ActivityFilter {
+            kind: Some(ActivityKind::Allowed),
+            search: Some("Example.Test".into()),
+        };
+        assert_eq!(
+            list(&db, &filter).expect("filtered activity"),
+            [ActivityEntry::Allowed {
+                connection: ConnectionEntry {
+                    count: 2,
+                    first: old,
+                    ..entry("allowed", destination, now)
+                },
+            }],
+        );
+        for start in (0..3_000u32).step_by(128) {
+            let events = (start..(start + 128).min(3_000))
+                .map(|index| {
+                    let mut connection =
+                        entry(&"🧪".repeat(256), IpAddr::from(index.to_be_bytes()), now);
+                    connection.domain = Some("é".repeat(253));
+                    Event::Allowed(connection)
+                })
+                .collect();
+            store(&mut db, events, settings, now, false).expect("store allowed burst");
+        }
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM events WHERE kind = 0", [], |row| {
+                row.get(0)
+            })
+            .expect("allowed size");
+        assert_eq!(count, MAX_ALLOWED);
+        let blocked = ActivityFilter {
+            kind: Some(ActivityKind::Blocked),
+            ..ActivityFilter::default()
+        };
+        assert_eq!(
+            list(&db, &blocked)
+                .expect("blocked after allowed burst")
+                .len(),
+            1
+        );
+        assert!(fs::metadata(path).expect("database metadata").len() <= u64::from(MAX_PAGE) * 4096);
+        let shorter = ActivitySettings {
+            retention_days: 1,
+            ..settings
+        };
+        trim(&db, shorter, now).expect("trim");
+        assert!(list(&db, &blocked).expect("expired blocks").is_empty());
+    }
+
+    #[test]
+    fn migrates_the_previous_log_and_can_clear_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let now = unix_now();
+        let old_path = directory.path().join(LEGACY_DATABASE);
+        fs::write(
+            &old_path,
+            serde_json::to_vec(&serde_json::json!([{
+                "app": "browser", "destination": "192.0.2.17", "reason": "app", "count": 15,
+                "first": now - 3, "last": now - 1,
+            }]))
+            .expect("legacy entry"),
+        )
+        .expect("legacy file");
+        let activity = Activity::open(directory.path());
+        let view = activity
+            .list(ActivityFilter::default())
+            .expect("migrated activity");
+        assert!(
+            matches!(&view.entries[..], [ActivityEntry::Blocked { connection, reason: Reason::App }]
+            if connection.app == "browser" && connection.count == 15 && connection.first == now - 3)
+        );
+        assert!(!old_path.exists());
+        assert!(activity.clear().expect("clear").entries.is_empty());
+        assert!(
+            activity
+                .list(ActivityFilter::default())
+                .expect("after clear")
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recovers_an_invalid_database_without_touching_rules() {
+        let directory = tempfile::tempdir().expect("directory");
+        let rules = directory.path().join("rules.json");
+        fs::write(&rules, b"rules").expect("rules");
+        fs::write(directory.path().join(DATABASE), b"damaged").expect("damage");
+        let activity = Activity::open(directory.path());
+        let view = activity
+            .list(ActivityFilter::default())
+            .expect("fresh activity");
+        assert!(view.recovered && view.entries.is_empty());
+        assert_eq!(fs::read(&rules).expect("rules"), b"rules");
+        assert_eq!(
+            fs::read(directory.path().join("activity.sqlite.damaged")).expect("damaged copy"),
+            b"damaged"
+        );
+        let database = directory.path().join(DATABASE);
+        assert_eq!(
+            fs::metadata(database)
+                .expect("database")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn interrupt_activity_transaction() {
+        let Some(path) = std::env::var_os("PALLADIUM_TEST_ACTIVITY_CRASH_DB") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let mut db = open(&path).expect("database");
+        db.execute_batch("PRAGMA cache_size = 4;")
+            .expect("cache limit");
+        let transaction = db.transaction().expect("transaction");
+        transaction
+            .execute_batch("DELETE FROM events;")
+            .expect("write transaction");
+        fs::write(path.with_extension("ready"), b"").expect("ready");
+        std::thread::park();
+    }
+
+    #[test]
+    fn sqlite_integrity_survives_repeated_kills_during_writes() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join(DATABASE);
+        let ready = path.with_extension("ready");
+        let mut db = open(&path).expect("database");
+        let now = unix_now();
+        let entries = (0..128u32)
+            .map(|index| {
+                Event::Blocked(
+                    entry(
+                        &"browser".repeat(30),
+                        IpAddr::from(index.to_be_bytes()),
+                        now,
+                    ),
+                    Reason::App,
+                )
+            })
+            .collect();
+        store(&mut db, entries, ActivitySettings::default(), now, false).expect("seed");
+        drop(db);
+        for _ in 0..10 {
+            let mut worker = Process::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "activity::tests::interrupt_activity_transaction"])
+                .env("PALLADIUM_TEST_ACTIVITY_CRASH_DB", &path)
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("writer process");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            worker.kill().expect("kill writer");
+            assert!(!worker.wait().expect("writer status").success());
+            fs::remove_file(&ready).expect("writer entered its transaction");
+            let db = open(&path).expect("reopen after kill");
+            let integrity: String = db
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("integrity check");
+            assert_eq!(integrity, "ok");
+            assert_eq!(
+                list(&db, &ActivityFilter::default())
+                    .expect("committed activity")
+                    .len(),
+                128
             );
         }
-        assert_eq!(activity.list(1200).len(), MAX_ENTRIES);
-        assert!(activity.list(1199 + MAX_AGE + 1).len() < MAX_ENTRIES);
-        assert!(activity.list(2000 + MAX_AGE).is_empty());
-    }
-
-    #[test]
-    fn survives_a_restart() {
-        let directory =
-            std::env::temp_dir().join(format!("palladium-activity-{}", std::process::id()));
-        fs::create_dir_all(&directory).expect("directory");
-        let path = directory.join("activity.json");
-        let mut activity = Activity::default();
-        activity.record(
-            "firefox",
-            "2001:db8::1".parse().expect("ip"),
-            None,
-            Reason::App,
-            50,
-        );
-        activity.save(&path).expect("save");
-        let mut loaded = Activity::load(&path, 60);
-        assert_eq!(loaded.list(60).len(), 1);
-        fs::remove_dir_all(&directory).expect("cleanup");
     }
 }

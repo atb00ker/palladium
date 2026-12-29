@@ -11,20 +11,34 @@ export type FirewallRule = {
   networks?: { wifi: boolean; mobile: boolean };
   skip_exit?: boolean;
 };
-export type FirewallEntry = {
-  app: string;
-  destination: string;
-  domain?: string;
-  reason: "app" | "network" | "sites";
-  count: number;
-  last: number;
+type ConnectionEntry = { app: string; destination: string; domain?: string };
+type ActivityChange = "network" | "vpn_up" | "vpn_down" | "rules" | "firewall_on" | "firewall_off";
+export type FirewallEntry = { count: number; last: number; first: number } & (
+  | ({ kind: "allowed" } & ConnectionEntry)
+  | ({ kind: "blocked"; reason: "app" | "network" | "sites" } & ConnectionEntry)
+  | { kind: "change"; change: ActivityChange }
+);
+export type ActivitySettings = { retention_days: number; allowed: boolean };
+export type ActivityView = {
+  entries: FirewallEntry[];
+  settings: ActivitySettings;
+  recovered: boolean;
 };
+type ActivityFilter = { kind?: FirewallEntry["kind"]; search?: string };
 type Status =
   | { kind: "available"; on: boolean; enforcing: boolean; pending?: number; damaged?: string }
   | { kind: "unavailable" | "stopped" | "permission" | "offline" };
-type Snapshot = { status: Status; rules: FirewallRule[]; activity: FirewallEntry[] };
+type Snapshot = {
+  status: Status;
+  rules: FirewallRule[];
+  activity: ActivityView | null;
+  activity_problem?: string;
+};
 
-type Operation = { op: "put"; rule: FirewallRule } | { op: "enable" | "disable" | "confirm" };
+type Operation =
+  | { op: "put"; rule: FirewallRule }
+  | { op: "set_activity"; settings: ActivitySettings }
+  | { op: "enable" | "disable" | "confirm" | "clear_activity" };
 
 type FirewallContextValue = {
   snapshot: Snapshot | null;
@@ -32,21 +46,29 @@ type FirewallContextValue = {
   problem: string | null;
   refresh: () => Promise<void>;
   change: (operation: Operation) => Promise<boolean>;
+  readActivity: (filter: ActivityFilter) => Promise<ActivityView | null>;
+  isPractice: boolean;
 };
 
 const example: Snapshot = {
   status: { kind: "available", on: true, enforcing: true },
   rules: [{ app: "org.mozilla.firefox", mode: "block" }],
-  activity: [
-    {
-      app: "org.mozilla.firefox",
-      destination: "192.0.2.1",
-      domain: "example.com",
-      reason: "app",
-      count: 1,
-      last: 0,
-    },
-  ],
+  activity: {
+    entries: [
+      {
+        kind: "blocked",
+        app: "org.mozilla.firefox",
+        destination: "192.0.2.1",
+        domain: "example.com",
+        reason: "app",
+        count: 1,
+        first: 0,
+        last: 0,
+      },
+    ],
+    settings: { retention_days: 7, allowed: true },
+    recovered: false,
+  },
 };
 
 const FirewallContext = createContext<FirewallContextValue | null>(null);
@@ -74,6 +96,12 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
     }
   }, [isPractice]);
 
+  const readActivity = useCallback(
+    async (filter: ActivityFilter) =>
+      isPractice ? null : invoke<ActivityView>("firewall_activity", { filter }),
+    [isPractice]
+  );
+
   const change = async (operation: Operation) => {
     if (pending.current) return false;
     if (isPractice) {
@@ -81,6 +109,21 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
         if (operation.op === "put") {
           const rules = current.rules.filter(({ app }) => app !== operation.rule.app);
           return { ...current, rules: [...rules, operation.rule] };
+        }
+        if (operation.op === "set_activity" && current.activity) {
+          return {
+            ...current,
+            activity: {
+              ...current.activity,
+              settings: operation.settings,
+              entries: current.activity.entries.filter(
+                (entry) => operation.settings.allowed || entry.kind !== "allowed"
+              ),
+            },
+          };
+        }
+        if (operation.op === "clear_activity" && current.activity) {
+          return { ...current, activity: { ...current.activity, entries: [] } };
         }
         const on = operation.op !== "disable";
         return { ...current, status: { kind: "available", on, enforcing: on } };
@@ -111,6 +154,8 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
         isBusy,
         refresh,
         change,
+        readActivity,
+        isPractice,
       }}
     >
       {children}
