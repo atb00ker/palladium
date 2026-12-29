@@ -101,12 +101,15 @@ public final class VpnProbe {
 
         click("Firewall");
         openFixtureRuleEditor();
-        click("Block Everything");
-        clickRuleSave();
+        assertEquals("The fixture app must start with its saved site rule", "limit", savedFixtureMode());
+        clickVisibleRuleControl("Block Everything");
+        clickVisibleRuleControl("Save Rule");
+        assertTrue("Saving the rule should return to Palladium's Firewall screen", awaitFirewallScreen());
+        assertEquals("The fixture app must have its saved block rule", "block", savedFixtureMode());
         assertFalse("The updated rule should block the previously allowed destination", connects(PERMITTED));
         click("Activity");
         click("Blocked");
-        assertNotNull("Activity should identify the destination blocked by the new rule", find(PERMITTED));
+        assertFixtureBlockRecorded();
 
         shell("am force-stop " + PACKAGE);
         shell(LAUNCH);
@@ -282,19 +285,43 @@ public final class VpnProbe {
     private void removeFixtureRule() throws IOException, JSONException {
         assertEquals("The fixture app must still have its saved block rule", "block", savedFixtureMode());
         dismissKeyboard();
-        BySelector remove = By.text("Remove Rule").pkg(PACKAGE);
+        clickVisibleRuleControl("Remove Rule");
+        assertTrue("Removing the rule should return to Palladium's Firewall screen", awaitFirewallScreen());
+        assertNull("The saved rules must no longer contain the fixture app", savedFixtureMode());
+    }
+
+    private boolean awaitFirewallScreen() {
+        return Boolean.TRUE.equals(device.wait(current -> PACKAGE.equals(current.getCurrentPackageName())
+            && current.hasObject(By.text("Add Rule").pkg(PACKAGE))
+            && !current.hasObject(By.text("Back").pkg(PACKAGE)), 15_000));
+    }
+
+    private void assertFixtureBlockRecorded() {
+        BySelector appBlock = By.pkg(PACKAGE)
+            .hasChild(By.text(PERMITTED))
+            .hasChild(By.textStartsWith(FIXTURE + " · App blocked"));
+        for (int retry = 0; retry < 2; retry++) {
+            if (device.wait(Until.findObject(appBlock), 2_500) != null) return;
+            // Palladium can deny a connection before Android reports its owner.
+            // Probe with a fresh socket and fail if any attempt reaches the echo server.
+            assertFalse("Each fresh connection should still be blocked", connects(PERMITTED));
+        }
+        assertNotNull("Activity should identify " + PERMITTED + " as blocked by the fixture app rule",
+            device.wait(Until.findObject(appBlock), 15_000));
+    }
+
+    private void clickVisibleRuleControl(String label) {
+        BySelector selector = By.text(label).pkg(PACKAGE);
         int inset = Math.round(24 * InstrumentationRegistry.getInstrumentation()
             .getTargetContext().getResources().getDisplayMetrics().density);
-        boolean clicked = false;
-        for (int attempt = 0; attempt < 5 && !clicked; attempt++) {
+        for (int attempt = 0; attempt < 5; attempt++) {
             try {
-                UiObject2 button = device.findObject(remove);
+                UiObject2 button = device.findObject(selector);
                 if (button != null && !button.isClickable()) button = button.getParent();
                 if (button != null && button.isClickable() && button.isEnabled()
                         && fullyVisible(button, inset)) {
                     // Use the button action so the system navigation bar cannot receive the tap.
-                    clicked = button.getAccessibilityNodeInfo().performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                    if (clicked) break;
+                    if (button.getAccessibilityNodeInfo().performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
                 }
                 UiObject2 page = device.findObject(By.scrollable(true).pkg(PACKAGE));
                 if (page == null) break;
@@ -307,12 +334,7 @@ public final class VpnProbe {
                 // Reacquire the action after the editor moves.
             }
         }
-        assertTrue("The fully visible Remove Rule button should accept its click", clicked);
-        assertTrue("Removing the rule should return to Palladium's Firewall screen",
-            Boolean.TRUE.equals(device.wait(current -> PACKAGE.equals(current.getCurrentPackageName())
-                && current.hasObject(By.text("Add Rule").pkg(PACKAGE))
-                && !current.hasObject(By.text("Back").pkg(PACKAGE)), 15_000)));
-        assertNull("The saved rules must no longer contain the fixture app", savedFixtureMode());
+        throw new AssertionError("The fully visible " + label + " control should accept its click");
     }
 
     private boolean fullyVisible(UiObject2 control, int inset) {
