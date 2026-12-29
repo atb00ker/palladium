@@ -151,8 +151,33 @@ func (e *Engine) SetRules(document string) error {
 // Status returns the engine status as JSON.
 func (e *Engine) Status() (string, error) { return serialize(e.fw.Status()) }
 
-// Activity returns blocked attempts as JSON for the on-device list.
-func (e *Engine) Activity() (string, error) { return serialize(e.fw.Activity()) }
+// Activity returns the private activity view for the requested filter.
+func (e *Engine) Activity(kind, search string) (string, error) {
+	return serialize(e.fw.ActivityView(firewall.ActivityFilter{Kind: firewall.ActivityKind(kind), Search: search}))
+}
+
+func (e *Engine) ActivityRevision() int64 { return e.fw.ActivityRevision() }
+
+func (e *Engine) RecordsAllowed() bool { return e.fw.RecordsAllowed() }
+
+func (e *Engine) SetActivitySettings(days int32, allowed bool) error {
+	return e.fw.SetActivitySettings(firewall.ActivitySettings{RetentionDays: int(days), Allowed: allowed})
+}
+
+func (e *Engine) ClearActivity() error { return e.fw.ClearActivity() }
+
+func (e *Engine) RecordVpn(up bool) error {
+	change := firewall.VpnDown
+	if up {
+		change = firewall.VpnUp
+	}
+	e.fw.RecordActivityChange(change)
+	return e.fw.FlushActivity()
+}
+
+func (e *Engine) RecordNetwork(network string) {
+	e.fw.RecordActivityNetwork(firewall.Medium(network))
+}
 
 // ExportRules returns a versioned backup without Activity or service state.
 func (e *Engine) ExportRules() (string, error) {

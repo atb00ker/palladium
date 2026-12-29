@@ -8,7 +8,10 @@ import android.net.NetworkCapabilities
 import android.os.ParcelFileDescriptor
 import io.github.atb00ker.firewall.AccessMode
 import io.github.atb00ker.firewall.AppRule
-import io.github.atb00ker.firewall.BlockedAttempt
+import io.github.atb00ker.firewall.ActivityData
+import io.github.atb00ker.firewall.ActivityEntry
+import io.github.atb00ker.firewall.ActivityKind
+import io.github.atb00ker.firewall.ActivitySettings
 import io.github.atb00ker.firewall.FirewallState
 import io.github.atb00ker.firewall.InstalledApp
 import io.github.atb00ker.firewall.VpnState
@@ -26,6 +29,7 @@ internal object FirewallRuntime {
     val state = MutableStateFlow(FirewallState())
     @Volatile var service: FirewallService? = null
     @Volatile private var opened: Engine? = null
+    private var activityRevision = -1L
 
     @Synchronized
     fun engine(context: Context): Engine {
@@ -33,7 +37,13 @@ internal object FirewallRuntime {
         val app = context.applicationContext
         val dir = File(app.noBackupFilesDir, "firewall")
         if (!dir.exists() && !dir.mkdirs()) error("The local firewall directory could not be created.")
-        return Mobileengine.open(dir.absolutePath, AndroidPlatform(app)).also { opened = it }
+        return Mobileengine.open(dir.absolutePath, AndroidPlatform(app)).also { engine ->
+            if (prefs(app).getBoolean("active", false)) {
+                runCatching { engine.recordVpn(false) }
+                prefs(app).edit().remove("active").commit()
+            }
+            opened = engine
+        }
     }
 
     fun prefs(context: Context) = context.getSharedPreferences("vpn-lifecycle", Context.MODE_PRIVATE)
@@ -42,6 +52,13 @@ internal object FirewallRuntime {
 
     fun recordRequest(context: Context, wanted: Boolean, revoked: Boolean = false) {
         prefs(context).edit().putBoolean("wanted", wanted).putBoolean("revoked", revoked).commit()
+    }
+
+    fun recordVpn(context: Context, active: Boolean) {
+        prefs(context).edit().putBoolean("active", active).commit()
+        runCatching { engine(context).recordVpn(active) }.onFailure {
+            error("Activity could not save the VPN change.")
+        }
     }
 
     fun restorePhase(context: Context) {
@@ -59,6 +76,7 @@ internal object FirewallRuntime {
 
     fun error(message: String?) { state.update { it.copy(error = message) } }
 
+    @Synchronized
     fun refresh(context: Context) {
         val engine = engine(context)
         val rules = objects(JSONObject(engine.rules()).getJSONArray("apps")).map { obj ->
@@ -76,12 +94,27 @@ internal object FirewallRuntime {
                 obj.optBoolean("skip_exit"),
             )
         }
-        val attempts = objects(JSONArray(engine.activity())).map { obj ->
-            BlockedAttempt(obj.getString("app"), obj.getString("destination"), obj.optString("domain"),
-                obj.getString("reason"), obj.getLong("count"), obj.getLong("last"))
+        if (activityRevision != engine.activityRevision()) {
+            val snapshot = JSONObject(engine.activity("", ""))
+            val settings = snapshot.getJSONObject("settings")
+            val entries = objects(snapshot.getJSONArray("entries")).mapNotNull { obj ->
+                val kind = when (obj.getString("kind")) {
+                    "allowed" -> ActivityKind.Allowed
+                    "blocked" -> ActivityKind.Blocked
+                    "change" -> ActivityKind.Change
+                    else -> return@mapNotNull null
+                }
+                ActivityEntry(kind, obj.getLong("count"), obj.getLong("last"), obj.optString("app"),
+                    obj.optString("destination"), obj.optString("domain"), obj.optString("reason"),
+                    obj.optString("network"), obj.optString("change"))
+            }
+            val data = ActivityData(entries, ActivitySettings(settings.getInt("retention_days"),
+                settings.getBoolean("allowed")), snapshot.getBoolean("recovered"))
+            state.update { it.copy(activity = data) }
+            activityRevision = snapshot.getLong("revision")
         }
         val damaged = JSONObject(engine.status()).optBoolean("damaged")
-        state.update { it.copy(rules = rules, attempts = attempts, damaged = damaged) }
+        state.update { it.copy(rules = rules, damaged = damaged) }
     }
 
     @Suppress("DEPRECATION")
@@ -99,7 +132,32 @@ internal object FirewallRuntime {
         val apps = JSONArray()
         objects(current.getJSONArray("apps")).filter { it.getString("app") != app }.forEach { apps.put(it) }
         if (replacement != null) apps.put(replacement.toJson())
-        engine.setRules(JSONObject().put("apps", apps).toString())
+        changeRules(context) { it.setRules(JSONObject().put("apps", apps).toString()) }
+    }
+
+    fun importRules(context: Context, backup: String) = changeRules(context) { it.importRules(backup) }
+
+    private fun changeRules(context: Context, change: (Engine) -> Unit) {
+        val vpn = service
+        vpn?.ensureFullRouting()
+        try {
+            change(engine(context))
+        } finally {
+            vpn?.refreshPackageRouting()
+        }
+        refresh(context)
+    }
+
+    fun saveActivitySettings(context: Context, settings: ActivitySettings) {
+        val vpn = service
+        if (settings.allowed) vpn?.ensureFullRouting()
+        engine(context).setActivitySettings(settings.retentionDays, settings.allowed)
+        vpn?.refreshPackageRouting()
+        refresh(context)
+    }
+
+    fun clearActivity(context: Context) {
+        engine(context).clearActivity()
         refresh(context)
     }
 

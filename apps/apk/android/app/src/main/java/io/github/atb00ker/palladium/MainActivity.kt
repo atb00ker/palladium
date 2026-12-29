@@ -24,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import io.github.atb00ker.firewall.AppRule
+import io.github.atb00ker.firewall.ActivitySettings
 import io.github.atb00ker.firewall.FirewallActions
 import io.github.atb00ker.firewall.FirewallScreens
 import kotlinx.coroutines.Dispatchers
@@ -69,9 +70,7 @@ class MainActivity : ComponentActivity(), FirewallActions {
     override fun onResume() {
         super.onResume()
         FirewallRuntime.restorePhase(this)
-        FirewallRuntime.service?.let { service ->
-            FirewallRuntime.phase(io.github.atb00ker.firewall.VpnState.Active, service.isAlwaysOn, service.isLockdownEnabled)
-        }
+        FirewallRuntime.service?.refreshPackageRouting()
     }
 
     override fun startVpn() {
@@ -101,6 +100,10 @@ class MainActivity : ComponentActivity(), FirewallActions {
 
     override fun saveRule(rule: AppRule): Boolean = guarded(null) { FirewallRuntime.replaceRule(this, rule.app, rule) }
     override fun removeRule(app: String): Boolean = guarded(null) { FirewallRuntime.replaceRule(this, app, null) }
+    override fun saveActivitySettings(settings: ActivitySettings): Boolean =
+        guarded("Activity settings could not be saved.") { FirewallRuntime.saveActivitySettings(this, settings) }
+    override fun clearActivity(): Boolean =
+        guarded("Activity could not be cleared.") { FirewallRuntime.clearActivity(this) }
 
     override fun exportRules() { createBackup.launch("palladium-firewall-rules.json") }
     override fun importRules() { chooseBackup.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) }
@@ -125,8 +128,7 @@ class MainActivity : ComponentActivity(), FirewallActions {
                 }
                 output.toByteArray()
             }
-            FirewallRuntime.engine(this).importRules(data.toString(Charsets.UTF_8))
-            FirewallRuntime.refresh(this)
+            FirewallRuntime.importRules(this, data.toString(Charsets.UTF_8))
         }
     }
 

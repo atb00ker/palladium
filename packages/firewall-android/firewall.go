@@ -270,7 +270,7 @@ func (f *Firewall) Close() {
 		f.StopForwarding()
 		close(f.stopSave)
 		<-f.saveDone
-		if err := f.activity.save(); err != nil {
+		if err := f.activity.save(f.now()); err != nil {
 			f.logf("firewall: saving activity: %v", err)
 		}
 	})
@@ -278,14 +278,14 @@ func (f *Firewall) Close() {
 
 func (f *Firewall) saveLoop() {
 	defer close(f.saveDone)
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-f.stopSave:
 			return
 		case <-ticker.C:
-			if err := f.activity.save(); err != nil {
+			if err := f.activity.save(f.now()); err != nil {
 				f.logf("firewall: saving activity: %v", err)
 			}
 		}
@@ -324,6 +324,13 @@ func (f *Firewall) SetOn(on bool) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.off == on {
+		change := FirewallOff
+		if on {
+			change = FirewallOn
+		}
+		f.RecordActivityChange(change)
+	}
 	f.off = !on
 	f.resetLocked()
 	return nil
@@ -372,6 +379,7 @@ func (f *Firewall) SetRules(data []byte) error {
 	f.damaged = false
 	f.rules, f.policy = rules, policy
 	f.resetLocked()
+	f.RecordActivityChange(RulesChanged)
 	f.mu.Unlock()
 	return nil
 }
@@ -411,6 +419,46 @@ func (f *Firewall) resetLocked() {
 func (f *Firewall) Activity() []Entry {
 	return f.activity.List(f.now())
 }
+
+// ActivityView returns the local history and settings for the selected filter.
+func (f *Firewall) ActivityView(filter ActivityFilter) ActivityView {
+	return f.activity.view(filter, f.now())
+}
+
+// ActivityRevision lets a polling host skip rebuilding an unchanged history.
+func (f *Firewall) ActivityRevision() int64 {
+	f.activity.mu.Lock()
+	defer f.activity.mu.Unlock()
+	return f.activity.revision
+}
+
+// RecordsAllowed reports whether to capture per-app allowed connections.
+func (f *Firewall) RecordsAllowed() bool { return f.activity.recordsAllowed() }
+
+// SetActivitySettings persists an updated retention and capture policy.
+func (f *Firewall) SetActivitySettings(settings ActivitySettings) error {
+	if err := f.activity.setSettings(settings, f.now()); err != nil {
+		return err
+	}
+	f.Reset()
+	return nil
+}
+
+// ClearActivity removes saved history and its damaged copy, keeping settings.
+func (f *Firewall) ClearActivity() error { return f.activity.clear() }
+
+// RecordActivityChange records an actual VPN or underlying network transition.
+func (f *Firewall) RecordActivityChange(change ActivityChange) {
+	f.activity.add(Entry{Kind: ActivityChanged, Change: change}, f.now())
+}
+
+// RecordActivityNetwork adds the newly selected physical connection type.
+func (f *Firewall) RecordActivityNetwork(network Medium) {
+	f.activity.add(Entry{Kind: ActivityChanged, Change: NetworkChanged, Network: network}, f.now())
+}
+
+// FlushActivity commits the latest batch before a clean host shutdown.
+func (f *Firewall) FlushActivity() error { return f.activity.save(f.now()) }
 
 // Wrap starts reading from dev and takes ownership of it. The returned
 // device receives and sends packets on the secondary VPN route. In
@@ -467,7 +515,7 @@ func (f *Firewall) decide(p packet) Action {
 	}
 	f.mu.Unlock()
 
-	action, uid, owned := f.newFlow(p, routes, policy, now, generation)
+	action, uid, owned, event := f.newFlow(p, routes, policy, now, generation)
 
 	f.mu.Lock()
 	// Discard this packet when the rules or routes changed during lookup.
@@ -475,6 +523,9 @@ func (f *Firewall) decide(p packet) Action {
 	if generation != f.generation {
 		f.mu.Unlock()
 		return Drop
+	}
+	if event.Kind != "" {
+		f.activity.add(event, now)
 	}
 	d := decision{action: action, uid: uid, last: now}
 	if !owned {
@@ -538,21 +589,21 @@ func (f *Firewall) sweepLocked(now time.Time) {
 
 // newFlow decides a flow. It also returns the UID that owns it, or -1, and
 // reports whether Android named its owner.
-func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Time, generation uint64) (Action, int, bool) {
+func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Time, generation uint64) (Action, int, bool, Entry) {
 	path := classify(p, routes)
 	viaTailscale := routes.Connected && (path == Tailnet || inAny(routes.Tailscale, p.dst))
 	if p.proto != protoTCP && p.proto != protoUDP {
 		// Android names owners of TCP and UDP only; ICMP to the tailnet goes
 		// to Tailscale, and the forwarder carries no ICMP.
 		if viaTailscale {
-			return ToTailscale, -1, true
+			return ToTailscale, -1, true, Entry{}
 		}
-		return Drop, -1, true
+		return Drop, -1, true, Entry{}
 	}
 
 	packages, uid, owned := f.owner(p, now, generation)
 	if path == Internet && !owned && policy.restrictive {
-		return Drop, uid, false
+		return Drop, uid, false, Entry{}
 	}
 	rule := policy.findAny(packages)
 	conn := Connection{Destination: p.dst, Path: path}
@@ -560,44 +611,65 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *Policy, now time.Tim
 		conn.Network = f.host.Network()
 	}
 	verdict := policy.verdictFor(rule, conn)
+	var names []string
 	if !verdict.Allow && rule != nil && rule.Mode == Limit && *verdict.Reason == ReasonSites {
-		for _, name := range f.names.lookup(p.dst, now) {
+		names = f.names.lookup(p.dst, now)
+		for _, name := range names {
 			conn.Domain = name
 			if v := policy.verdictFor(rule, conn); v.Allow {
 				verdict = v
 				break
 			}
 		}
+		if !verdict.Allow {
+			conn.Domain = ""
+		}
+	}
+	event := Entry{Destination: p.dst, Network: conn.Network, Domain: conn.Domain}
+	if !verdict.Allow {
+		event.Kind, event.App, event.Reason = ActivityBlocked, rule.App, *verdict.Reason
+	} else if path == Internet && len(packages) != 0 && f.activity.recordsAllowed() {
+		event.Kind, event.App = ActivityAllowed, slices.Min(packages)
+		if rule != nil {
+			event.App = rule.App
+		}
+	}
+	if event.Kind != "" && event.Domain == "" {
+		if names == nil {
+			names = f.names.lookup(p.dst, now)
+		}
+		if len(names) == 1 {
+			event.Domain = names[0]
+		}
 	}
 	if !verdict.Allow {
-		f.activity.record(rule.App, p.dst, conn.Domain, *verdict.Reason, now)
-		return Drop, uid, owned
+		return Drop, uid, owned, event
 	}
 	skip := verdict.Exit == ExitSkip || (rule != nil && rule.SkipExit) || f.splitSkips(routes, packages)
 	switch path {
 	case Tailnet:
 		if routes.Connected {
-			return ToTailscale, uid, owned
+			return ToTailscale, uid, owned, event
 		}
-		return Drop, uid, owned
+		return Drop, uid, owned, Entry{}
 	case LAN:
 		// Whether the LAN goes through the exit node stays Tailscale's
 		// Local Network Access setting (the bypass routes).
 		if routes.Connected && routes.Exit && !skip && !inAny(routes.Bypass, p.dst) &&
 			!p.dst.IsLinkLocalUnicast() && !p.dst.IsMulticast() {
-			return ToTailscale, uid, owned
+			return ToTailscale, uid, owned, event
 		}
-		return Forward, uid, owned
+		return Forward, uid, owned, event
 	case DNS:
 		if viaTailscale || (routes.Connected && routes.Exit && !inAny(routes.Bypass, p.dst)) {
-			return ToTailscale, uid, owned
+			return ToTailscale, uid, owned, event
 		}
-		return Forward, uid, owned
+		return Forward, uid, owned, event
 	}
 	if routes.Connected && routes.Exit && !skip {
-		return ToTailscale, uid, owned
+		return ToTailscale, uid, owned, event
 	}
-	return Forward, uid, owned
+	return Forward, uid, owned, event
 }
 
 // owner returns the UID, any packages it owns, and whether Android resolved

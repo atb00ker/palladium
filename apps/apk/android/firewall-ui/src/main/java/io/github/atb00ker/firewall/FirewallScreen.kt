@@ -52,7 +52,7 @@ fun FirewallScreens(state: FirewallState, actions: FirewallActions, modifier: Mo
         val app = editing
         when {
             app != null -> AppRuleScreen(state, app, actions) { editing = null }
-            page == "Activity" -> ActivityScreen(state) { editing = it }
+            page == "Activity" -> ActivityScreen(state, actions) { editing = it }
             page == "Search" -> SearchScreen(state) { editing = it }
             else -> FirewallScreen(state, actions, { editing = it }, { page = "Search" })
         }
@@ -67,7 +67,7 @@ private fun FirewallScreen(
     search: () -> Unit,
 ) {
     var filter by rememberSaveable { mutableStateOf("All") }
-    val listed = remember(state.apps, state.rules, state.attempts) { state.listed() }
+    val listed = remember(state.apps, state.rules, state.attempts, state.activity) { state.listed() }
     val shown = listed.filter { app ->
         when (filter) {
             "Blocked" -> state.rule(app.id)?.mode == AccessMode.Block

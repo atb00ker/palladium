@@ -25,17 +25,28 @@ adb install -r emulator-fixture/build/outputs/apk/debug/emulator-fixture-debug.a
 adb install -r emulator-fixture/build/outputs/apk/androidTest/debug/emulator-fixture-debug-androidTest.apk
 adb shell pm clear "$pkg"
 adb shell pm clear "$fixture"
-uid=$(adb shell cmd package list packages -U "$pkg" | tr -d '\r' | awk -v p="package:$pkg" '$1 == p { sub(/^uid:/, "", $2); print $2 }')
-[[ "$uid" =~ ^[0-9]+$ ]]
+package_uid() {
+  adb shell cmd package list packages -U "$1" | tr -d '\r' |
+    awk -v p="package:$1" '$1 == p { sub(/^uid:/, "", $2); print $2 }'
+}
+uid=$(package_uid "$pkg")
+fixture_uid=$(package_uid "$fixture")
+[[ "$uid" =~ ^[0-9]+$ && "$fixture_uid" =~ ^[0-9]+$ && "$uid" != "$fixture_uid" ]]
 
 # Only the VPN's re-originated fixture sockets can reach the loopback echo server.
 fixture_rule() {
   adb shell iptables -w 5 -t nat "$1" OUTPUT -p tcp -m owner --uid-owner "$uid" -d "$2" --dport 8765 -j DNAT --to-destination 10.0.2.2:8765
 }
+# This probe can echo only if the fixture itself uses an ordinary Android interface.
+# Rewriting traffic headed into a TUN would defeat the check.
+bypass_probe_rule() {
+  adb shell iptables -w 5 -t nat "$1" OUTPUT -p tcp '!' -o 'tun+' -m owner --uid-owner "$fixture_uid" -d 198.51.100.43 --dport 8765 -j DNAT --to-destination 10.0.2.2:8765
+}
 cleanup() {
   kill "$echo_pid" 2>/dev/null || true
   fixture_rule -D 198.51.100.41 || true
   fixture_rule -D 198.51.100.42 || true
+  bypass_probe_rule -D || true
 }
 python3 - <<'PY' &
 import socketserver
@@ -54,6 +65,7 @@ echo_pid=$!
 trap cleanup EXIT
 fixture_rule -A 198.51.100.41
 fixture_rule -A 198.51.100.42
+bypass_probe_rule -A
 
 # Instrumentation restarts its target process, so the fixture drives Palladium from outside.
 result=$(adb shell am instrument -w -e class "$fixture.VpnProbe" "$fixture.test/$runner" | tr -d '\r')
