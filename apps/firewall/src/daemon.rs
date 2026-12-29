@@ -1012,6 +1012,27 @@ fn serve(
         uid,
         grant_generation: (!administrator).then_some(generation),
     };
+    let attached = match &request {
+        Ok(Incoming::Versioned(Ok(request))) => request.session.as_deref(),
+        _ => None,
+    };
+    let scopes = if let Some(token) = attached {
+        let effective = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .effective(token, owner, Instant::now(), &scopes);
+        let Some(effective) = effective else {
+            let response = v2::Reply::<Value>::failure(
+                ErrorCode::PermissionDenied,
+                "The firewall session is unavailable.",
+            );
+            let _ = control::write_versioned_response(stream, &response);
+            return;
+        };
+        effective
+    } else {
+        scopes
+    };
     match request {
         Ok(Incoming::Versioned(Ok(v2::Request {
             operation: operation @ (Operation::Activity { .. } | Operation::ActivityChanges { .. }),
@@ -1023,7 +1044,7 @@ fn serve(
                 sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .valid_for(token, owner, Instant::now())
+                    .permits(token, owner, Instant::now(), Grant::ActivityRead)
             };
             let response = match session.as_deref() {
                 Some(token) if scopes.contains(&Grant::ActivityRead) && session_live(token) => {
@@ -1097,6 +1118,11 @@ fn serve(
             let _ = control::write_versioned_response(stream, &response);
         }
         Ok(Incoming::Versioned(request)) => {
+            let live_session = request.as_ref().ok().and_then(|request| {
+                (!matches!(request.operation, Operation::CloseSession {}))
+                    .then(|| request.session.clone())
+                    .flatten()
+            });
             let response = match request {
                 Ok(request) if !scopes.is_empty() => {
                     let mut sessions = sessions
@@ -1144,7 +1170,13 @@ fn serve(
                 current.generation() == generation
             };
             drop(current);
-            let response = if unchanged {
+            let session_live = live_session.as_ref().is_none_or(|token| {
+                sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .valid_for(token, owner, Instant::now())
+            });
+            let response = if unchanged && session_live {
                 response
             } else {
                 v2::Reply::failure(
@@ -1233,7 +1265,7 @@ fn activity_granted(
         && sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .valid_for(token, owner, Instant::now())
+            .permits(token, owner, Instant::now(), required)
 }
 
 fn manage_activity(

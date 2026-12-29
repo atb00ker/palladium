@@ -134,6 +134,9 @@ pub enum Import {
 pub enum Operation {
     Capabilities {},
     OpenSession {},
+    OpenScopedSession {
+        grants: Vec<Grant>,
+    },
     CloseSession {},
     Status {},
     Workloads {},
@@ -202,7 +205,10 @@ impl Operation {
     pub fn required_grants(&self) -> &'static [Grant] {
         use Grant::*;
         match self {
-            Self::Capabilities {} | Self::OpenSession {} | Self::CloseSession {} => &[],
+            Self::Capabilities {}
+            | Self::OpenSession {}
+            | Self::OpenScopedSession { .. }
+            | Self::CloseSession {} => &[],
             Self::Status {} => &[StatusRead],
             Self::Workloads {} | Self::Rules {} => &[PolicyRead],
             Self::Export {} => &[PolicyRead, DestinationsRead],

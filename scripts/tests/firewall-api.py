@@ -116,6 +116,28 @@ def run(path, grants_path, rules_path):
     assert all("sites" not in rule for rule in api(VIEWER, "rules")["result"]["rules"])
     assert any("sites" in rule for rule in api(0, "rules")["result"]["rules"])
     assert not call(path, VIEWER, {"op": "rules"})["ok"]
+    scoped = api(0, "open_scoped_session", grants=["policy.read"])["result"]["session"]
+    assert api(0, "capabilities", session=scoped)["result"]["permissions"] == [
+        "policy.read"
+    ]
+    assert not any(
+        "sites" in rule for rule in api(0, "rules", session=scoped)["result"]["rules"]
+    )
+    for operation in ("status", "export", "activity", "activity_settings"):
+        assert api(0, operation, session=scoped)["error"]["code"] == "permission_denied"
+    assert (
+        api(0, "switch", session=scoped, on=False, expected_revision="unused")["error"][
+            "code"
+        ]
+        == "permission_denied"
+    )
+    assert api(0, "open_session", session=scoped)["error"]["code"] == "invalid_request"
+    assert (
+        api(VIEWER, "open_scoped_session", grants=["policy.manage"])["error"]["code"]
+        == "permission_denied"
+    )
+    assert api(0, "close_session", session=scoped)["ok"]
+    assert api(0, "rules", session=scoped)["error"]["code"] == "permission_denied"
     assert api(READER, "rules")["error"]["code"] == "permission_denied"
     traffic = api(READER, "open_session")["result"]["session"]
     page = api(READER, "activity", session=traffic, limit=1)["result"]

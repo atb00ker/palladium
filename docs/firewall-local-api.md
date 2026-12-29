@@ -37,6 +37,8 @@ Root and members of the `palladium` group retain administrator access. Give a lo
 
 The service adds a named access entry for the UID to the existing Unix socket. The socket filesystem must support POSIX access control lists. Palladium packages include the system ACL utility as a dependency. The daemon checks the peer UID and current grants independently of the filesystem entry. Invalid configuration disables scoped access. Grant changes take effect on the next access check, and the daemon refreshes the socket entries once per second. Scoped callers use version 2. They receive destination details only with `destinations.read`.
 
+A local server can create a restricted session with `open_scoped_session` and a list of distinct `grants` that the server's Unix account already holds. The returned token preserves that narrower scope for capabilities, rules, status, Activity and every write. Send the token on each delegated request, and close it when the remote session ends. The service refuses stale or closed tokens and refuses to open another session through an attached token. A scoped token cannot grant its bearer Unix socket access.
+
 ## Workloads and Changes
 
 If configured, the Linux daemon supervises the local `palladium-inventory --stream` binary over an inherited Unix stream. Only a fixed root-owned executable can supply the feed. Sequence gaps, an invalid frame, a missing heartbeat, or child exit discard its live references. The `workloads` and `rules` responses include an inventory revision when a current snapshot is available. The response omits engine socket paths and raw runtime identifiers.

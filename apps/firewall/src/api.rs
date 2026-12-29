@@ -63,6 +63,15 @@ pub fn serve<E: Enforcer>(
         );
     }
 
+    if let Some(session) = &request.session
+        && !sessions.valid_for(session, caller.owner, Instant::now())
+    {
+        return v2::Reply::failure(
+            ErrorCode::PermissionDenied,
+            "The firewall session is unavailable.",
+        );
+    }
+
     state.expire();
     match dispatch(state, caller, sessions, request) {
         Ok(result) => v2::Reply::success(result),
@@ -89,10 +98,37 @@ fn dispatch<E: Enforcer>(
 
     match operation {
         Operation::Capabilities {} => Ok(capabilities(state, &caller)),
-        Operation::OpenSession {} => sessions
-            .open(caller.owner, caller.generation, Instant::now())
-            .map(|session| json!({"session": session}))
-            .map_err(|message| error(ErrorCode::Unavailable, message)),
+        Operation::OpenSession {} | Operation::OpenScopedSession { .. } => {
+            if session.is_some() {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "Open a session without an attached session token.",
+                ));
+            }
+            let grants = match operation {
+                Operation::OpenScopedSession { grants } => {
+                    let requested: BTreeSet<_> = grants.iter().copied().collect();
+                    if requested.is_empty() || requested.len() != grants.len() {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            "Provide one or more distinct local grants.",
+                        ));
+                    }
+                    if !requested.is_subset(caller.scopes) {
+                        return Err(error(
+                            ErrorCode::PermissionDenied,
+                            "The requested session exceeds the caller's grants.",
+                        ));
+                    }
+                    Some(requested)
+                }
+                _ => None,
+            };
+            sessions
+                .open(caller.owner, caller.generation, Instant::now(), grants)
+                .map(|session| json!({"session": session}))
+                .map_err(|message| error(ErrorCode::Unavailable, message))
+        }
         Operation::CloseSession {} => {
             let session = get_token()?;
             sessions.close(session, caller.owner, Instant::now());
@@ -312,7 +348,12 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         workload_kinds.push("container");
         revisions["inventory_revision"] = json!(inventory.revision());
     }
-    let mut operations = vec!["capabilities", "open_session", "close_session"];
+    let mut operations = vec![
+        "capabilities",
+        "open_session",
+        "open_scoped_session",
+        "close_session",
+    ];
     if caller.scopes.contains(&Grant::StatusRead) {
         operations.push("status");
     }
