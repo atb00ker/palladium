@@ -1,4 +1,4 @@
-.PHONY: help install-deps licenses appimage-tools dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement install install-helper uninstall deb rpm appimage flatpak previous-packages test-package test-appimage test-flatpak
+.PHONY: help install-deps licenses appimage-tools dev dev-web desktop-window web-dist build build-helper check test audit test-enforcement test-firewall install install-helper uninstall deb rpm appimage flatpak previous-packages test-package test-appimage test-flatpak
 
 .DEFAULT_GOAL := help
 
@@ -55,7 +55,7 @@ build: build-helper
 	cargo build --release --locked -p palladium-dca --features tauri/custom-protocol
 
 build-helper:
-	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service
+	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service -p palladium-firewalld
 
 test: web-dist
 	cargo test --workspace
@@ -80,12 +80,22 @@ audit:
 test-enforcement:
 	scripts/tests/enforcement.sh $(KERNEL)
 
+test-firewall:
+	scripts/tests/firewall.sh $(RELEASE)/palladium-firewalld
+
 install-helper:
 	install -D -m 755 $(RELEASE)/palladium-helper $(APP)/apply
 	install -D -m 755 $(RELEASE)/palladium-host-service $(APP)/host
 	install -D -m 644 apps/dca/packaging/io.github.atb00ker.PalladiumHost.service $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 	install -D -m 755 $(RELEASE)/palladiumctl $(DESTDIR)/usr/bin/palladiumctl
 	install -D -m 644 apps/dca/packaging/io.github.atb00ker.palladium.policy $(SHARE)/polkit-1/actions/io.github.atb00ker.palladium.policy
+
+	install -D -m 755 $(RELEASE)/palladium-firewalld $(DESTDIR)/usr/bin/palladium-firewalld
+	install -D -m 644 apps/firewall/packaging/palladium-firewalld.service $(DESTDIR)/usr/lib/systemd/system/palladium-firewalld.service
+	install -D -m 644 apps/firewall/packaging/palladium.conf $(DESTDIR)/usr/lib/sysusers.d/palladium.conf
+	install -D -m 755 apps/firewall/packaging/after-install $(APP)/firewall-after-install
+	install -D -m 755 apps/firewall/packaging/before-remove $(APP)/firewall-before-remove
+	install -D -m 644 apps/firewall/NOTICE $(SHARE)/doc/palladium-firewall/NOTICE
 
 install: install-helper
 	install -D -m 755 $(DESKTOP) $(DESTDIR)/usr/bin/palladium
@@ -94,8 +104,10 @@ install: install-helper
 	for size in $(SIZES); do install -D -m 644 apps/dca/icons/$$size.png $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
 
 uninstall:
+	if [ -z "$(DESTDIR)" ] && [ -x "$(APP)/firewall-before-remove" ]; then "$(APP)/firewall-before-remove"; fi
 	rm -rf $(APP)
-	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl
+	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl $(DESTDIR)/usr/bin/palladium-firewalld
+	rm -f $(DESTDIR)/usr/lib/systemd/system/palladium-firewalld.service $(DESTDIR)/usr/lib/sysusers.d/palladium.conf $(SHARE)/doc/palladium-firewall/NOTICE
 	rm -f $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
 	for size in $(SIZES); do rm -f $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
 	rm -f $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service

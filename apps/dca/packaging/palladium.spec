@@ -13,6 +13,9 @@ Requires: glibc >= 2.39
 Requires: libgtk-3.so.0()(64bit)
 Requires: libwebkit2gtk-4.1.so.0()(64bit)
 Requires: /usr/bin/pkexec
+Requires: nftables
+Requires: (iproute or iproute2)
+Requires: (shadow-utils or shadow)
 Recommends: apparmor-parser
 Conflicts: palladium-helper
 AutoReqProv: no
@@ -31,6 +34,9 @@ Summary: Root helper of Palladium without its window
 Requires: /usr/bin/pkexec
 Recommends: apparmor-parser
 Conflicts: palladium
+Requires: nftables
+Requires: (iproute or iproute2)
+Requires: (shadow-utils or shadow)
 AutoReqProv: no
 
 %description -n palladium-helper
@@ -40,12 +46,42 @@ authorization. The palladium package already contains this helper.
 %install
 make -C %{checkout} --no-print-directory install DESTDIR=%{buildroot}
 install -d %{buildroot}/usr/share/licenses/palladium
-install -m 644 %{checkout}/LICENSE %{checkout}/target/packages/THIRD-PARTY-LICENSES %{buildroot}/usr/share/licenses/palladium/
+install -m 644 %{checkout}/LICENSE %{checkout}/apps/firewall/NOTICE %{checkout}/target/packages/THIRD-PARTY-LICENSES %{buildroot}/usr/share/licenses/palladium/
+
+%post
+/usr/lib/palladium/firewall-after-install
+
+%preun
+if [ "$1" -eq 0 ] && ! rpm -q palladium-helper >/dev/null 2>&1; then
+    /usr/lib/palladium/firewall-before-remove
+fi
+
+%postun
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+
+%post -n palladium-helper
+/usr/lib/palladium/firewall-after-install
+
+%preun -n palladium-helper
+if [ "$1" -eq 0 ] && ! rpm -q palladium >/dev/null 2>&1; then
+    /usr/lib/palladium/firewall-before-remove
+fi
+
+%postun -n palladium-helper
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
 
 %files
 %defattr(-,root,root)
 /usr/bin/palladium
 /usr/bin/palladiumctl
+/usr/bin/palladium-firewalld
+/usr/lib/systemd/system/palladium-firewalld.service
+/usr/lib/sysusers.d/palladium.conf
+/usr/share/doc/palladium-firewall/NOTICE
 /usr/lib/palladium
 /usr/share/applications/palladium.desktop
 /usr/share/icons/hicolor/*/apps/palladium.*
@@ -56,6 +92,10 @@ install -m 644 %{checkout}/LICENSE %{checkout}/target/packages/THIRD-PARTY-LICEN
 %files -n palladium-helper
 %defattr(-,root,root)
 /usr/bin/palladiumctl
+/usr/bin/palladium-firewalld
+/usr/lib/systemd/system/palladium-firewalld.service
+/usr/lib/sysusers.d/palladium.conf
+/usr/share/doc/palladium-firewall/NOTICE
 /usr/lib/palladium
 /usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service
 /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy

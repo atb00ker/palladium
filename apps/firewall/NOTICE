@@ -1,0 +1,11 @@
+Portions of the Linux firewall and its rule vectors are derived from ZTNET
+commit d3b6858888ca, https://github.com/host39/ztnet/tree/d3b6858888ca.
+
+Copyright (c) ZTNET contributors
+
+The owner approved distribution of this firewall code under the MIT license,
+including commercial use, on 2026-12-29 in Palladium issue 102:
+https://github.com/atb00ker/palladium/issues/102
+
+The MIT license is included in Palladium's LICENSE. Third-party dependencies
+retain their original licenses.

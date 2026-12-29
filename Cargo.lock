@@ -2566,6 +2566,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladium-firewall"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "palladium-firewalld"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "palladium-firewall",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "palladium-helper"
 version = "0.1.0"
 dependencies = [

@@ -35,6 +35,10 @@ fi
 
 install_package "$helper"
 test -x /usr/lib/palladium/apply
+test -x /usr/bin/palladium-firewalld
+getent group palladium >/dev/null
+test ! -e /run/palladium/firewall.sock
+test ! -e /etc/systemd/system/sysinit.target.wants/palladium-firewalld.service
 test ! -e /usr/bin/palladium
 install_package "$previous"
 [[ "$(installed_version)" == 0.0.1 ]]
@@ -45,9 +49,12 @@ install_package "$package"
 [[ "$(basename "$package")" == palladium[-_]"$(installed_version)"[-_]* ]]
 install_package "$package"
 
-for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium; do
+for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium /usr/bin/palladium-firewalld; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
 done
+test -f /usr/lib/systemd/system/palladium-firewalld.service
+test ! -e /run/palladium/firewall.sock
+test ! -e /etc/systemd/system/sysinit.target.wants/palladium-firewalld.service
 test -f /usr/share/polkit-1/actions/io.github.atb00ker.palladium.policy
 desktop-file-validate /usr/share/applications/palladium.desktop
 test -f /usr/share/icons/hicolor/scalable/apps/palladium.svg
@@ -76,5 +83,7 @@ fi
 
 remove_package
 test ! -e /usr/lib/palladium/apply
+test ! -e /usr/bin/palladium-firewalld
+test ! -e /usr/lib/systemd/system/palladium-firewalld.service
 grep -q /srv/kept /etc/apparmor.d/local/palladium-test
 echo "PACKAGE PASSED: $(basename "$package")"

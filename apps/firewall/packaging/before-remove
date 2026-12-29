@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if [ -d /run/systemd/system ]; then
+    systemctl --no-reload disable --now palladium-firewalld.service
+    /usr/bin/palladium-firewalld cleanup
+fi

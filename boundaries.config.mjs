@@ -14,6 +14,29 @@ const NETWORK = ["axum", "hyper", "keyring", "reqwest", "ureq"];
 export default {
   forbidden: [
     {
+      name: "firewall-domain-no-io",
+      severity: "error",
+      comment: "The shared firewall rules and packet decoding perform no IO",
+      from: "palladium-firewall",
+      only: ["serde", "serde_json", "thiserror"],
+    },
+    {
+      name: "firewall-service-approved-only",
+      severity: "error",
+      comment:
+        "The privileged firewall service may reach Linux and local storage, without desktop, AI, or outbound network libraries",
+      from: "palladium-firewalld",
+      only: [
+        "palladium-firewall",
+        "nix",
+        "serde",
+        "serde_json",
+        "tempfile",
+        "tracing",
+        "tracing-subscriber",
+      ],
+    },
+    {
       name: "domain-approved-only",
       severity: "error",
       comment:

@@ -1,0 +1,154 @@
+//! Linux entry points. The system service opens only fixed, administrator-owned paths.
+
+use std::io;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use nix::unistd::Uid;
+
+use crate::{apps, cli, control, daemon, system};
+
+const SERVICE: &str = "palladium-firewalld.service";
+const SOCKET: &str = "/run/palladium/firewall.sock";
+
+pub fn run(args: Vec<String>) -> Result<(), String> {
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["daemon", options @ ..] => {
+            require_root()?;
+            tracing_subscriber::fmt()
+                .with_writer(io::stderr)
+                .with_max_level(tracing::Level::INFO)
+                .init();
+            daemon::run(daemon_options(options)?)
+        }
+        ["enable"] => {
+            require_root()?;
+            service(&["enable", "--now", SERVICE])?;
+            let status = firewall_call(&control::Request::Status)?;
+            let status: control::Status =
+                serde_json::from_value(status).map_err(|error| error.to_string())?;
+            if !status.on {
+                return cli::firewall(&["on".into()], firewall_call);
+            }
+            Ok(())
+        }
+        ["disable"] => {
+            require_root()?;
+            service(&["disable", "--now", SERVICE])?;
+            system::remove_table()
+        }
+        ["cleanup"] => {
+            require_root()?;
+            system::remove_table()
+        }
+        ["run", app, "--", command @ ..] if !command.is_empty() => run_application(app, command),
+        _ => cli::firewall(&args, firewall_call),
+    }
+}
+
+fn firewall_call(request: &control::Request) -> Result<serde_json::Value, String> {
+    let path = std::env::var_os("PALLADIUM_FIREWALL_SOCKET")
+        .map_or_else(|| PathBuf::from(SOCKET), PathBuf::from);
+    let stream = UnixStream::connect(path).map_err(|error| {
+        format!("Cannot reach the firewall service ({error}). Check that it is enabled and that your account belongs to the palladium group.")
+    })?;
+    let timeout = Some(Duration::from_secs(12));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|error| error.to_string())?;
+    control::call(stream, request)
+}
+
+fn daemon_options(words: &[&str]) -> Result<daemon::Options, String> {
+    let mut options = daemon::Options::default();
+    let mut pairs = words.chunks_exact(2);
+    for pair in &mut pairs {
+        let [key, value] = pair else {
+            unreachable!("chunks_exact yields two values");
+        };
+        match *key {
+            // Used in isolated tests. Packaged units always use defaults.
+            "--rules" => options.firewall.rules = PathBuf::from(value),
+            "--state" => options.firewall.state = PathBuf::from(value),
+            "--socket" => options.socket = PathBuf::from(value),
+            "--confirm-seconds" => {
+                let seconds = value.parse::<u64>().map_err(|error| error.to_string())?;
+                if seconds == 0 || seconds > 60 {
+                    return Err("Confirmation time must be between 1 and 60 seconds.".into());
+                }
+                options.firewall.confirm = Duration::from_secs(seconds);
+            }
+            _ => return Err(format!("Unknown daemon option: {key}")),
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err("Missing daemon option value.".into());
+    }
+    Ok(options)
+}
+
+fn require_root() -> Result<(), String> {
+    if Uid::effective().is_root() {
+        Ok(())
+    } else {
+        Err("Only an administrator can manage the firewall service.".into())
+    }
+}
+
+fn service(options: &[&str]) -> Result<(), String> {
+    let status = Command::new("/usr/bin/systemctl")
+        .args(options)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl failed ({status})."))
+    }
+}
+
+fn run_application(app: &str, command: &[&str]) -> Result<(), String> {
+    if !palladium_firewall::rules::valid_application(app) {
+        return Err("Choose a desktop application ID or an absolute executable path.".into());
+    }
+    let unit = format!(
+        "app-palladium-{}-{}.scope",
+        apps::escape(app),
+        std::process::id()
+    );
+    let error = Command::new("/usr/bin/systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--unit",
+            &unit,
+            "--",
+        ])
+        .args(command)
+        .exec();
+    Err(format!("Cannot start the application scope: {error}"))
+}
+
+pub fn notify_ready() -> io::Result<()> {
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let address = if let Some(name) = address.as_os_str().as_bytes().strip_prefix(b"@") {
+        SocketAddr::from_abstract_name(name)?
+    } else {
+        SocketAddr::from_pathname(address)?
+    };
+    UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
