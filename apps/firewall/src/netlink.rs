@@ -28,6 +28,8 @@ const QUEUE_CONFIG_MASK: u16 = 4;
 const QUEUE_CONFIG_FLAGS: u16 = 5;
 const QUEUE_PACKET_HEADER: u16 = 1;
 const QUEUE_VERDICT_HEADER: u16 = 2;
+const QUEUE_MARK: u16 = 3;
+const QUEUE_OUTDEV: u16 = 6;
 const QUEUE_PAYLOAD: u16 = 10;
 const QUEUE_UID: u16 = 16;
 /// Report the socket owner's user and group.
@@ -200,6 +202,8 @@ impl Socket {
 pub struct Queued {
     pub id: u32,
     pub uid: Option<u32>,
+    pub mark: u32,
+    pub outdev: Option<u32>,
     pub payload: Vec<u8>,
 }
 
@@ -242,10 +246,22 @@ impl Queue {
     }
 
     pub fn verdict(&mut self, id: u32, accept: bool) -> io::Result<()> {
+        self.verdict_with_mark(id, accept, None)
+    }
+
+    pub fn verdict_with_mark(
+        &mut self,
+        id: u32,
+        accept: bool,
+        mark: Option<u32>,
+    ) -> io::Result<()> {
         let mut header = u32::from(accept).to_be_bytes().to_vec();
         header.extend(id.to_be_bytes());
-        let request = Request::new(QUEUE, QUEUE_VERDICT, self.number)
+        let mut request = Request::new(QUEUE, QUEUE_VERDICT, self.number)
             .attribute(QUEUE_VERDICT_HEADER, &header);
+        if let Some(mark) = mark.filter(|_| accept) {
+            request = request.attribute(QUEUE_MARK, &mark.to_be_bytes());
+        }
         // Verdicts are not acknowledged, so no reply is read.
         let mut bytes = request.finish();
         let flags = REQUEST.to_ne_bytes();
@@ -275,15 +291,23 @@ pub fn queued(message: &Message<'_>) -> Option<Queued> {
     }
     let header = message.attribute(QUEUE_PACKET_HEADER)?;
     let id = u32::from_be_bytes(header.get(..4)?.try_into().ok()?);
-    let uid = message
-        .attribute(QUEUE_UID)
-        .and_then(|uid| uid.try_into().ok())
-        .map(u32::from_be_bytes);
+    let word = |kind| {
+        message
+            .attribute(kind)
+            .and_then(|value| value.try_into().ok())
+            .map(u32::from_be_bytes)
+    };
     let payload = message
         .attribute(QUEUE_PAYLOAD)
         .unwrap_or_default()
         .to_vec();
-    Some(Queued { id, uid, payload })
+    Some(Queued {
+        id,
+        uid: word(QUEUE_UID),
+        mark: word(QUEUE_MARK).unwrap_or_default(),
+        outdev: word(QUEUE_OUTDEV),
+        payload,
+    })
 }
 
 /// A logged packet.
@@ -368,6 +392,8 @@ mod tests {
             &[
                 (QUEUE_PACKET_HEADER, &header),
                 (QUEUE_UID, &1000u32.to_be_bytes()),
+                (QUEUE_MARK, &0x1234u32.to_be_bytes()),
+                (QUEUE_OUTDEV, &7u32.to_be_bytes()),
                 (QUEUE_PAYLOAD, b"\x45abc"),
             ],
         );
@@ -387,6 +413,8 @@ mod tests {
             Queued {
                 id: 42,
                 uid: Some(1000),
+                mark: 0x1234,
+                outdev: Some(7),
                 payload: b"\x45abc".to_vec()
             }
         );

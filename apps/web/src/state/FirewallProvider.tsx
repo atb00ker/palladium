@@ -30,6 +30,8 @@ export type FirewallStatusView =
       on: boolean;
       enforcing: boolean;
       pending?: number;
+      policy_version?: 1 | 2;
+      saved_policy_version?: 1 | 2;
       damaged?: string;
       activity_allowed_supported?: boolean;
       activity_connections_available?: boolean;
@@ -46,6 +48,7 @@ type Operation =
   | { op: "put"; rule: FirewallRule }
   | { op: "remove"; app: string }
   | { op: "set_activity"; settings: ActivitySettings }
+  | { op: "finish_network_scope"; session: string; revision: string; keep: boolean }
   | { op: "enable" | "disable" | "confirm" | "clear_activity" };
 
 type FirewallContextValue = {

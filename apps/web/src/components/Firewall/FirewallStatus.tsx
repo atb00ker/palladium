@@ -13,7 +13,10 @@ export function FirewallStatus({
 }) {
   const { snapshot, refresh, problem, isBusy, change } = useFirewall();
   const pending = snapshot?.status.kind === "available" ? snapshot.status.pending : undefined;
-  useRefreshStatus(isWindows ? pending : undefined);
+  const scopeTrial =
+    snapshot?.status.kind === "available" &&
+    snapshot.status.policy_version !== snapshot.status.saved_policy_version;
+  useRefreshStatus(isWindows || scopeTrial ? pending : undefined);
   if (!snapshot) {
     return problem ? (
       <Notice kind="error">
@@ -34,7 +37,7 @@ export function FirewallStatus({
           Using the last saved copy of the rules. Check your rules before saving.
         </Notice>
       )}
-      {pending !== undefined && (
+      {pending !== undefined && !scopeTrial && (
         <Notice kind="warning">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
@@ -78,7 +81,10 @@ function FirewallSwitch({
   const [disabling, setDisabling] = useState(false);
   if (status.kind !== "available" && status.kind !== "stopped") return null;
   const on = status.kind === "available" && status.on;
-  const isPending = isWindows && status.kind === "available" && status.pending !== undefined;
+  const isPending =
+    status.kind === "available" &&
+    status.pending !== undefined &&
+    (isWindows || status.policy_version !== status.saved_policy_version);
   const label = on ? "Turn Off" : "Turn On";
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">

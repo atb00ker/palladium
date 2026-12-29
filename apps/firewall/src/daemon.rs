@@ -1,14 +1,18 @@
 //! `palladium-firewalld daemon`: loads the rules into `table inet palladium`, answers the two queues,
 //! records Activity from the log group and serves the local API.
 
+mod host_control;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,7 +38,8 @@ use crate::{activity, api};
 use palladium_firewall::contract::v2::{self, ErrorCode, Grant, Operation};
 use palladium_firewall::contract::{ActivityChange, ActivityFilter, Request};
 use palladium_firewall::packet::{self, Flow, Tcp};
-use palladium_firewall::rules::{Mode, Policy, Reason};
+use palladium_firewall::policy::PolicyVersion;
+use palladium_firewall::rules::{Mode, Network, Policy, Reason};
 use palladium_firewall::tls::Hostname;
 
 pub struct Options {
@@ -43,6 +48,7 @@ pub struct Options {
     pub grants: PathBuf,
     pub group: String,
     pub cgroup_root: PathBuf,
+    pub host_control: PathBuf,
 }
 
 impl Default for Options {
@@ -57,6 +63,7 @@ impl Default for Options {
             grants: PathBuf::from("/etc/palladium/firewall-grants.json"),
             group: "palladium".into(),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            host_control: PathBuf::from("/etc/palladium/firewall-host-control.json"),
         }
     }
 }
@@ -79,6 +86,12 @@ struct Nftables {
     held: usize,
     deferred: Vec<u32>,
     policy: Option<Policy>,
+    version: PolicyVersion,
+    reconnect: HashMap<Flow, (String, u32)>,
+    queued_marks: HashMap<u32, u32>,
+    loopback: Option<u32>,
+    host_control: host_control::Settings,
+    control_identities: Vec<(String, u64)>,
 }
 
 type Shared = state::Shared<Nftables>;
@@ -169,23 +182,45 @@ impl Nftables {
         })
     }
 
-    fn update_policy(&mut self, policy: &Policy) {
-        if self.policy.as_ref() != Some(policy) {
-            self.deferred
-                .extend(self.site_flows.drain().flat_map(|(_, flow)| flow.pending));
-            self.held = 0;
-            self.watched.retain(|flow, app| {
-                policy.find(app).is_some_and(|(_, rule)| {
-                    rule.mode == Mode::Limit && rule.needs_flow_name(flow.destination)
-                })
-            });
-            self.policy = Some(policy.clone());
+    fn update_policy(&mut self, policy: &Policy, version: PolicyVersion) {
+        if self.policy.as_ref() == Some(policy) && self.version == version {
+            return;
         }
+        let unchanged_rule = |name: &str| {
+            self.policy
+                .as_ref()
+                .and_then(|old| old.find(name))
+                .map(|(_, rule)| rule)
+                == policy.find(name).map(|(_, rule)| rule)
+        };
+        self.reconnect.retain(|_, (app, _)| unchanged_rule(app));
+        for (flow, site) in self.site_flows.drain() {
+            if let Some(app) = self.policy.as_ref().and_then(|old| old.apps.get(site.app))
+                && unchanged_rule(&app.app)
+                && site.verdict != Some(true)
+            {
+                self.reconnect.insert(flow, (app.app.clone(), site.syn));
+            }
+            self.deferred.extend(site.pending);
+        }
+        self.held = 0;
+        self.watched.retain(|flow, app| {
+            policy.find(app).is_some_and(|(_, rule)| {
+                rule.mode == Mode::Limit && rule.needs_flow_name(flow.destination)
+            })
+        });
+        self.policy = Some(policy.clone());
+        self.version = version;
     }
 
     /// If a cgroup vanished in between, the table is loaded again without the learned entries;
     /// they come back through the queues.
-    fn replace_rules(&mut self, policy: &Policy) -> Result<(), String> {
+    fn replace_rules(
+        &mut self,
+        policy: &Policy,
+        version: PolicyVersion,
+        control: &ruleset::HostControl<'_>,
+    ) -> Result<(), String> {
         self.forget_gone();
         self.activity_apps
             .retain(|_, (path, _)| apps::exists(&self.cgroup_root, path));
@@ -203,7 +238,7 @@ impl Nftables {
                     .then_some(*flow)
             })
             .collect();
-        let approved: Vec<_> = if self.policy.as_ref() == Some(policy) {
+        let approved: Vec<_> = if self.policy.as_ref() == Some(policy) && self.version == version {
             self.site_flows
                 .iter()
                 .filter_map(|(flow, site)| {
@@ -223,16 +258,15 @@ impl Nftables {
             allowed_activity: self.allowed_activity,
             activity_apps: &self.activity_apps,
         };
-        if system::nft(&ruleset::generate(&full)).is_ok() {
+        let generate = |inputs| ruleset::generate_for_version(inputs, version, control);
+        if system::nft(&generate(&full)).is_ok() {
             return Ok(());
         }
         let no_activity_apps = Inputs {
             activity_apps: &BTreeMap::new(),
             ..full
         };
-        if !self.activity_apps.is_empty()
-            && system::nft(&ruleset::generate(&no_activity_apps)).is_ok()
-        {
+        if !self.activity_apps.is_empty() && system::nft(&generate(&no_activity_apps)).is_ok() {
             self.activity_apps.clear();
             return Ok(());
         }
@@ -240,7 +274,7 @@ impl Nftables {
             allowed_activity: false,
             ..no_activity_apps
         };
-        if self.allowed_activity && system::nft(&ruleset::generate(&enforcement_only)).is_ok() {
+        if self.allowed_activity && system::nft(&generate(&enforcement_only)).is_ok() {
             self.allowed_activity = false;
             self.activity_apps.clear();
             return Ok(());
@@ -250,7 +284,7 @@ impl Nftables {
             cgroups: &[],
             ..no_activity_apps
         };
-        if system::nft(&ruleset::generate(&bare)).is_ok() {
+        if system::nft(&generate(&bare)).is_ok() {
             self.activity_apps.clear();
             return Ok(());
         }
@@ -258,7 +292,7 @@ impl Nftables {
             allowed_activity: false,
             ..bare
         };
-        system::nft(&ruleset::generate(&enforcement_only))
+        system::nft(&generate(&enforcement_only))
             .map_err(|error| format!("nftables refused the rules: {error}"))?;
         self.allowed_activity = false;
         self.activity_apps.clear();
@@ -267,9 +301,11 @@ impl Nftables {
 }
 
 impl Enforcer for Nftables {
-    fn load(&mut self, policy: &Policy) -> Result<(), String> {
-        self.replace_rules(policy)?;
-        self.update_policy(policy);
+    fn load(&mut self, policy: &Policy, version: PolicyVersion) -> Result<(), String> {
+        let control = self.host_control.active(&self.cgroup_root);
+        control.generate(|control| self.replace_rules(policy, version, control))?;
+        self.control_identities = control.identities().cloned().collect();
+        self.update_policy(policy, version);
         Ok(())
     }
 
@@ -307,9 +343,11 @@ impl State<Nftables> {
             .get(&cgroup.path)
             .is_some_and(|known| known == &cgroup)
         {
-            if let Some(commands) =
-                ruleset::add_cgroup(&self.enforcer.routed_policy(&self.policy), &cgroup)
-                && system::nft(&commands).is_err()
+            if let Some(commands) = ruleset::add_cgroup_for_version(
+                &self.enforcer.routed_policy(&self.policy),
+                &cgroup,
+                self.version,
+            ) && system::nft(&commands).is_err()
             {
                 tracing::debug!("firewall.cgroup.add_failed");
                 return Ok(found);
@@ -380,6 +418,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let log = Log::open(LOG_GROUP, 128)
         .map_err(|error| format!("cannot bind log group {LOG_GROUP}: {error}"))?;
 
+    let host_control = host_control::Settings::read(&options.host_control)?;
     let allowed_log = Log::open(ALLOWED_LOG_GROUP, 128).ok();
     let socket = options.socket;
     let nftables = Nftables {
@@ -399,6 +438,14 @@ pub fn run(options: Options) -> Result<(), String> {
         held: 0,
         deferred: Vec::new(),
         policy: None,
+        version: PolicyVersion::V1,
+        reconnect: HashMap::new(),
+        queued_marks: HashMap::new(),
+        host_control,
+        control_identities: Vec::new(),
+        loopback: fs::read_to_string("/sys/class/net/lo/ifindex")
+            .ok()
+            .and_then(|index| index.trim().parse().ok()),
     };
     match fs::symlink_metadata(&socket) {
         Ok(metadata) => {
@@ -530,18 +577,22 @@ fn classify_loop(mut queue: Queue, shared: &Shared) -> io::Result<()> {
             verdicts_for_packet(&mut queue, shared, &processes, packet)?;
         }
         if last_sweep.elapsed() >= Duration::from_millis(100) {
-            let verdicts = lock(shared).expire_sites(Instant::now());
-            deliver(&mut queue, verdicts)?;
+            let mut state = lock(shared);
+            let verdicts = state.expire_sites(Instant::now());
+            state.enforcer.deliver(&mut queue, verdicts)?;
             last_sweep = Instant::now();
         }
         if last_reap.elapsed() >= Duration::from_secs(10) {
             let has_sites = {
                 let state = lock(shared);
-                !state.enforcer.site_flows.is_empty() || !state.enforcer.watched.is_empty()
+                !state.enforcer.site_flows.is_empty()
+                    || !state.enforcer.watched.is_empty()
+                    || !state.enforcer.reconnect.is_empty()
             };
             if has_sites && let Ok(sockets) = processes.active_tcp() {
-                let verdicts = lock(shared).reap_sites(&sockets);
-                deliver(&mut queue, verdicts)?;
+                let mut state = lock(shared);
+                let verdicts = state.reap_sites(&sockets);
+                state.enforcer.deliver(&mut queue, verdicts)?;
             }
             last_reap = Instant::now();
         }
@@ -558,39 +609,101 @@ fn verdicts_for_packet(
         return queue.verdict(packet.id, false);
     };
     let tcp = packet::tcp(&packet.payload);
+    let mut state = lock(shared);
     if let Some(tcp) = &tcp {
-        let mut state = lock(shared);
-        if state
+        if let Some((_, syn)) = state.enforcer.reconnect.get(&flow) {
+            if tcp.syn && !tcp.ack && tcp.sequence != *syn {
+                state.enforcer.reconnect.remove(&flow);
+            } else {
+                return queue.verdict(packet.id, false);
+            }
+        }
+        let known_app = state
             .enforcer
             .site_flows
             .get(&flow)
-            .is_some_and(|known| !tcp.syn || tcp.ack || known.syn == tcp.sequence)
-        {
+            .filter(|known| !tcp.syn || tcp.ack || known.syn == tcp.sequence)
+            .map(|site| site.app);
+        if let Some(app) = known_app {
+            state.mark_for_skip(app, &flow, &packet);
             let verdicts = state.inspect_site(tcp, packet.id, Instant::now());
-            drop(state);
-            return deliver(queue, verdicts);
+            return state.enforcer.deliver(queue, verdicts);
         }
     }
-    let owner = processes.owner(&flow, packet.uid);
-    let verdicts = lock(shared).new_packet(flow, tcp.as_ref(), packet.id, owner);
-    deliver(queue, verdicts)
+    let version = state.version;
+    drop(state);
+    let mut owner = processes.owner_for_version(&flow, packet.uid, tcp.as_ref(), version);
+    let mut state = lock(shared);
+    if state.version != version {
+        owner = processes.owner_for_version(&flow, packet.uid, tcp.as_ref(), state.version);
+    }
+    let verdicts = state.new_packet(flow, tcp.as_ref(), &packet, owner);
+    state.enforcer.deliver(queue, verdicts)
 }
 
-fn deliver(queue: &mut Queue, verdicts: Vec<(u32, bool)>) -> io::Result<()> {
-    for (id, allow) in verdicts {
-        queue.verdict(id, allow)?;
+impl Nftables {
+    fn deliver(&mut self, queue: &mut Queue, verdicts: Vec<(u32, bool)>) -> io::Result<()> {
+        for (id, allow) in verdicts {
+            queue.verdict_with_mark(id, allow, self.queued_marks.remove(&id))?;
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+fn bypass_destination(routes: &Routes, address: IpAddr) -> bool {
+    static TAILNET_NETWORKS: LazyLock<Vec<Network>> = LazyLock::new(|| {
+        state::TAILNET
+            .iter()
+            .filter_map(|text| Network::parse(text))
+            .collect()
+    });
+    let reserved = match address {
+        IpAddr::V4(address) => {
+            address.is_link_local() || address.is_multicast() || address.is_broadcast()
+        }
+        IpAddr::V6(address) => address.is_unicast_link_local() || address.is_multicast(),
+    };
+    !address.is_loopback()
+        && !reserved
+        && !routes
+            .lan
+            .iter()
+            .chain(&routes.tailnet)
+            .chain(TAILNET_NETWORKS.iter())
+            .any(|network| {
+                network.is_ipv4() == address.is_ipv4()
+                    && Network::new(address, network.prefix) == *network
+            })
 }
 
 impl State<Nftables> {
+    fn mark_for_skip(&mut self, index: usize, flow: &Flow, packet: &Queued) {
+        let app = &self.policy.apps[index];
+        if self.version == PolicyVersion::V2
+            && app.skip_exit
+            && app.mode != Mode::Block
+            && self.enforcer.exit_node_active
+            && self
+                .enforcer
+                .loopback
+                .zip(packet.outdev)
+                .is_some_and(|(lo, out)| lo != out)
+            && bypass_destination(&self.enforcer.routes, flow.destination)
+        {
+            self.enforcer
+                .queued_marks
+                .insert(packet.id, ruleset::skip_mark(packet.mark));
+        }
+    }
+
     fn new_packet(
         &mut self,
         flow: Flow,
         tcp: Option<&Tcp<'_>>,
-        id: u32,
+        packet: &Queued,
         owner: Option<Cgroup>,
     ) -> Vec<(u32, bool)> {
+        let id = packet.id;
         let index = match owner {
             Some(owner) => self.classify(owner),
             None if !ruleset::restrictive(&self.policy) => Ok(None),
@@ -601,6 +714,7 @@ impl State<Nftables> {
             Ok(None) => return vec![(id, true)],
             Ok(Some(index)) => index,
         };
+        self.mark_for_skip(index, &flow, packet);
         let app = &self.policy.apps[index];
         if let Some(tcp) =
             tcp.filter(|tcp| tcp.syn && !tcp.ack && app.needs_flow_name(flow.destination))
@@ -616,7 +730,7 @@ impl State<Nftables> {
                 .map(|held| (held, false))
                 .collect::<Vec<_>>();
             self.enforcer.held -= verdicts.len();
-            if self.enforcer.site_flows.len() < site::MAX_FLOWS
+            if self.enforcer.site_flows.len() + self.enforcer.reconnect.len() < site::MAX_FLOWS
                 && if app.mode == Mode::Limit {
                     self.enforcer.watch(flow, &app.app)
                 } else {
@@ -734,6 +848,9 @@ impl State<Nftables> {
     }
 
     fn reap_sites(&mut self, sockets: &HashSet<Flow>) -> Vec<(u32, bool)> {
+        self.enforcer
+            .reconnect
+            .retain(|flow, _| sockets.contains(flow));
         let mut commands = String::new();
         for flow in self
             .enforcer
@@ -872,6 +989,17 @@ fn timer_loop(
         state.expire();
         if tick.is_multiple_of(5) {
             state.restore();
+            if state.version == PolicyVersion::V2
+                && !state
+                    .enforcer
+                    .host_control
+                    .active(&state.enforcer.cgroup_root)
+                    .identities()
+                    .eq(state.enforcer.control_identities.iter())
+                && let Err(error) = state.load()
+            {
+                tracing::warn!(%error, "firewall.host_control.reload_failed");
+            }
         }
         if let Some((routes, exit_node_active, networks, vpns)) = network {
             if let Some(networks) = networks {

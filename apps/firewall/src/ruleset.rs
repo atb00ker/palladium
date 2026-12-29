@@ -32,6 +32,10 @@ pub const LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
 const BYPASS_MARK: &str = "0x00080000";
 const MARK_MASK: &str = "0xff00ffff";
 
+pub fn skip_mark(mark: u32) -> u32 {
+    (mark & 0xff00_ffff) | 0x0008_0000
+}
+
 pub struct Inputs<'a> {
     pub policy: &'a Policy,
     pub routes: &'a Routes,
@@ -128,6 +132,7 @@ pub fn verdict(policy: &Policy, cgroup: &Cgroup) -> (String, bool) {
 }
 
 /// Commands that add one classified cgroup to a loaded table.
+#[cfg(test)]
 pub fn add_cgroup(policy: &Policy, cgroup: &Cgroup) -> Option<String> {
     add_cgroup_for_version(policy, cgroup, PolicyVersion::V1)
 }
@@ -233,6 +238,7 @@ pub fn add_activity_app(path: &str, id: u64) -> Option<String> {
 
 /// The whole table. It first creates the table, so the delete always finds one, then replaces
 /// it; `nft -f` runs the file as one transaction.
+#[cfg(test)]
 pub fn generate(inputs: &Inputs<'_>) -> String {
     generate_for_version(inputs, PolicyVersion::V1, &HostControl::default())
 }

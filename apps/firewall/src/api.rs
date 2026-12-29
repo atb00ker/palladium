@@ -180,8 +180,8 @@ fn dispatch<E: Enforcer>(
             container_incarnations,
         } => {
             state.check_revision(&expected_revision)?;
-            state.api_import(backup, &container_incarnations)?;
-            Ok(json!({"can_activate": true}))
+            let (candidate, _) = state.api_import(backup, &container_incarnations)?;
+            Ok(state.replacement_preview(&candidate))
         }
         Operation::Replace {
             expected_revision,
@@ -339,7 +339,7 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         "permissions": caller.scopes,
         "grant_generation": format!("{}:grants:{}", state.api_epoch(), caller.generation),
         "workload_kinds": workload_kinds,
-        "policy_versions": [1],
+        "policy_versions": [1, 2],
         "operations": operations,
         "revisions": revisions,
         "cache": {

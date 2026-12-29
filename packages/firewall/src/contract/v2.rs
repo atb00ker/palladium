@@ -239,7 +239,8 @@ pub struct Error {
     pub message: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reply<T> {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,6 +260,17 @@ impl<T> Reply<T> {
 
     pub fn is_ok(&self) -> bool {
         self.ok
+    }
+
+    pub fn into_result(self) -> Result<T, Error> {
+        match (self.ok, self.result, self.error) {
+            (true, Some(result), None) => Ok(result),
+            (false, None, Some(error)) => Err(error),
+            _ => Err(Error {
+                code: ErrorCode::Unavailable,
+                message: "Invalid response from the firewall service.".into(),
+            }),
+        }
     }
 
     pub fn failure(code: ErrorCode, message: impl Into<String>) -> Self {

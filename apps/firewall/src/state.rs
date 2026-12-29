@@ -47,7 +47,7 @@ pub fn local_size(network: &Network) -> bool {
 /// What makes the system hold the rules.
 pub trait Enforcer {
     /// Replaces everything enforced. After an error the previous rules still hold.
-    fn load(&mut self, policy: &Policy) -> Result<(), String>;
+    fn load(&mut self, policy: &Policy, version: PolicyVersion) -> Result<(), String>;
     /// Whether the system holds the rules of this policy right now.
     fn enforcing(&self, policy: &Policy) -> bool;
     /// How many programs it has told apart.
@@ -101,6 +101,7 @@ pub struct State<E> {
     /// Off keeps the rules but enforces none.
     on: bool,
     pub policy: Policy,
+    pub version: PolicyVersion,
     pending: Option<Pending>,
     /// A change made at the device dropped one that waited, so its confirmation can say so.
     dropped: bool,
@@ -132,10 +133,16 @@ fn good_copy(path: &Path) -> PathBuf {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavedPolicy {
+    #[serde(default, skip_serializing_if = "legacy_policy")]
+    version: PolicyVersion,
     rules: Rules,
     on: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     containers: BTreeMap<String, v2::Rule>,
+}
+
+fn legacy_policy(version: &PolicyVersion) -> bool {
+    *version == PolicyVersion::V1
 }
 
 fn read_policy(path: &Path) -> Result<Option<SavedPolicy>, String> {
@@ -244,6 +251,7 @@ impl<E: Enforcer> State<E> {
                 rules,
                 on,
                 containers,
+                version,
             },
             damaged,
         ) = saved_policy(&options.rules)?;
@@ -261,6 +269,7 @@ impl<E: Enforcer> State<E> {
             containers,
             on,
             policy,
+            version,
             pending: None,
             dropped: false,
             damaged,
@@ -298,6 +307,7 @@ impl<E: Enforcer> State<E> {
     fn snapshot(&self) -> SavedPolicy {
         SavedPolicy {
             rules: self.rules.clone(),
+            version: self.version,
             containers: self.containers.clone(),
             on: self.on,
         }
@@ -334,7 +344,7 @@ impl<E: Enforcer> State<E> {
         {
             return Err("The firewall must restore its last confirmed policy first.".into());
         }
-        self.enforcer.load(&self.policy)
+        self.enforcer.load(&self.policy, self.version)
     }
 
     fn apply(&mut self, candidate: SavedPolicy) -> Result<(), String> {
@@ -347,11 +357,12 @@ impl<E: Enforcer> State<E> {
             return Err("This service cannot hold restrictive container rules yet.".into());
         }
         let previous = std::mem::replace(&mut self.policy, policy);
-        if let Err(error) = self.enforcer.load(&self.policy) {
+        if let Err(error) = self.enforcer.load(&self.policy, candidate.version) {
             self.policy = previous;
             return Err(error);
         }
         self.rules = candidate.rules;
+        self.version = candidate.version;
         self.containers = candidate.containers;
         self.on = candidate.on;
         self.status_generation += 1;
@@ -448,7 +459,10 @@ impl<E: Enforcer> State<E> {
     }
 
     fn record_change(&self, previous: &SavedPolicy) {
-        if previous.rules != self.rules || previous.containers != self.containers {
+        if previous.rules != self.rules
+            || previous.containers != self.containers
+            || previous.version != self.version
+        {
             self.activity.change(ActivityChange::Rules);
         }
         if previous.on != self.on {
@@ -564,6 +578,8 @@ impl<E: Enforcer> State<E> {
         let mut status = json!({
             "on": self.on,
             "enforcing": enforcing,
+            "policy_version": self.version,
+            "saved_policy_version": self.saved_version(),
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
         });
@@ -662,6 +678,8 @@ impl<E: Enforcer> State<E> {
         }
         json!({
             "rules": rules,
+            "policy_version": self.version,
+            "saved_policy_version": self.saved_version(),
             "inventory_revision": inventory.as_ref().map(|view| view.revision()),
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
@@ -689,6 +707,7 @@ impl<E: Enforcer> State<E> {
     pub fn api_export(&self) -> v2::Backup {
         let saved = self.confirmed();
         let mut backup: v2::Backup = saved.rules.into();
+        backup.policy.version = saved.version;
         backup.containers = saved
             .containers
             .into_iter()
@@ -704,17 +723,20 @@ impl<E: Enforcer> State<E> {
     ) -> Result<(SavedPolicy, Vec<Binding>), v2::Error> {
         let saved = self.confirmed();
         let mut containers = BTreeMap::new();
-        let rules = match backup {
-            v2::Import::Legacy(backup) => backup
-                .restore()
-                .map_err(|message| api_error(ErrorCode::InvalidRequest, message))?,
-            v2::Import::Versioned(backup) => {
-                if backup.policy.version != PolicyVersion::V1 {
+        let (version, rules) = match backup {
+            v2::Import::Legacy(backup) => {
+                if saved.version != PolicyVersion::V1 {
                     return Err(api_error(
                         ErrorCode::Unsupported,
-                        "The backup contains policy semantics unavailable in this service.",
+                        "Use a versioned backup to review a replacement or to return to legacy network rules.",
                     ));
                 }
+                let rules = backup
+                    .restore()
+                    .map_err(|message| api_error(ErrorCode::InvalidRequest, message))?;
+                (PolicyVersion::V1, rules)
+            }
+            v2::Import::Versioned(backup) => {
                 for container in backup.containers {
                     if !container_rule_supported(&container.rule) {
                         return Err(api_error(
@@ -729,9 +751,12 @@ impl<E: Enforcer> State<E> {
                         ));
                     }
                 }
-                Rules {
-                    apps: backup.policy.apps,
-                }
+                (
+                    backup.policy.version,
+                    Rules {
+                        apps: backup.policy.apps,
+                    },
+                )
             }
         };
         if saved
@@ -778,9 +803,29 @@ impl<E: Enforcer> State<E> {
                 rules,
                 on: saved.on,
                 containers,
+                version,
             },
             bindings,
         ))
+    }
+
+    pub fn saved_version(&self) -> PolicyVersion {
+        self.pending
+            .as_ref()
+            .map_or(self.version, |pending| pending.previous.version)
+    }
+
+    pub fn replacement_preview(&self, candidate: &SavedPolicy) -> Value {
+        json!({
+            "can_activate": true,
+            "policy_version": candidate.version,
+            "previous_policy_version": self.saved_version(),
+            "destination_scope": if candidate.version == PolicyVersion::V2 {
+                "private_and_public"
+            } else {
+                "legacy_public_only"
+            },
+        })
     }
 
     pub fn check_revision(&self, expected: &str) -> Result<(), v2::Error> {
@@ -878,7 +923,9 @@ impl<E: Enforcer> State<E> {
         permitted: impl Fn() -> bool,
     ) -> Result<Value, v2::Error> {
         let inventory = self.inventory.clone();
-        let application_change = candidate.on != self.on || candidate.rules != self.rules;
+        let application_change = candidate.on != self.on
+            || candidate.rules != self.rules
+            || candidate.version != self.version;
         let mut result = self.api_change(Some(candidate), None, token, owner, local, || {
             permitted() && Binding::current(&bindings, &inventory)
         })?;
@@ -913,7 +960,8 @@ impl<E: Enforcer> State<E> {
         }
         let mut candidate = candidate.unwrap_or_else(|| self.snapshot());
         candidate.on = enabled.unwrap_or(candidate.on);
-        self.change(candidate, local, permitted)?;
+        let immediate = local && candidate.version == self.version;
+        self.change(candidate, immediate, permitted)?;
         let enforcing = self.enforcer.enforcing(&self.policy);
         let revision = self.status_stamp(enforcing);
         let mut response = json!({
@@ -1055,9 +1103,9 @@ impl<E: Enforcer> State<E> {
                 })
             }
             Request::Replace { rules } => {
-                if !candidate.containers.is_empty() {
+                if candidate.version != PolicyVersion::V1 || !candidate.containers.is_empty() {
                     return Response::failure(
-                        "Use the versioned API to review saved container rules before replacement.",
+                        "Use the versioned API to review saved network semantics and container rules before replacement.",
                     );
                 }
                 candidate.rules = rules;
@@ -1138,7 +1186,7 @@ mod tests {
     }
 
     impl Enforcer for Kernel {
-        fn load(&mut self, policy: &Policy) -> Result<(), String> {
+        fn load(&mut self, policy: &Policy, _version: PolicyVersion) -> Result<(), String> {
             if self.reject_apps == Some(policy.apps.len()) {
                 return Err("mock firewall could not restore rules".into());
             }
@@ -1233,24 +1281,79 @@ mod tests {
                 .rules,
             original
         );
-        let mut unified = exported.clone();
-        unified["policy"]["version"] = json!(2);
         let mut containers = exported;
         containers["containers"] = json!([{"id":"c1","rule":{"mode":"block"}}]);
-        for unsupported in [unified, containers] {
-            assert_eq!(
-                state
-                    .api_import(
-                        serde_json::from_value(unsupported).unwrap(),
-                        &BTreeMap::new()
-                    )
-                    .unwrap_err()
-                    .code,
-                ErrorCode::Unsupported
-            );
-        }
+        assert_eq!(
+            state
+                .api_import(
+                    serde_json::from_value(containers).unwrap(),
+                    &BTreeMap::new()
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
         assert_eq!(state.saved_rules(), &original);
         remove_directory(state, directory);
+    }
+
+    #[test]
+    fn version_change_requires_confirmation_and_preserves_backup_semantics() {
+        let directory = directory("destination-migration");
+        let mut state = open(&directory);
+        block(&mut state, "one");
+        assert_eq!(state.saved_version(), PolicyVersion::V1);
+        let mut backup = state.api_export();
+        assert_eq!(backup.policy.version, PolicyVersion::V1);
+        backup.policy.version = PolicyVersion::V2;
+
+        let owner = Principal {
+            uid: 0,
+            grant_generation: None,
+        };
+        let apply = |state: &mut State<Kernel>| {
+            let (candidate, bindings) = state
+                .api_import(v2::Import::Versioned(backup.clone()), &BTreeMap::new())
+                .unwrap();
+            assert_eq!(
+                state.replacement_preview(&candidate)["destination_scope"],
+                "private_and_public"
+            );
+            state
+                .api_container_change(candidate, bindings, "owner", owner, true, || true)
+                .unwrap()
+        };
+        let trial = apply(&mut state);
+        assert!(trial["pending"]["effective"].as_bool().unwrap());
+        assert_eq!(state.api_status()["policy_version"], 2);
+        assert_eq!(state.api_status()["saved_policy_version"], 1);
+        assert_eq!(state.api_export().policy.version, PolicyVersion::V1);
+        flush_test_activity(&state);
+        drop(state);
+
+        let mut state = open(&directory);
+        assert_eq!(state.version, PolicyVersion::V1);
+        let trial = apply(&mut state);
+        let revision = trial["pending"]["revision"].as_str().unwrap();
+        state
+            .api_finish(revision, "owner", owner, true, false, || true)
+            .unwrap();
+        assert_eq!(state.api_export().policy.version, PolicyVersion::V2);
+        assert!(
+            !state
+                .handle(
+                    Request::Replace {
+                        rules: Rules::default()
+                    },
+                    true
+                )
+                .ok
+        );
+        flush_test_activity(&state);
+        drop(state);
+        let restarted = open(&directory);
+        assert_eq!(restarted.version, PolicyVersion::V2);
+        remove_directory(restarted, directory);
     }
 
     #[test]

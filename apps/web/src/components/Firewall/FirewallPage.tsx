@@ -1,5 +1,6 @@
 import { ActivityPanel } from "@web/components/Firewall/ActivityPanel";
 import { FirewallStatus } from "@web/components/Firewall/FirewallStatus";
+import { NetworkScope } from "@web/components/Firewall/NetworkScope";
 import RuleEditor, { MODES } from "@web/components/Firewall/RuleEditor";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import { useFirewall } from "@web/state/FirewallProvider";
@@ -47,6 +48,7 @@ export function FirewallPage({
       <PageTitle page="Firewall" />
       <h1 className="font-semibold text-xl">Firewall</h1>
       <FirewallStatus controls isWindows={isWindows} />
+      {!isWindows && <NetworkScope />}
       <FirewallViews active={activeView} isWindows={isWindows} select={setView} />
       {activeView === "Applications" && (
         <>
