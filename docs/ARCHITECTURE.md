@@ -82,24 +82,26 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 
 ## Deployment
 
-Packages install a user window and the root helper, and no daemon. The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
+Packages install a user window and the root helper, and no daemon today. The planned firewall adds a service that runs while the firewall is on ([#102](https://github.com/atb00ker/palladium/issues/102)). The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
 
 ## Planned Firewall
 
-All of this is **planned**, and [#101](https://github.com/atb00ker/palladium/issues/101) has to be answered first. The background service, the license of the moved code, one repository with separate installs and the log of allowed connections are [open](IDEA.md#open-questions). The design below is what the issues propose.
+All of this is **planned**. Palladium stays one app with one install on each system, with AppArmor as an extra feature on Linux and the firewall on Linux, Android and Windows. The firewall code from ZTNET becomes MIT. [#101](https://github.com/atb00ker/palladium/issues/101) records the owner's answers, and the design below is what the issues describe.
 
 | Part | Planned Design | Issue |
 | --- | --- | --- |
 | Decision record | `docs/adr/001-firewall.md` | [#101](https://github.com/atb00ker/palladium/issues/101) |
 | Rule model | A package without IO for rules, verdicts and DNS reading, with shared test vectors | [#102](https://github.com/atb00ker/palladium/issues/102) |
-| Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, in a separate `.deb` and `.rpm`. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
+| Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, inside Palladium's own `.deb` and `.rpm`. It starts when the firewall is turned on and stops when it is turned off. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Window | Internet part of the app page and an Activity page, reached through `palladium_host::ask` | [#103](https://github.com/atb00ker/palladium/issues/103) |
-| Log | On the device, root readable, kept out of the system log | [#104](https://github.com/atb00ker/palladium/issues/104) |
+| Log | SQLite on the device with the service as its only writer, root readable, kept out of the system log. Kept 7 days unless the person chooses otherwise, within a size limit | [#104](https://github.com/atb00ker/palladium/issues/104) |
+| Windows service | Windows Filtering Platform filters from user space, with Palladium's own provider, sublayer, service and named pipes, over the same rule model | [#112](https://github.com/atb00ker/palladium/issues/112) |
+| Windows app | The window with the firewall pages and no AppArmor pages, in one installer with the service | [#113](https://github.com/atb00ker/palladium/issues/113) |
 | Site names | DNS redirection and the name in the first TLS packet | [#105](https://github.com/atb00ker/palladium/issues/105), [#109](https://github.com/atb00ker/palladium/issues/109) |
 | Android engine | One Go module with its own packet interface and a dialer the caller can pass in, free of Tailscale modules | [#106](https://github.com/atb00ker/palladium/issues/106) |
 | Android app | `apps/apk` with a local VPN service and no root, with screens in a library that ZTNET can also build | [#107](https://github.com/atb00ker/palladium/issues/107), [#108](https://github.com/atb00ker/palladium/issues/108) |
 
-ZTNET's side is [ztnet #129 to #138](https://github.com/host39/ztnet/issues/129). Its full Android build takes the engine and screens from a pinned commit of Palladium. Linux and Android hold two implementations of one rule model, held together by the test vectors.
+ZTNET's side is [ztnet #129 to #138](https://github.com/host39/ztnet/issues/129). Its full Android build takes the engine and screens from a pinned commit of Palladium. Android holds its own implementation of the rule model that Linux and Windows share, and the test vectors hold the two together.
 
 The firewall does not replace AppArmor's No Internet rule set. AppArmor stops every connection, while the firewall leaves the local and private network open.
 
@@ -109,7 +111,7 @@ Checked against the code and open issues on 2026-12-29. No decision records exis
 
 | # | Choice | Reason | Rejected |
 | --- | --- | --- | --- |
-| 1 | A helper started by `pkexec` for each change | Nothing keeps running as root | A root daemon |
+| 1 | A helper started by `pkexec` for each change | A change is occasional, and the helper ends with it | Not recorded |
 | 2 | Typed rules cross every privilege border | The helper can check what it is asked | Sending policy text or paths to policy |
 | 3 | Rules in AppArmor's own files | They hold without Palladium | A database as the source of truth |
 | 4 | Added apps start with everything allowed | A safe list for an unknown app cannot be guessed, see [the guide](apparmor.md#apps-that-palladium-adds) | Deny by default |
@@ -121,6 +123,6 @@ Checked against the code and open issues on 2026-12-29. No decision records exis
 - AppArmor support differs between kernels, parsers and distributions, and several are untried. The [coverage matrix](coverage.md) says which.
 - A rule limits what AppArmor mediates and no more. The [guide](apparmor.md) explains the limits.
 - Source editing ([#96](https://github.com/atb00ker/palladium/issues/96)) needs its own authorization design, because the helper takes no raw policy today.
-- The planned service adds a long-running root program to a project built without one.
+- The planned firewall services run with high privileges for as long as the firewall is on, so what can reach them needs its own care.
 - Site rules depend on reading names that encrypted DNS and encrypted TLS can hide.
 - Desktop apps, a reboot and a phone need a person to test them ([#110](https://github.com/atb00ker/palladium/issues/110)).
