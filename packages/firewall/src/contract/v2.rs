@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ActivityFilter, ActivitySettings};
+use crate::contract::{ActivityFilter, ActivitySettings};
 use crate::rules::Mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,7 +233,7 @@ mod tests {
             assert_eq!(serde_json::from_value::<Request>(encoded).unwrap(), request);
         }
         let legacy = fixtures["legacy_examples"][0]["request"].clone();
-        assert!(serde_json::from_value::<super::super::Request>(legacy.clone()).is_ok());
+        assert!(serde_json::from_value::<crate::contract::Request>(legacy.clone()).is_ok());
         assert!(serde_json::from_value::<Request>(legacy).is_err());
     }
 

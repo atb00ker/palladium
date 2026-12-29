@@ -1,0 +1,165 @@
+"""Exercise the local API against the isolated Linux firewall test daemon."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MANAGER = 60601
+VIEWER = 60602
+TARGET = {"kind": "application", "id": "test.api-trial"}
+
+
+def exchange(path, request):
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(4)
+        stream.connect(str(path))
+        stream.sendall(json.dumps(request).encode() + b"\n")
+        return json.load(stream.makefile())
+
+
+def call(path, uid, request):
+    if uid == 0:
+        return exchange(path, request)
+    result = subprocess.run(
+        [
+            "setpriv",
+            f"--reuid={uid}",
+            f"--regid={uid}",
+            "--clear-groups",
+            sys.executable,
+            __file__,
+            "request",
+            str(path),
+            json.dumps(request),
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return json.loads(result.stdout)
+
+
+def wait_until(check):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.1)
+    raise AssertionError("timed out waiting for the local API")
+
+
+def run(path, grants_path, rules_path):
+    manager = {
+        "uid": MANAGER,
+        "grants": ["status.read", "policy.read", "policy.manage"],
+    }
+    viewer = {"uid": VIEWER, "grants": ["policy.read"]}
+
+    def write_grants(*principals):
+        pending = grants_path.with_suffix(".new")
+        with os.fdopen(
+            os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+        ) as file:
+            json.dump({"version": 1, "principals": principals}, file)
+        pending.replace(grants_path)
+
+    def api(uid, op, **fields):
+        return call(path, uid, {"version": 2, "op": op, **fields})
+
+    def status():
+        return api(0, "status")["result"]
+
+    def trial(session):
+        return api(
+            MANAGER,
+            "apply",
+            session=session,
+            target=TARGET,
+            expected_revision=status()["rules_revision"],
+            rule={"mode": "block", "sites": []},
+        )["result"]["pending"]["revision"]
+
+    def open_session():
+        return api(MANAGER, "open_session")["result"]["session"]
+
+    def activated():
+        document = json.loads(rules_path.read_text())
+        return any(rule["app"] == TARGET["id"] for rule in document["rules"]["apps"])
+
+    def admitted():
+        try:
+            return api(VIEWER, "capabilities")["ok"]
+        except subprocess.CalledProcessError:
+            return False
+
+    def revoked():
+        try:
+            return not api(MANAGER, "status")["ok"]
+        except subprocess.CalledProcessError as error:
+            if "PermissionError" not in error.stderr:
+                raise
+            return True
+
+    write_grants(manager, viewer)
+    wait_until(admitted)
+    assert api(VIEWER, "status")["error"]["code"] == "permission_denied"
+    assert api(VIEWER, "activity")["error"]["code"] == "permission_denied"
+    assert all("sites" not in rule for rule in api(VIEWER, "rules")["result"]["rules"])
+    assert any("sites" in rule for rule in api(0, "rules")["result"]["rules"])
+    assert not call(path, VIEWER, {"op": "rules"})["ok"]
+    assert (
+        exchange(path, {"version": None, "op": "status"})["error"]["code"]
+        == "invalid_request"
+    )
+
+    original = status()["rules_revision"]
+    first = open_session()
+    other = open_session()
+    pending = trial(first)
+    assert not activated()
+    assert not exchange(path, {"op": "confirm"})["ok"]
+    assert (
+        api(MANAGER, "confirm", session=other, pending_revision=pending)["error"][
+            "code"
+        ]
+        == "permission_denied"
+    )
+    assert api(MANAGER, "close_session", session=first)["ok"]
+    assert "pending" not in status()
+    assert status()["rules_revision"] != original
+
+    trial(other)
+    wait_until(lambda: "pending" not in status())
+    assert not activated()
+    pending = trial(other)
+    assert api(MANAGER, "confirm", session=other, pending_revision=pending)["ok"]
+    assert activated()
+    assert status()["rules_revision"] != original
+    removal = api(
+        MANAGER,
+        "remove",
+        session=other,
+        target=TARGET,
+        expected_revision=status()["rules_revision"],
+    )["result"]["pending"]["revision"]
+    assert api(MANAGER, "confirm", session=other, pending_revision=removal)["ok"]
+    assert not activated()
+
+    trial(other)
+    write_grants(viewer)
+    wait_until(revoked)
+    wait_until(lambda: "pending" not in status())
+    assert not activated()
+    assert admitted()
+    grants_path.unlink()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "request":
+        print(json.dumps(exchange(Path(sys.argv[2]), json.loads(sys.argv[3]))))
+    else:
+        run(*(Path(path) for path in sys.argv[1:]))

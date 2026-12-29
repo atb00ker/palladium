@@ -925,18 +925,26 @@ fn check_trials(
     let sessions = sessions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = lock(shared).revoke_trial(|token, owner| {
-        sessions.valid_for(token, owner, Instant::now())
-            && match owner.grant_generation {
-                Some(generation) => {
-                    generation == store.generation()
-                        && store
-                            .grants_for(owner.uid)
-                            .is_some_and(|grants| grants.contains(&Grant::PolicyManage))
-                }
-                None => authorized(owner.uid, group),
+    let trial = lock(shared)
+        .trial_session()
+        .map(|(token, owner)| (token.to_owned(), owner));
+    let Some((token, owner)) = trial else {
+        return;
+    };
+    let valid = sessions.valid_for(&token, owner, Instant::now())
+        && match owner.grant_generation {
+            Some(generation) => {
+                generation == store.generation()
+                    && store
+                        .grants_for(owner.uid)
+                        .is_some_and(|grants| grants.contains(&Grant::PolicyManage))
             }
-    });
+            None => authorized(owner.uid, group),
+        };
+    if !valid {
+        let _ =
+            lock(shared).revoke_trial(|current, principal| principal != owner || current != token);
+    }
 }
 
 fn refresh_grants(grants: &Mutex<Store>, group: Option<Gid>) -> std::sync::MutexGuard<'_, Store> {
@@ -997,6 +1005,13 @@ fn serve(
                         generation,
                         owner,
                         local: administrator && system::local_caller(pid, uid),
+                        reauthorize: &|| {
+                            if administrator {
+                                authorized(uid, group)
+                            } else {
+                                store.current_on_disk()
+                            }
+                        },
                     };
                     api::serve(&mut lock(shared), caller, &mut sessions, request)
                 }

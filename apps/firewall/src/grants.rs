@@ -165,6 +165,10 @@ impl Store {
         }
     }
 
+    pub fn current_on_disk(&self) -> bool {
+        !self.failed && read(&self.path).is_ok_and(|principals| principals == self.principals)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
