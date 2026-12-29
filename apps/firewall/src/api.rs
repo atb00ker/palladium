@@ -229,7 +229,7 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         operations.push("activity");
     }
     if caller.scopes.contains(&Grant::ActivityManage) {
-        operations.extend(["set_activity", "clear_activity"]);
+        operations.extend(["activity_settings", "set_activity", "clear_activity"]);
     }
     if caller.scopes.contains(&Grant::ActivityRead)
         || caller.scopes.contains(&Grant::ActivityManage)

@@ -5,7 +5,7 @@ use palladium_firewall::contract::v2::{self, ErrorCode};
 use palladium_firewall::contract::{ActivityEntry, ActivityFilter, ConnectionEntry};
 use serde_json::{Value, json};
 
-use crate::activity::{Activity, HistoricalEntry, HistoryMark, HistorySnapshot};
+use crate::activity::{Activity, HistoricalEntry, HistoryAccess, HistoryMark, HistorySnapshot};
 use crate::sessions::{Principal, new_token};
 
 const MAX_SNAPSHOT_ROWS: usize = 16_384;
@@ -26,7 +26,14 @@ struct Page {
     filter: ActivityFilter,
     destinations: bool,
     expires: Instant,
-    snapshot: HistorySnapshot,
+    mark: HistoryMark,
+    rows: Vec<Value>,
+}
+
+#[derive(Debug)]
+pub struct RenderedPage {
+    pub mark: HistoryMark,
+    pub result: Value,
 }
 
 #[derive(Default)]
@@ -43,7 +50,7 @@ impl History {
         access: Access<'_>,
         before: Option<&str>,
         limit: Option<u16>,
-    ) -> Result<Value, v2::Error> {
+    ) -> Result<RenderedPage, v2::Error> {
         let limit = limit.unwrap_or(PAGE_DEFAULT);
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(v2::Error {
@@ -55,7 +62,7 @@ impl History {
         let now = Instant::now();
         if let Some(cursor) = before {
             let mark = activity.history_mark().map_err(unavailable)?;
-            self.prune(mark, now);
+            self.prune(Some(mark), now, |_, _| true);
             let (id, offset) = cursor.split_once(':').ok_or_else(reset)?;
             let offset = offset.parse::<usize>().map_err(|_| reset())?;
             let page = self.pages.get(id).ok_or_else(reset)?;
@@ -64,34 +71,32 @@ impl History {
                 || page.filter != access.filter
                 || page.destinations != access.destinations
                 || offset == 0
-                || offset >= page.snapshot.rows.len()
+                || offset >= page.rows.len()
             {
                 return Err(reset());
             }
-            return Ok(render(
-                epoch,
-                &page.snapshot,
-                id,
-                offset,
-                limit,
-                page.destinations,
-            ));
+            return Ok(render(epoch, page.mark, &page.rows, id, offset, limit));
         }
 
         let snapshot = activity
             .history(access.filter.clone(), access.destinations)
             .map_err(unavailable)?;
-        self.prune(snapshot.mark, now);
+        let HistorySnapshot { mark, rows } = snapshot;
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| project(row, access.destinations))
+            .collect();
+        self.prune(Some(mark), now, |_, _| true);
         let mut id = String::new();
-        if snapshot.rows.len() > limit {
+        if rows.len() > limit {
             id = new_token().map_err(|error| unavailable(error.to_string()))?;
-            if self.pages.contains_key(&id) || snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
+            if self.pages.contains_key(&id) || rows.len() > MAX_SNAPSHOT_ROWS {
                 return Err(unavailable("Cannot allocate an Activity page.".into()));
             }
         }
-        let response = render(epoch, &snapshot, &id, 0, limit, access.destinations);
+        let response = render(epoch, mark, &rows, &id, 0, limit);
         if !id.is_empty() {
-            while self.rows + snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
+            while self.rows + rows.len() > MAX_SNAPSHOT_ROWS {
                 let Some(oldest) = self
                     .pages
                     .iter()
@@ -101,10 +106,10 @@ impl History {
                     return Err(unavailable("Cannot allocate an Activity page.".into()));
                 };
                 if let Some(page) = self.pages.remove(&oldest) {
-                    self.rows -= page.snapshot.rows.len();
+                    self.rows -= page.rows.len();
                 }
             }
-            self.rows += snapshot.rows.len();
+            self.rows += rows.len();
             self.pages.insert(
                 id,
                 Page {
@@ -112,7 +117,8 @@ impl History {
                     session: access.session.to_owned(),
                     filter: access.filter,
                     destinations: access.destinations,
-                    snapshot,
+                    mark,
+                    rows,
                     expires: now + LIFETIME,
                 },
             );
@@ -120,11 +126,37 @@ impl History {
         Ok(response)
     }
 
-    fn prune(&mut self, mark: HistoryMark, now: Instant) {
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.rows = 0;
+    }
+
+    pub fn end_session(&mut self, token: &str) {
         self.pages.retain(|_, page| {
-            let keep = page.expires > now && page.snapshot.mark == mark;
+            let keep = page.session != token;
             if !keep {
-                self.rows -= page.snapshot.rows.len();
+                self.rows -= page.rows.len();
+            }
+            keep
+        });
+    }
+
+    pub fn prune(
+        &mut self,
+        mark: Option<HistoryMark>,
+        now: Instant,
+        authorized: impl Fn(&str, Principal) -> bool,
+    ) {
+        self.pages.retain(|_, page| {
+            let keep = page.expires > now
+                && Some(page.mark) == mark
+                && authorized(&page.session, page.owner);
+            if !keep {
+                self.rows -= page.rows.len();
             }
             keep
         });
@@ -157,26 +189,43 @@ pub fn expected_generation(epoch: &str, request: &str) -> Option<u64> {
     generation.parse().ok()
 }
 
+pub fn still_retained(
+    activity: &Activity,
+    page: RenderedPage,
+    permitted: impl FnOnce() -> bool + Send + 'static,
+) -> Result<Value, v2::Error> {
+    match activity
+        .check_history(page.mark, permitted)
+        .map_err(unavailable)?
+    {
+        HistoryAccess::Allowed => Ok(page.result),
+        HistoryAccess::Stale => Err(reset()),
+        HistoryAccess::Denied => Err(v2::Error {
+            code: ErrorCode::PermissionDenied,
+            message: "Activity permissions changed. Open a new authorized session.".into(),
+        }),
+    }
+}
+
 fn render(
     epoch: &str,
-    snapshot: &HistorySnapshot,
+    mark: HistoryMark,
+    rows: &[Value],
     id: &str,
     offset: usize,
     limit: usize,
-    destinations: bool,
-) -> Value {
-    let end = (offset + limit).min(snapshot.rows.len());
-    let entries: Vec<_> = snapshot.rows[offset..end]
-        .iter()
-        .map(|row| project(row, destinations))
-        .collect();
-    let older = (end < snapshot.rows.len()).then(|| format!("{id}:{end}"));
-    json!({
-        "generation": generation(epoch, snapshot.mark.generation),
-        "entries": entries,
-        "older_cursor": older,
-        "changes_cursor": null,
-    })
+) -> RenderedPage {
+    let end = (offset + limit).min(rows.len());
+    let older = (end < rows.len()).then(|| format!("{id}:{end}"));
+    RenderedPage {
+        mark,
+        result: json!({
+            "generation": generation(epoch, mark.generation),
+            "entries": &rows[offset..end],
+            "older_cursor": older,
+            "changes_cursor": null,
+        }),
+    }
 }
 
 fn project(row: &HistoricalEntry, destinations: bool) -> Value {
@@ -266,10 +315,8 @@ mod tests {
                 filter: filter.clone(),
                 destinations: false,
                 expires: now + LIFETIME,
-                snapshot: HistorySnapshot {
-                    mark,
-                    rows: vec![row(2), row(1)],
-                },
+                mark,
+                rows: vec![project(&row(2), false), project(&row(1), false)],
             },
         );
         history.rows = 2;
@@ -289,10 +336,14 @@ mod tests {
         let page = history
             .read(&activity, "epoch", access("one"), Some("page:1"), Some(1))
             .unwrap();
-        assert_eq!(page["entries"][0]["id"], "1");
-        assert!(page["entries"][0].get("destination").is_none());
-        assert!(page["entries"][0].get("domain").is_none());
+        assert_eq!(page.result["entries"][0]["id"], "1");
+        assert!(page.result["entries"][0].get("destination").is_none());
+        assert!(page.result["entries"][0].get("domain").is_none());
         activity.clear().unwrap();
+        assert_eq!(
+            still_retained(&activity, page, || true).unwrap_err().code,
+            ErrorCode::CursorReset
+        );
         assert_eq!(
             history
                 .read(&activity, "epoch", access("one"), Some("page:1"), Some(1))
