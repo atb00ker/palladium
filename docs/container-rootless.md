@@ -73,12 +73,12 @@ recovery and local API activation have separate acceptance checks.
 
 ## Shipping Status
 
-The standalone admission path has been exercised in the disposable Debian
-guest for one delegated owner. A second delegated owner's runtime, live
-helper replacement and startup ordering across reboot or upgrade still need
-acceptance coverage before distribution or default activation. A host
-supervisor must own configuration, recovery and admission for every managed
-runtime.
+The standalone admission path has been exercised for one delegated owner with
+Podman/pasta, Podman/slirp4netns and Docker/RootlessKit, and for two independent
+Podman/pasta owners in one disposable Debian guest. Live helper replacement and
+startup ordering across reboot or upgrade still need acceptance coverage before
+distribution or default activation. A host supervisor must own configuration,
+recovery and admission for every managed runtime.
 
 ## Disposable Guest Proof
 
@@ -128,3 +128,42 @@ for it to exit before unlinking its socket at
 `/run/palladium-rootless/1000.sock` and removing its installation. Clear a
 stale socket the same way before restarting the verifier. Restore the
 original rootless daemon configuration if the fixture added a runtime entry.
+
+## Two Podman Owners
+
+Use the [ADR 002 disposable QEMU guest](../scripts/research/container-firewall/README.md)
+with Podman, pasta, systemd user managers, cgroup v2, bpffs and its pinned Python
+image. Use a local `/home` account with subordinate IDs. Load the image in that
+account's rootless Podman store and start its socket with
+`systemctl --user start podman.socket`. Run before the single-owner preparations
+above. The fixture reserves `pd137owner` (UID 1137), `pdroute`, the rootless broker
+paths and the shared guard pin directory. These must be free.
+
+Build `palladium-rootless` as above and compile `egress.o` using the
+[shared guard instructions](container-guard.md#reproduce-the-isolated-test). Copy
+`target/debug/palladium-rootless` and `egress.o` to the guest directory containing
+`scripts/research/container-firewall`. Run as the existing ordinary account
+from that directory.
+
+```sh
+sudo python3 -B scripts/research/container-firewall/rootless-owners.py \
+  --disposable-guest --owner "$(id -un)" \
+  --wrapper ./palladium-rootless --guard ./egress.o
+```
+
+The fixture creates a temporary second owner with separate subordinate IDs,
+Podman storage, user manager, socket and cgroup. Both owners launch the same
+container name and image under separate brokers with opposite address rules.
+On Debian 13 with Linux 6.12.122, one owner reached only the private IPv4 and IPv6 destinations from its first send,
+and the other reached only the documentation IPv4 and IPv6 destinations. Both
+results covered TCP and UDP. The isolated receiver observed zero packets at the
+denied endpoints. Each launch left the other owner's guard and receiver counts unchanged.
+Both brokers refused the other owner, and an armed owner could start even after
+the other owner's same-name unarmed launch was refused. Ordinary host processes
+and an unmanaged container reached every test endpoint. One repetition refused
+the second owner's authorized launch during placement verification. The fixture
+reports a failed trial if either authorized launch is refused.
+
+The fixture removes its temporary user, containers, slices, brokers, guard pins
+and receiver. It compares existing Podman workloads and the original owner's
+Docker service state before and after the run.
