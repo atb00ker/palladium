@@ -28,9 +28,9 @@ app, address, or visible domain.
 **Activity Settings** controls retention from 1 through 30 days, with seven
 days by default. The log keeps up to 2,000 allowed entries, 1,000 blocked
 entries, and 256 changes. Turn off **Record allowed connections** for
-Blocked only mode. In that mode, the Android VPN carries apps with rules.
-Android lockdown keeps full routing so other apps can still connect. Use
-**Clear Activity** to delete the history.
+Blocked only mode. This changes which connections Activity records. The
+VPN continues to carry all apps in both modes so changing capture settings
+does not interrupt filtering. Use **Clear Activity** to delete the history.
 
 Activity uses private, atomic snapshots outside Android device backups and
 the rules export. Activity usually saves a batch every five seconds. A sudden
