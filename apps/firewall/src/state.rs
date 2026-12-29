@@ -10,11 +10,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
+use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
-use palladium_firewall::rules::{Network, Policy, Reason, Rules, same_app};
+use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
+use palladium_firewall::rules::{AppRule, Network, Policy, Reason, Rules, same_app};
 
 /// The tailnet's own addresses.
 pub const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
@@ -60,6 +64,31 @@ struct Pending {
     previous: Rules,
     previous_on: bool,
     deadline: Instant,
+    session: Option<Trial>,
+}
+
+struct Trial {
+    owner: Principal,
+    token: String,
+    revision: String,
+    deadline: OffsetDateTime,
+}
+
+impl Trial {
+    fn status(&self) -> Value {
+        json!({
+            "revision": self.revision,
+            "deadline": self.deadline.format(&Rfc3339).ok(),
+            "effective": true,
+        })
+    }
+}
+
+fn api_error(code: ErrorCode, message: impl Into<String>) -> v2::Error {
+    v2::Error {
+        code,
+        message: message.into(),
+    }
 }
 
 pub struct State<E> {
@@ -299,6 +328,7 @@ impl<E: Enforcer> State<E> {
             previous,
             previous_on,
             deadline: Instant::now() + self.options.confirm,
+            session: None,
         });
         tracing::info!(
             seconds = self.options.confirm.as_secs(),
@@ -356,19 +386,38 @@ impl<E: Enforcer> State<E> {
             .as_ref()
             .is_some_and(|pending| pending.deadline <= Instant::now())
         {
-            let Some(pending) = self.pending.take() else {
-                return;
-            };
-            if self
-                .apply(pending.previous.clone(), pending.previous_on)
-                .is_ok()
-            {
-                tracing::warn!("firewall.change.rolled_back");
-            } else {
-                self.pending = Some(pending);
-                tracing::error!("firewall.change.rollback_failed");
-            }
+            let _ = self.rollback();
         }
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        if let Err(error) = self.apply(pending.previous.clone(), pending.previous_on) {
+            self.pending = Some(pending);
+            tracing::error!("firewall.change.rollback_failed");
+            return Err(error);
+        }
+        tracing::warn!("firewall.change.rolled_back");
+        Ok(())
+    }
+
+    pub fn revoke_trial(
+        &mut self,
+        is_valid: impl FnOnce(&str, Principal) -> bool,
+    ) -> Result<(), String> {
+        let Some(trial) = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.session.as_ref())
+        else {
+            return Ok(());
+        };
+        if !is_valid(&trial.token, trial.owner) {
+            self.rollback()?;
+        }
+        Ok(())
     }
 
     pub fn api_epoch(&self) -> &str {
@@ -408,8 +457,13 @@ impl<E: Enforcer> State<E> {
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
         });
-        if self.pending.is_some() {
+        if let Some(pending) = &self.pending {
             status["reason"] = json!("confirmation_pending");
+            if let Some(trial) = &pending.session {
+                let mut trial_status = trial.status();
+                trial_status["effective"] = json!(enforcing);
+                status["pending"] = trial_status;
+            }
         }
         status
     }
@@ -450,8 +504,165 @@ impl<E: Enforcer> State<E> {
         })
     }
 
+    pub fn check_revision(&self, expected: &str) -> Result<(), v2::Error> {
+        if self.rules_revision() == expected {
+            Ok(())
+        } else {
+            Err(api_error(
+                ErrorCode::StaleRevision,
+                "The saved firewall rules changed. Refresh and review the current revision.",
+            ))
+        }
+    }
+
+    pub fn app_candidate(
+        &self,
+        target: Target,
+        incarnation: Option<&str>,
+        rule: Option<v2::Rule>,
+    ) -> Result<Rules, v2::Error> {
+        if target.kind != WorkloadKind::Application {
+            return Err(api_error(
+                ErrorCode::Unsupported,
+                "Container enforcement is unavailable in this service.",
+            ));
+        }
+        if incarnation.is_some() {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "Application rules do not accept a container incarnation.",
+            ));
+        }
+        let mut candidate = self.saved_rules().clone();
+        let existing = candidate
+            .apps
+            .iter()
+            .position(|existing| same_app(&existing.app, &target.id));
+        match (existing, rule) {
+            (Some(index), Some(rule)) => {
+                candidate.apps[index].mode = rule.mode;
+                candidate.apps[index].sites = rule.sites;
+            }
+            (None, Some(rule)) => candidate.apps.push(AppRule {
+                app: target.id,
+                mode: rule.mode,
+                sites: rule.sites,
+                networks: None,
+                skip_exit: false,
+            }),
+            (Some(index), None) => {
+                candidate.apps.remove(index);
+            }
+            (None, None) => {
+                return Err(api_error(
+                    ErrorCode::StaleTarget,
+                    "The application has no saved firewall rule.",
+                ));
+            }
+        }
+        enforced(&candidate, self.on)
+            .map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
+        Ok(candidate)
+    }
+
+    pub fn api_change(
+        &mut self,
+        candidate: Option<Rules>,
+        enabled: Option<bool>,
+        token: &str,
+        owner: Principal,
+        local: bool,
+    ) -> Result<Value, v2::Error> {
+        if self.pending.is_some() {
+            return Err(api_error(
+                ErrorCode::ChangePending,
+                "A firewall change is already waiting for confirmation.",
+            ));
+        }
+        let candidate = candidate.unwrap_or_else(|| self.rules.clone());
+        self.change(candidate, enabled.unwrap_or(self.on), local)
+            .map_err(|error| api_error(ErrorCode::Unavailable, error))?;
+        let revision = self.status_revision();
+        let mut response = json!({
+            "rules_revision": self.rules_revision(),
+            "status_revision": revision,
+        });
+        if let Some(pending) = &mut self.pending {
+            let trial = Trial {
+                owner,
+                token: token.to_owned(),
+                revision,
+                deadline: OffsetDateTime::now_utc() + self.options.confirm,
+            };
+            response["pending"] = trial.status();
+            pending.session = Some(trial);
+        }
+        Ok(response)
+    }
+
+    pub fn api_finish(
+        &mut self,
+        expected: &str,
+        token: &str,
+        owner: Principal,
+        confirm: bool,
+        local_recovery: bool,
+    ) -> Result<Value, v2::Error> {
+        let Some(pending) = &self.pending else {
+            return Err(api_error(
+                ErrorCode::ConfirmationExpired,
+                "There is no versioned change waiting for confirmation.",
+            ));
+        };
+        let Some(trial) = &pending.session else {
+            return Err(api_error(
+                ErrorCode::PermissionDenied,
+                "This request cannot resolve an unversioned change.",
+            ));
+        };
+        let matches_session = trial.owner == owner && trial.token == token;
+        if !(matches_session || (!confirm && local_recovery)) {
+            return Err(api_error(
+                ErrorCode::PermissionDenied,
+                "This session cannot resolve the pending change.",
+            ));
+        }
+        if trial.revision != expected {
+            return Err(api_error(
+                ErrorCode::StaleRevision,
+                "The pending firewall revision changed.",
+            ));
+        }
+        if confirm && Instant::now() >= pending.deadline {
+            return Err(api_error(
+                ErrorCode::ConfirmationExpired,
+                "The firewall confirmation window expired.",
+            ));
+        }
+        if confirm {
+            self.confirm()
+        } else {
+            self.rollback()
+        }
+        .map_err(|error| api_error(ErrorCode::Unavailable, error))?;
+        Ok(json!({
+            "rules_revision": self.rules_revision(),
+            "status_revision": self.status_revision(),
+        }))
+    }
+
     pub fn handle(&mut self, request: Request, local: bool) -> Response {
         self.expire();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.session.is_some())
+            && !matches!(request, Request::Status | Request::Rules)
+        {
+            return Response::failure(
+                "A versioned firewall change is waiting for its own session.",
+            );
+        }
         let changed = |state: &mut Self, rules, on| match state.change(rules, on, local) {
             Ok(changed) => Response::success(changed),
             Err(error) => Response::failure(error),
@@ -601,6 +812,96 @@ mod tests {
         flush_test_activity(&state);
         drop(state);
         fs::remove_dir_all(directory).expect("removed");
+    }
+
+    #[test]
+    fn versioned_trial_requires_its_session_and_revision() {
+        let directory = directory("versioned-session");
+        let mut state = open(&directory);
+        block(&mut state, "one");
+        let old_revision = state.rules_revision();
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let response = state
+            .api_change(None, Some(false), "same-session", owner, false)
+            .unwrap();
+        let pending = response["pending"]["revision"].as_str().unwrap();
+        assert_eq!(response["rules_revision"], old_revision);
+        assert!(response["pending"]["deadline"].is_string());
+        assert!(!state.on);
+        assert!(read_policy(&state.options.rules).unwrap().unwrap().on);
+        assert!(!state.handle(Request::Confirm, true).ok);
+        assert!(!state.handle(Request::Switch { on: true }, true).ok);
+        assert_eq!(
+            state
+                .api_change(None, Some(true), "other-session", owner, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::ChangePending
+        );
+        assert_eq!(
+            state
+                .api_finish(pending, "other-session", owner, true, true)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            state
+                .api_finish("stale", "same-session", owner, true, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::StaleRevision
+        );
+        state
+            .api_finish(pending, "same-session", owner, true, false)
+            .unwrap();
+        assert_eq!(
+            state.check_revision(&old_revision).unwrap_err().code,
+            ErrorCode::StaleRevision
+        );
+        assert!(!read_policy(&state.options.rules).unwrap().unwrap().on);
+        remove_directory(state, directory);
+    }
+
+    #[test]
+    fn versioned_trial_recovers_after_revocation_expiry_and_restart() {
+        let directory = directory("versioned-recovery");
+        let mut state = open(&directory);
+        block(&mut state, "one");
+        let old_revision = state.rules_revision();
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        state
+            .api_change(None, Some(false), "revoked", owner, false)
+            .unwrap();
+        state.revoke_trial(|_, _| false).unwrap();
+        assert!(state.on);
+        assert_eq!(state.rules_revision(), old_revision);
+        state
+            .api_change(None, Some(false), "expired", owner, false)
+            .unwrap();
+        state.pending.as_mut().unwrap().deadline = Instant::now();
+        state.expire();
+        assert!(state.on);
+        assert!(state.pending.is_none());
+        let device = state.api_device().to_owned();
+        state
+            .api_change(None, Some(false), "disconnected", owner, false)
+            .unwrap();
+        flush_test_activity(&state);
+        drop(state);
+        let mut restarted = open(&directory);
+        assert!(restarted.on);
+        assert!(restarted.pending.is_none());
+        assert_ne!(restarted.rules_revision(), old_revision);
+        assert_eq!(restarted.api_device(), device);
+        assert!(!restarted.handle(Request::Confirm, false).ok);
+        remove_directory(restarted, directory);
     }
 
     #[test]
