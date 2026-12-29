@@ -683,6 +683,7 @@ fn normalizes_an_external_menu_name_and_keeps_its_program_path() {
         .iter()
         .find(|app| app.path == path)
         .unwrap();
+    assert_eq!(app.desktop_id.as_deref(), Some("reader"));
     assert!(app.name.starts_with("Notes for Long"));
     assert_eq!(app.name.chars().count(), 80);
     assert!(!app.name.contains(['\u{2028}', '\u{3164}']));
@@ -756,6 +757,10 @@ fn tells_chosen_applications_from_the_system() {
         ]
     );
     assert_eq!(found.subjects["stub"].name.as_deref(), Some("The editor"));
+    assert!(
+        found.subjects["stub"].desktop_id.is_none(),
+        "shared launcher path"
+    );
     assert_eq!(found.subjects["stub"].origin, Origin::User);
     assert!(!found.subjects["stub"].is_limiting);
     assert!(!found.subjects[FILENAME].is_limiting, "not installed");

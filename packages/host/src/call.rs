@@ -31,6 +31,8 @@ pub enum Call {
     Overview,
     /// What happens now, which changes without any change to the rules.
     Activity,
+    FirewallSnapshot,
+    FirewallChange(crate::FirewallOperation),
     Review(Vec<Rule>),
     Abstraction(String),
     Fragment(Target),
@@ -125,6 +127,8 @@ impl Call {
         match self {
             Self::Overview => value(&Overview::read(&system)),
             Self::Activity => value(&system.activity()),
+            Self::FirewallSnapshot => crate::firewall::snapshot(),
+            Self::FirewallChange(operation) => crate::firewall::change(operation),
             Self::Fragment(target) => value(&system.fragment(&target)?),
             Self::PreviewFragment(edit) => value(&system.preview_fragment(&edit)?),
             Self::Abstraction(name) => value(&system.abstraction_source(&name)?),
