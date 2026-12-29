@@ -17,7 +17,7 @@ export default {
       name: "domain-approved-only",
       severity: "error",
       comment:
-        "packages/domain may depend on these crates only. Put IO, frameworks and SDKs behind a port in an adapter crate; only the owner approves a new one (DotMCP domain-driven-design skill)",
+        "packages/domain may depend on these crates only. Put IO, frameworks and SDKs behind a port in an adapter crate; only the owner approves a new one (the architecture guidance)",
       from: "palladium-domain",
       only: ["regex", "serde", "serde_json", "sha2", "thiserror", "unicode-properties"],
     },
