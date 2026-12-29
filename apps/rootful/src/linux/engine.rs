@@ -14,6 +14,7 @@ use crate::linux::{Engine, Error, Plan, runtime, store};
 
 pub(crate) struct Endpoint {
     _file: File,
+    engine: Engine,
     path: String,
     identity: [u64; 2],
 }
@@ -21,6 +22,23 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     pub(crate) fn identity(&self) -> [u64; 2] {
         self.identity
+    }
+
+    pub(crate) fn inspect(&self, args: &[&str]) -> Result<Value, Error> {
+        let url = format!("unix://{}", self.path);
+        let (program, mut options) = match self.engine {
+            Engine::Docker => ("/usr/bin/docker", vec!["--host", &url]),
+            Engine::Podman => ("/usr/bin/podman", vec!["--remote", "--url", &url]),
+        };
+        options.extend_from_slice(args);
+        runtime::inspect(program, &options)
+    }
+
+    pub(crate) fn recheck(&self) -> Result<(), Error> {
+        if self.engine.endpoint()?.identity() != self.identity() {
+            return Err(Error::Engine);
+        }
+        Ok(())
     }
 }
 
@@ -58,6 +76,7 @@ impl Engine {
         }
         Ok(Endpoint {
             _file: file,
+            engine: self,
             path,
             identity: [meta.dev(), meta.ino()],
         })
@@ -71,26 +90,20 @@ fn empty(field: &Value) -> bool {
 impl Plan {
     pub(crate) fn inspect(&self) -> Result<[u64; 2], Error> {
         let socket = self.engine.endpoint()?;
-        let url = format!("unix://{}", socket.path);
-        let id = &self.container_id;
-        let result = match self.engine {
-            Engine::Docker => runtime::inspect(
-                "/usr/bin/docker",
-                &["--host", &url, "inspect", "--type=container", id],
-            )?,
-            Engine::Podman => runtime::inspect(
-                "/usr/bin/podman",
-                &["--remote", "--url", &url, "inspect", "--type=container", id],
-            )?,
-        };
-        let [record] = result.as_array().ok_or(Error::Engine)?.as_slice() else {
-            return Err(Error::Engine);
-        };
-        self.check_container(record)?;
-        if self.engine.endpoint()?.identity() != socket.identity() {
-            return Err(Error::Engine);
-        }
+        self.inspect_at(&socket)?;
+        socket.recheck()?;
         Ok(socket.identity())
+    }
+
+    pub(crate) fn inspect_at(&self, socket: &Endpoint) -> Result<Value, Error> {
+        let Value::Array(records) =
+            socket.inspect(&["inspect", "--type=container", &self.container_id])?
+        else {
+            return Err(Error::Engine);
+        };
+        let [record]: [Value; 1] = records.try_into().map_err(|_| Error::Engine)?;
+        self.check_container(&record)?;
+        Ok(record)
     }
 
     fn check_container(&self, record: &Value) -> Result<(), Error> {
@@ -127,7 +140,7 @@ impl Plan {
                     && host["CapDrop"] == json!(["ALL"])
             }
             Engine::Podman => {
-                record["OCIRuntime"] == runtime::PODMAN_RUNTIME
+                record["OCIRuntime"] == runtime::ADAPTER_RUNTIME
                     && host["NetworkMode"] == "bridge"
                     && host["CgroupMode"] == "private"
                     && host["CgroupManager"] == "systemd"
@@ -231,7 +244,7 @@ mod tests {
         host["NetworkMode"] = json!("bridge");
         host["PidMode"] = json!("private");
         host["UTSMode"] = json!("private");
-        record["OCIRuntime"] = json!(runtime::PODMAN_RUNTIME);
+        record["OCIRuntime"] = json!(runtime::ADAPTER_RUNTIME);
         plan.check_container(&record).unwrap();
         record["OCIRuntime"] = json!("/usr/bin/crun");
         assert!(plan.check_container(&record).is_err());

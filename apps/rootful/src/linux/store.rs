@@ -80,10 +80,7 @@ pub(crate) struct Assignment {
 
 impl Assignment {
     pub(crate) fn open(id: &str) -> Result<Self, Error> {
-        let directory = open(ROOT, OFlags::DIRECTORY | OFlags::RDONLY)?.metadata()?;
-        if directory.uid() != 0 || directory.mode() & 0o777 != 0o700 {
-            return Err(Error::Approval);
-        }
+        Self::check_directory()?;
         let lock = private(&format!("{ROOT}/{id}.json"))?;
         lock.try_lock().map_err(|_| Error::Approval)?;
         let bytes = read(&lock, MAX_ASSIGNMENT)?;
@@ -98,7 +95,20 @@ impl Assignment {
         })
     }
 
-    fn recheck(&self) -> Result<(), Error> {
+    fn check_directory() -> Result<(), Error> {
+        let directory = open(ROOT, OFlags::DIRECTORY | OFlags::RDONLY)?.metadata()?;
+        if directory.uid() != 0 || directory.mode() & 0o777 != 0o700 {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(crate) fn recheck(&self) -> Result<(), Error> {
+        Self::check_directory()?;
         let file = private(&self.path("json"))?;
         let current = file.metadata()?;
         let locked = self.lock.metadata()?;
@@ -127,8 +137,9 @@ impl Assignment {
 
     pub(crate) fn require_idle(&self) -> Result<(), Error> {
         for phase in ["armed", "created"] {
-            if fs::exists(self.path(phase))? {
-                return Err(Error::Approval);
+            match fs::symlink_metadata(self.path(phase)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(Error::Approval),
             }
         }
         Ok(())
