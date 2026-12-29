@@ -1,0 +1,277 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path};
+
+use palladium_firewall::contract::v2::{Rule, Target};
+use palladium_firewall_guard::{Binding, Guard};
+use rustix::fs::OFlags;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::linux::peer::{self, Identity, identity, open};
+use crate::linux::{Engine, Error, ROOT, full_id, owner};
+
+const MAX_ASSIGNMENT: u64 = 64 * 1024;
+const MAX_TICKET: u64 = 8 * 1024;
+const ARM_SECONDS: u64 = 120;
+
+pub(crate) fn read(file: &File, max: u64) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(Error::Approval);
+    }
+    Ok(bytes)
+}
+
+fn private(path: &str) -> Result<File, Error> {
+    let file = open(path, OFlags::RDONLY | OFlags::NONBLOCK).map_err(|_| Error::Approval)?;
+    let metadata = file.metadata()?;
+    if metadata.uid() != 0
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.nlink() != 1
+        || !metadata.is_file()
+    {
+        return Err(Error::Approval);
+    }
+    Ok(file)
+}
+
+fn seconds() -> Result<u64, Error> {
+    fs::read_to_string("/proc/uptime")?
+        .split_once('.')
+        .and_then(|(whole, _)| whole.parse().ok())
+        .ok_or(Error::Approval)
+}
+
+fn boot() -> Result<String, Error> {
+    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    pub(crate) engine: Engine,
+    pub(crate) owner_uid: u32,
+    pub(crate) home: String,
+    pub(crate) target: Target,
+    pub(crate) container_id: String,
+    pub(crate) nonce: [u8; 16],
+    pub(crate) generation: u64,
+    pub(crate) rule: Rule,
+}
+
+impl Plan {
+    pub(crate) fn guard(&self) -> Result<Guard, Error> {
+        Ok(Guard::new(
+            Binding {
+                engine: match self.engine {
+                    Engine::Docker => palladium_firewall_guard::Engine::Docker,
+                    Engine::Podman => palladium_firewall_guard::Engine::Podman,
+                },
+                owner_uid: self.owner_uid,
+                target: self.target.clone(),
+                container_id: self.container_id.clone(),
+                nonce: self.nonce,
+                generation: self.generation,
+            },
+            &self.rule,
+        )?)
+    }
+
+    pub(crate) fn slice(&self) -> String {
+        Guard::slice(self.nonce)
+    }
+
+    fn validate(&self, owner_uid: u32, id: &str) -> Result<(), Error> {
+        let home = Path::new(&self.home);
+        if self.owner_uid != owner_uid
+            || self.container_id != id
+            || !self.home.starts_with("/home/")
+            || home
+                .components()
+                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        {
+            return Err(Error::Approval);
+        }
+        let home = open(&self.home, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
+        if home.uid() != self.owner_uid || home.mode() & 0o022 != 0 {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn endpoint(&self) -> Result<Option<DockerEndpoint>, Error> {
+        if self.engine == Engine::Podman {
+            return Ok(None);
+        }
+        let owner = self.owner_uid;
+        let socket = open(&format!("/run/user/{owner}/docker.sock"), OFlags::PATH)?.metadata()?;
+        if socket.uid() != owner || !socket.file_type().is_socket() {
+            return Err(Error::Approval);
+        }
+        let pidfile = open(
+            &format!("/run/user/{owner}/docker.pid"),
+            OFlags::RDONLY | OFlags::NONBLOCK,
+        )?;
+        let info = pidfile.metadata()?;
+        if info.uid() != owner || !info.is_file() || info.nlink() != 1 {
+            return Err(Error::Approval);
+        }
+        let pid: u32 = std::str::from_utf8(&read(&pidfile, 32)?)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+            .filter(|pid| *pid > 1)
+            .ok_or(Error::Approval)?;
+        let proc = open(&format!("/proc/{pid}"), OFlags::PATH | OFlags::DIRECTORY)?;
+        if proc.metadata()?.uid() != owner
+            || identity(&fs::metadata(format!("/proc/{pid}/exe"))?)
+                != identity(&peer::trusted("/usr/sbin/dockerd")?)
+        {
+            return Err(Error::Approval);
+        }
+        Ok(Some(DockerEndpoint {
+            socket: identity(&socket),
+            pid,
+            process: identity(&proc.metadata()?),
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockerEndpoint {
+    socket: Identity,
+    pub(crate) pid: u32,
+    process: Identity,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Prepared {
+    pub(crate) bundle: String,
+    pub(crate) config: [u8; 32],
+    pub(crate) process: [u64; 3],
+    pub(crate) netns: Identity,
+    pub(crate) mountns: Identity,
+    pub(crate) userns: Identity,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Ticket {
+    assignment: [u8; 32],
+    boot: String,
+    deadline: u64,
+    pub(crate) endpoint: Option<DockerEndpoint>,
+    pub(crate) prepared: Option<Prepared>,
+}
+
+impl Ticket {
+    pub(crate) fn check(&self, assignment: &Assignment) -> Result<(), Error> {
+        if self.assignment != assignment.digest
+            || self.boot != boot()?
+            || seconds()? >= self.deadline
+            || self.endpoint != assignment.plan.endpoint()?
+        {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Assignment {
+    path: String,
+    _lock: File,
+    digest: [u8; 32],
+    pub(crate) plan: Plan,
+}
+
+impl Assignment {
+    pub(crate) fn open(uid: u32, id: &str) -> Result<Self, Error> {
+        if !owner(uid) || !full_id(id) {
+            return Err(Error::Approval);
+        }
+        let storage = format!("{ROOT}/assignments");
+        let meta = open(&storage, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
+        if meta.uid() != 0 || meta.mode() & 0o777 != 0o700 {
+            return Err(Error::Approval);
+        }
+        let path = format!("{storage}/{uid}-{id}");
+        let lock = private(&format!("{path}.json"))?;
+        lock.try_lock().map_err(|_| Error::Approval)?;
+        let bytes = read(&lock, MAX_ASSIGNMENT)?;
+        let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
+        plan.validate(uid, id)?;
+        Ok(Self {
+            path,
+            _lock: lock,
+            digest: Sha256::digest(bytes).into(),
+            plan,
+        })
+    }
+
+    pub(crate) fn arm(&self) -> Result<(), Error> {
+        self.require_idle()?;
+        self.save(
+            "armed",
+            &Ticket {
+                assignment: self.digest,
+                boot: boot()?,
+                deadline: seconds()?.checked_add(ARM_SECONDS).ok_or(Error::Approval)?,
+                endpoint: self.plan.endpoint()?,
+                prepared: None,
+            },
+        )
+    }
+
+    pub(crate) fn require_idle(&self) -> Result<(), Error> {
+        for phase in ["armed", "created"] {
+            match fs::symlink_metadata(self.phase(phase)) {
+                Ok(_) => return Err(Error::Approval),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disarm(&self) -> Result<(), Error> {
+        for phase in ["armed", "created"] {
+            match fs::remove_file(self.phase(phase)) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn phase(&self, phase: &str) -> String {
+        format!("{}.{phase}", self.path)
+    }
+
+    pub(crate) fn save(&self, phase: &str, ticket: &Ticket) -> Result<(), Error> {
+        let bytes = serde_json::to_vec(ticket).map_err(|_| Error::Approval)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(self.phase(phase))?;
+        file.write_all(&bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn consume(&self, phase: &str) -> Result<Ticket, Error> {
+        let path = self.phase(phase);
+        let file = private(&path)?;
+        fs::remove_file(path)?;
+        let ticket: Ticket =
+            serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
+        ticket.check(self)?;
+        Ok(ticket)
+    }
+}
