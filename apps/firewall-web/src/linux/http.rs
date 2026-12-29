@@ -37,6 +37,7 @@ pub struct Web {
     config: Config,
     sessions: Mutex<BTreeMap<String, Session>>,
     cache: Mutex<Cache>,
+    expiry_sweep: Mutex<()>,
     access: RwLock<bool>,
     stop: watch::Sender<bool>,
     drained: watch::Receiver<Option<bool>>,
@@ -52,6 +53,7 @@ impl Web {
             config,
             sessions: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(Cache::default()),
+            expiry_sweep: Mutex::new(()),
             access: RwLock::new(true),
             stop,
             drained,
@@ -265,7 +267,6 @@ impl Web {
         let (Ok(id), Ok(csrf)) = (random_secret(), random_secret()) else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "web_unavailable");
         };
-        self.expire().await;
         let mut sessions = self.sessions.lock().await;
         if sessions.len() >= 48 {
             return error(StatusCode::TOO_MANY_REQUESTS, "too_many_sessions");
@@ -338,6 +339,9 @@ impl Web {
     }
 
     pub async fn expire(&self) {
+        let Ok(_sweep) = self.expiry_sweep.try_lock() else {
+            return;
+        };
         self.cache.lock().await.expire();
         let stale: Vec<_> = self
             .sessions
