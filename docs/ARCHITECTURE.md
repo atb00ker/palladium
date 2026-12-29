@@ -49,7 +49,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/assistant` | The conversation with the provider and the key | Keeps network libraries away from everything else | `tools` |
 | `packages/host` | The typed questions the window may ask, answered here or over D-Bus from the Flatpak | Shared by the window and the host service | `domain`, `native`, `tools` |
 | `packages/enforcement` | Tries each kind of rule against a real kernel | Runs only inside a test virtual machine | `domain`, `native` |
-| `apps/helper` | The only program that runs as root. One request per start | Separate privilege | `native` |
+| `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
 | `apps/ctl` | `palladiumctl`, the engine without a window | Separate program | `domain`, `native`, `tools` |
 | `apps/dca` | The Tauri window, its commands and the packages | Desktop shell | `assistant`, `domain`, `host`, `native` |
@@ -82,15 +82,15 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 
 ## Deployment
 
-Packages install a user window and the root helper, and no daemon today. The planned firewall adds a service that runs while the firewall is on ([#102](https://github.com/atb00ker/palladium/issues/102)). The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
+AppArmor packages provide the user window and the privileged helper. The firewall design adds a service that runs while the firewall is on ([#102](https://github.com/atb00ker/palladium/issues/102)). The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
 
 ## Planned Firewall
 
-All of this is **planned**. Palladium stays one app with one install on each system, with AppArmor as an extra feature on Linux and the firewall on Linux, Android and Windows. The firewall code from ZTNET becomes MIT. [#101](https://github.com/atb00ker/palladium/issues/101) records the owner's answers, and the design below is what the issues describe.
+The [firewall decision record](adr/001-firewall.md) defines one native installation with an opt-in firewall service on Linux or Android. Linux also supports AppArmor. The Windows service and installer are deferred in [#112](https://github.com/atb00ker/palladium/issues/112) and [#113](https://github.com/atb00ker/palladium/issues/113).
 
 | Part | Planned Design | Issue |
 | --- | --- | --- |
-| Decision record | `docs/adr/001-firewall.md` | [#101](https://github.com/atb00ker/palladium/issues/101) |
+| Decision record | [ADR 001](adr/001-firewall.md) | [#101](https://github.com/atb00ker/palladium/issues/101) |
 | Rule model | A package without IO for rules, verdicts and DNS reading, with shared test vectors | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, inside Palladium's own `.deb` and `.rpm`. It starts when the firewall is turned on and stops when it is turned off. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Window | Internet part of the app page and an Activity page, reached through `palladium_host::ask` | [#103](https://github.com/atb00ker/palladium/issues/103) |
@@ -103,7 +103,7 @@ All of this is **planned**. Palladium stays one app with one install on each sys
 
 ZTNET's side is [ztnet #129 to #138](https://github.com/host39/ztnet/issues/129). Its full Android build takes the engine and screens from a pinned commit of Palladium. Android holds its own implementation of the rule model that Linux and Windows share, and the test vectors hold the two together.
 
-The firewall does not replace AppArmor's No Internet rule set. AppArmor stops every connection, while the firewall leaves the local and private network open.
+AppArmor's No Internet rule set can block IPv4 and IPv6 sockets, including loopback and LAN traffic. The firewall preserves local and private network access.
 
 ## Decisions
 

@@ -1,0 +1,24 @@
+# ADR 001: Per-Application Firewall
+
+## Status
+
+Accepted in [#101](https://github.com/atb00ker/palladium/issues/101). Linux and Android are the implementation targets. The Windows [service](https://github.com/atb00ker/palladium/issues/112) and [installer](https://github.com/atb00ker/palladium/issues/113) are deferred.
+
+## Product Boundary
+
+Palladium is one application with one native installation per platform. The firewall works alone on Linux and Android. Linux can also manage AppArmor on systems that support it. Palladium works without an account and independently of ZTNET, Headquarter and Proton Pack.
+
+ZTNET can use the Palladium service as a client on Linux. An optional ZTNET Android build can reuse a pinned Palladium engine and its firewall screens inside ZTNET's own VPN service. Move the ZTNET Linux and Android integrations only after the standalone Palladium components pass their own acceptance checks. The public integration work is tracked in [ZTNET #130](https://github.com/host39/ztnet/issues/130), [#131](https://github.com/host39/ztnet/issues/131) and [#132](https://github.com/host39/ztnet/issues/132).
+
+Use the owner-approved MIT grant for the firewall code moved from [ZTNET at d3b6858](https://github.com/host39/ztnet/tree/d3b6858888ca). Record source attribution and keep third-party notices and licenses intact.
+
+## Rules and Enforcement
+
+- The shared rule model starts with Allow Everything, Only These Sites and Block Everything. Unmatched applications are allowed. Destination rules support addresses, CIDRs and names with their subdomains. Identify Linux applications by desktop ID or executable path and Android applications by package and UID. Android can also block an application on Wi-Fi or mobile data. Skip Exit Node changes routing when the Tailscale exit node is active, with the same firewall rule still applied. Linux and Android use the same test vectors. Only These Sites uses DNS-derived addresses initially. The later hostname check distinguishes separate connections to sites on one address.
+- Keep the bypasses from [ZTNET ADR 003](https://github.com/host39/ztnet/blob/d3b6858888ca/docs/adr/003-firewall-enforcement.md) for loopback, local and private network traffic, DNS, DHCP and IPv6 neighbor discovery, system services and private VPN control traffic where applicable. Firewall Block Everything therefore blocks public internet access. Use AppArmor's No Internet rule set to also block IPv4 and IPv6 sockets on loopback and local networks.
+- On Linux, an explicit enable action starts the privileged service and enables restoration at boot. It owns only its own nftables table. A crash leaves active blocks in the kernel. With restrictive rules in force, defer unknown applications until they can be classified. Keep the last confirmed policy after invalid changes. An explicit disable clears the table, stops the service and keeps saved rules. Uninstall clears Palladium's firewall table. The user window stays unprivileged and communicates through the host bridge. Local control uses peer credentials and limits membership. Remote mutations require confirmation within 60 seconds or roll back.
+- On Android, the user grants consent to the local VPN service. The Android VPN slot is exclusive. Always-on with Block Connections Without VPN is required for protection while the service is down. The UI shows whether filtering is active, whether lockdown is enabled and when the VPN slot was lost.
+
+## Activity
+
+Allowed connections, blocked attempts and network or rule changes are stored only on the device. Provide filters, Blocked Only, a clear action and adjustable retention with seven days as the default. Keep the rules separate from the log. Storage failure leaves enforcement independent and is visible in Activity. Exclude these records from the system journal, assistant, MCP, rules exports and off-device backups. A ZTNET client can view this activity locally under the same authorization.

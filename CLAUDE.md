@@ -4,7 +4,7 @@ Before starting a substantial task, read the [development working agreement](.cl
 
 Start with the [development working agreement](.claude/DEVELOPMENT.md). Follow its links for the current task, including planning, review and shipping. This file maps those steps to the workspace.
 
-Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a root helper, and a web app in a Tauri window.
+Palladium manages AppArmor permissions on Linux from an unprivileged Tauri window. The [firewall decision](docs/adr/001-firewall.md) adds an opt-in background service on Linux and a local VPN service on Android.
 
 What it should be is in [docs/IDEA.md](docs/IDEA.md) and how it is built is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -46,15 +46,16 @@ Run `make check` before considering work done. If a check cannot run here, say s
 
 ## Palladium Rules
 
-- The desktop never runs as root. Only `apps/helper` does, through polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
+- The desktop never runs as root. AppArmor writes run through `apps/helper` and polkit, and it rechecks everything. A request carries a filename, a revision and typed rules, never a path to policy, a command or raw policy text.
 - The window asks the machine only through `palladium_host::ask`. The Flatpak gets no permission beyond its window, the network and the service in `apps/host`, which runs as the normal user.
 - `packages/domain` does no IO. Every value a rule writes into policy text goes through `rule/literal.rs`.
 - A rule the kernel, parser or feature ABI would ignore is refused, not loaded. A new kind of rule needs an entry in `features.rs`, a case in `packages/enforcement`, a form in `apps/web/src/rules` and a row in [docs/coverage.md](docs/coverage.md).
 - Titles, effects and impact of a rule come from `packages/domain`. The web app never writes policy text or decides what is allowed.
 - An AI reads and proposes. No tool applies a change or confirms high-impact rules, only a person in the window does.
 - What was blocked can hold private paths. It is read as the normal user, stays in memory, and no AI tool or log line gets it. Only the question a person sends names one action.
-- Palladium never changes boot or service settings. It shows the command.
-- Network access stays in `packages/assistant`, and only after a person set a provider up. Keys never go to the web view, logs or files.
+- For AppArmor setup, show the user the commands for changes to boot or service settings. Firewall service activation belongs to the explicit enable and disable actions.
+- Requests to AI providers stay in `packages/assistant` and require user configuration. Provider keys stay out of the web view, logs and files.
+- Firewall activity stays on the device and is accessible through the authorized firewall service. Keep it out of the system journal, assistant and MCP.
 - Vendor files and administrator text in `local/` stay byte for byte as they were.
 - Before `1.0.0` there is no backward compatibility: no shims or fallbacks, delete old code when it is replaced.
 - No em-dashes in docs, comments or commit messages.
