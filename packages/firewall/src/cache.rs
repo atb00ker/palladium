@@ -62,40 +62,101 @@ pub struct ReadKey {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub struct ActivityRevision {
+    pub generation: Box<str>,
+    pub sequence: Box<str>,
+}
+
+impl ActivityRevision {
+    fn valid(&self) -> bool {
+        !self.generation.is_empty() && !self.sequence.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        self.generation.len().saturating_add(self.sequence.len())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum Revision {
-    Status(Box<str>),
-    Rules(Box<str>),
-    Activity {
-        generation: Box<str>,
-        sequence: Box<str>,
+    Status {
+        status: Box<str>,
+        /// The Status projection includes Activity versions for authorized callers.
+        activity: Option<ActivityRevision>,
     },
+    Rules {
+        rules: Box<str>,
+        status: Box<str>,
+        inventory: Option<Box<str>>,
+    },
+    Activity(ActivityRevision),
 }
 
 impl Revision {
     fn applies_to(&self, resource: Resource) -> bool {
         match (self, resource) {
-            (Self::Status(value), Resource::Status) | (Self::Rules(value), Resource::Rules) => {
-                !value.is_empty()
+            (Self::Status { status, activity }, Resource::Status) => {
+                !status.is_empty() && activity.as_ref().is_none_or(ActivityRevision::valid)
             }
             (
-                Self::Activity {
-                    generation,
-                    sequence,
+                Self::Rules {
+                    rules,
+                    status,
+                    inventory,
                 },
-                Resource::Activity,
-            ) => !generation.is_empty() && !sequence.is_empty(),
+                Resource::Rules,
+            ) => {
+                !rules.is_empty()
+                    && !status.is_empty()
+                    && inventory.as_ref().is_none_or(|value| !value.is_empty())
+            }
+            (Self::Activity(activity), Resource::Activity) => activity.valid(),
             _ => false,
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Status(value) | Self::Rules(value) => value.len(),
-            Self::Activity {
-                generation,
-                sequence,
-            } => generation.len().saturating_add(sequence.len()),
+            Self::Status { status, activity } => status
+                .len()
+                .saturating_add(activity.as_ref().map_or(0, ActivityRevision::bytes)),
+            Self::Rules {
+                rules,
+                status,
+                inventory,
+            } => rules
+                .len()
+                .saturating_add(status.len())
+                .saturating_add(inventory.as_ref().map_or(0, |value| value.len())),
+            Self::Activity(activity) => activity.bytes(),
         }
+    }
+
+    // Different resources and grants can expose different version markers.
+    // Compare every marker that the two projections share.
+    fn compatible_with(&self, current: &Self) -> bool {
+        fn status(revision: &Revision) -> Option<&str> {
+            match revision {
+                Revision::Status { status, .. } | Revision::Rules { status, .. } => Some(status),
+                Revision::Activity(_) => None,
+            }
+        }
+        fn activity(revision: &Revision) -> Option<&ActivityRevision> {
+            match revision {
+                Revision::Status { activity, .. } => activity.as_ref(),
+                Revision::Activity(activity) => Some(activity),
+                Revision::Rules { .. } => None,
+            }
+        }
+        if matches!((self, current), (Self::Rules { .. }, Self::Rules { .. })) {
+            return self == current;
+        }
+        status(self)
+            .zip(status(current))
+            .is_none_or(|(old, new)| old == new)
+            && activity(self)
+                .zip(activity(current))
+                .is_none_or(|(old, new)| old == new)
     }
 }
 
@@ -240,7 +301,11 @@ impl Device {
         self.retain(|key, slot| {
             now < slot.expires_at
                 && (key.scope.session != live.key.scope.session || key.scope == live.key.scope)
-                && (key.resource != live.key.resource || &slot.revision == live.revision)
+                && if key == live.key {
+                    &slot.revision == live.revision
+                } else {
+                    slot.revision.compatible_with(live.revision)
+                }
         });
     }
 
@@ -586,12 +651,27 @@ mod tests {
         assert_eq!(&*delivered, payload);
     }
 
+    fn status_revision(status: &str) -> Revision {
+        Revision::Status {
+            status: status.into(),
+            activity: None,
+        }
+    }
+
+    fn rules_revision(rules: &str, status: &str) -> Revision {
+        Revision::Rules {
+            rules: rules.into(),
+            status: status.into(),
+            inventory: None,
+        }
+    }
+
     #[test]
     fn uses_the_original_expiry_even_after_a_hit() {
         let mut cache = ReadCache::new(MEBIBYTE);
         let policy = policy();
         let key = key(Resource::Status);
-        let revision = Revision::Status("status-1".into());
+        let revision = status_revision("status-1");
         let start = Instant::now();
         let flight =
             fetch(cache.begin(live(&key, &revision, &policy), ReadMode::PreferCache, start));
@@ -633,12 +713,12 @@ mod tests {
         let mut status = key(Resource::Status);
         let rules = key(Resource::Rules);
         let activity = key(Resource::Activity);
-        let status_rev = Revision::Status("status-1".into());
-        let rules_rev = Revision::Rules("rules-1".into());
-        let activity_rev = Revision::Activity {
+        let status_rev = status_revision("status-1");
+        let rules_rev = rules_revision("rules-1", "status-1");
+        let activity_rev = Revision::Activity(ActivityRevision {
             generation: "activity-1".into(),
             sequence: "1".into(),
-        };
+        });
         let start = Instant::now();
         fill(&mut cache, &status, &status_rev, &policy, b"status", start);
         fill(&mut cache, &rules, &rules_rev, &policy, b"rules", start);
@@ -705,10 +785,10 @@ mod tests {
         let mut cache = ReadCache::new(MEBIBYTE);
         let policy = policy();
         let key = key(Resource::Activity);
-        let revision = Revision::Activity {
+        let revision = Revision::Activity(ActivityRevision {
             generation: "one".into(),
             sequence: "22".into(),
-        };
+        });
         let now = Instant::now();
         fill(&mut cache, &key, &revision, &policy, b"reader-1", now);
         let mut reader2 = key.clone();
@@ -748,9 +828,9 @@ mod tests {
         let mut cache = ReadCache::new(MEBIBYTE);
         let status = key(Resource::Status);
         let rules = key(Resource::Rules);
-        let previous = Revision::Status("status-1".into());
-        let changed = Revision::Status("status-2".into());
-        let rules_rev = Revision::Rules("rules-1".into());
+        let previous = status_revision("status-1");
+        let changed = status_revision("status-2");
+        let rules_rev = rules_revision("rules-1", "status-1");
         let mut other = status.clone();
         other.scope.principal = "admin-2".into();
         other.scope.session = "session-2".into();
@@ -765,12 +845,57 @@ mod tests {
         assert!(!cache.cancel(&other, &pending.id));
         assert!(matches!(
             cache.begin(
-                live(&rules, &rules_rev, &policy),
+                live(&rules, &rules_revision("rules-1", "status-2"), &policy),
                 ReadMode::PreferCache,
                 now
             ),
-            Begin::Hit(_)
+            Begin::Fetch(_)
         ));
+    }
+
+    #[test]
+    fn inventory_and_activity_revisions_fence_unchanged_policy_and_host_status() {
+        let policy = policy();
+        let now = Instant::now();
+        let mut cache = ReadCache::new(MEBIBYTE);
+        let rules = key(Resource::Rules);
+        let on = Revision::Rules {
+            rules: "rules-3".into(),
+            status: "enforcing".into(),
+            inventory: Some("inventory-a".into()),
+        };
+        fill(&mut cache, &rules, &on, &policy, b"online", now);
+        let offline = rules_revision("rules-3", "enforcing");
+        assert!(matches!(
+            cache.begin(live(&rules, &offline, &policy), ReadMode::PreferCache, now),
+            Begin::Fetch(_)
+        ));
+
+        let status = key(Resource::Status);
+        let activity_version = |sequence: &str| ActivityRevision {
+            generation: "activity-a".into(),
+            sequence: sequence.into(),
+        };
+        let observed = Revision::Status {
+            status: "enforcing".into(),
+            activity: Some(activity_version("5")),
+        };
+        let status_read = fetch(cache.begin(
+            live(&status, &observed, &policy),
+            ReadMode::PreferCache,
+            now,
+        ));
+        let activity = key(Resource::Activity);
+        let advanced = Revision::Activity(activity_version("6"));
+        assert!(matches!(
+            cache.begin(
+                live(&activity, &advanced, &policy),
+                ReadMode::PreferCache,
+                now
+            ),
+            Begin::Fetch(_)
+        ));
+        assert!(!cache.cancel(&status, &status_read.id));
     }
 
     #[test]
@@ -778,7 +903,7 @@ mod tests {
         let mut cache = ReadCache::new(MEBIBYTE);
         let policy = policy();
         let key = key(Resource::Rules);
-        let revision = Revision::Rules("rules-1".into());
+        let revision = rules_revision("rules-1", "status-1");
         let now = Instant::now();
         fill(&mut cache, &key, &revision, &policy, b"old", now);
         let refreshed = fetch(cache.begin(live(&key, &revision, &policy), ReadMode::Refresh, now));
@@ -812,8 +937,8 @@ mod tests {
         let mut cache = ReadCache::new(MEBIBYTE);
         let policy = policy();
         let key = key(Resource::Status);
-        let first = Revision::Status("status-1".into());
-        let second = Revision::Status("status-2".into());
+        let first = status_revision("status-1");
+        let second = status_revision("status-2");
         let now = Instant::now();
         let old = fetch(cache.begin(live(&key, &first, &policy), ReadMode::PreferCache, now));
         cache.invalidate(Invalidate::Session {
@@ -878,12 +1003,12 @@ mod tests {
         let status = key(Resource::Status);
         let rules = key(Resource::Rules);
         let activity = key(Resource::Activity);
-        let status_rev = Revision::Status("r".into());
-        let rules_rev = Revision::Rules("r".into());
-        let activity_rev = Revision::Activity {
+        let status_rev = status_revision("r");
+        let rules_rev = rules_revision("r", "r");
+        let activity_rev = Revision::Activity(ActivityRevision {
             generation: "r".into(),
             sequence: "1".into(),
-        };
+        });
         let now = Instant::now();
         let limit = Device::header_bytes(&status, &policy)
             + slot_bytes(&status, &status_rev, 10)
@@ -940,7 +1065,7 @@ mod tests {
             ..policy()
         };
         let key = key(Resource::Status);
-        let revision = Revision::Status("r".into());
+        let revision = status_revision("r");
         let start = Instant::now();
         let mut larger_consumer = ReadCache::new(4 * MEBIBYTE);
         let too_large = fetch(larger_consumer.begin(
