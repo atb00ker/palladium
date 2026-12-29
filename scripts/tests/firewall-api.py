@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -167,6 +168,101 @@ def run(path, grants_path, rules_path):
         )["error"]["code"]
         == "stale_revision"
     )
+
+    # Use a fixture older than the default cache TTL without changing the guest clock.
+    activity_db = path.parent / "state" / "activity.sqlite"
+    now = int(time.time())
+    fixture = "test.cache-history"
+    with sqlite3.connect(activity_db) as database:
+        database.execute(
+            "INSERT INTO events (kind, app, destination, detail, domain, first, last, count) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, 1)",
+            (
+                fixture,
+                "192.0.2.1",
+                "app:private.test",
+                "private.test",
+                now - 7200,
+                now - 7200,
+            ),
+        )
+    cache = api(READER, "capabilities")["result"]
+    assert cache["cache"]["enabled"] and cache["cache"]["activity_ttl_seconds"] == 3600
+    assert "activity_sequence" in cache["revisions"]
+    assert "activity_sequence" not in api(VIEWER, "capabilities")["result"]["revisions"]
+    baseline = api(READER, "activity", session=traffic, filter={"search": fixture})[
+        "result"
+    ]
+    assert len(baseline["entries"]) == 1
+    entry_id = baseline["entries"][0]["id"]
+    cursor = baseline["changes_cursor"]
+    unchanged = api(READER, "activity_changes", session=traffic, cursor=cursor)[
+        "result"
+    ]
+    assert unchanged["upserts"] == unchanged["deleted"] == []
+    assert unchanged["changes_cursor"] == cursor
+    assert (
+        api(READER, "activity_changes", session=other_traffic, cursor=cursor)["error"][
+            "code"
+        ]
+        == "cursor_reset"
+    )
+    with sqlite3.connect(activity_db) as database:
+        database.execute(
+            "UPDATE events SET count = 2 WHERE app = ?",
+            (fixture,),
+        )
+    folded = api(READER, "activity_changes", session=traffic, cursor=cursor)["result"]
+    assert len(folded["upserts"]) == 1
+    assert folded["upserts"][0]["id"] == entry_id and folded["upserts"][0]["count"] == 2
+    assert (
+        "destination" not in folded["upserts"][0]
+        and "domain" not in folded["upserts"][0]
+    )
+    with sqlite3.connect(activity_db) as database:
+        database.execute(
+            "UPDATE events SET last = ? WHERE app = ?", (now - 2 * 86400, fixture)
+        )
+    before_retention = api(READER, "capabilities")["result"]["revisions"][
+        "activity_sequence"
+    ]
+    assert api(
+        OPERATOR,
+        "set_activity",
+        session=activity_session,
+        settings={"retention_days": 1, "allowed": True},
+    )["ok"]
+    assert (
+        api(READER, "capabilities")["result"]["revisions"]["activity_sequence"]
+        != before_retention
+    )
+    expired = api(
+        READER, "activity_changes", session=traffic, cursor=folded["changes_cursor"]
+    )["result"]
+    assert expired["upserts"] == [] and expired["deleted"] == [entry_id]
+    assert api(
+        OPERATOR,
+        "clear_activity",
+        session=activity_session,
+        expected_generation=generation,
+        confirm=True,
+    )["ok"]
+    assert (
+        api(
+            READER,
+            "activity_changes",
+            session=traffic,
+            cursor=expired["changes_cursor"],
+        )["error"]["code"]
+        == "cursor_reset"
+    )
+
+    assert api(
+        OPERATOR,
+        "set_activity",
+        session=activity_session,
+        settings={"retention_days": 7, "allowed": True},
+    )["ok"]
 
     assert (
         exchange(path, {"version": None, "op": "status"})["error"]["code"]

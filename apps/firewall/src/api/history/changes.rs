@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::activity::{Activity, JournalChange, JournalCursor, JournalRead, JournalSnapshot};
 use crate::sessions::{Principal, new_token};
 
-use super::{RenderedPage, generation, project, reset, unavailable};
+use crate::api::history::{Access, RenderedPage, generation, project, reset, unavailable};
 
 const MAX_VIEWS: usize = 32;
 const MAX_VISIBLE_IDS: usize = 32_768;
@@ -36,7 +36,7 @@ impl Changes {
     pub(super) fn open(
         &mut self,
         snapshot: &JournalSnapshot,
-        access: &super::Access<'_>,
+        access: &Access<'_>,
         now: Instant,
     ) -> Result<String, v2::Error> {
         let visible: BTreeSet<_> = snapshot.history.rows.iter().map(|row| row.id).collect();
@@ -82,7 +82,7 @@ impl Changes {
         &mut self,
         activity: &Activity,
         epoch: &str,
-        access: &super::Access<'_>,
+        access: &Access<'_>,
         encoded: &str,
         limit: u16,
     ) -> Result<RenderedPage, v2::Error> {

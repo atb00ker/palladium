@@ -302,7 +302,7 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     if caller.scopes.contains(&Grant::PolicyRead) || caller.scopes.contains(&Grant::PolicyManage) {
         revisions["rules_revision"] = json!(state.rules_revision());
     }
-    if caller.scopes.contains(&Grant::StatusRead) {
+    if caller.scopes.contains(&Grant::StatusRead) || caller.scopes.contains(&Grant::PolicyRead) {
         revisions["status_revision"] = json!(state.status_revision());
     }
     let mut workload_kinds = vec!["application"];

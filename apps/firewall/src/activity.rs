@@ -34,6 +34,10 @@ const SETTINGS: &str = "activity-settings.json";
 const MAX_BLOCKED: i64 = 1000;
 const MAX_ALLOWED: i64 = 2000;
 const MAX_CHANGES: i64 = 256;
+// SQLite keeps a searchable stable-ID index and a separate bounded journal on Linux.
+#[cfg(target_os = "linux")]
+const MAX_PAGE: u32 = 4096;
+#[cfg(not(target_os = "linux"))]
 const MAX_PAGE: u32 = 2048;
 const MAX_APP_BYTES: usize = 256;
 const MAX_DOMAIN_BYTES: usize = 253;
@@ -331,10 +335,15 @@ impl Activity {
 
     pub fn set_settings(&self, settings: ActivitySettings) -> Result<(), String> {
         save_settings(&self.directory, settings).map_err(|_| UNAVAILABLE.to_owned())?;
-        *self
+        let mut current = self
             .settings
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != settings {
+            *current = settings;
+            #[cfg(target_os = "linux")]
+            self.journal_revision.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -1289,6 +1298,51 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migrates_a_large_existing_history_without_dropping_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(DATABASE);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch(EVENT_IDENTITIES).unwrap();
+        let domain = format!(
+            "{}.{}.{}.{}.test",
+            "a".repeat(55),
+            "b".repeat(55),
+            "c".repeat(55),
+            "d".repeat(55)
+        );
+        old.execute(
+            "WITH RECURSIVE seq(id) AS (
+                VALUES(1) UNION ALL SELECT id + 1 FROM seq WHERE id < 3000
+             )
+             INSERT INTO events
+             SELECT id % 3 / 2, printf('app%0238d', id), printf('2001:db8::%x', id),
+                    (CASE WHEN id % 3 = 2 THEN 'app:' ELSE ':' END) || ?1, ?1, 1, 1, 1
+             FROM seq",
+            [&domain],
+        )
+        .unwrap();
+        let before: u32 = old
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        assert!(before <= 2048);
+        drop(old);
+
+        let database = open(&path).unwrap();
+        let read_count = |table: &str| {
+            database
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(read_count("events"), 3000);
+        assert_eq!(read_count("event_ids"), 3000);
+        assert_eq!(read_count("activity_journal"), 0);
+    }
+
     #[test]
     fn clear_of_an_empty_store_resets_its_journal_and_revision() {
         let directory = tempfile::tempdir().unwrap();
