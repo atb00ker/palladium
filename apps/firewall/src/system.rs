@@ -125,6 +125,21 @@ fn login_defs_uid_min(text: &str) -> Option<u32> {
     })
 }
 
+pub fn dns_resolvers() -> Vec<std::net::IpAddr> {
+    let resolv = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    resolv
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            if columns.next()? != "nameserver" {
+                return None;
+            }
+            columns.next()?.split('%').next()?.parse().ok()
+        })
+        .take(3)
+        .collect()
+}
+
 /// The tailnet routes tailscaled installed in table 52 (peers and accepted subnet routes, not the
 /// exit node's default route) and the directly connected LAN subnets of the main table.
 pub fn routes() -> Routes {

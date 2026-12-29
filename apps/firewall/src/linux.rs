@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::Uid;
+use palladium_firewall::contract::{RuleBackup, v2};
+use palladium_firewall::policy::PolicyVersion;
+use palladium_firewall::rules::Rules;
 
 use crate::{apps, cli, control, daemon, system};
 
@@ -47,6 +50,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             require_root()?;
             system::remove_table()
         }
+        ["export"] => export_rules(),
         ["api"] => {
             let request = control::cli_request(io::stdin().lock())?;
             control::call_versioned(firewall_stream()?, &request, io::stdout().lock())
@@ -54,6 +58,37 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         ["run", app, "--", command @ ..] if !command.is_empty() => run_application(app, command),
         _ => cli::firewall(&args, firewall_call),
     }
+}
+
+fn export_rules() -> Result<(), String> {
+    let mut output = Vec::new();
+    let result = control::call_versioned(
+        firewall_stream()?,
+        &v2::Operation::Export {}.into(),
+        &mut output,
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output)
+        .map_err(|error| result.err().unwrap_or_else(|| error.to_string()))?;
+    if response["ok"] == false && response["error"].is_string() {
+        // Older daemons answer a versioned request with an unversioned error.
+        return cli::firewall(&["export".into()], firewall_call);
+    }
+    let backup = serde_json::from_value::<v2::Reply<v2::Backup>>(response)
+        .map_err(|error| error.to_string())?
+        .into_result()
+        .map_err(|error| error.message)?;
+    let document = if backup.policy.version == PolicyVersion::V1 && backup.containers.is_empty() {
+        serde_json::to_string_pretty(&RuleBackup {
+            version: RuleBackup::VERSION,
+            rules: Rules {
+                apps: backup.policy.apps,
+            },
+        })
+    } else {
+        serde_json::to_string_pretty(&backup)
+    };
+    cli::say(&document.map_err(|error| error.to_string())?);
+    Ok(())
 }
 
 fn firewall_call(request: &control::Request) -> Result<serde_json::Value, String> {

@@ -31,8 +31,12 @@ export default function RuleEditor({
   const { change, isBusy, snapshot } = useFirewall();
   const [mode, setMode] = useState(rule?.mode ?? "allow");
   const [sites, setSites] = useState(rule?.sites?.join("\n") ?? "");
-  const [review, setReview] = useState<FirewallRule | null>(null);
-  const { accessLabel, hint, pending } = editorScope(snapshot?.status, isWindows);
+  const [review, setReview] = useState<{
+    rule: FirewallRule;
+    expectedRevision?: string;
+    accessLabel: string;
+  } | null>(null);
+  const { accessLabel, hint, pending, revision } = editorScope(snapshot?.status, isWindows);
   const isLocked = isBusy || pending;
   const addresses = Array.from(new Set(sites.split(/[\s,]+/).filter(Boolean)));
   const usesSites = mode === "limit" || mode === "except";
@@ -46,7 +50,13 @@ export default function RuleEditor({
       className="card flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (canReview) setReview({ ...rule, app, mode, sites: usesSites ? addresses : [] });
+        if (canReview) {
+          setReview({
+            rule: { ...rule, app, mode, sites: usesSites ? addresses : [] },
+            expectedRevision: revision,
+            accessLabel,
+          });
+        }
       }}
     >
       <label className="flex flex-col gap-1">
@@ -93,13 +103,19 @@ export default function RuleEditor({
       </div>
       {review && (
         <ConfirmDialog
-          title={`Change ${accessLabel} for ${name}?`}
-          description={[MODES[review.mode], review.sites?.join(", ")].filter(Boolean).join(" · ")}
+          title={`Change ${review.accessLabel} for ${name}?`}
+          description={[MODES[review.rule.mode], review.rule.sites?.join(", ")]
+            .filter(Boolean)
+            .join(" · ")}
           action="Apply Rule"
           isLocked={isBusy}
           onClose={() => setReview(null)}
           onConfirm={() => {
-            void change({ op: "put", rule: review }).then(() => setReview(null));
+            void change({
+              op: "put",
+              rule: review.rule,
+              expected_revision: review.expectedRevision,
+            }).then(() => setReview(null));
           }}
         />
       )}
@@ -110,15 +126,20 @@ export default function RuleEditor({
 function editorScope(status: FirewallStatusView | undefined, isWindows: boolean) {
   const available = status?.kind === "available" ? status : undefined;
   const privateRules = !isWindows && available?.policy_version === 2;
+  const revision = isWindows ? undefined : available?.rules_revision;
   return {
     accessLabel: privateRules ? "Network Access" : "Internet Access",
-    hint: privateRules
-      ? "This rule applies to private and public destinations."
-      : "Local and private network access stays available.",
-    pending:
-      available?.pending !== undefined &&
-      (isWindows || available.policy_version !== available.saved_policy_version),
+    hint: scopeHint(privateRules, isWindows || Boolean(revision)),
+    revision,
+    pending: (!isWindows && !revision) || available?.pending !== undefined,
   };
+}
+
+function scopeHint(privateRules: boolean, known: boolean) {
+  if (!known) return "Refresh to check the network scope before editing.";
+  return privateRules
+    ? "This rule applies to private and public destinations."
+    : "Local and private network access stays available.";
 }
 
 function sitesHint(mode: FirewallMode, isWindows: boolean) {

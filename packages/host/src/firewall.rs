@@ -25,6 +25,7 @@ const TIMEOUT: Option<Duration> = Some(Duration::from_secs(12));
 pub enum Operation {
     Put {
         rule: AppRule,
+        expected_revision: Option<String>,
     },
     Enable,
     Disable,
@@ -38,7 +39,7 @@ pub enum Operation {
         expected_revision: String,
         version: PolicyVersion,
     },
-    FinishNetworkScope {
+    FinishTrial {
         session: String,
         revision: String,
         keep: bool,
@@ -50,6 +51,7 @@ pub(crate) fn snapshot() -> Result<Value, Failure> {
         Ok(stream) => exchange::<Status>(stream, &Request::Status)?,
         Err(error) => return unavailable(error),
     };
+    let before = versioned(v2::Operation::Status {}, None).ok();
     let rules = call::<Rules>(&Request::Rules)?;
     let (activity, activity_problem) = match activity(ActivityFilter::default()) {
         Ok(activity) => (Some(activity), None),
@@ -57,11 +59,19 @@ pub(crate) fn snapshot() -> Result<Value, Failure> {
     };
     let mut status = serde_json::to_value(status).map_err(|_| Failure::stopped())?;
     status["kind"] = json!("available");
-    if let Ok(scope) = versioned(v2::Operation::Status {}, None)
-        && scope.get("policy_version").is_some()
+    if let Some(before) = before
+        && let Ok(scope) = versioned(v2::Operation::Status {}, None)
+        && scope["rules_revision"] == before["rules_revision"]
+        && scope["status_revision"] == before["status_revision"]
     {
-        status["policy_version"] = scope["policy_version"].clone();
-        status["saved_policy_version"] = scope["saved_policy_version"].clone();
+        status["policy_version"] = scope.get("policy_version").cloned().unwrap_or(json!(1));
+        status["saved_policy_version"] = scope
+            .get("saved_policy_version")
+            .cloned()
+            .unwrap_or(json!(1));
+        status["rules_revision"] = scope["rules_revision"].clone();
+        status["pending_revision"] = scope["pending"]["revision"].clone();
+        status["can_change_scope"] = json!(scope.get("policy_version").is_some());
     }
     Ok(
         json!({ "status": status, "rules": rules.apps, "activity": activity, "activity_problem": activity_problem }),
@@ -76,7 +86,12 @@ pub(crate) fn change(operation: Operation) -> Result<Value, Failure> {
     let request = match operation {
         Operation::Enable => return lifecycle("enable"),
         Operation::Disable => return lifecycle("disable"),
-        Operation::Put { rule } => Request::Put { rule },
+        Operation::Put {
+            rule,
+            expected_revision,
+        } => {
+            return apply_reviewed_rule(rule, expected_revision);
+        }
         Operation::Confirm => Request::Confirm,
         Operation::SetActivity { settings } => Request::SetActivity { settings },
         Operation::ClearActivity => Request::ClearActivity,
@@ -87,7 +102,7 @@ pub(crate) fn change(operation: Operation) -> Result<Value, Failure> {
         } => {
             return try_network_scope(expected_revision, version);
         }
-        Operation::FinishNetworkScope {
+        Operation::FinishTrial {
             session,
             revision,
             keep,
@@ -110,6 +125,45 @@ pub(crate) fn change(operation: Operation) -> Result<Value, Failure> {
     snapshot()
 }
 
+fn apply_reviewed_rule(rule: AppRule, expected_revision: Option<String>) -> Result<Value, Failure> {
+    let expected_revision = expected_revision.ok_or_else(|| {
+        Failure::new("Refresh the firewall and review this rule again before applying it.")
+    })?;
+    let (trial, session) = begin_review(v2::Operation::Apply {
+        target: v2::Target {
+            kind: v2::WorkloadKind::Application,
+            id: rule.app,
+        },
+        expected_revision,
+        expected_incarnation: None,
+        rule: v2::Rule {
+            mode: rule.mode,
+            sites: rule.sites,
+        },
+    })?;
+    let mut snapshot = snapshot()?;
+    if let Some(revision) = trial["pending"]["revision"].as_str() {
+        snapshot["desktop_trial"] = json!({"revision": revision, "session": session});
+    } else {
+        let _ = versioned(v2::Operation::CloseSession {}, Some(session));
+    }
+    Ok(snapshot)
+}
+
+fn begin_review(operation: v2::Operation) -> Result<(Value, String), Failure> {
+    let session = versioned(v2::Operation::OpenSession {}, None)?["session"]
+        .as_str()
+        .ok_or_else(unreachable_service)?
+        .to_owned();
+    match versioned(operation, Some(session.clone())) {
+        Ok(trial) => Ok((trial, session)),
+        Err(error) => {
+            let _ = versioned(v2::Operation::CloseSession {}, Some(session));
+            Err(error)
+        }
+    }
+}
+
 fn preview_network_scope() -> Result<Value, Failure> {
     let status = versioned(v2::Operation::Status {}, None)?;
     let revision = status["rules_revision"]
@@ -126,12 +180,6 @@ fn preview_network_scope() -> Result<Value, Failure> {
         }
     };
     let backup = network_scope_backup(version)?;
-    let affected = backup
-        .policy
-        .apps
-        .iter()
-        .filter(|rule| rule.mode != palladium_firewall::rules::Mode::Allow)
-        .count();
     let mut preview = versioned(
         v2::Operation::ValidateReplace {
             expected_revision: revision.clone(),
@@ -141,31 +189,16 @@ fn preview_network_scope() -> Result<Value, Failure> {
         None,
     )?;
     preview["expected_revision"] = json!(revision);
-    preview["applications_affected"] = json!(affected);
     Ok(preview)
 }
 
 fn try_network_scope(expected_revision: String, version: PolicyVersion) -> Result<Value, Failure> {
     let backup = network_scope_backup(version)?;
-    let session = versioned(v2::Operation::OpenSession {}, None)?["session"]
-        .as_str()
-        .ok_or_else(unreachable_service)?
-        .to_owned();
-    let result = versioned(
-        v2::Operation::Replace {
-            expected_revision,
-            backup: v2::Import::Versioned(backup),
-            container_incarnations: Default::default(),
-        },
-        Some(session.clone()),
-    );
-    let mut trial = match result {
-        Ok(trial) => trial,
-        Err(error) => {
-            let _ = versioned(v2::Operation::CloseSession {}, Some(session));
-            return Err(error);
-        }
-    };
+    let (mut trial, session) = begin_review(v2::Operation::Replace {
+        expected_revision,
+        backup: v2::Import::Versioned(backup),
+        container_incarnations: Default::default(),
+    })?;
     trial["session"] = json!(session);
     Ok(trial)
 }

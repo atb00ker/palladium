@@ -229,6 +229,9 @@ jobs:
           fi
           sudo make test-firewall
 
+      - name: Exercise Linux firewall destination policy migration
+        run: sudo python3 scripts/tests/firewall-linux-v2.py target/x86_64-unknown-linux-musl/release/palladium-firewalld --daemon
+
       - name: Build packages
         run: |
           make deb rpm flatpak previous-packages

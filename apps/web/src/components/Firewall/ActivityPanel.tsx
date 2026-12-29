@@ -46,11 +46,11 @@ export function ActivityPanel({
   const { snapshot, isBusy, change } = useFirewall();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [allow, setAllow] = useState<Destination | null>(null);
+  const [allow, setAllow] = useState<(Destination & { expectedRevision?: string }) | null>(null);
   const view = snapshot?.activity;
   const status = snapshot?.status.kind === "available" ? snapshot.status : undefined;
   const allowedSupported = status?.activity_allowed_supported !== false;
-  const hasPending = isWindows && status?.pending !== undefined;
+  const { revision, hasPending } = editScope(status?.rules_revision, status?.pending, isWindows);
   const filters = Object.entries(FILTERS).filter(([id]) => id !== "allowed" || allowedSupported);
   const activeFilter = filters.some(([id]) => id === filter) ? filter : "all";
   const needle = query.trim();
@@ -72,7 +72,10 @@ export function ActivityPanel({
   const allowTarget = () => {
     if (!allow) return;
     const rule = allowDestination(rules.get(key(allow.app)), allow, hasPending);
-    if (rule) void change({ op: "put", rule }).then(() => setAllow(null));
+    if (rule)
+      void change({ op: "put", rule, expected_revision: allow.expectedRevision }).then(() =>
+        setAllow(null)
+      );
     else setAllow(null);
   };
 
@@ -126,7 +129,7 @@ export function ActivityPanel({
             key={JSON.stringify(entry)}
             name={name}
             entry={entry}
-            onAllow={setAllow}
+            onAllow={(destination) => setAllow({ ...destination, expectedRevision: revision })}
             canAllow={
               entry.kind === "blocked" && canAllowDestination(rules.get(key(entry.app)), hasPending)
             }
@@ -150,6 +153,13 @@ export function ActivityPanel({
       )}
     </section>
   );
+}
+
+function editScope(revision: string | undefined, pending: number | undefined, isWindows: boolean) {
+  return {
+    revision: isWindows ? undefined : revision,
+    hasPending: pending !== undefined || (!isWindows && !revision),
+  };
 }
 
 function ActivityUnavailable({ problem, canRetry }: { problem?: string; canRetry: boolean }) {

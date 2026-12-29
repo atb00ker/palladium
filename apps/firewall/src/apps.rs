@@ -100,17 +100,19 @@ impl Processes {
         version: PolicyVersion,
     ) -> Option<Cgroup> {
         let inode = self.socket_inode(flow, uid);
-        if version == PolicyVersion::V2 && tcp.is_some_and(|tcp| loopback_syn_ack(flow, tcp)) {
-            if let Some(inode) = inode {
-                return self.unique_socket_owner(inode);
-            }
-            // A normal SYN-ACK carries an inode-less TCP request socket. Resolve its
-            // actual request tuple and a single listener before looking at descriptors.
-            let listener = self.listener_inode(flow, uid)?;
-            let owner = self.unique_socket_owner(listener)?;
-            return (self.listener_inode(flow, uid) == Some(listener)).then_some(owner);
+        if version == PolicyVersion::V1 {
+            return self.process_owner(self.holder(inode?, uid)?);
         }
-        self.process_owner(self.holder(inode?, uid)?)
+        if let Some(inode) = inode {
+            return self.unique_socket_owner(inode);
+        }
+        if !tcp.is_some_and(|tcp| listener_syn_ack(flow, tcp)) {
+            return None;
+        }
+        // Verify the exact inode-less SYN_RECV request and a single listener.
+        let listener = self.listener_inode(flow, uid)?;
+        let owner = self.unique_socket_owner(listener)?;
+        (self.listener_inode(flow, uid) == Some(listener)).then_some(owner)
     }
 
     fn process_owner(&self, pid: u32) -> Option<Cgroup> {
@@ -257,11 +259,9 @@ impl Processes {
     }
 }
 
-fn loopback_syn_ack(flow: &Flow, tcp: &Tcp<'_>) -> bool {
+fn listener_syn_ack(flow: &Flow, tcp: &Tcp<'_>) -> bool {
     flow == &tcp.flow
         && flow.protocol == TCP
-        && flow.source.is_loopback()
-        && flow.destination.is_loopback()
         && flow.source.is_ipv4() == flow.destination.is_ipv4()
         && tcp.syn
         && tcp.ack
@@ -960,7 +960,7 @@ mod tests {
             assert_eq!(packets.len(), 1);
             let queued = &packets[0];
             let tcp = packet::tcp(&queued.payload).expect("TCP packet");
-            assert!(loopback_syn_ack(&tcp.flow, &tcp));
+            assert!(listener_syn_ack(&tcp.flow, &tcp));
             assert!(processes.owner(&tcp.flow, queued.uid).is_none());
             let owner = processes
                 .owner_for_version(&tcp.flow, queued.uid, Some(&tcp), PolicyVersion::V2)

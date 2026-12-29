@@ -32,6 +32,9 @@ export type FirewallStatusView =
       pending?: number;
       policy_version?: 1 | 2;
       saved_policy_version?: 1 | 2;
+      can_change_scope?: boolean;
+      rules_revision?: string;
+      pending_revision?: string;
       damaged?: string;
       activity_allowed_supported?: boolean;
       activity_connections_available?: boolean;
@@ -42,13 +45,14 @@ export type FirewallSnapshot = {
   rules: FirewallRule[];
   activity: ActivityView | null;
   activity_problem?: string;
+  desktop_trial?: { session: string; revision: string };
 };
 
 type Operation =
-  | { op: "put"; rule: FirewallRule }
+  | { op: "put"; rule: FirewallRule; expected_revision?: string }
   | { op: "remove"; app: string }
   | { op: "set_activity"; settings: ActivitySettings }
-  | { op: "finish_network_scope"; session: string; revision: string; keep: boolean }
+  | { op: "finish_trial"; session: string; revision: string; keep: boolean }
   | { op: "enable" | "disable" | "confirm" | "clear_activity" };
 
 type FirewallContextValue = {
@@ -63,7 +67,13 @@ type FirewallContextValue = {
 };
 
 const example: FirewallSnapshot = {
-  status: { kind: "available", on: true, enforcing: true },
+  status: {
+    kind: "available",
+    on: true,
+    enforcing: true,
+    policy_version: 1,
+    rules_revision: "practice",
+  },
   rules: [{ app: "org.mozilla.firefox", mode: "block" }],
   activity: {
     entries: [
@@ -105,7 +115,14 @@ export function FirewallProvider({
     try {
       const current = await invoke<FirewallSnapshot>("firewall_snapshot");
       if (view.current === generation) {
-        setSnapshot(current);
+        setSnapshot((previous) => {
+          const trial = previous?.desktop_trial;
+          return trial &&
+            current.status.kind === "available" &&
+            current.status.pending_revision === trial.revision
+            ? { ...current, desktop_trial: trial }
+            : current;
+        });
         setProblem(null);
       }
     } catch (error) {
@@ -190,7 +207,7 @@ function updateExample(current: FirewallSnapshot, operation: Operation): Firewal
         : current;
     default: {
       const on = operation.op !== "disable";
-      return { ...current, status: { kind: "available", on, enforcing: on } };
+      return { ...current, status: { ...example.status, kind: "available", on, enforcing: on } };
     }
   }
 }
