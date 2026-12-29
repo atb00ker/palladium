@@ -28,6 +28,6 @@ Use the owner-approved MIT grant for the firewall code moved from [ZTNET at d3b6
 
 ## Activity
 
-Allowed connections, blocked attempts and network or rule changes are stored only on the device. Provide filters, Blocked Only, a clear action and adjustable retention with seven days as the default. Keep the rules separate from the log. Storage failure leaves enforcement independent and is visible in Activity. Exclude these records from the system journal, assistant, MCP, rules exports and off-device backups. A ZTNET client can view this activity locally under the same authorization.
+Allowed connections, blocked attempts and network or rule changes are stored only on the device. Provide filters, Blocked Only, a clear action and adjustable retention with seven days as the default. Keep the rules separate from the log. Storage failure leaves enforcement independent and is visible in Activity. Exclude these records from the system journal, assistant, MCP, rules exports and off-device backups. Authorized clients can view retained records on demand through opt-in access. Any off-device copy is a volatile view tied to the live session and permissions. Discard it on logout, disconnect or access loss. The managed device owns the only durable Activity store.
 
 On Windows, connection Activity contains events that Windows Filtering Platform attributes to Palladium. Allowed events depend on the Windows event configuration and have partial coverage. Palladium reports availability without changing Windows audit settings.

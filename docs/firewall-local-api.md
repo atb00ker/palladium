@@ -1,4 +1,4 @@
-# Local Firewall API Proposal
+# Local Firewall API
 
 The [contract fixtures](../spec/firewall/local-api-v2.json) include proposed operations for [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). Linux serves capability negotiation, status, application inventory, revisioned rule edits, rules-only export or replacement, and authorized historical Activity reads. Use the capability response's `operations` to discover the operations available to the authenticated caller. The examples also cover future container inventory and Activity. The [container research](https://github.com/atb00ker/palladium/issues/131) records the verified packet paths for container enforcement.
 
@@ -42,6 +42,7 @@ The service adds a named access entry for the UID to the existing Unix socket. T
 If configured, the Linux daemon supervises the local `palladium-inventory --stream` binary over an inherited Unix stream. Only a fixed root-owned executable can supply the feed. Sequence gaps, an invalid frame, a missing heartbeat, or child exit discard its live references. The `workloads` and `rules` responses include an inventory revision when a current snapshot is available. The response omits engine socket paths and raw runtime identifiers.
 
 A target is a typed, device-local identifier. The container inventory projects the runtime, owner, display name and current incarnation separately. A name, address or runtime event alone does not establish a binding. Rule reads include saved mode, effective mode and coverage. Status reports enforcement and any reason for degraded availability. Rules, workload inventory and status share revision markers so clients can detect a change between reads. An unavailable or unsupported workload cannot report active protection.
+
 Container rules can be saved as **Allow Everything** against a live bound workload while the restrictive enforcement backend is unavailable. A restrictive request returns an unsupported result and leaves confirmed policy intact. A container trial requires the same live incarnation at confirmation. Use `remove` with a null incarnation for a known saved container that is now offline.
 
 A rule revision identifies the authoritative policy snapshot. For a change, send the revision used to prepare the request and the current incarnation of the affected container. Use a null incarnation only when requesting an operation that can apply to a saved rule for an offline container. The daemon checks the revision, target binding, current incarnation and authorization together before changing any policy. A stale reference returns an error and the client reloads before retrying. An older client can edit its application rules without changing container rules. A replacement or restore that would silently discard policy is refused.
@@ -50,7 +51,7 @@ Open a logical session with `{"version":2,"op":"open_session"}`. The response co
 
 A remote change has one pending revision and a server-owned confirmation deadline of at most 60 seconds. Status distinguishes staged rules from any rules already being tried. Confirm or roll back the exact pending revision through the authorized session. Reject competing writes while a change waits. An unversioned confirmation cannot approve a version 2 change. On expiry, or if a restart cannot recover the pending session safely, restore the last confirmed policy and advance the affected revisions.
 
-Lifecycle operations that must work while the daemon is stopped use a narrowly scoped local helper. The API does not expose the CLI's launch-program operation or general shell or filesystem access.
+Lifecycle operations that must work while the daemon is stopped use the local administrator helper. Its fixed operations are `palladium-firewalld enable`, `disable` and `cleanup`, including when the daemon socket is unreachable. The lifecycle capability is separate from socket policy management. The API does not expose the CLI's launch-program operation or general shell or filesystem access.
 
 ### Rules-Only Backup
 
@@ -62,7 +63,7 @@ Open a session and send its token with each Activity read. Linux serves retained
 
 Use an activity-management session to update recording and retention with `set_activity`. Read or reconcile the effective settings with `activity_settings`. Both operations return settings without Activity records. To clear records, obtain `activity_generation` through capability negotiation, then send it as `expected_generation` with `clear_activity`, `confirm: true`, and the session token. The service rechecks the grant and generation at the storage worker before deletion. A stale generation requires a fresh review.
 
-The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. Incremental reads return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
+The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. [#146](https://github.com/atb00ker/palladium/issues/146) adds incremental reads that return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
 
 The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Use the sequence for incremental refresh within a generation. Revisions and cursors have meaning only to the issuing service.
 

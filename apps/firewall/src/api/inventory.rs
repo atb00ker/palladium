@@ -415,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn receives_the_inventory_binaries_shared_stream_fixture() {
+        let now = Instant::now();
+        let mut stream = Stream::new("fixture".into());
+        let frames = include_str!("../../../inventory/tests/fixtures/stream-v1.ndjson");
+        let snapshots: Vec<_> = frames
+            .lines()
+            .map(|line| {
+                stream
+                    .ingest(serde_json::from_str(line).unwrap(), now)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots[0].revision(), snapshots[1].revision());
+        assert_ne!(snapshots[1].revision(), snapshots[2].revision());
+        let offline = snapshots[2].workloads().next().unwrap();
+        assert_eq!(offline["coverage"], "offline");
+        assert!(offline["incarnation"].is_null());
+    }
+
+    #[test]
     fn refuses_heartbeat_before_snapshot_or_if_revision_changed() {
         let now = Instant::now();
         let heartbeat = |sequence, revision: &str| Frame::Heartbeat {
