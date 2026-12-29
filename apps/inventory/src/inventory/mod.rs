@@ -62,6 +62,10 @@ struct Report {
 }
 
 impl Instance {
+    fn scope(&self) -> (Runtime, &str, u32, &Path) {
+        (self.runtime, &self.id, self.owner_uid, &self.socket)
+    }
+
     fn workload(
         &self,
         key: impl Serialize,
@@ -69,12 +73,13 @@ impl Instance {
         incarnation: Option<String>,
         reason: &'static str,
     ) -> io::Result<Workload> {
+        let (runtime, instance, owner, socket) = self.scope();
         let id = digest(&(
             "palladium.inventory.v1",
-            self.runtime,
-            &self.id,
-            self.owner_uid,
-            &self.socket,
+            runtime,
+            instance,
+            owner,
+            socket,
             key,
         ))?;
         Ok(Workload {
@@ -148,7 +153,7 @@ impl Instance {
     ) -> io::Result<Workload> {
         let incarnation = row
             .running
-            .then(|| digest(&(epoch, &row.stamp)))
+            .then(|| digest(&(self.scope(), epoch, &row.stamp)))
             .transpose()?;
         let reason = if !bound {
             "unbound"
@@ -170,17 +175,17 @@ struct Source {
 }
 
 impl Source {
-    fn new(instance: Instance) -> Self {
+    fn new(instance: Instance, epoch: u64) -> Self {
         Self {
             instance,
             snapshot: None,
             last_snapshot: None,
             since: 0,
-            epoch: 0,
+            epoch,
         }
     }
 
-    async fn refresh(mut self) -> Self {
+    async fn refresh(mut self, cycle: u64) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -203,7 +208,7 @@ impl Source {
             self.snapshot = runtime::snapshot(&self.instance).await.ok();
             if self.snapshot.is_none() {
                 self.last_snapshot = None;
-                self.epoch = self.epoch.saturating_add(1);
+                self.epoch = cycle;
             }
         }
         self.since = now.saturating_sub(1);
@@ -214,18 +219,27 @@ impl Source {
 #[derive(Default)]
 pub(crate) struct Inventory {
     sources: BTreeMap<String, Source>,
+    // Allocate fresh epochs even when an endpoint is removed and later re-added.
+    cycle: u64,
 }
 
 impl Inventory {
     async fn refresh(&mut self, config: Config) -> io::Result<()> {
+        self.cycle = self
+            .cycle
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("inventory cycle exhausted"))?;
         let mut tasks = JoinSet::new();
         for instance in config.instances {
-            let source = self
-                .sources
-                .remove(&instance.id)
-                .filter(|s| s.instance == instance)
-                .unwrap_or_else(|| Source::new(instance));
-            tasks.spawn(source.refresh());
+            let source = match self.sources.remove(&instance.id) {
+                Some(old) if old.instance == instance => old,
+                // Binding edits require a fresh snapshot but retain outage history.
+                Some(old) if old.instance.scope() == instance.scope() => {
+                    Source::new(instance, old.epoch)
+                }
+                _ => Source::new(instance, self.cycle),
+            };
+            tasks.spawn(source.refresh(self.cycle));
         }
         self.sources.clear();
         while let Some(result) = tasks.join_next().await {
