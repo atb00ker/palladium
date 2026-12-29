@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Palladium Firewall</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./web.js" defer></script>
+</head>
+<body>
+  <header><span>Palladium</span><button id="logout" type="button" hidden>Sign Out</button></header>
+  <main>
+    <h1>Firewall</h1>
+    <p id="message" role="status" aria-live="polite"></p>
+    <section id="sign-in" hidden>
+      <h2>Sign In</h2>
+      <form id="login">
+        <label for="token">Local Access Key</label>
+        <input id="token" name="token" type="password" maxlength="104" required autocomplete="off">
+        <button type="submit">Sign In</button>
+      </form>
+    </section>
+    <section id="device" hidden>
+      <div class="toolbar">
+        <h2 id="status">Checking Firewall</h2>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <button id="disable" type="button" class="danger" hidden>Disable Web Access</button>
+    </section>
+    <dialog id="shutdown" aria-labelledby="shutdown-heading">
+      <h2 id="shutdown-heading">Disable Web Access?</h2>
+      <p>Firewall protection continues. Run <code>sudo palladium-firewall-web enable</code> on this machine to restore web access.</p>
+      <div class="toolbar">
+        <button id="cancel" type="button">Cancel</button>
+        <button id="confirm" type="button" class="danger">Disable Web Access</button>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>

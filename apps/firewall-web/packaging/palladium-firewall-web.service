@@ -1,0 +1,26 @@
+[Unit]
+Description=Palladium Firewall Web Administration
+After=network.target
+ConditionPathExists=/var/lib/palladium-web/gate/enabled
+
+[Service]
+Type=notify
+TimeoutStartSec=10
+User=palladium-web
+Group=palladium-web
+ExecStart=/usr/bin/palladium-firewall-web serve
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=-/var/lib/palladium-web/gate
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

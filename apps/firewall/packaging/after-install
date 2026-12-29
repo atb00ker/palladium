@@ -8,10 +8,24 @@ if ! getent group palladium >/dev/null; then
         groupadd --system palladium
     fi
 fi
+if ! getent passwd palladium-web >/dev/null; then
+    if command -v systemd-sysusers >/dev/null; then
+        systemd-sysusers /usr/lib/sysusers.d/palladium-web.conf
+    else
+        if ! getent group palladium-web >/dev/null; then
+            groupadd --system palladium-web
+        fi
+        useradd --system --gid palladium-web --no-create-home --shell /usr/sbin/nologin palladium-web
+    fi
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     # Refresh a running instance on upgrades. A fresh install leaves it off.
     if systemctl is-active --quiet palladium-firewalld.service; then
         systemctl restart palladium-firewalld.service
     fi
+    if systemctl is-active --quiet palladium-firewall-web.service; then
+        systemctl restart palladium-firewall-web.service
+    fi
+
 fi
