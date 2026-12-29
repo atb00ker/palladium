@@ -14,9 +14,10 @@ type Payload = Arc<[u8]>;
 
 pub struct Cache {
     reads: ReadCache,
-    flights: HashMap<FlightId, watch::Sender<Option<Payload>>>,
+    flights: HashMap<FlightId, (Instant, watch::Sender<Option<Payload>>)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Versions {
     pub key: ReadKey,
     pub revision: Revision,
@@ -136,10 +137,12 @@ impl Cache {
             Begin::InFlight(flight) => self
                 .flights
                 .get(&flight.id)
-                .map_or(Read::Direct, |sender| Read::Wait(sender.subscribe())),
+                .map_or(Read::Direct, |(_, sender)| Read::Wait(sender.subscribe())),
             Begin::Fetch(flight) => {
-                self.flights
-                    .insert(flight.id.clone(), watch::channel(None).0);
+                self.flights.insert(
+                    flight.id.clone(),
+                    (flight.expires_at, watch::channel(None).0),
+                );
                 Read::Fetch(flight.id)
             }
         }
@@ -151,7 +154,7 @@ impl Cache {
         id: &FlightId,
         current: Option<&Versions>,
         value: Option<&Value>,
-    ) {
+    ) -> bool {
         let result = if let Some((live, bytes)) = current
             .and_then(Versions::live)
             .zip(value.and_then(|value| serde_json::to_vec(value).ok()))
@@ -162,9 +165,11 @@ impl Cache {
             self.reads.cancel(&initial.key, id);
             None
         };
-        if let Some(sender) = self.flights.remove(id) {
+        let accepted = result.is_some();
+        if let Some((_, sender)) = self.flights.remove(id) {
             sender.send_replace(result);
         }
+        accepted
     }
 
     pub fn invalidate(&mut self) {
@@ -173,6 +178,50 @@ impl Cache {
     }
 
     pub fn expire(&mut self) {
-        self.reads.invalidate(Invalidate::Expired(Instant::now()));
+        let now = Instant::now();
+        self.reads.invalidate(Invalidate::Expired(now));
+        self.flights.retain(|_, (expiry, _)| *expiry > now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Cache, CachePolicy, Read, Versions, v2};
+
+    #[test]
+    fn delayed_reply_is_rejected_by_leader_and_waiter_after_revision_change() {
+        let version = |status| {
+            Versions::from_capabilities(
+                &json!({
+                    "device": "host",
+                    "grant_generation": "g1",
+                    "permissions": ["status.read"],
+                    "cache": CachePolicy { generation: "c1".into(), ..CachePolicy::default() },
+                    "revisions": {"status_revision": status}
+                }),
+                "session",
+                "reader",
+                &v2::Operation::Status {},
+            )
+            .expect("valid status cache scope")
+        };
+        let initial = version("s1");
+        let mut cache = Cache::default();
+        let Read::Fetch(id) = cache.begin(&initial, false) else {
+            panic!("expected leader");
+        };
+        let Read::Wait(waiter) = cache.begin(&initial, false) else {
+            panic!("expected waiter");
+        };
+        assert!(!cache.finish(
+            &initial,
+            &id,
+            Some(&version("s2")),
+            Some(&json!({"on": true}))
+        ));
+        assert!(waiter.borrow().is_none());
+        assert!(matches!(cache.begin(&version("s2"), false), Read::Fetch(_)));
     }
 }

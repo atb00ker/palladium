@@ -1,7 +1,7 @@
 const byId = (id) => document.getElementById(id);
 let session = null;
 let disabled = false;
-let refreshing = false;
+let refreshing = null;
 
 async function request(path, data, csrf, refresh = false) {
   const options = { cache: "no-store", credentials: "same-origin" };
@@ -28,10 +28,12 @@ function view(current, message = "") {
 }
 
 async function refresh(manual = false) {
-  if (refreshing || !session) return;
-  refreshing = true;
+  if (!session || refreshing === session) return;
+  const current = session;
+  refreshing = current;
   try {
     const status = await request("firewall/status", undefined, undefined, manual);
+    if (session !== current) return;
     byId("status").textContent = status.on
       ? status.enforcing
         ? "Firewall On"
@@ -39,6 +41,12 @@ async function refresh(manual = false) {
       : "Firewall Off";
     byId("message").textContent = "";
   } catch (error) {
+    if (session !== current) return;
+    if (error.message === "stale_revision") {
+      byId("status").textContent = "Checking Firewall";
+      byId("message").textContent = "Firewall state changed. Refresh to try again.";
+      return;
+    }
     view(
       null,
       error.message === "firewall_unavailable"
@@ -46,12 +54,15 @@ async function refresh(manual = false) {
         : "Connection ended. Sign in to reload firewall status."
     );
   } finally {
-    refreshing = false;
+    if (refreshing === current) refreshing = null;
   }
 }
 
 byId("login").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const submit = byId("login").querySelector("button");
+  if (submit.disabled) return;
+  submit.disabled = true;
   const token = byId("token").value;
   byId("token").value = "";
   try {
@@ -64,14 +75,26 @@ byId("login").addEventListener("submit", async (event) => {
         ? "Access key rejected."
         : "Palladium could not open a session."
     );
+  } finally {
+    submit.disabled = false;
   }
 });
 
 byId("refresh").addEventListener("click", () => void refresh(true));
 byId("logout").addEventListener("click", async () => {
+  if (!session) return;
   const current = session;
-  view(null);
-  if (current) await request("auth/logout", {}, current.csrf).catch(() => {});
+  session = null;
+  byId("logout").hidden = true;
+  byId("device").hidden = true;
+  byId("status").textContent = "Checking Firewall";
+  byId("message").textContent = "Signing out…";
+  try {
+    await request("auth/logout", {}, current.csrf);
+    view(null);
+  } catch {
+    view(null, "Sign-out could not be confirmed. Close this browser session or sign in again to retry.");
+  }
 });
 byId("disable").addEventListener("click", () => byId("shutdown").showModal());
 byId("cancel").addEventListener("click", () => byId("shutdown").close());
