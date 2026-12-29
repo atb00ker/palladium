@@ -8,3 +8,10 @@ CLAUDE.local.md
 node_modules/
 dist/
 /apps/dca/gen/schemas/
+
+# Android build output and local SDK settings
+/.android-build/
+/apps/apk/android/.gradle/
+/apps/apk/android/.kotlin/
+/apps/apk/android/local.properties
+/apps/apk/android/**/build/

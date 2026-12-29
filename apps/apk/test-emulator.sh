@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Installs fixture APKs and runs only on a disposable Android emulator.
+set -euo pipefail
+cd "$(dirname "$0")/android"
+pkg=io.github.atb00ker.palladium
+fixture=$pkg.fixture
+runner=androidx.test.runner.AndroidJUnitRunner
+
+[[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || { echo 'A disposable emulator is required.' >&2; exit 1; }
+adb root
+adb wait-for-device
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r emulator-fixture/build/outputs/apk/debug/emulator-fixture-debug.apk
+adb install -r emulator-fixture/build/outputs/apk/androidTest/debug/emulator-fixture-debug-androidTest.apk
+adb shell pm clear "$pkg"
+adb shell pm clear "$fixture"
+uid=$(adb shell cmd package list packages -U "$pkg" | tr -d '\r' | awk -v p="package:$pkg" '$1 == p { sub(/^uid:/, "", $2); print $2 }')
+[[ "$uid" =~ ^[0-9]+$ ]]
+
+# Only the VPN's re-originated fixture sockets can reach the loopback echo server.
+fixture_rule() {
+  adb shell iptables -w 5 -t nat "$1" OUTPUT -p tcp -m owner --uid-owner "$uid" -d "$2" --dport 8765 -j DNAT --to-destination 10.0.2.2:8765
+}
+cleanup() {
+  kill "$echo_pid" 2>/dev/null || true
+  fixture_rule -D 198.51.100.41 || true
+  fixture_rule -D 198.51.100.42 || true
+}
+python3 - <<'PY' &
+import socketserver
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(self.request.recv(4096))
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+with Server(("127.0.0.1", 8765), Echo) as server:
+    server.serve_forever()
+PY
+echo_pid=$!
+trap cleanup EXIT
+fixture_rule -A 198.51.100.41
+fixture_rule -A 198.51.100.42
+
+# Instrumentation restarts its target process, so the fixture drives Palladium from outside.
+result=$(adb shell am instrument -w -e class "$fixture.VpnProbe" "$fixture.test/$runner" | tr -d '\r')
+printf '%s\n' "$result"
+rg -q '^OK \(1 test\)$' <<< "$result"
