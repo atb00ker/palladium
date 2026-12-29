@@ -2,6 +2,8 @@ package mobileengine
 
 import (
 	"cmp"
+	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -15,8 +17,9 @@ const (
 )
 
 // PolicyPreview compares candidate rules with the current policy without
-// touching the VPN or saved data.
-func (e *Engine) PolicyPreview(document string) (string, error) {
+// touching the VPN or saved data. legacyExemptPackages is a JSON array
+// of installed Android packages whose app ID was exempt in version 1.
+func (e *Engine) PolicyPreview(document, legacyExemptPackages string) (string, error) {
 	_, after, err := parsePolicy(document)
 	if err != nil {
 		return "", err
@@ -26,11 +29,19 @@ func (e *Engine) PolicyPreview(document string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var packages []string
+	if err := json.Unmarshal([]byte(legacyExemptPackages), &packages); err != nil {
+		return "", fmt.Errorf("read installed version 1 exemptions: %w", err)
+	}
+	exempt := make(map[string]bool, len(packages))
+	for _, name := range packages {
+		exempt[name] = true
+	}
 	result := policyPreview{
 		Previous: previous, PreviousVersion: before.Version(), Version: after.Version(), Changes: []policyChange{},
 	}
 	for _, app := range previewApps(before, after) {
-		review := e.compareApp(app, before, after)
+		review := e.compareApp(app, before, after, exempt[app.id])
 		if len(review.Examples) == 0 && review.RuleChange == "" {
 			continue
 		}
@@ -104,7 +115,7 @@ var previewDestinations = []previewDestination{
 	{"Local DNS server", netip.MustParseAddr("192.168.1.53"), firewall.DNS},
 }
 
-func (e *Engine) compareApp(app reviewApp, before, after *firewall.VersionedPolicy) policyChange {
+func (e *Engine) compareApp(app reviewApp, before, after *firewall.VersionedPolicy, legacyExempt bool) policyChange {
 	result := policyChange{App: app.id, Examples: []verdictExample{}}
 	switch {
 	case app.before == nil:
@@ -114,11 +125,20 @@ func (e *Engine) compareApp(app reviewApp, before, after *firewall.VersionedPoli
 	case !reflect.DeepEqual(app.before, app.after):
 		result.RuleChange = "edited"
 	}
+	beforeRule, afterRule := app.before, app.after
+	if legacyExempt {
+		if before.Version() == firewall.PolicyV1 {
+			beforeRule = nil
+		}
+		if after.Version() == firewall.PolicyV1 {
+			afterRule = nil
+		}
+	}
 	for _, sample := range append(e.listedDestinations(app), previewDestinations...) {
 		for _, medium := range []firewall.Medium{firewall.WiFi, firewall.Mobile} {
 			connection := firewall.Connection{Destination: sample.address, Path: sample.path, Network: medium}
-			old := before.VerdictFor(app.before, connection).Verdict
-			next := after.VerdictFor(app.after, connection).Verdict
+			old := before.VerdictFor(beforeRule, connection).Verdict
+			next := after.VerdictFor(afterRule, connection).Verdict
 			if old.Allow != next.Allow {
 				label := sample.label + " (Wi-Fi)"
 				if medium == firewall.Mobile {
