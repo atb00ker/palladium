@@ -61,6 +61,7 @@ fn config_rejects_remote_duplicate_and_cross_user_endpoints() {
 fn scope_separates_same_name_users_engines_and_instances() {
     let records = [row(inspect(&"a".repeat(64)))];
     let mut ids = BTreeSet::new();
+    let mut incarnations = BTreeSet::new();
     for (instance, engine, uid) in [
         ("a", "docker", 1001),
         ("b", "docker", 1001),
@@ -76,6 +77,7 @@ fn scope_separates_same_name_users_engines_and_instances() {
             .reconcile(Some(&records), 0)
             .unwrap();
         assert!(ids.insert(workloads[0].target.id.clone()));
+        assert!(incarnations.insert(workloads[0].incarnation.clone().unwrap()));
     }
 }
 
@@ -288,6 +290,82 @@ fn invalid_summary_and_untrusted_inspection_are_not_published() {
     forged["Name"] = "worker\nother".into();
     assert!(runtime::decode(&serde_json::to_vec(&forged).unwrap(), &id).is_err());
     assert!(runtime::decode(&serde_json::to_vec(&inspect(&id)).unwrap(), &"f".repeat(64)).is_err());
+}
+
+#[test]
+fn unrelated_binding_edit_cannot_reuse_a_pre_outage_incarnation() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let id = "a".repeat(64);
+    // Keep the listener, peer and inspection identical across the failed snapshot.
+    let mut replies = responses(Runtime::Docker, &id);
+    replies.push(("/version".into(), "{}".into()));
+    replies.extend(responses(Runtime::Docker, &id));
+    replies.extend(responses(Runtime::Docker, &id));
+    let handle = serve(&socket, replies);
+    let config = mock_config(&socket, Runtime::Docker);
+    let mut inventory = Inventory::default();
+    let runtime = runtime();
+    runtime.block_on(inventory.refresh(config.clone())).unwrap();
+    let original = &inventory.report().unwrap().workloads[0];
+    assert!(original.incarnation.is_some());
+
+    inventory.sources.get_mut("a").unwrap().last_snapshot = Some(Instant::now() - PERIOD);
+    runtime.block_on(inventory.refresh(config.clone())).unwrap();
+    let offline = inventory.report().unwrap();
+    assert_eq!(offline.endpoints["a"], "offline");
+    assert!(offline.workloads[0].incarnation.is_none());
+
+    let mut edited = config.clone();
+    let bindings = &mut edited.instances[0].bindings;
+    let mut sibling = bindings[0].clone();
+    sibling.deployment = "other".into();
+    sibling.container_id = "b".repeat(64);
+    bindings.push(sibling);
+    runtime.block_on(inventory.refresh(edited)).unwrap();
+    let recovered = inventory.report().unwrap();
+    let current = recovered
+        .workloads
+        .iter()
+        .find(|row| row.target.id == original.target.id)
+        .unwrap();
+    assert!(current.incarnation.is_some());
+    assert_ne!(original.incarnation, current.incarnation);
+
+    runtime.block_on(inventory.refresh(config)).unwrap();
+    assert_eq!(
+        inventory.report().unwrap().workloads[0].incarnation,
+        current.incarnation
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn returning_to_a_previous_engine_scope_starts_a_fresh_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let id = "a".repeat(64);
+    let mut replies = responses(Runtime::Docker, &id);
+    replies.extend(responses(Runtime::Podman, &id));
+    replies.extend(responses(Runtime::Docker, &id));
+    let handle = serve(&socket, replies);
+    let mut inventory = Inventory::default();
+    let runtime = runtime();
+    let mut observe = |kind| {
+        runtime
+            .block_on(inventory.refresh(mock_config(&socket, kind)))
+            .unwrap();
+        let row = inventory.report().unwrap().workloads.remove(0);
+        (row.target.id, row.incarnation.unwrap())
+    };
+    let original = observe(Runtime::Docker);
+    let other = observe(Runtime::Podman);
+    let restored = observe(Runtime::Docker);
+    assert_ne!(original.0, other.0);
+    assert_ne!(original.1, other.1);
+    assert_eq!(original.0, restored.0);
+    assert_ne!(original.1, restored.1);
+    handle.join().unwrap();
 }
 
 #[test]
