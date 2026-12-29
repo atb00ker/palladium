@@ -1,6 +1,9 @@
 //! Private, bounded Activity storage. Packet handling offers events without waiting for the
 //! database. A single worker owns SQLite and reserves space for blocks separately.
 
+#[cfg(target_os = "linux")]
+mod journal;
+
 use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
@@ -21,6 +24,9 @@ use palladium_firewall::contract::{
 };
 use palladium_firewall::rules::Reason;
 use rusqlite::{Connection, Error, ErrorCode, params};
+
+#[cfg(target_os = "linux")]
+pub use crate::activity::journal::{JournalChange, JournalCursor, JournalRead};
 
 const DATABASE: &str = "activity.sqlite";
 const LEGACY_DATABASE: &str = "activity.json";
@@ -98,6 +104,8 @@ pub struct Activity {
     allowed: SyncSender<Stamped>,
     commands: SyncSender<Command>,
     generation: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    journal_revision: Arc<AtomicU64>,
     settings: Arc<Mutex<ActivitySettings>>,
     directory: PathBuf,
 }
@@ -135,7 +143,9 @@ enum Command {
         reply: Reply<ClearResult>,
     },
     #[cfg(target_os = "linux")]
-    History(ActivityFilter, bool, Reply<HistorySnapshot>),
+    History(ActivityFilter, bool, Reply<JournalSnapshot>),
+    #[cfg(target_os = "linux")]
+    Journal(JournalCursor, u16, Reply<JournalRead>),
     #[cfg(target_os = "linux")]
     HistoryMark(Reply<HistoryMark>),
     #[cfg(target_os = "linux")]
@@ -180,6 +190,12 @@ pub struct HistorySnapshot {
     pub rows: Vec<HistoricalEntry>,
 }
 
+#[cfg(target_os = "linux")]
+pub struct JournalSnapshot {
+    pub history: HistorySnapshot,
+    pub cursor: JournalCursor,
+}
+
 impl Activity {
     pub fn open(directory: &Path) -> Self {
         let (important, important_rx) = mpsc::sync_channel(1024);
@@ -187,6 +203,10 @@ impl Activity {
         let (commands, commands_rx) = mpsc::sync_channel(16);
         let generation = Arc::new(AtomicU64::new(0));
         let current = Arc::clone(&generation);
+        #[cfg(target_os = "linux")]
+        let journal_revision = Arc::new(AtomicU64::new(0));
+        #[cfg(target_os = "linux")]
+        let revision = Arc::clone(&journal_revision);
         let settings = Arc::new(Mutex::new(settings_from(directory)));
         let current_settings = Arc::clone(&settings);
         let directory = directory.to_owned();
@@ -194,11 +214,14 @@ impl Activity {
         let _ = std::thread::Builder::new()
             .name("activity-db".into())
             .spawn(move || {
-                Worker::new(db_path, current, current_settings).run(
-                    &important_rx,
-                    &allowed_rx,
-                    &commands_rx,
-                );
+                Worker::new(
+                    db_path,
+                    current,
+                    current_settings,
+                    #[cfg(target_os = "linux")]
+                    revision,
+                )
+                .run(&important_rx, &allowed_rx, &commands_rx);
             });
 
         Self {
@@ -206,6 +229,8 @@ impl Activity {
             allowed,
             commands,
             generation,
+            #[cfg(target_os = "linux")]
+            journal_revision,
             settings,
             directory,
         }
@@ -253,13 +278,29 @@ impl Activity {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn history(
+    pub fn journal_snapshot(
         &self,
         filter: ActivityFilter,
         destinations: bool,
-    ) -> Result<HistorySnapshot, String> {
+    ) -> Result<JournalSnapshot, String> {
         validate_filter(&filter)?;
         self.request(|reply| Command::History(filter, destinations, reply))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn journal_page(&self, after: JournalCursor, limit: u16) -> Result<JournalRead, String> {
+        if !(1..=journal::MAX_PAGE).contains(&limit) {
+            return Err(format!(
+                "Choose an Activity page size from 1 to {}.",
+                journal::MAX_PAGE
+            ));
+        }
+        self.request(|reply| Command::Journal(after, limit, reply))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn journal_revision(&self) -> u64 {
+        self.journal_revision.load(Ordering::Acquire)
     }
 
     #[cfg(target_os = "linux")]
@@ -376,6 +417,10 @@ struct Worker {
     generation: Arc<AtomicU64>,
     settings: Arc<Mutex<ActivitySettings>>,
     recovered: bool,
+    #[cfg(target_os = "linux")]
+    journal_revision: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    journal_cursor: Option<JournalCursor>,
 }
 
 impl Worker {
@@ -383,6 +428,7 @@ impl Worker {
         directory: PathBuf,
         generation: Arc<AtomicU64>,
         settings: Arc<Mutex<ActivitySettings>>,
+        #[cfg(target_os = "linux")] journal_revision: Arc<AtomicU64>,
     ) -> Self {
         Self {
             settings,
@@ -390,6 +436,10 @@ impl Worker {
             database: None,
             generation,
             recovered: false,
+            #[cfg(target_os = "linux")]
+            journal_revision,
+            #[cfg(target_os = "linux")]
+            journal_cursor: None,
         }
     }
 
@@ -466,6 +516,10 @@ impl Worker {
                 let _ = reply.send(self.history(&filter, destinations));
             }
             #[cfg(target_os = "linux")]
+            Command::Journal(after, limit, reply) => {
+                let _ = reply.send(self.journal(after, limit));
+            }
+            #[cfg(target_os = "linux")]
             Command::HistoryMark(reply) => {
                 let _ = reply.send(self.history_mark());
             }
@@ -491,8 +545,11 @@ impl Worker {
 
     fn clear_records(&mut self) -> Result<u64, String> {
         self.use_db(|db| {
-            db.execute_batch("DELETE FROM events;")?;
-            Ok(())
+            let transaction = db.transaction()?;
+            transaction.execute_batch("DELETE FROM events;")?;
+            #[cfg(target_os = "linux")]
+            journal::reset(&transaction)?;
+            transaction.commit()
         })?;
         Ok(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
@@ -500,8 +557,11 @@ impl Worker {
     fn recent(&mut self, filter: &ActivityFilter) -> Result<View, String> {
         let settings = self.settings();
         let entries = self.use_db(|db| {
-            trim(db, settings, unix_now())?;
-            list(db, filter)
+            let transaction = db.transaction()?;
+            trim(&transaction, settings, unix_now())?;
+            let entries = list(&transaction, filter)?;
+            transaction.commit()?;
+            Ok(entries)
         })?;
         Ok(View {
             entries,
@@ -515,21 +575,43 @@ impl Worker {
         &mut self,
         filter: &ActivityFilter,
         destinations: bool,
-    ) -> Result<HistorySnapshot, String> {
+    ) -> Result<JournalSnapshot, String> {
         let settings = self.settings();
-        let (rows, deletions) = self.use_db(|db| {
-            trim(db, settings, unix_now())?;
-            Ok((
-                history_rows(db, filter, destinations)?,
-                history_deletions(db)?,
-            ))
+        let (rows, deletions, cursor) = self.use_db(|db| {
+            let transaction = db.transaction()?;
+            trim(&transaction, settings, unix_now())?;
+            let rows = history_rows(&transaction, filter, destinations)?;
+            let deletions = history_deletions(&transaction)?;
+            let cursor = journal::cursor(&transaction)?;
+            transaction.commit()?;
+            Ok((rows, deletions, cursor))
         })?;
-        Ok(HistorySnapshot {
-            mark: HistoryMark {
-                generation: self.generation.load(Ordering::Acquire),
-                deletions,
+        Ok(JournalSnapshot {
+            history: HistorySnapshot {
+                mark: HistoryMark {
+                    generation: self.generation.load(Ordering::Acquire),
+                    deletions,
+                },
+                rows,
             },
-            rows,
+            cursor,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn journal(&mut self, after: JournalCursor, limit: u16) -> Result<JournalRead, String> {
+        let settings = self.settings();
+        let generation = Arc::clone(&self.generation);
+        self.use_db(|db| {
+            let transaction = db.transaction()?;
+            trim_expired(&transaction, settings, unix_now())?;
+            let mark = HistoryMark {
+                generation: generation.load(Ordering::Acquire),
+                deletions: history_deletions(&transaction)?,
+            };
+            let result = journal::read(&transaction, after, limit, mark)?;
+            transaction.commit()?;
+            Ok(result)
         })
     }
 
@@ -537,8 +619,11 @@ impl Worker {
     fn history_mark(&mut self) -> Result<HistoryMark, String> {
         let settings = self.settings();
         let deletions = self.use_db(|db| {
-            trim(db, settings, unix_now())?;
-            history_deletions(db)
+            let transaction = db.transaction()?;
+            trim_expired(&transaction, settings, unix_now())?;
+            let deletions = history_deletions(&transaction)?;
+            transaction.commit()?;
+            Ok(deletions)
         })?;
         Ok(HistoryMark {
             generation: self.generation.load(Ordering::Acquire),
@@ -574,7 +659,22 @@ impl Worker {
         let Some(database) = &mut self.database else {
             return Err(UNAVAILABLE.into());
         };
-        match operation(database) {
+        let result = (|| {
+            #[cfg(target_os = "linux")]
+            if self.journal_cursor.is_none() {
+                self.journal_cursor = Some(journal::cursor(database)?);
+            }
+            let value = operation(database)?;
+            #[cfg(target_os = "linux")]
+            {
+                let cursor = journal::cursor(database)?;
+                if self.journal_cursor.replace(cursor) != Some(cursor) {
+                    self.journal_revision.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            Ok(value)
+        })();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => {
                 if corrupt(&error) {
@@ -639,6 +739,7 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     {
         let migration = db.unchecked_transaction()?;
         migration.execute_batch(EVENT_IDENTITIES)?;
+        journal::install(&migration)?;
         migration.commit()?;
     }
     Ok(db)
@@ -745,9 +846,17 @@ fn display_text(value: &str, max: usize) -> Cow<'_, str> {
     }
 }
 
-fn trim(db: &Connection, settings: ActivitySettings, now: u64) -> rusqlite::Result<()> {
+fn trim_expired(db: &Connection, settings: ActivitySettings, now: u64) -> rusqlite::Result<()> {
     let earliest = now.saturating_sub(u64::from(settings.retention_days) * 86_400);
-    db.execute("DELETE FROM events WHERE last < ?1", [db_time(earliest)])?;
+    db.execute(
+        "DELETE FROM events WHERE kind IN (0, 1, 2) AND last < ?1",
+        [db_time(earliest)],
+    )?;
+    Ok(())
+}
+
+fn trim(db: &Connection, settings: ActivitySettings, now: u64) -> rusqlite::Result<()> {
+    trim_expired(db, settings, now)?;
     for (kind, max) in [
         (ActivityKind::Blocked, MAX_BLOCKED),
         (ActivityKind::Allowed, MAX_ALLOWED),
@@ -942,6 +1051,8 @@ mod tests {
                 .unwrap();
         }
         let mut db = open(&path).unwrap();
+        let migrated = journal::cursor(&db).unwrap();
+        assert_eq!(migrated.sequence, 0);
         let id = |db: &Connection| {
             db.query_row("SELECT id FROM event_ids", [], |row| number(row, 0))
                 .unwrap()
@@ -977,6 +1088,232 @@ mod tests {
         )
         .unwrap();
         assert!(id(&db) > original);
+        let new_id = id(&db);
+        let mark = HistoryMark {
+            generation: 0,
+            deletions: history_deletions(&db).unwrap(),
+        };
+        let JournalRead::Page(first) = journal::read(&db, migrated, 1, mark).unwrap() else {
+            panic!("retained journal");
+        };
+        assert_eq!(first.next.sequence, 1);
+        assert_eq!(first.highwater.sequence, 3);
+        assert!(matches!(&first.changes[..], [JournalChange::Delete(id)] if *id == original));
+        let JournalRead::Page(all) = journal::read(&db, migrated, 3, mark).unwrap() else {
+            panic!("retained journal");
+        };
+        assert_eq!(all.next, all.highwater);
+        assert_eq!(all.mark, mark);
+        assert!(matches!(
+            &all.changes[..],
+            [JournalChange::Delete(old), JournalChange::Upsert(new)]
+            if *old == original && new.id == new_id
+        ));
+        let after = all.next;
+        drop(db);
+        assert_eq!(journal::cursor(&open(&path).unwrap()).unwrap(), after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pages_folded_records_and_agrees_with_the_snapshot_filter() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = open(&directory.path().join(DATABASE)).unwrap();
+        let before = journal::cursor(&db).unwrap();
+        let address = "192.0.2.1".parse().unwrap();
+        let mut newer = entry("Example.App", address, 4000);
+        newer.domain = Some("Example.TEST".into());
+        let older = ConnectionEntry {
+            first: 1,
+            last: 1,
+            ..newer.clone()
+        };
+        store(
+            &mut db,
+            vec![
+                Event::Blocked(older, Reason::Sites),
+                Event::Blocked(newer, Reason::Sites),
+                Event::Change(ActivityChange::VpnUp, 4000),
+            ],
+            ActivitySettings::default(),
+            4000,
+            false,
+        )
+        .unwrap();
+        let mark = HistoryMark {
+            generation: 0,
+            deletions: 0,
+        };
+        let JournalRead::Page(first) = journal::read(&db, before, 2, mark).unwrap() else {
+            panic!("folded changes");
+        };
+        assert_eq!(first.next.sequence, 2);
+        assert_eq!(first.highwater.sequence, 3);
+        assert!(matches!(
+            &first.changes[..],
+            [JournalChange::Upsert(HistoricalEntry {
+                entry: ActivityEntry::Blocked {
+                    connection: ConnectionEntry {
+                        count: 2,
+                        first: 1,
+                        last: 4000,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            })]
+        ));
+        let JournalRead::Page(all) = journal::read(&db, before, 3, mark).unwrap() else {
+            panic!("all changes");
+        };
+        for filter in [
+            ActivityFilter::default(),
+            ActivityFilter {
+                kind: Some(ActivityKind::Change),
+                search: Some("VPN_UP".into()),
+            },
+            ActivityFilter {
+                kind: Some(ActivityKind::Blocked),
+                search: Some("EXAMPLE.APP".into()),
+            },
+            ActivityFilter {
+                kind: Some(ActivityKind::Allowed),
+                search: None,
+            },
+            ActivityFilter {
+                kind: None,
+                search: Some("192.0.2".into()),
+            },
+            ActivityFilter {
+                kind: None,
+                search: Some("example.test".into()),
+            },
+            ActivityFilter {
+                kind: None,
+                search: Some("sites:".into()),
+            },
+        ] {
+            for destinations in [false, true] {
+                let expected: Vec<_> = history_rows(&db, &filter, destinations)
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect();
+                let actual: Vec<_> = all
+                    .changes
+                    .iter()
+                    .rev()
+                    .filter_map(|change| match change {
+                        JournalChange::Upsert(row) if row.matches(&filter, destinations) => {
+                            Some(row.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn committed_expiry_and_store_replacement_change_the_worker_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let revision = Arc::new(AtomicU64::new(0));
+        let settings = Arc::new(Mutex::new(ActivitySettings::default()));
+        let mut worker = Worker::new(
+            directory.path().into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&settings),
+            Arc::clone(&revision),
+        );
+        let now = unix_now();
+        let cursor = worker
+            .history(&ActivityFilter::default(), true)
+            .unwrap()
+            .cursor;
+        let old_settings = *settings.lock().unwrap();
+        worker
+            .use_db(|db| {
+                store(
+                    db,
+                    vec![Event::Blocked(
+                        entry("retained", "192.0.2.1".parse().unwrap(), now - 2 * 86_400),
+                        Reason::App,
+                    )],
+                    old_settings,
+                    now,
+                    false,
+                )
+            })
+            .unwrap();
+        let written = revision.load(Ordering::Acquire);
+        assert!(written > 0);
+        let failure = worker.use_db::<()>(|db| {
+            let transaction = db.transaction()?;
+            transaction.execute_batch("DELETE FROM events;")?;
+            journal::reset(&transaction)?;
+            Err(Error::InvalidQuery)
+        });
+        assert!(failure.is_err());
+        assert_eq!(revision.load(Ordering::Acquire), written);
+        let before_expiry = worker.history(&ActivityFilter::default(), true).unwrap();
+        assert_eq!(before_expiry.cursor.generation, cursor.generation);
+        assert_eq!(before_expiry.history.rows.len(), 1);
+        let id = before_expiry.history.rows[0].id;
+        settings.lock().unwrap().retention_days = 1;
+        let JournalRead::Page(expiry) = worker.journal(before_expiry.cursor, 32).unwrap() else {
+            panic!("expiry change");
+        };
+        assert_eq!(
+            expiry.mark.deletions,
+            before_expiry.history.mark.deletions + 1
+        );
+        assert!(
+            matches!(expiry.changes.as_slice(), [JournalChange::Delete(deleted)] if *deleted == id)
+        );
+        let expired = revision.load(Ordering::Acquire);
+        assert!(expired > written);
+        drop(worker.database.take());
+        fs::write(directory.path().join(DATABASE), b"corrupt SQLite file").unwrap();
+        assert!(matches!(
+            worker.journal(expiry.next, 32).unwrap(),
+            JournalRead::Reset
+        ));
+        assert!(revision.load(Ordering::Acquire) > expired);
+        assert!(worker.recovered);
+        let fresh = worker.history(&ActivityFilter::default(), true).unwrap();
+        assert_ne!(fresh.cursor.generation, expiry.next.generation);
+        assert!(fresh.history.rows.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_of_an_empty_store_resets_its_journal_and_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let activity = Activity::open(directory.path());
+        let first = activity
+            .journal_snapshot(ActivityFilter::default(), false)
+            .unwrap();
+        let rev = activity.journal_revision();
+        let JournalRead::Page(unchanged) = activity.journal_page(first.cursor, 1).unwrap() else {
+            panic!("empty changes page");
+        };
+        assert_eq!(unchanged.next, first.cursor);
+        assert_eq!(activity.journal_revision(), rev);
+        assert!(activity.clear().unwrap().entries.is_empty());
+        assert!(activity.journal_revision() > rev);
+        assert!(matches!(
+            activity.journal_page(first.cursor, 1).unwrap(),
+            JournalRead::Reset
+        ));
+        let after = activity
+            .journal_snapshot(ActivityFilter::default(), false)
+            .unwrap();
+        assert_ne!(after.cursor.generation, first.cursor.generation);
+        assert_eq!(after.history.mark.deletions, first.history.mark.deletions);
+        assert_ne!(after.history.mark.generation, first.history.mark.generation);
     }
 
     #[cfg(target_os = "linux")]
@@ -1201,6 +1538,8 @@ mod tests {
             })
             .collect();
         store(&mut db, entries, ActivitySettings::default(), now, false).expect("seed");
+        #[cfg(target_os = "linux")]
+        let journal_checkpoint = journal::cursor(&db).expect("committed journal cursor");
         drop(db);
         for _ in 0..10 {
             let mut worker = Process::new(std::env::current_exe().expect("test executable"))
@@ -1221,6 +1560,11 @@ mod tests {
                 .query_row("PRAGMA integrity_check", [], |row| row.get(0))
                 .expect("integrity check");
             assert_eq!(integrity, "ok");
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                journal::cursor(&db).expect("journal after killed transaction"),
+                journal_checkpoint
+            );
             assert_eq!(
                 list(&db, &ActivityFilter::default())
                     .expect("committed activity")

@@ -63,13 +63,13 @@ Lifecycle operations that must work while the daemon is stopped use the local ad
 
 ## Activity and Consumer Caches
 
-Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page cursor expires after 60 seconds. A periodic sweep purges its snapshot from managed-device memory. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The service advertises incremental reads only after they are available.
+Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page cursor expires after 60 seconds. A periodic sweep purges its snapshot from managed-device memory. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The initial page also returns a `changes_cursor` on services that advertise `activity_changes`. Retain that cursor while paging.
 
 Use an activity-management session to update recording and retention with `set_activity`. Read or reconcile the effective settings with `activity_settings`. Both operations return settings without Activity records. To clear records, obtain `activity_generation` through capability negotiation, then send it as `expected_generation` with `clear_activity`, `confirm: true`, and the session token. The service rechecks the grant and generation at the storage worker before deletion. A stale generation requires a fresh review.
 
-The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. [#146](https://github.com/atb00ker/palladium/issues/146) adds incremental reads that return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
+The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. Send the most recent `changes_cursor` and the session token to `activity_changes`. It returns new and changed records in `upserts`, removed IDs in `deleted`, and the next cursor. Apply records by ID. An unchanged view returns empty arrays and the same cursor. Continue while `has_more` is true even when the current changes are outside the filter. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. A change cursor expires within one hour and can expire sooner when its session ends or the service evicts its bounded live projection. The on-device journal retains at most 8,192 changes independently of Activity retention. An expired cursor, a missed range or an Activity reset returns `cursor_reset` and requires a fresh authorized read.
 
-The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Use the sequence for incremental refresh within a generation. Revisions and cursors have meaning only to the issuing service.
+The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Compare the sequence as an opaque string to detect a changed Activity view within a generation. A different sequence tells the client to fetch deltas. Revisions and cursors have meaning only to the issuing service.
 
 The cache policy is administered on the device. Consumer caches are volatile. Check the live session, current authorization and applicable revisions before serving a hit or delivering a response. Scope entries and concurrent reads to the device, live session, principal, grant generation, resource, projection, filter and page or cursor. Writes and manual refresh bypass cached reads. Do not queue writes. Invalidate affected entries after changes from any client, enforcement changes, rollback, event expiry and retention changes. Purge on logout, disconnect, revocation, restart or cache-policy change. Discard later replies from invalidated sessions. A hit does not renew its original lifetime. Do not log request payloads, sensitive filters or activity records, or keep durable copies outside the device.
 
@@ -80,6 +80,16 @@ The cache policy is administered on the device. Consumer caches are volatile. Ch
 | `PALLADIUM_CACHE_RULES_TTL_SECONDS` | `3600` |
 | `PALLADIUM_CACHE_ACTIVITY_TTL_SECONDS` | `3600` |
 | `PALLADIUM_CACHE_MAX_MEMORY_MB` | `64` |
+
+Set these values on the managed device in a systemd override and restart the firewall service. For example, `sudo systemctl edit palladium-firewalld` opens the override editor.
+
+```ini
+[Service]
+Environment=PALLADIUM_CACHE_ACTIVITY_TTL_SECONDS=300
+Environment=PALLADIUM_CACHE_MAX_MEMORY_MB=32
+```
+
+Run `sudo systemctl restart palladium-firewalld` after saving the override. Capability negotiation reports the effective settings and a fresh generation. The TTL values are seconds and the memory limit is in MiB. A malformed override stops service startup before replacing any confirmed policy. Remove or correct the invalid value and restart the service to recover access.
 
 A false value disables caching and a zero lifetime disables its category. Evict least recently used entries across categories within the device budget and any smaller consumer limit. Reject invalid or overflowing settings without discarding confirmed firewall policy. Cache lifetime does not change local history retention or the range an authorized client can request.
 
