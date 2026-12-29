@@ -125,10 +125,14 @@ fn dispatch<E: Enforcer>(
             state.check_revision(&expected_revision)?;
             if target.kind == WorkloadKind::Container {
                 confirm_container(state, &target, expected_incarnation.as_deref())?;
-                return Ok(json!({
-                    "can_activate": false,
-                    "reason": "first_packet_unverified",
-                }));
+                return match state.container_candidate(target.id, Some(rule)) {
+                    Ok(_) => Ok(json!({"can_activate": true})),
+                    Err(error) if error.code == ErrorCode::Unsupported => Ok(json!({
+                        "can_activate": false,
+                        "reason": "first_packet_unverified",
+                    })),
+                    Err(error) => Err(error),
+                };
             }
             match state.app_candidate(target, expected_incarnation.as_deref(), Some(rule)) {
                 Ok(_) => Ok(json!({"can_activate": true})),
@@ -148,11 +152,16 @@ fn dispatch<E: Enforcer>(
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
             if target.kind == WorkloadKind::Container {
-                confirm_container(state, &target, expected_incarnation.as_deref())?;
-                return Err(error(
-                    ErrorCode::Unsupported,
-                    "First-packet enforcement for this container is unverified.",
-                ));
+                let binding = confirm_container(state, &target, expected_incarnation.as_deref())?;
+                let candidate = state.container_candidate(target.id, Some(rule))?;
+                return state.api_container_change(
+                    candidate,
+                    vec![binding],
+                    token,
+                    caller.owner,
+                    caller.local,
+                    recheck,
+                );
             }
             let candidate =
                 state.app_candidate(target, expected_incarnation.as_deref(), Some(rule))?;
@@ -168,21 +177,23 @@ fn dispatch<E: Enforcer>(
         Operation::ValidateReplace {
             expected_revision,
             backup,
+            container_incarnations,
         } => {
             state.check_revision(&expected_revision)?;
-            state.api_import(backup)?;
+            state.api_import(backup, &container_incarnations)?;
             Ok(json!({"can_activate": true}))
         }
         Operation::Replace {
             expected_revision,
             backup,
+            container_incarnations,
         } => {
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
-            let candidate = state.api_import(backup)?;
-            state.api_change(
-                Some(candidate),
-                None,
+            let (candidate, bindings) = state.api_import(backup, &container_incarnations)?;
+            state.api_container_change(
+                candidate,
+                bindings,
                 token,
                 caller.owner,
                 caller.local,
@@ -196,6 +207,31 @@ fn dispatch<E: Enforcer>(
         } => {
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
+            if target.kind == WorkloadKind::Container {
+                let binding = if expected_incarnation.is_none()
+                    && !state
+                        .inventory
+                        .snapshot()
+                        .is_some_and(|view| view.has_live_binding(&target))
+                {
+                    None
+                } else {
+                    Some(confirm_container(
+                        state,
+                        &target,
+                        expected_incarnation.as_deref(),
+                    )?)
+                };
+                let candidate = state.container_candidate(target.id, None)?;
+                return state.api_container_change(
+                    candidate,
+                    binding.into_iter().collect(),
+                    token,
+                    caller.owner,
+                    caller.local,
+                    recheck,
+                );
+            }
             let candidate = state.app_candidate(target, expected_incarnation.as_deref(), None)?;
             state.api_change(
                 Some(candidate),
@@ -241,14 +277,24 @@ fn confirm_container<E: Enforcer>(
     state: &State<E>,
     target: &Target,
     incarnation: Option<&str>,
-) -> Result<(), v2::Error> {
+) -> Result<inventory::Binding, v2::Error> {
     let inventory = state.inventory.snapshot().ok_or_else(|| {
         error(
             ErrorCode::Unavailable,
             "A fresh local container inventory is unavailable.",
         )
     })?;
-    inventory.verify(target, incarnation)
+    inventory.verify(target, incarnation)?;
+    let Some(incarnation) = incarnation else {
+        return Err(error(
+            ErrorCode::StaleTarget,
+            "A live container incarnation is required.",
+        ));
+    };
+    Ok(inventory::Binding {
+        target: target.clone(),
+        incarnation: incarnation.to_owned(),
+    })
 }
 
 fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {

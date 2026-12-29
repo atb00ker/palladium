@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::activity::Activity;
-use crate::api::inventory::Inventory;
+use crate::api::inventory::{Binding, Inventory};
 use crate::control::{Changed, Damage, Request, Response, Status};
 use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
@@ -62,8 +62,7 @@ pub struct Options {
 }
 
 struct Pending {
-    previous: Rules,
-    previous_on: bool,
+    previous: SavedPolicy,
     deadline: Instant,
     session: Option<Trial>,
     recovering: bool,
@@ -74,6 +73,7 @@ struct Trial {
     token: String,
     revision: String,
     deadline: Option<u64>,
+    bindings: Vec<Binding>,
 }
 
 impl Trial {
@@ -96,6 +96,7 @@ fn api_error(code: ErrorCode, message: impl Into<String>) -> v2::Error {
 pub struct State<E> {
     options: Options,
     rules: Rules,
+    containers: BTreeMap<String, v2::Rule>,
     /// Off keeps the rules but enforces none.
     on: bool,
     pub policy: Policy,
@@ -129,9 +130,11 @@ fn good_copy(path: &Path) -> PathBuf {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SavedPolicy {
+pub(crate) struct SavedPolicy {
     rules: Rules,
     on: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    containers: BTreeMap<String, v2::Rule>,
 }
 
 fn read_policy(path: &Path) -> Result<Option<SavedPolicy>, String> {
@@ -143,6 +146,13 @@ fn read_policy(path: &Path) -> Result<Option<SavedPolicy>, String> {
     };
     let saved: SavedPolicy = serde_json::from_slice(&bytes).map_err(|error| failed(&error))?;
     saved.rules.validate().map_err(|error| failed(&error))?;
+    if saved
+        .containers
+        .values()
+        .any(|rule| !container_rule_supported(rule))
+    {
+        return Err(failed(&"unsupported saved container policy"));
+    }
     Ok(Some(saved))
 }
 
@@ -164,12 +174,8 @@ fn saved_policy(path: &Path) -> Result<(SavedPolicy, Option<Damage>), String> {
     }
 }
 
-fn write_rules(path: &Path, rules: &Rules, on: bool) -> Result<(), String> {
-    let mut bytes = serde_json::to_vec_pretty(&SavedPolicy {
-        rules: rules.clone(),
-        on,
-    })
-    .map_err(|error| error.to_string())?;
+fn write_rules(path: &Path, snapshot: &SavedPolicy) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(snapshot).map_err(|error| error.to_string())?;
     bytes.push(b'\n');
     write_file(path, &bytes).map_err(|error| format!("cannot save {}: {error}", path.display()))?;
     if write_file(&good_copy(path), &bytes).is_err() {
@@ -193,6 +199,10 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         tracing::warn!("firewall.rules.directory_sync_failed");
     }
     Ok(())
+}
+
+fn container_rule_supported(rule: &v2::Rule) -> bool {
+    rule.mode == palladium_firewall::rules::Mode::Allow && rule.sites.is_empty()
 }
 
 fn enforced(rules: &Rules, on: bool) -> Result<Policy, String> {
@@ -228,7 +238,14 @@ fn device_id(state: &Path, fallback: &str) -> String {
 impl<E: Enforcer> State<E> {
     /// Reads the saved rules and enforces them.
     pub fn open(options: Options, enforcer: E) -> Result<Self, String> {
-        let (SavedPolicy { rules, on }, damaged) = saved_policy(&options.rules)?;
+        let (
+            SavedPolicy {
+                rules,
+                on,
+                containers,
+            },
+            damaged,
+        ) = saved_policy(&options.rules)?;
         let policy = enforced(&rules, on)
             .map_err(|error| format!("{}: {error}", options.rules.display()))?;
         let api_epoch = fs::read_to_string("/proc/sys/kernel/random/uuid")
@@ -240,6 +257,7 @@ impl<E: Enforcer> State<E> {
         let mut state = Self {
             options,
             rules,
+            containers,
             on,
             policy,
             pending: None,
@@ -276,6 +294,20 @@ impl<E: Enforcer> State<E> {
         }
     }
 
+    fn snapshot(&self) -> SavedPolicy {
+        SavedPolicy {
+            rules: self.rules.clone(),
+            containers: self.containers.clone(),
+            on: self.on,
+        }
+    }
+
+    fn confirmed(&self) -> SavedPolicy {
+        self.pending
+            .as_ref()
+            .map_or_else(|| self.snapshot(), |pending| pending.previous.clone())
+    }
+
     fn save(&mut self) -> Result<(), String> {
         if self.damaged.is_some() {
             // Kept beside the new one, for whoever wants to read what was in it.
@@ -285,7 +317,7 @@ impl<E: Enforcer> State<E> {
                 tracing::warn!(%error, "firewall.rules.keep_failed");
             }
         }
-        write_rules(&self.options.rules, &self.rules, self.on)?;
+        write_rules(&self.options.rules, &self.snapshot())?;
         self.damaged = None;
         self.rule_generation += 1;
         self.status_generation += 1;
@@ -304,15 +336,23 @@ impl<E: Enforcer> State<E> {
         self.enforcer.load(&self.policy)
     }
 
-    fn apply(&mut self, rules: Rules, on: bool) -> Result<(), String> {
-        let policy = enforced(&rules, on)?;
+    fn apply(&mut self, candidate: SavedPolicy) -> Result<(), String> {
+        let policy = enforced(&candidate.rules, candidate.on)?;
+        if candidate
+            .containers
+            .values()
+            .any(|rule| !container_rule_supported(rule))
+        {
+            return Err("This service cannot hold restrictive container rules yet.".into());
+        }
         let previous = std::mem::replace(&mut self.policy, policy);
         if let Err(error) = self.enforcer.load(&self.policy) {
             self.policy = previous;
             return Err(error);
         }
-        self.rules = rules;
-        self.on = on;
+        self.rules = candidate.rules;
+        self.containers = candidate.containers;
+        self.on = candidate.on;
         self.status_generation += 1;
         Ok(())
     }
@@ -321,8 +361,7 @@ impl<E: Enforcer> State<E> {
     /// undone after the confirmation window unless confirmed.
     fn change(
         &mut self,
-        rules: Rules,
-        on: bool,
+        candidate: SavedPolicy,
         local: bool,
         permitted: impl Fn() -> bool,
     ) -> Result<Changed, v2::Error> {
@@ -335,8 +374,8 @@ impl<E: Enforcer> State<E> {
         if !permitted() {
             return Err(denied());
         }
-        let previous_at_start = (self.rules.clone(), self.on);
-        self.apply(rules, on)
+        let previous_at_start = self.snapshot();
+        self.apply(candidate)
             .map_err(|message| api_error(ErrorCode::Unavailable, message))?;
         let commit = if !permitted() {
             Err(denied())
@@ -349,8 +388,7 @@ impl<E: Enforcer> State<E> {
         if let Err(error) = commit {
             if self.pending.is_none() {
                 self.pending = Some(Pending {
-                    previous: previous_at_start.0,
-                    previous_on: previous_at_start.1,
+                    previous: previous_at_start,
                     deadline: Instant::now(),
                     session: None,
                     recovering: false,
@@ -368,21 +406,18 @@ impl<E: Enforcer> State<E> {
             };
         }
         if local {
-            let previous = self
-                .pending
-                .take()
-                .map(|pending| (pending.previous, pending.previous_on));
+            let previous = self.pending.take().map(|pending| pending.previous);
             self.dropped |= previous.is_some();
             self.record_change(previous.as_ref().unwrap_or(&previous_at_start));
             return Ok(Changed { pending: None });
         }
-        let (previous, previous_on) = self.pending.take().map_or(previous_at_start, |pending| {
-            (pending.previous, pending.previous_on)
-        });
+        let previous = self
+            .pending
+            .take()
+            .map_or(previous_at_start, |pending| pending.previous);
         self.dropped = false;
         self.pending = Some(Pending {
             previous,
-            previous_on,
             deadline: Instant::now() + self.options.confirm,
             session: None,
             recovering: false,
@@ -404,16 +439,18 @@ impl<E: Enforcer> State<E> {
         if self.pending.is_some() || rules == self.rules {
             return Ok(());
         }
-        self.apply(rules, self.on)?;
+        let mut candidate = self.snapshot();
+        candidate.rules = rules;
+        self.apply(candidate)?;
         self.activity.rename(current);
         self.save()
     }
 
-    fn record_change(&self, previous: &(Rules, bool)) {
-        if previous.0 != self.rules {
+    fn record_change(&self, previous: &SavedPolicy) {
+        if previous.rules != self.rules || previous.containers != self.containers {
             self.activity.change(ActivityChange::Rules);
         }
-        if previous.1 != self.on {
+        if previous.on != self.on {
             self.activity.change(if self.on {
                 ActivityChange::FirewallOn
             } else {
@@ -432,17 +469,21 @@ impl<E: Enforcer> State<E> {
         }
         self.save()?;
         if let Some(pending) = self.pending.take() {
-            self.record_change(&(pending.previous, pending.previous_on));
+            self.record_change(&pending.previous);
         }
         Ok(())
     }
 
     pub fn expire(&mut self) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.deadline <= Instant::now())
-        {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.deadline <= Instant::now()
+                || pending.session.as_ref().is_some_and(|trial| {
+                    trial
+                        .bindings
+                        .iter()
+                        .any(|binding| !binding.live(&self.inventory))
+                })
+        }) {
             let _ = self.rollback();
         }
     }
@@ -451,7 +492,7 @@ impl<E: Enforcer> State<E> {
         let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
-        if let Err(error) = self.apply(pending.previous.clone(), pending.previous_on) {
+        if let Err(error) = self.apply(pending.previous.clone()) {
             if !pending.recovering {
                 self.status_generation += 1;
             }
@@ -516,7 +557,7 @@ impl<E: Enforcer> State<E> {
     fn saved_rules(&self) -> &Rules {
         self.pending
             .as_ref()
-            .map_or(&self.rules, |pending| &pending.previous)
+            .map_or(&self.rules, |pending| &pending.previous.rules)
     }
 
     pub fn api_status(&self) -> Value {
@@ -568,7 +609,7 @@ impl<E: Enforcer> State<E> {
             }
             record
         };
-        let rules: Vec<_> = if self.pending.is_none() {
+        let mut rules: Vec<_> = if self.pending.is_none() {
             saved
                 .iter()
                 .map(|rule| project(Some(rule), Some(rule)))
@@ -589,8 +630,36 @@ impl<E: Enforcer> State<E> {
             );
             rules
         };
+        let saved_containers = self
+            .pending
+            .as_ref()
+            .map_or(&self.containers, |pending| &pending.previous.containers);
+        let container_ids: std::collections::BTreeSet<_> = saved_containers
+            .keys()
+            .chain(self.containers.keys())
+            .collect();
+        let inventory = self.inventory.snapshot();
+        for id in container_ids {
+            let saved = saved_containers.get(id);
+            let staged = self.containers.get(id);
+            let target = Target {
+                kind: WorkloadKind::Container,
+                id: id.clone(),
+            };
+            let live = inventory
+                .as_ref()
+                .is_some_and(|view| view.has_live_binding(&target));
+            rules.push(json!({
+                "target": target,
+                "saved_mode": saved.map(|rule| rule.mode),
+                "effective_mode": null,
+                "coverage": if live { "unsupported" } else { "offline" },
+                "pending": saved != staged,
+            }));
+        }
         json!({
             "rules": rules,
+            "inventory_revision": inventory.as_ref().map(|view| view.revision()),
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
         })
@@ -615,28 +684,104 @@ impl<E: Enforcer> State<E> {
     }
 
     pub fn api_export(&self) -> v2::Backup {
-        self.saved_rules().clone().into()
+        let saved = self.confirmed();
+        let mut backup: v2::Backup = saved.rules.into();
+        backup.containers = saved
+            .containers
+            .into_iter()
+            .map(|(id, rule)| v2::ContainerRule { id, rule })
+            .collect();
+        backup
     }
 
-    pub fn api_import(&self, backup: v2::Import) -> Result<Rules, v2::Error> {
+    pub fn api_import(
+        &self,
+        backup: v2::Import,
+        incarnations: &BTreeMap<String, String>,
+    ) -> Result<(SavedPolicy, Vec<Binding>), v2::Error> {
+        let saved = self.confirmed();
+        let mut containers = BTreeMap::new();
         let rules = match backup {
             v2::Import::Legacy(backup) => backup
                 .restore()
                 .map_err(|message| api_error(ErrorCode::InvalidRequest, message))?,
             v2::Import::Versioned(backup) => {
-                if !backup.containers.is_empty() || backup.policy.version != PolicyVersion::V1 {
+                if backup.policy.version != PolicyVersion::V1 {
                     return Err(api_error(
                         ErrorCode::Unsupported,
-                        "The backup contains workloads or policy semantics unavailable in this service.",
+                        "The backup contains policy semantics unavailable in this service.",
                     ));
+                }
+                for container in backup.containers {
+                    if !container_rule_supported(&container.rule) {
+                        return Err(api_error(
+                            ErrorCode::Unsupported,
+                            "The backup contains restrictive container rules this service cannot enforce.",
+                        ));
+                    }
+                    if containers.insert(container.id, container.rule).is_some() {
+                        return Err(api_error(
+                            ErrorCode::InvalidRequest,
+                            "The backup contains more than one rule for a container.",
+                        ));
+                    }
                 }
                 Rules {
                     apps: backup.policy.apps,
                 }
             }
         };
-        enforced(&rules, self.on).map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
-        Ok(rules)
+        if saved
+            .containers
+            .keys()
+            .any(|id| !containers.contains_key(id))
+        {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "Remove omitted container rules explicitly before replacing the backup.",
+            ));
+        }
+        if incarnations.len() != containers.len() {
+            return Err(api_error(
+                ErrorCode::StaleTarget,
+                "Provide the reviewed incarnation of each container in the backup.",
+            ));
+        }
+        let mut bindings = Vec::new();
+        if !containers.is_empty() {
+            let view = self.inventory.snapshot().ok_or_else(|| {
+                api_error(
+                    ErrorCode::Unavailable,
+                    "A fresh local container inventory is unavailable.",
+                )
+            })?;
+            for id in containers.keys() {
+                let target = Target {
+                    kind: WorkloadKind::Container,
+                    id: id.clone(),
+                };
+                let incarnation = incarnations.get(id).ok_or_else(|| {
+                    api_error(
+                        ErrorCode::StaleTarget,
+                        "One of the container incarnations is missing.",
+                    )
+                })?;
+                view.verify(&target, Some(incarnation))?;
+                bindings.push(Binding {
+                    target,
+                    incarnation: incarnation.clone(),
+                });
+            }
+        }
+        enforced(&rules, saved.on).map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
+        Ok((
+            SavedPolicy {
+                rules,
+                on: saved.on,
+                containers,
+            },
+            bindings,
+        ))
     }
 
     pub fn check_revision(&self, expected: &str) -> Result<(), v2::Error> {
@@ -655,7 +800,7 @@ impl<E: Enforcer> State<E> {
         target: Target,
         incarnation: Option<&str>,
         rule: Option<v2::Rule>,
-    ) -> Result<Rules, v2::Error> {
+    ) -> Result<SavedPolicy, v2::Error> {
         if target.kind != WorkloadKind::Application {
             return Err(api_error(
                 ErrorCode::Unsupported,
@@ -668,17 +813,18 @@ impl<E: Enforcer> State<E> {
                 "Application rules do not accept a container incarnation.",
             ));
         }
-        let mut candidate = self.saved_rules().clone();
+        let mut candidate = self.confirmed();
         let existing = candidate
+            .rules
             .apps
             .iter()
             .position(|existing| same_app(&existing.app, &target.id));
         match (existing, rule) {
             (Some(index), Some(rule)) => {
-                candidate.apps[index].mode = rule.mode;
-                candidate.apps[index].sites = rule.sites;
+                candidate.rules.apps[index].mode = rule.mode;
+                candidate.rules.apps[index].sites = rule.sites;
             }
-            (None, Some(rule)) => candidate.apps.push(AppRule {
+            (None, Some(rule)) => candidate.rules.apps.push(AppRule {
                 app: target.id,
                 mode: rule.mode,
                 sites: rule.sites,
@@ -686,7 +832,7 @@ impl<E: Enforcer> State<E> {
                 skip_exit: false,
             }),
             (Some(index), None) => {
-                candidate.apps.remove(index);
+                candidate.rules.apps.remove(index);
             }
             (None, None) => {
                 return Err(api_error(
@@ -695,14 +841,60 @@ impl<E: Enforcer> State<E> {
                 ));
             }
         }
-        enforced(&candidate, self.on)
+        enforced(&candidate.rules, candidate.on)
             .map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
         Ok(candidate)
     }
 
+    pub fn container_candidate(
+        &self,
+        id: String,
+        rule: Option<v2::Rule>,
+    ) -> Result<SavedPolicy, v2::Error> {
+        let mut candidate = self.confirmed();
+        if let Some(rule) = rule {
+            if !container_rule_supported(&rule) {
+                return Err(api_error(
+                    ErrorCode::Unsupported,
+                    "First-packet enforcement for restrictive container rules is unverified.",
+                ));
+            }
+            candidate.containers.insert(id, rule);
+        } else if candidate.containers.remove(&id).is_none() {
+            return Err(api_error(
+                ErrorCode::StaleTarget,
+                "The container has no saved firewall rule.",
+            ));
+        }
+        Ok(candidate)
+    }
+
+    pub fn api_container_change(
+        &mut self,
+        candidate: SavedPolicy,
+        bindings: Vec<Binding>,
+        token: &str,
+        owner: Principal,
+        local: bool,
+        permitted: impl Fn() -> bool,
+    ) -> Result<Value, v2::Error> {
+        let inventory = self.inventory.clone();
+        let result = self.api_change(Some(candidate), None, token, owner, local, || {
+            permitted() && bindings.iter().all(|binding| binding.live(&inventory))
+        })?;
+        if let Some(trial) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.session.as_mut())
+        {
+            trial.bindings = bindings;
+        }
+        Ok(result)
+    }
+
     pub fn api_change(
         &mut self,
-        candidate: Option<Rules>,
+        candidate: Option<SavedPolicy>,
         enabled: Option<bool>,
         token: &str,
         owner: Principal,
@@ -715,8 +907,9 @@ impl<E: Enforcer> State<E> {
                 "A firewall change is already waiting for confirmation.",
             ));
         }
-        let candidate = candidate.unwrap_or_else(|| self.rules.clone());
-        self.change(candidate, enabled.unwrap_or(self.on), local, permitted)?;
+        let mut candidate = candidate.unwrap_or_else(|| self.snapshot());
+        candidate.on = enabled.unwrap_or(candidate.on);
+        self.change(candidate, local, permitted)?;
         let enforcing = self.enforcer.enforcing(&self.policy);
         let revision = self.status_stamp(enforcing);
         let mut response = json!({
@@ -732,6 +925,7 @@ impl<E: Enforcer> State<E> {
                     .checked_add(pending.deadline.saturating_duration_since(Instant::now()))
                     .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
                     .map(|time| time.as_secs()),
+                bindings: Vec::new(),
             };
             response["pending"] = trial.status(enforcing);
             pending.session = Some(trial);
@@ -771,6 +965,17 @@ impl<E: Enforcer> State<E> {
             return Err(api_error(
                 ErrorCode::StaleRevision,
                 "The pending firewall revision changed.",
+            ));
+        }
+        if confirm
+            && trial
+                .bindings
+                .iter()
+                .any(|binding| !binding.live(&self.inventory))
+        {
+            return Err(api_error(
+                ErrorCode::StaleTarget,
+                "The pending container was replaced or went offline.",
             ));
         }
         if confirm && !self.enforcer.enforcing(&self.policy) {
@@ -815,14 +1020,14 @@ impl<E: Enforcer> State<E> {
                 "A versioned firewall change is waiting for its own session.",
             );
         }
-        let changed = |state: &mut Self, rules, on| match state.change(rules, on, local, || true) {
+        let changed = |state: &mut Self, candidate| match state.change(candidate, local, || true) {
             Ok(changed) => Response::success(changed),
             Err(error) => Response::failure(error.message),
         };
-        // A change made at the device builds on what is saved, not on one that still waits.
-        let (saved, saved_on) = match &self.pending {
-            Some(pending) if local => (pending.previous.clone(), pending.previous_on),
-            _ => (self.rules.clone(), self.on),
+        let mut candidate = if local {
+            self.confirmed()
+        } else {
+            self.snapshot()
         };
         match request {
             Request::Status => Response::success(Status {
@@ -849,28 +1054,41 @@ impl<E: Enforcer> State<E> {
                     &self.rules
                 })
             }
-            Request::Replace { rules } => changed(self, rules, saved_on),
-            Request::Switch { on } => changed(self, saved, on),
+            Request::Replace { rules } => {
+                if !candidate.containers.is_empty() {
+                    return Response::failure(
+                        "Use the versioned API to review saved container rules before replacement.",
+                    );
+                }
+                candidate.rules = rules;
+                changed(self, candidate)
+            }
+            Request::Switch { on } => {
+                candidate.on = on;
+                changed(self, candidate)
+            }
             Request::Put { rule } => {
-                let mut rules = saved;
-                match rules
+                match candidate
+                    .rules
                     .apps
                     .iter_mut()
                     .find(|existing| same_app(&existing.app, &rule.app))
                 {
                     Some(existing) => *existing = rule,
-                    None => rules.apps.push(rule),
+                    None => candidate.rules.apps.push(rule),
                 }
-                changed(self, rules, saved_on)
+                changed(self, candidate)
             }
             Request::Remove { app } => {
-                let mut rules = saved;
-                let before = rules.apps.len();
-                rules.apps.retain(|rule| !same_app(&rule.app, &app));
-                if rules.apps.len() == before {
+                let before = candidate.rules.apps.len();
+                candidate
+                    .rules
+                    .apps
+                    .retain(|rule| !same_app(&rule.app, &app));
+                if candidate.rules.apps.len() == before {
                     return Response::failure(format!("{app} has no rule"));
                 }
-                changed(self, rules, saved_on)
+                changed(self, candidate)
             }
             Request::Confirm
                 if self
@@ -992,19 +1210,27 @@ mod tests {
         assert!(exported.get("on").is_none());
         assert_eq!(
             state
-                .api_import(serde_json::from_value(exported.clone()).unwrap())
-                .unwrap(),
+                .api_import(
+                    serde_json::from_value(exported.clone()).unwrap(),
+                    &BTreeMap::new()
+                )
+                .unwrap()
+                .0
+                .rules,
             original
         );
         assert_eq!(
             state
-                .api_import(v2::Import::Legacy(
-                    palladium_firewall::contract::RuleBackup {
+                .api_import(
+                    v2::Import::Legacy(palladium_firewall::contract::RuleBackup {
                         version: 1,
                         rules: original.clone(),
-                    }
-                ))
-                .unwrap(),
+                    }),
+                    &BTreeMap::new()
+                )
+                .unwrap()
+                .0
+                .rules,
             original
         );
         let mut unified = exported.clone();
@@ -1014,13 +1240,117 @@ mod tests {
         for unsupported in [unified, containers] {
             assert_eq!(
                 state
-                    .api_import(serde_json::from_value(unsupported).unwrap())
+                    .api_import(
+                        serde_json::from_value(unsupported).unwrap(),
+                        &BTreeMap::new()
+                    )
                     .unwrap_err()
                     .code,
                 ErrorCode::Unsupported
             );
         }
         assert_eq!(state.saved_rules(), &original);
+        remove_directory(state, directory);
+    }
+
+    #[test]
+    fn bound_container_rules_survive_backup_and_legacy_application_edits() {
+        let directory = directory("versioned-container");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let binding = state.inventory.seed_container("watcher", &id);
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let allowed = v2::Rule {
+            mode: palladium_firewall::rules::Mode::Allow,
+            sites: vec![],
+        };
+        let candidate = state
+            .container_candidate(id.clone(), Some(allowed.clone()))
+            .unwrap();
+        let trial = state
+            .api_container_change(
+                candidate,
+                vec![binding.clone()],
+                "owner",
+                owner,
+                false,
+                || true,
+            )
+            .unwrap();
+        let pending = trial["pending"]["revision"].as_str().unwrap();
+        assert!(state.api_export().containers.is_empty());
+        state
+            .api_finish(pending, "owner", owner, true, false, || true)
+            .unwrap();
+        assert_eq!(state.api_export().containers[0].rule, allowed);
+        block(&mut state, "test.legacy");
+        assert!(
+            !state
+                .handle(
+                    Request::Replace {
+                        rules: Rules::default()
+                    },
+                    true
+                )
+                .ok
+        );
+        assert!(
+            state
+                .rules
+                .apps
+                .iter()
+                .any(|rule| rule.app == "test.legacy")
+        );
+        assert_eq!(state.api_rules(true)["rules"].as_array().unwrap().len(), 2);
+
+        let backup = v2::Import::Versioned(state.api_export());
+        let refs = BTreeMap::from([(id.clone(), binding.incarnation)]);
+        assert!(state.api_import(backup.clone(), &refs).is_ok());
+        state.inventory.seed_container("replacement", &id);
+        assert_eq!(
+            state.api_import(backup, &refs).unwrap_err().code,
+            ErrorCode::StaleTarget
+        );
+
+        flush_test_activity(&state);
+        drop(state);
+        let restarted = open(&directory);
+        assert_eq!(restarted.api_export().containers[0].rule, allowed);
+        assert_eq!(
+            restarted.api_rules(true)["rules"][1]["effective_mode"],
+            Value::Null
+        );
+        remove_directory(restarted, directory);
+    }
+
+    #[test]
+    fn a_replaced_inventory_session_rolls_back_pending_container_intent() {
+        let directory = directory("versioned-container-expiry");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let binding = state.inventory.seed_container("watcher", &id);
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let allowed = v2::Rule {
+            mode: palladium_firewall::rules::Mode::Allow,
+            sites: vec![],
+        };
+        let candidate = state
+            .container_candidate(id.clone(), Some(allowed))
+            .unwrap();
+        state
+            .api_container_change(candidate, vec![binding], "owner", owner, false, || true)
+            .unwrap();
+        state.inventory.seed_container("replacement", &id);
+        state.expire();
+        assert!(state.pending.is_none());
+        assert!(state.api_export().containers.is_empty());
+        assert!(state.containers.is_empty());
         remove_directory(state, directory);
     }
 

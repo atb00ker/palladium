@@ -116,6 +116,20 @@ fn valid(report: &Report) -> bool {
         })
 }
 
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub target: Target,
+    pub incarnation: String,
+}
+
+impl Binding {
+    pub fn live(&self, inventory: &Inventory) -> bool {
+        inventory
+            .snapshot()
+            .is_some_and(|view| view.verify(&self.target, Some(&self.incarnation)).is_ok())
+    }
+}
+
 #[derive(Clone)]
 pub struct View {
     watcher: Arc<str>,
@@ -140,12 +154,21 @@ impl View {
             json!({
                 "target": workload.target,
                 "runtime": workload.runtime,
+                "instance": workload.instance,
                 "owner_uid": workload.owner_uid,
                 "display_name": workload.display_name,
                 "incarnation": self.incarnation(workload),
                 "coverage": workload.coverage,
                 "reason": workload.reason,
             })
+        })
+    }
+
+    pub fn has_live_binding(&self, target: &Target) -> bool {
+        self.report.workloads.iter().any(|workload| {
+            workload.target == *target
+                && matches!(workload.reason, Reason::FirstPacketUnverified)
+                && workload.incarnation.is_some()
         })
     }
 
@@ -224,10 +247,67 @@ fn invalid_frame() -> io::Error {
     )
 }
 
+struct TimedInput {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl Read for TimedInput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "inventory heartbeat timed out",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buffer)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Inventory(Arc<Mutex<Option<View>>>);
 
 impl Inventory {
+    #[cfg(test)]
+    pub(crate) fn seed_container(&self, watcher: &str, id: &str) -> Binding {
+        let target = Target {
+            kind: WorkloadKind::Container,
+            id: id.into(),
+        };
+        let report = Report {
+            revision: "a".repeat(64),
+            endpoints: BTreeMap::from([("docker".into(), Endpoint::Online)]),
+            workloads: vec![Workload {
+                target: target.clone(),
+                instance: "docker".into(),
+                runtime: Runtime::Docker,
+                owner_uid: 0,
+                display_name: "Worker".into(),
+                incarnation: Some("b".repeat(64)),
+                coverage: Coverage::Unsupported,
+                reason: Reason::FirstPacketUnverified,
+            }],
+        };
+        let view = Stream::new(watcher.into())
+            .ingest(
+                Frame::Snapshot {
+                    version: 1,
+                    sequence: 1,
+                    report,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let incarnation = view.incarnation(&view.report.workloads[0]).unwrap();
+        *self.lock() = Some(view);
+        Binding {
+            target,
+            incarnation,
+        }
+    }
+
     pub fn snapshot(&self) -> Option<View> {
         self.lock()
             .as_ref()
@@ -242,13 +322,20 @@ impl Inventory {
     }
 
     pub fn watch(&self) -> io::Result<()> {
+        let mut previous_error = None;
         loop {
             if Path::new(INVENTORY_CONFIG).exists() {
-                if let Err(error) = self.run(INVENTORY_BIN) {
-                    tracing::warn!(kind = ?error.kind(), "firewall.inventory.unavailable");
+                let error = self.run(INVENTORY_BIN).err().map(|error| error.kind());
+                if error != previous_error
+                    && let Some(kind) = error
+                {
+                    tracing::warn!(?kind, "firewall.inventory.unavailable");
                 }
-                *self.lock() = None;
+                previous_error = error;
+            } else {
+                previous_error = None;
             }
+            *self.lock() = None;
             thread::sleep(Duration::from_secs(3));
         }
     }
@@ -264,7 +351,10 @@ impl Inventory {
         }
         let mut stream = Stream::new(new_token()?);
         let (input, output) = UnixStream::pair()?;
-        input.set_read_timeout(Some(WATCH_DEADLINE))?;
+        let input = BufReader::new(TimedInput {
+            stream: input,
+            deadline: Instant::now() + WATCH_DEADLINE,
+        });
         let output: OwnedFd = output.into();
         let mut child = Command::new(program)
             .arg("--stream")
@@ -272,15 +362,16 @@ impl Inventory {
             .stdout(Stdio::from(output))
             .stderr(Stdio::null())
             .spawn()?;
-        let result = self.receive(&mut stream, BufReader::new(input));
+        let result = self.receive(&mut stream, input);
         *self.lock() = None;
         let _ = child.kill();
         let _ = child.wait();
         result
     }
 
-    fn receive(&self, stream: &mut Stream, mut input: impl BufRead) -> io::Result<()> {
+    fn receive(&self, stream: &mut Stream, mut input: BufReader<TimedInput>) -> io::Result<()> {
         loop {
+            input.get_mut().deadline = Instant::now() + WATCH_DEADLINE;
             let mut line = Vec::new();
             if input
                 .by_ref()

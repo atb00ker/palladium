@@ -1,5 +1,7 @@
 //! Version 2 of the local firewall protocol. Unversioned requests use the legacy contract.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{ActivityFilter, ActivitySettings, RuleBackup};
@@ -127,10 +129,14 @@ pub enum Operation {
     ValidateReplace {
         expected_revision: String,
         backup: Import,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        container_incarnations: BTreeMap<String, String>,
     },
     Replace {
         expected_revision: String,
         backup: Import,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        container_incarnations: BTreeMap<String, String>,
     },
     Remove {
         target: Target,
