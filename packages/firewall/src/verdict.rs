@@ -30,6 +30,18 @@ impl Policy {
     }
 
     pub fn verdict(&self, connection: &Connection) -> Verdict {
+        self.verdict_for(
+            connection
+                .app
+                .as_deref()
+                .filter(|_| connection.path == Scope::Internet)
+                .and_then(|app| self.find(app))
+                .map(|(_, app)| app),
+            connection,
+        )
+    }
+
+    pub(crate) fn verdict_for(&self, app: Option<&App>, connection: &Connection) -> Verdict {
         let allow = |exit| Verdict {
             allow: true,
             reason: None,
@@ -38,16 +50,11 @@ impl Policy {
         if connection.path != Scope::Internet {
             return allow(Exit::None);
         }
-        let Some((_, app)) = connection.app.as_deref().and_then(|app| self.find(app)) else {
+        let Some(app) = app else {
             return allow(Exit::Use);
         };
         let exit = if app.skip_exit { Exit::Skip } else { Exit::Use };
-        let network_allowed = match connection.network {
-            Some(Medium::Wifi) => app.wifi,
-            Some(Medium::Mobile) => app.mobile,
-            None => true,
-        };
-        if !network_allowed {
+        if !app.allows_medium(connection.network) {
             return Verdict {
                 allow: false,
                 reason: Some(Reason::Network),
@@ -66,15 +73,19 @@ impl Policy {
 }
 
 impl App {
+    pub(crate) fn allows_medium(&self, medium: Option<Medium>) -> bool {
+        match medium {
+            Some(Medium::Wifi) => self.wifi,
+            Some(Medium::Mobile) => self.mobile,
+            None => true,
+        }
+    }
+
     /// Evaluate the explicit address or a name observed on this connection. A DNS answer
     /// cached by address cannot identify which name a connection uses.
     pub fn block_reason(&self, destination: IpAddr, domain: Option<&str>) -> Option<Reason> {
-        let listed = || {
-            self.networks
-                .iter()
-                .any(|network| network.contains(destination))
-                || domain.is_some_and(|name| self.lists(name))
-        };
+        let listed =
+            || self.lists_address(destination) || domain.is_some_and(|name| self.lists(name));
         match self.mode {
             Mode::Allow => None,
             Mode::Block => Some(Reason::App),
@@ -87,10 +98,13 @@ impl App {
     pub fn needs_flow_name(&self, destination: IpAddr) -> bool {
         matches!(self.mode, Mode::Limit | Mode::Except)
             && !self.domains.is_empty()
-            && !self
-                .networks
-                .iter()
-                .any(|network| network.contains(destination))
+            && !self.lists_address(destination)
+    }
+
+    pub(crate) fn lists_address(&self, destination: IpAddr) -> bool {
+        self.networks
+            .iter()
+            .any(|network| network.contains(destination))
     }
 }
 
@@ -98,7 +112,7 @@ impl App {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
-    /// `None` for anything that is not an app: system services, the kernel.
+    /// `None` when there is no applicable workload identity.
     #[serde(default)]
     pub app: Option<String>,
     pub destination: IpAddr,
@@ -111,7 +125,7 @@ pub struct Connection {
     pub network: Option<Medium>,
 }
 
-/// Where a destination lies. Everything but the internet is always open.
+/// The route to a peer. Under legacy semantics only internet routes are filtered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -119,6 +133,8 @@ pub enum Scope {
     Tailnet,
     Lan,
     Dns,
+    #[serde(rename = "link_local")]
+    LinkLocal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

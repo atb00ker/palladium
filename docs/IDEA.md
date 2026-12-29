@@ -51,7 +51,7 @@ Abilities 13 and later belong to the firewall and are planned.
 - Palladium shows commands for AppArmor setup. The firewall's explicit enable and disable actions control its own service.
 - What was blocked can hold private paths. It stays on the device, and no AI tool gets it unless the person sends a question that names one action.
 - Palladium works alone. No part of it may need ZTNET, Headquarter or Proton Pack, and those three must not come to need Palladium. ZTNET only adds another place to change the same firewall rules.
-- The firewall takes over ZTNET's [rule model, always open traffic and failure behavior](https://github.com/host39/ztnet/blob/d3b6858888ca/docs/adr/003-firewall-enforcement.md) ([#101](https://github.com/atb00ker/palladium/issues/101)). An app without a firewall rule is allowed, Block Everything leaves the local and private network open, and Linux blocks survive a daemon crash. On Android, protection while the service is down requires Always-on VPN with Block Connections Without VPN.
+- An app without a firewall rule is allowed. Version 2 applies Block Everything and the site modes to private and public destinations alike on supported paths. Existing deployments use version 1 until they preview and confirm an upgrade on an adapter with version 2 support. Linux blocks survive a daemon crash. On Android, protection while the service is down requires Always-on VPN with Block Connections Without VPN. [Firewall decision record](adr/001-firewall.md)
 - The firewall needs no separate package. No firewall service runs until the firewall is turned on, and removing Palladium leaves no firewall service, table or filter behind.
 - The firewall logs allowed and blocked connections on the device only, also when ZTNET shows them. The person chooses how long to keep them, 7 days by default, with a size limit and separate room for allowed and blocked entries. The log is SQLite with the service as its only writer ([#104](https://github.com/atb00ker/palladium/issues/104)), never reaches the system log, the assistant or MCP, and never costs an app its internet.
 
@@ -95,7 +95,7 @@ These are inferred, not stated by the owner.
 | Watch Only | Nothing is blocked, and what would be is shown |
 | Proposal | A change from an AI that waits for a person |
 | Helper | The small program that applies a change as root |
-| Firewall rule | One app's internet mode and sites |
+| Firewall rule | One app's network access mode and sites |
 
 ## What to Validate
 

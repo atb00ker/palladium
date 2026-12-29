@@ -1,4 +1,4 @@
-//! The shared rule model (ADR-003): one JSON document per device, one entry per app, the same
+//! The shared rule model (ADR 001): one JSON document per device, one entry per app, the same
 //! format on Linux and Android. `Rules` is the document as stored; `Policy` is a validated copy
 //! with parsed sites, the only form the helper enforces.
 
@@ -218,9 +218,15 @@ pub struct Policy {
 
 impl Rules {
     pub fn validate(&self) -> Result<Policy, RuleError> {
+        Policy::from_rules(&self.apps)
+    }
+}
+
+impl Policy {
+    pub(crate) fn from_rules(rules: &[AppRule]) -> Result<Self, RuleError> {
         let mut seen = HashSet::new();
-        let mut apps = Vec::with_capacity(self.apps.len());
-        for rule in &self.apps {
+        let mut apps = Vec::with_capacity(rules.len());
+        for rule in rules {
             if !valid_application(&rule.app) {
                 return Err(RuleError::App(rule.app.clone()));
             }

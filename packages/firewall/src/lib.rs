@@ -2,6 +2,7 @@
 
 pub mod contract;
 pub mod packet;
+pub mod policy;
 pub mod rules;
 pub mod tls;
 pub mod verdict;
