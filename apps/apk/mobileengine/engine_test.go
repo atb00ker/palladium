@@ -1,6 +1,7 @@
 package mobileengine
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -115,5 +116,41 @@ func TestVersion2PreviewConfirmationAndRestore(t *testing.T) {
 	}
 	if err := reopened.ConfirmRules(candidate, saved); err != nil || reopened.Rules() != original {
 		t.Fatalf("restored rules = %s, error = %v", reopened.Rules(), err)
+	}
+}
+
+func TestPolicyPreviewListsConcretePolicyChanges(t *testing.T) {
+	engine, err := Open(t.TempDir(), testPlatform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(engine.fw.Close)
+	const original = `{"apps":[{"app":"com.example.test","mode":"except","sites":["10.0.2.2","fd00:1234::/64"]}]}`
+	const candidate = `{"version":2,"apps":[{"app":"com.example.test","mode":"except","sites":["10.0.2.2","fd00:1234::/64"]},{"app":"com.example.added","mode":"allow"}]}`
+	if err := engine.SetRules(original); err != nil {
+		t.Fatal(err)
+	}
+	out, err := engine.PolicyPreview(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview policyPreview
+	if err := json.Unmarshal([]byte(out), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.PreviousVersion != 1 || preview.Version != 2 || engine.Rules() != original {
+		t.Fatalf("preview = %s, active rules = %s", out, engine.Rules())
+	}
+	if len(preview.Changes) != 2 || preview.Changes[0].App != "com.example.added" || preview.Changes[0].RuleChange != "added" {
+		t.Fatalf("rule additions should be visible without a changed example: %s", out)
+	}
+	for _, label := range []string{"10.0.2.2 (Wi-Fi)", "fd00:1234::/64 (mobile)"} {
+		var found bool
+		for _, example := range preview.Changes[1].Examples {
+			found = found || example.Label == label && example.Before.Allow && !example.After.Allow
+		}
+		if !found {
+			t.Errorf("%s should lose access in the preview: %s", label, out)
+		}
 	}
 }

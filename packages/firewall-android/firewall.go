@@ -66,9 +66,10 @@ const (
 	Forward
 )
 
-// firstAppUID is Android's Process.FIRST_APPLICATION_UID; lower app IDs are
-// the system, which the rules never match.
-const firstAppUID = 10000
+const (
+	firstAppUID = 10000 // Android's Process.FIRST_APPLICATION_UID
+	dnsUID      = 1051  // AOSP AID_DNS is reserved for Android's resolver.
+)
 
 // flowIdle is how long a flow's decision is kept without packets.
 const flowIdle = 5 * time.Minute
@@ -721,14 +722,14 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *VersionedPolicy, now
 		key := p.flow()
 		uid = f.host.Owner(p.proto, key.src, key.dst)
 	}
-	packages, owned := f.owner(uid, now, generation)
+	packages, owned := f.owner(uid, now, generation, v2, p)
 	if (v2 || path == Internet) && !owned && policy.Policy().restrictive {
 		return Drop, uid, false, Entry{}, nil
 	}
 
 	conn := Connection{Destination: p.dst, Path: path}
-	if v2 && path == LAN && (p.dst.IsLinkLocalUnicast() || p.dst.IsLinkLocalMulticast()) {
-		conn.Path = LinkLocal
+	if v2 {
+		conn.Path = policyPath(path, p.dst)
 	}
 	if v2 || path == Internet {
 		conn.Network = f.host.Network()
@@ -801,12 +802,13 @@ func routeFlow(p packet, routes Routes, path Path, viaTailscale, skip bool) Acti
 	return Forward
 }
 
-// owner returns any packages of the UID and whether Android resolved its identity. Only a confirmed system UID is resolved with no packages.
-func (f *Firewall) owner(uid int, now time.Time, generation uint64) ([]string, bool) {
+// owner resolves Android's package identity, with separate allowances for
+// legacy system UIDs and the package-less platform resolver.
+func (f *Firewall) owner(uid int, now time.Time, generation uint64, v2 bool, p packet) ([]string, bool) {
 	if uid < 0 {
 		return nil, false
 	}
-	if uid%100000 < firstAppUID {
+	if !v2 && uid%100000 < firstAppUID {
 		return nil, true
 	}
 	f.mu.Lock()
@@ -817,7 +819,7 @@ func (f *Firewall) owner(uid int, now time.Time, generation uint64) ([]string, b
 	}
 	packages := slices.Clone(f.host.Packages(uid))
 	if len(packages) == 0 {
-		return nil, false
+		return nil, v2 && uid == dnsUID && resolverTransport(p)
 	}
 	for _, name := range packages {
 		if !validApp(name) || name[0] == '/' {
@@ -830,6 +832,12 @@ func (f *Firewall) owner(uid int, now time.Time, generation uint64) ([]string, b
 	}
 	f.mu.Unlock()
 	return packages, true
+}
+
+// AOSP tags platform DNS, DNS over TLS and HTTP/3 DNS sockets with AID_DNS.
+func resolverTransport(p packet) bool {
+	return p.dport == 53 || (p.proto == protoTCP && p.dport == 853) ||
+		(p.proto == protoUDP && p.dport == 443)
 }
 
 func (p *Policy) findAny(packages []string) *App {
@@ -868,10 +876,14 @@ func (f *Firewall) splitSkips(routes Routes, packages []string) bool {
 
 // classify says where a destination lies.
 func classify(p packet, routes Routes) Path {
-	dst := p.dst
-	switch {
-	case (p.proto == protoUDP || p.proto == protoTCP) && p.dport == 53:
+	if (p.proto == protoUDP || p.proto == protoTCP) && p.dport == 53 {
 		return DNS
+	}
+	return classifyAddress(p.dst, routes)
+}
+
+func classifyAddress(dst netip.Addr, routes Routes) Path {
+	switch {
 	case tailnet4.Contains(dst), tailnet6.Contains(dst), inAny(routes.Tailscale, dst):
 		return Tailnet
 	case dst.IsPrivate(), dst.IsLinkLocalUnicast(), dst.IsMulticast(), dst.IsLoopback(), dst == netip.AddrFrom4([4]byte{255, 255, 255, 255}),
@@ -879,6 +891,21 @@ func classify(p packet, routes Routes) Path {
 		return LAN
 	}
 	return Internet
+}
+
+func policyPath(path Path, destination netip.Addr) Path {
+	if path == LAN && (destination.IsLinkLocalUnicast() || destination.IsLinkLocalMulticast()) {
+		return LinkLocal
+	}
+	return path
+}
+
+// DestinationPath reports the current address path for a policy preview.
+func (f *Firewall) DestinationPath(destination netip.Addr) Path {
+	f.mu.Lock()
+	routes := f.routes
+	f.mu.Unlock()
+	return policyPath(classifyAddress(destination, routes), destination)
 }
 
 // LocalNetwork reports whether a prefix of the underlying interface is small

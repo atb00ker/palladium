@@ -29,6 +29,8 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallActions, back: () -> Unit) {
+    val installed = state.apps.find { it.id == app }
+    val canAttribute = installed?.attributable != false
     val rule = state.rule(app) ?: AppRule(app)
     var mode by rememberSaveable(app) { mutableStateOf(rule.mode) }
     var sites by rememberSaveable(app) { mutableStateOf(rule.sites.joinToString("\n")) }
@@ -43,13 +45,15 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
         TextButton(onClick = back) { Text("Back") }
         Text(state.name(app), style = MaterialTheme.typography.headlineMedium)
         if (state.name(app) != app) Text(app)
-        state.destinationPolicyVersion?.let { version ->
-            Text(
-                if (version == 2) "Applies to public and private destinations reached through the VPN."
-                else "Version 1 applies this rule to public internet traffic.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+        val scope = when {
+            !canAttribute -> "Android does not report a package identity for this app's UID. Per-app rules are unavailable."
+            state.destinationPolicyVersion == 2 -> "Applies to public and private destinations reached through the VPN."
+            state.destinationPolicyVersion == 1 && installed?.legacyExempt == true ->
+                "This app uses a system UID. Enable local traffic rules to apply its rule."
+            state.destinationPolicyVersion == 1 -> "Version 1 applies this rule to public internet traffic."
+            else -> null
         }
+        scope?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         AccessMode.entries.forEach { option ->
             Row(
                 Modifier.fillMaxWidth().selectable(mode == option, onClick = { mode = option }, role = Role.RadioButton)
@@ -81,7 +85,7 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
         if (state.supportsExit) RuleSwitch("Skip Exit Node", skipExit) { skipExit = it }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                enabled = !mode.hasSites || destinations.isNotEmpty(),
+                enabled = canAttribute && (!mode.hasSites || destinations.isNotEmpty()),
                 onClick = {
                     val sitesToSave = if (mode.hasSites) destinations else emptyList()
                     if (actions.saveRule(AppRule(app, mode, sitesToSave, wifi, mobile, skipExit))) back()

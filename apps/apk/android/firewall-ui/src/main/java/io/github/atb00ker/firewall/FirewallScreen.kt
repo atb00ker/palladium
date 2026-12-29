@@ -187,6 +187,7 @@ private fun DestinationCoverage(version: Int, supportsExit: Boolean, actions: Fi
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("With local rules on, Palladium checks public, private and link-local TCP and UDP traffic$peers routed into its VPN.")
                     Text("Android can keep loopback, system services and traffic from other profiles outside the VPN.")
+                    Text("The Android resolver keeps its dedicated DNS access. App-owned DNS follows the app's rules.")
                 }
             },
             confirmButton = { TextButton(onClick = { showDetails = false }) { Text("Done") } },
@@ -202,14 +203,26 @@ private fun PolicyReviewDialog(state: FirewallState, review: PolicyReview, actio
         text = {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
-                    Text("Review example changes on Wi-Fi and mobile data.")
+                    val scope = if (review.version == 2) "Captured public and local traffic"
+                        else "Public internet rules"
+                    val version = if (review.previousVersion == review.version) "Version ${review.version}"
+                        else "Version ${review.previousVersion} → ${review.version}"
+                    Text("$version · $scope", style = MaterialTheme.typography.titleSmall)
+                    if (review.changes.any { it.examples.isNotEmpty() }) {
+                        Text("Example changes on Wi-Fi and mobile data.", Modifier.padding(top = 8.dp))
+                    }
                 }
                 if (review.changes.isEmpty()) {
-                    item { Text("The example destinations have the same verdicts.") }
+                    item { Text("The sampled destinations have the same verdicts.") }
                 }
                 items(review.changes, key = { it.app }) { change ->
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(state.name(change.app), style = MaterialTheme.typography.titleSmall)
+                        when (change.ruleChange) {
+                            "added" -> Text("Rule added", style = MaterialTheme.typography.bodySmall)
+                            "removed" -> Text("Rule removed", style = MaterialTheme.typography.bodySmall)
+                            "edited" -> Text("Rule settings changed", style = MaterialTheme.typography.bodySmall)
+                        }
                         change.examples.groupBy { it.before to it.after }.forEach { (verdicts, examples) ->
                             val before = if (verdicts.first) "Allowed" else "Blocked"
                             val after = if (verdicts.second) "Allowed" else "Blocked"
@@ -219,7 +232,7 @@ private fun PolicyReviewDialog(state: FirewallState, review: PolicyReview, actio
                     }
                 }
                 if (review.additionalChanges > 0) {
-                    item { Text("Other applications with changed access (${review.additionalChanges})") }
+                    item { Text("Other apps with changes (${review.additionalChanges})") }
                 }
                 state.error?.let { error -> item { Warning(error) } }
             }
