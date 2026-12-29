@@ -1,4 +1,5 @@
 //! Typed JSON messages for the local firewall service.
+pub mod v2;
 
 use std::net::IpAddr;
 

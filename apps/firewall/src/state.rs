@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
 use palladium_firewall::contract::ActivityChange;
@@ -71,6 +73,10 @@ pub struct State<E> {
     dropped: bool,
     /// The rule document could not be read at the start; a saved change repairs it.
     damaged: Option<Damage>,
+    api_epoch: String,
+    api_device: String,
+    rule_generation: u64,
+    status_generation: u64,
     pub enforcer: E,
     pub activity: Activity,
 }
@@ -170,12 +176,34 @@ fn enforced(rules: &Rules, on: bool) -> Result<Policy, String> {
         .map_err(|error| error.to_string())
 }
 
+fn device_id(state: &Path, fallback: &str) -> String {
+    let path = state.join("device-id");
+    if let Ok(saved) = fs::read_to_string(&path)
+        && saved.trim().len() == 36
+        && saved
+            .trim()
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return saved.trim().to_owned();
+    }
+    if let Err(error) = write_file(&path, fallback.as_bytes()) {
+        tracing::warn!(%error, "firewall.device_id.unavailable");
+    }
+    fallback.to_owned()
+}
+
 impl<E: Enforcer> State<E> {
     /// Reads the saved rules and enforces them.
     pub fn open(options: Options, enforcer: E) -> Result<Self, String> {
         let (SavedPolicy { rules, on }, damaged) = saved_policy(&options.rules)?;
         let policy = enforced(&rules, on)
             .map_err(|error| format!("{}: {error}", options.rules.display()))?;
+        let api_epoch = fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map_err(|error| format!("Cannot create a local firewall API epoch: {error}"))?
+            .trim()
+            .to_owned();
+        let api_device = device_id(&options.state, &api_epoch);
         let activity = Activity::open(&options.state);
         let mut state = Self {
             options,
@@ -185,6 +213,10 @@ impl<E: Enforcer> State<E> {
             pending: None,
             dropped: false,
             damaged,
+            api_epoch,
+            api_device,
+            rule_generation: 0,
+            status_generation: 0,
             enforcer,
             activity,
         };
@@ -214,6 +246,8 @@ impl<E: Enforcer> State<E> {
         }
         write_rules(&self.options.rules, &self.rules, self.on)?;
         self.damaged = None;
+        self.rule_generation += 1;
+        self.status_generation += 1;
         Ok(())
     }
 
@@ -231,6 +265,7 @@ impl<E: Enforcer> State<E> {
         }
         self.rules = rules;
         self.on = on;
+        self.status_generation += 1;
         Ok(())
     }
 
@@ -334,6 +369,85 @@ impl<E: Enforcer> State<E> {
                 tracing::error!("firewall.change.rollback_failed");
             }
         }
+    }
+
+    pub fn api_epoch(&self) -> &str {
+        &self.api_epoch
+    }
+
+    pub fn api_device(&self) -> &str {
+        &self.api_device
+    }
+
+    pub fn rules_revision(&self) -> String {
+        format!("{}:rules:{}", self.api_epoch, self.rule_generation)
+    }
+
+    pub fn status_revision(&self) -> String {
+        self.status_stamp(self.enforcer.enforcing(&self.policy))
+    }
+
+    fn status_stamp(&self, enforcing: bool) -> String {
+        format!(
+            "{}:status:{}:{enforcing}",
+            self.api_epoch, self.status_generation
+        )
+    }
+
+    fn saved_rules(&self) -> &Rules {
+        self.pending
+            .as_ref()
+            .map_or(&self.rules, |pending| &pending.previous)
+    }
+
+    pub fn api_status(&self) -> Value {
+        let enforcing = self.enforcer.enforcing(&self.policy);
+        let mut status = json!({
+            "on": self.on,
+            "enforcing": enforcing,
+            "rules_revision": self.rules_revision(),
+            "status_revision": self.status_stamp(enforcing),
+        });
+        if self.pending.is_some() {
+            status["reason"] = json!("confirmation_pending");
+        }
+        status
+    }
+
+    pub fn api_rules(&self, destinations: bool) -> Value {
+        let enforcing = self.enforcer.enforcing(&self.policy);
+        let active = self.on && enforcing;
+        let rules: Vec<_> = self
+            .saved_rules()
+            .apps
+            .iter()
+            .map(|saved| {
+                let effective_mode = active
+                    .then(|| {
+                        self.rules
+                            .apps
+                            .iter()
+                            .find(|rule| same_app(&rule.app, &saved.app))
+                    })
+                    .flatten()
+                    .map(|rule| rule.mode);
+                let mut rule = json!({
+                    "target": {"kind": "application", "id": saved.app},
+                    "saved_mode": saved.mode,
+                    "effective_mode": effective_mode,
+                    "coverage": if effective_mode.is_some() { "active" } else { "inactive" },
+                });
+                if destinations {
+                    rule["sites"] = json!(saved.sites);
+                }
+                rule
+            })
+            .collect();
+        json!({
+            "rules": rules,
+            "rules_revision": self.rules_revision(),
+            "status_revision": self.status_stamp(enforcing),
+        })
     }
 
     pub fn handle(&mut self, request: Request, local: bool) -> Response {

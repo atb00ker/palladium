@@ -18,9 +18,9 @@ use nix::fcntl::{Flock, FlockArg};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::{Gid, Group, Uid, User, getgrouplist};
 
-use crate::activity;
 use crate::apps::{self, Cgroup, Processes};
-use crate::control::{self, Response};
+use crate::control::{self, Incoming, Response};
+use crate::grants::Store;
 use crate::netlink::{Log, OWNER, Queue, Queued};
 use crate::ruleset::{
     self, ALLOWED_LOG_GROUP, CLASSIFY_QUEUE, Inputs, LOG_GROUP, SITE_INPUT_QUEUE,
@@ -28,6 +28,8 @@ use crate::ruleset::{
 use crate::site::{self, SiteFlow};
 use crate::state::{self, Enforcer, Routes, State, lock};
 use crate::system;
+use crate::{activity, api};
+use palladium_firewall::contract::v2::{self, ErrorCode, Grant};
 use palladium_firewall::contract::{ActivityChange, ActivityFilter, Request};
 use palladium_firewall::packet::{self, Flow, Tcp};
 use palladium_firewall::rules::{Mode, Policy, Reason};
@@ -36,6 +38,7 @@ use palladium_firewall::tls::Hostname;
 pub struct Options {
     pub firewall: state::Options,
     pub socket: PathBuf,
+    pub grants: PathBuf,
     pub group: String,
     pub cgroup_root: PathBuf,
 }
@@ -49,6 +52,7 @@ impl Default for Options {
                 confirm: Duration::from_secs(60),
             },
             socket: PathBuf::from("/run/palladium/firewall.sock"),
+            grants: PathBuf::from("/etc/palladium/firewall-grants.json"),
             group: "palladium".into(),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
         }
@@ -410,6 +414,9 @@ pub fn run(options: Options) -> Result<(), String> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))
         .map_err(|error| error.to_string())?;
 
+    let mut grants = Store::new(options.grants, socket);
+    grants.refresh(|uid| authorized(uid, group));
+    let grants = Arc::new(Mutex::new(grants));
     let state = State::open(options.firewall, nftables)?;
     let shared: Shared = Arc::new(Mutex::new(state));
 
@@ -438,7 +445,8 @@ pub fn run(options: Options) -> Result<(), String> {
     }
     spawn("timer", {
         let shared = shared.clone();
-        move || timer_loop(&shared)
+        let grants = Arc::clone(&grants);
+        move || timer_loop(&shared, &grants, group)
     });
     crate::linux::notify_ready().map_err(|error| error.to_string())?;
 
@@ -456,9 +464,10 @@ pub fn run(options: Options) -> Result<(), String> {
         let shared = shared.clone();
         let in_flight = Arc::clone(&connections);
         let activity_controls = Arc::clone(&activity_controls);
+        let grants = Arc::clone(&grants);
         if thread::Builder::new()
             .spawn(move || {
-                serve(&stream, &shared, group, &activity_controls);
+                serve(&stream, &shared, group, &grants, &activity_controls);
                 in_flight.fetch_sub(1, Ordering::Relaxed);
             })
             .is_err()
@@ -814,11 +823,12 @@ fn allowed_log_loop(mut log: Log, shared: &Shared) -> io::Result<()> {
 
 /// Rolls back unconfirmed remote changes, puts back rules that are gone, follows route changes and forgets
 /// cgroups that are gone.
-fn timer_loop(shared: &Shared) -> io::Result<()> {
+fn timer_loop(shared: &Shared, grants: &Mutex<Store>, group: Option<Gid>) -> io::Result<()> {
     let mut tick: u64 = 0;
     loop {
         thread::sleep(Duration::from_secs(1));
         tick += 1;
+        drop(refresh_grants(grants, group));
         let network = tick.is_multiple_of(15).then(|| {
             (
                 system::routes(),
@@ -889,46 +899,127 @@ fn authorized(uid: u32, group: Option<Gid>) -> bool {
     getgrouplist(&name, user.gid).is_ok_and(|groups| groups.contains(&group))
 }
 
-fn serve(stream: &UnixStream, shared: &Shared, group: Option<Gid>, activity_controls: &Mutex<()>) {
-    let timeout = Some(Duration::from_secs(10));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+fn refresh_grants(grants: &Mutex<Store>, group: Option<Gid>) -> std::sync::MutexGuard<'_, Store> {
+    let mut store = grants
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.refresh(|uid| authorized(uid, group));
+    store
+}
+
+const ADMIN_GRANTS: [Grant; 7] = [
+    Grant::StatusRead,
+    Grant::PolicyRead,
+    Grant::DestinationsRead,
+    Grant::PolicyManage,
+    Grant::ActivityRead,
+    Grant::ActivityManage,
+    Grant::LifecycleManage,
+];
+
+fn serve(
+    stream: &UnixStream,
+    shared: &Shared,
+    group: Option<Gid>,
+    grants: &Mutex<Store>,
+    activity_controls: &Mutex<()>,
+) {
+    let timeout = Duration::from_secs(10);
+    let _ = stream.set_write_timeout(Some(timeout));
     let Ok(credentials) = getsockopt(stream, PeerCredentials) else {
         return;
     };
-    let (uid, pid) = (
-        credentials.uid(),
-        u32::try_from(credentials.pid()).unwrap_or(0),
-    );
-    let response = if !authorized(uid, group) {
-        tracing::warn!(uid, "firewall.control.denied");
-        Response::failure(
-            "only root and members of the palladium group may use the firewall helper",
-        )
+    let uid = credentials.uid();
+    let pid = u32::try_from(credentials.pid()).unwrap_or(0);
+    let request = control::read_request(stream, timeout);
+    let administrator = authorized(uid, group);
+    let store = refresh_grants(grants, group);
+    let generation = store.generation();
+    let scopes: BTreeSet<_> = if administrator {
+        ADMIN_GRANTS.into()
     } else {
-        match control::read_request(stream) {
-            Ok(Request::Activity { filter }) => {
-                let activity = lock(shared).activity.clone();
-                activity_response(shared, activity.list(filter))
-            }
-            Ok(Request::ClearActivity) => {
-                let activity = lock(shared).activity.clone();
-                activity_response(shared, activity.clear())
-            }
-            Ok(Request::SetActivity { settings }) => {
-                let _control = activity_controls
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                activity_response(shared, set_activity(shared, settings))
-            }
-            Ok(request) => {
-                let local = system::local_caller(pid, uid);
-                lock(shared).handle(request, local)
-            }
-            Err(error) => Response::failure(format!("unreadable request: {error}")),
-        }
+        store.grants_for(uid).cloned().unwrap_or_default()
     };
-    let _ = control::write_response(stream, &response);
+    drop(store);
+    match request {
+        Ok(Incoming::Versioned(request)) => {
+            let response = match request {
+                Ok(request) if !scopes.is_empty() => {
+                    api::serve(&mut lock(shared), &scopes, generation, request.operation)
+                }
+                Ok(_) => v2::Reply::failure(
+                    ErrorCode::PermissionDenied,
+                    "This caller has no local firewall grants.",
+                ),
+                Err(_) => v2::Reply::failure(
+                    ErrorCode::InvalidRequest,
+                    "Invalid versioned firewall request.",
+                ),
+            };
+            let current = refresh_grants(grants, group);
+            let unchanged = if administrator {
+                authorized(uid, group)
+            } else {
+                current.generation() == generation
+            };
+            drop(current);
+            let response = if unchanged {
+                response
+            } else {
+                v2::Reply::failure(
+                    ErrorCode::PermissionDenied,
+                    "Firewall access changed. Reconnect and negotiate permissions again.",
+                )
+            };
+            let _ = control::write_versioned_response(stream, &response);
+        }
+        request => {
+            let response = if !administrator {
+                tracing::warn!(uid, "firewall.control.denied");
+                Response::failure(
+                    "only root and members of the palladium group may use the firewall helper",
+                )
+            } else {
+                match request {
+                    Ok(Incoming::Legacy(request)) => {
+                        serve_legacy(request, shared, activity_controls, pid, uid)
+                    }
+                    Ok(Incoming::Versioned(_)) => unreachable!("versioned requests handled above"),
+                    Err(error) => Response::failure(format!("unreadable request: {error}")),
+                }
+            };
+            let _ = control::write_response(stream, &response);
+        }
+    }
+}
+
+fn serve_legacy(
+    request: Request,
+    shared: &Shared,
+    activity_controls: &Mutex<()>,
+    pid: u32,
+    uid: u32,
+) -> Response {
+    match request {
+        Request::Activity { filter } => {
+            let activity = lock(shared).activity.clone();
+            activity_response(shared, activity.list(filter))
+        }
+        Request::ClearActivity => {
+            let activity = lock(shared).activity.clone();
+            activity_response(shared, activity.clear())
+        }
+        Request::SetActivity { settings } => {
+            let _control = activity_controls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            activity_response(shared, set_activity(shared, settings))
+        }
+        request => {
+            let local = system::local_caller(pid, uid);
+            lock(shared).handle(request, local)
+        }
+    }
 }
 
 fn activity_response(
