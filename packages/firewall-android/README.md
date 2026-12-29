@@ -16,10 +16,13 @@ can implement `CloseWrite` to support a half-close.
 Unversioned rules use version 1. Unknown app ownership is denied on public
 internet paths while restrictive rules are active. Version 2 extends the
 same UID rule decisions to every TCP and UDP destination the VPN captures.
-Confirmed system UIDs keep their normal routes. Apps sharing an Android UID
-must satisfy every applicable version 2 rule on that UID. If Android cannot
-attribute a captured connection while restrictive version 2 rules are active,
-the engine drops it. The host's protected transport stays outside the filter.
+Version 1 keeps the legacy exemption for system UIDs. Version 2 evaluates
+every UID with attributable packages, and apps sharing a UID must satisfy
+each applicable rule. While restrictive version 2 rules are active, the
+engine drops captured connections whose owner Android cannot attribute.
+The package-less Android resolver UID retains access for plain DNS, DNS
+over TLS and DNS over HTTP/3. The host's protected transport stays outside
+the filter.
 
 Test from this directory with `go test -race ./...`. The tests use an in-memory
 IP stack and temporary loopback fixtures.

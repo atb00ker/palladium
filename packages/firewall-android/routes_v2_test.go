@@ -149,3 +149,30 @@ func TestVersion2RequiresHostCoverage(t *testing.T) {
 		t.Fatal("opened version 2 storage with no host coverage declaration")
 	}
 }
+
+func TestSystemPackageVersionAndResolverAttribution(t *testing.T) {
+	host := &fakeHost{packages: map[int][]string{dnsUID: {"org.example.resolver"}}}
+	host.uid.Store(dnsUID)
+	host.network.Store(WiFi)
+	fw, err := New(t.TempDir(), host, Options{DestinationPolicyV2: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fw.Close)
+	p := packet{
+		proto: protoTCP, src: phoneAddr, dst: netip.MustParseAddr("198.51.100.8"),
+		sport: 40_000, dport: 853, tcpFlags: 0x02,
+	}
+	if err := fw.SetRules([]byte(`{"apps":[{"app":"org.example.resolver","mode":"block"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fw.decide(p); got != Forward {
+		t.Fatalf("legacy system package: got %v, want Forward", got)
+	}
+	if err := fw.SetRules([]byte(`{"version":2,"apps":[{"app":"org.example.resolver","mode":"block"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fw.decide(p); got != Drop {
+		t.Fatalf("attributed resolver UID with a block rule: got %v, want Drop", got)
+	}
+}

@@ -133,8 +133,18 @@ internal object FirewallRuntime {
     @Suppress("DEPRECATION")
     fun readApps(context: Context) {
         val manager = context.packageManager
+        val packagesByUid = mutableMapOf<Int, Set<String>>()
         val apps = manager.getInstalledApplications(0).filter { it.packageName != context.packageName }.map { app ->
-            InstalledApp(app.packageName, app.loadLabel(manager).toString(), app.flags and ApplicationInfo.FLAG_SYSTEM != 0)
+            val packages = packagesByUid.getOrPut(app.uid) {
+                if (app.uid < 0) emptySet() else manager.getPackagesForUid(app.uid).orEmpty().toSet()
+            }
+            InstalledApp(
+                app.packageName,
+                app.loadLabel(manager).toString(),
+                system = app.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                attributable = app.packageName in packages,
+                legacyExempt = app.uid >= 0 && app.uid % 100_000 < 10_000,
+            )
         }
         state.update { it.copy(apps = apps) }
     }
@@ -173,11 +183,14 @@ internal object FirewallRuntime {
                 PolicyExample(example.getString("label"), example.getJSONObject("before").getBoolean("allow"),
                     example.getJSONObject("after").getBoolean("allow"))
             }
-            PolicyChange(change.getString("app"), examples)
+            PolicyChange(change.getString("app"), examples, change.optString("rule_change"))
         }
         pendingPolicy = PendingPolicy(preview.getString("previous"), candidate)
-        val additionalChanges = preview.getInt("additional_changes")
-        state.update { it.copy(policyReview = PolicyReview(title, confirmation, changes, additionalChanges)) }
+        val review = PolicyReview(
+            title, confirmation, preview.getInt("previous_version"), preview.getInt("version"),
+            changes, preview.getInt("additional_changes"),
+        )
+        state.update { it.copy(policyReview = review) }
     }
 
     @Synchronized

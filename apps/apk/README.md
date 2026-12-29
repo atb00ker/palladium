@@ -26,9 +26,10 @@ cannot control those paths. Android allows one VPN per profile. Palladium
 standalone and a separate tailnet VPN cannot occupy the slot together. An
 embedded host can apply the rules to the peers and subnet routes it captures.
 Android identifies TCP and UDP by UID. Apps sharing a UID have to satisfy
-every applicable rule on that UID. Confirmed Android system UIDs retain
-their service access. Captured traffic with unresolved ownership is dropped
-while restrictive version 2 rules are active.
+every applicable rule on that UID. Version 2 also applies app rules to
+system UIDs with an attributable package. Captured traffic with unresolved
+ownership is dropped while restrictive version 2 rules are active. The
+Android resolver's dedicated DNS sockets retain their service access.
 
 Android Private DNS and app-managed encrypted DNS stay under their existing
 configuration. App-owned resolver connections receive the same verdict as

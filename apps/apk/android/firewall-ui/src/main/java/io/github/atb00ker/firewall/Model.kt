@@ -4,7 +4,13 @@ package io.github.atb00ker.firewall
 
 import java.util.Locale
 
-data class InstalledApp(val id: String, val name: String, val system: Boolean = false)
+data class InstalledApp(
+    val id: String,
+    val name: String,
+    val system: Boolean = false,
+    val attributable: Boolean = true,
+    val legacyExempt: Boolean = false,
+)
 
 enum class AccessMode(val label: String, val hasSites: Boolean = false) {
     Allow("Allow Everything"),
@@ -74,11 +80,13 @@ data class ActivityData(
 
 data class PolicyExample(val label: String, val before: Boolean, val after: Boolean)
 
-data class PolicyChange(val app: String, val examples: List<PolicyExample>)
+data class PolicyChange(val app: String, val examples: List<PolicyExample>, val ruleChange: String = "")
 
 data class PolicyReview(
     val title: String,
     val confirmation: String,
+    val previousVersion: Int,
+    val version: Int,
     val changes: List<PolicyChange>,
     val additionalChanges: Int,
 )

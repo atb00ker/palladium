@@ -14,7 +14,10 @@
           "198.51.100.8",
           "peer.example"
         ],
-        "networks": { "wifi": true, "mobile": false }
+        "networks": {
+          "wifi": true,
+          "mobile": false
+        }
       },
       {
         "app": "org.example.denylist",
@@ -28,6 +31,10 @@
           "198.51.100.8",
           "peer.example"
         ]
+      },
+      {
+        "app": "org.example.system",
+        "mode": "block"
       }
     ]
   },
@@ -35,10 +42,16 @@
     "10001": ["org.example.allowlist"],
     "10002": ["org.example.denylist"],
     "10003": ["org.example.unmatched"],
-    "10004": ["org.example.unmatched", "org.example.denylist", "org.example.allowlist"]
+    "10004": ["org.example.unmatched", "org.example.denylist", "org.example.allowlist"],
+    "1000": ["org.example.system"]
   },
   "cases": [
-    { "name": "listed LAN", "uid": 10001, "destination": "10.0.0.8:443", "expect": "direct" },
+    {
+      "name": "listed LAN",
+      "uid": 10001,
+      "destination": "10.0.0.8:443",
+      "expect": "direct"
+    },
     {
       "name": "same LAN peer is excepted",
       "uid": 10002,
@@ -69,7 +82,12 @@
       "destination": "[fe80::8]:443",
       "expect": "drop"
     },
-    { "name": "listed tailnet", "uid": 10001, "destination": "100.64.0.8:443", "expect": "vpn" },
+    {
+      "name": "listed tailnet",
+      "uid": 10001,
+      "destination": "100.64.0.8:443",
+      "expect": "vpn"
+    },
     {
       "name": "same tailnet peer is excepted",
       "uid": 10002,
@@ -88,7 +106,12 @@
       "destination": "10.42.0.8:443",
       "expect": "drop"
     },
-    { "name": "unknown LAN name", "uid": 10001, "destination": "10.0.0.9:443", "expect": "drop" },
+    {
+      "name": "unknown LAN name",
+      "uid": 10001,
+      "destination": "10.0.0.9:443",
+      "expect": "drop"
+    },
     {
       "name": "unknown LAN name outside denylist",
       "uid": 10002,
@@ -142,6 +165,44 @@
       "name": "known app without rule",
       "uid": 10003,
       "destination": "10.0.0.8:443",
+      "expect": "direct"
+    },
+    {
+      "name": "attributed system UID obeys Block Everything",
+      "uid": 1000,
+      "destination": "10.0.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "package-less low UID fails closed on LAN",
+      "uid": 1001,
+      "destination": "10.0.0.8:443",
+      "expect": "drop"
+    },
+    {
+      "name": "only the actual resolver UID gets the maintenance exception",
+      "uid": 101051,
+      "destination": "10.0.0.9:853",
+      "expect": "drop"
+    },
+    {
+      "name": "system resolver UID has no exemption for arbitrary TCP",
+      "uid": 1051,
+      "destination": "10.0.0.9:443",
+      "expect": "drop"
+    },
+    {
+      "name": "system resolver can use plain DNS",
+      "uid": 1051,
+      "destination": "10.0.0.9:53",
+      "udp": true,
+      "expect": "direct"
+    },
+    {
+      "name": "system resolver can use HTTP/3 DNS",
+      "uid": 1051,
+      "destination": "10.0.0.9:443",
+      "udp": true,
       "expect": "direct"
     },
     {

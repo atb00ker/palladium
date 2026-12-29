@@ -3,12 +3,16 @@ package mobileengine
 import (
 	"cmp"
 	"net/netip"
+	"reflect"
 	"slices"
 
 	firewall "github.com/atb00ker/palladium/packages/firewall-android"
 )
 
-const maxPreviewApps = 100
+const (
+	maxPreviewApps    = 100
+	maxListedExamples = 8
+)
 
 // PolicyPreview compares candidate rules with the current policy without
 // touching the VPN or saved data.
@@ -23,11 +27,11 @@ func (e *Engine) PolicyPreview(document string) (string, error) {
 		return "", err
 	}
 	result := policyPreview{
-		Previous: previous, Version: after.Version(), Changes: []policyChange{},
+		Previous: previous, PreviousVersion: before.Version(), Version: after.Version(), Changes: []policyChange{},
 	}
 	for _, app := range previewApps(before, after) {
-		review := compareApp(app, before, after)
-		if len(review.Examples) == 0 {
+		review := e.compareApp(app, before, after)
+		if len(review.Examples) == 0 && review.RuleChange == "" {
 			continue
 		}
 		if len(result.Changes) == maxPreviewApps {
@@ -40,6 +44,7 @@ func (e *Engine) PolicyPreview(document string) (string, error) {
 }
 
 type policyPreview struct {
+	PreviousVersion   firewall.PolicyVersion `json:"previous_version"`
 	Previous          string                 `json:"previous"`
 	Version           firewall.PolicyVersion `json:"version"`
 	Changes           []policyChange         `json:"changes"`
@@ -47,8 +52,9 @@ type policyPreview struct {
 }
 
 type policyChange struct {
-	App      string           `json:"app"`
-	Examples []verdictExample `json:"examples"`
+	App        string           `json:"app"`
+	RuleChange string           `json:"rule_change,omitempty"`
+	Examples   []verdictExample `json:"examples"`
 }
 
 type verdictExample struct {
@@ -82,11 +88,13 @@ func previewApps(before, after *firewall.VersionedPolicy) []reviewApp {
 	return apps
 }
 
-var previewDestinations = []struct {
+type previewDestination struct {
 	label   string
 	address netip.Addr
 	path    firewall.Path
-}{
+}
+
+var previewDestinations = []previewDestination{
 	{"Public IPv4", netip.MustParseAddr("203.0.113.8"), firewall.Internet},
 	{"Public IPv6", netip.MustParseAddr("2001:db8::8"), firewall.Internet},
 	{"Private IPv4", netip.MustParseAddr("192.168.1.1"), firewall.LAN},
@@ -96,9 +104,17 @@ var previewDestinations = []struct {
 	{"Local DNS server", netip.MustParseAddr("192.168.1.53"), firewall.DNS},
 }
 
-func compareApp(app reviewApp, before, after *firewall.VersionedPolicy) policyChange {
-	result := policyChange{App: app.id}
-	for _, sample := range previewDestinations {
+func (e *Engine) compareApp(app reviewApp, before, after *firewall.VersionedPolicy) policyChange {
+	result := policyChange{App: app.id, Examples: []verdictExample{}}
+	switch {
+	case app.before == nil:
+		result.RuleChange = "added"
+	case app.after == nil:
+		result.RuleChange = "removed"
+	case !reflect.DeepEqual(app.before, app.after):
+		result.RuleChange = "edited"
+	}
+	for _, sample := range append(e.listedDestinations(app), previewDestinations...) {
 		for _, medium := range []firewall.Medium{firewall.WiFi, firewall.Mobile} {
 			connection := firewall.Connection{Destination: sample.address, Path: sample.path, Network: medium}
 			old := before.VerdictFor(app.before, connection).Verdict
@@ -113,4 +129,38 @@ func compareApp(app reviewApp, before, after *firewall.VersionedPolicy) policyCh
 		}
 	}
 	return result
+}
+
+// Sample a listed range at its network address. Prefer local entries so a
+// long public list cannot hide the destination affected by a coverage change.
+func (e *Engine) listedDestinations(app reviewApp) []previewDestination {
+	seen := make(map[netip.Prefix]bool)
+	var examples []previewDestination
+	for _, local := range []bool{true, false} {
+		for _, rule := range []*firewall.App{app.after, app.before} {
+			if rule == nil {
+				continue
+			}
+			for _, prefix := range rule.Prefixes {
+				if seen[prefix] {
+					continue
+				}
+				address := prefix.Addr()
+				path := e.fw.DestinationPath(address)
+				if (path != firewall.Internet) != local {
+					continue
+				}
+				seen[prefix] = true
+				label := prefix.String()
+				if prefix.IsSingleIP() {
+					label = address.String()
+				}
+				examples = append(examples, previewDestination{label: label, address: address, path: path})
+				if len(examples) == maxListedExamples {
+					return examples
+				}
+			}
+		}
+	}
+	return examples
 }
