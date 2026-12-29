@@ -1,0 +1,16 @@
+[package]
+name = "palladium-firewall-oci"
+description = "Host checks for Linux OCI workload isolation and initial process placement"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -2626,6 +2626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladium-firewall-oci"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "palladium-firewall-windows"
 version = "0.1.0"
 dependencies = [

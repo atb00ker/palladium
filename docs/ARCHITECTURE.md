@@ -50,6 +50,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/host` | The typed questions the window may ask, answered here or over D-Bus from the Flatpak | Shared by the window and the host service | `domain`, `native`, `tools` |
 | `packages/enforcement` | Tries each kind of rule against a real kernel | Runs only inside a test virtual machine | `domain`, `native` |
 | [`packages/firewall-guard`](container-guard.md) | Stages a frozen address policy on a dedicated Linux cgroup before launch | Keeps BPF access outside the daemon, inventory and client layers | `firewall`, Linux platform and serialization libraries |
+| `packages/firewall-oci` | Checks common OCI isolation and created process placement on Linux | Keeps process checks separate from engine control, policy and BPF attachment | Linux platform and serialization libraries |
 | `packages/firewall-windows` | Owns WFP filters, observes DNS and reads WFP Activity events | Isolates Windows filtering and event APIs | `firewall`, Windows APIs |
 | `packages/firewall-windows-control` | Runs the service entry point, protects its data directory and authenticates named-pipe callers | Isolates Windows control APIs from the daemon and desktop client | `firewall`, Windows APIs |
 | `packages/firewall-android` | Filters and forwards Android VPN packets using the shared rule vectors | Go engine for Palladium and VPN hosts | gVisor, Go libraries |
