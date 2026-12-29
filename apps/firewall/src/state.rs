@@ -2,6 +2,7 @@
 //! change waiting for confirmation, and Activity. An `Enforcer` makes the
 //! system hold the rules.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
@@ -19,7 +20,7 @@ use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
 use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
 use palladium_firewall::policy::PolicyVersion;
-use palladium_firewall::rules::{AppRule, Network, Policy, Reason, Rules, same_app};
+use palladium_firewall::rules::{AppRule, Network, Policy, Reason, Rules, app_key, same_app};
 
 /// The tailnet's own addresses.
 pub const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
@@ -258,6 +259,14 @@ impl<E: Enforcer> State<E> {
 
     /// Puts the rules back when something else removed them, such as `nft flush ruleset`.
     pub fn restore(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.recovering)
+        {
+            let _ = self.rollback();
+            return;
+        }
         if !self.enforcer.enforcing(&self.policy) {
             tracing::warn!("firewall.rules.gone");
             if self.load().is_err() {
@@ -284,13 +293,20 @@ impl<E: Enforcer> State<E> {
 
     /// Enforces the current policy.
     pub fn load(&mut self) -> Result<(), String> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.recovering)
+        {
+            return Err("The firewall must restore its last confirmed policy first.".into());
+        }
         self.enforcer.load(&self.policy)
     }
 
     fn apply(&mut self, rules: Rules, on: bool) -> Result<(), String> {
         let policy = enforced(&rules, on)?;
         let previous = std::mem::replace(&mut self.policy, policy);
-        if let Err(error) = self.load() {
+        if let Err(error) = self.enforcer.load(&self.policy) {
             self.policy = previous;
             return Err(error);
         }
@@ -336,7 +352,7 @@ impl<E: Enforcer> State<E> {
                     previous_on: previous_at_start.1,
                     deadline: Instant::now(),
                     session: None,
-                    recovering: true,
+                    recovering: false,
                 });
             }
             return match self.rollback() {
@@ -435,6 +451,9 @@ impl<E: Enforcer> State<E> {
             return Ok(());
         };
         if let Err(error) = self.apply(pending.previous.clone(), pending.previous_on) {
+            if !pending.recovering {
+                self.status_generation += 1;
+            }
             pending.recovering = true;
             pending.deadline = Instant::now();
             self.pending = Some(pending);
@@ -514,7 +533,10 @@ impl<E: Enforcer> State<E> {
                 "confirmation_pending"
             });
             if let Some(trial) = &pending.session {
-                status["pending"] = trial.status(enforcing);
+                let mut trial_status = trial.status(enforcing);
+                trial_status["confirmable"] =
+                    json!(enforcing && !pending.recovering && Instant::now() < pending.deadline);
+                status["pending"] = trial_status;
             }
         }
         status
@@ -545,23 +567,27 @@ impl<E: Enforcer> State<E> {
             }
             record
         };
-        let mut rules: Vec<_> = saved
-            .iter()
-            .map(|saved| {
-                project(
-                    Some(saved),
-                    effective
-                        .iter()
-                        .find(|rule| same_app(&rule.app, &saved.app)),
-                )
-            })
-            .collect();
-        rules.extend(
-            effective
+        let rules: Vec<_> = if self.pending.is_none() {
+            saved
                 .iter()
-                .filter(|rule| !saved.iter().any(|saved| same_app(&saved.app, &rule.app)))
-                .map(|rule| project(None, Some(rule))),
-        );
+                .map(|rule| project(Some(rule), Some(rule)))
+                .collect()
+        } else {
+            let mut candidates: BTreeMap<_, _> = effective
+                .iter()
+                .map(|rule| (app_key(&rule.app), rule))
+                .collect();
+            let mut rules: Vec<_> = saved
+                .iter()
+                .map(|rule| project(Some(rule), candidates.remove(&app_key(&rule.app))))
+                .collect();
+            rules.extend(
+                candidates
+                    .into_values()
+                    .map(|rule| project(None, Some(rule))),
+            );
+            rules
+        };
         json!({
             "rules": rules,
             "rules_revision": self.rules_revision(),
@@ -809,7 +835,17 @@ impl<E: Enforcer> State<E> {
                         .as_secs()
                 }),
             }),
-            Request::Rules => Response::success(&self.rules),
+            Request::Rules => {
+                let stable = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.recovering || pending.session.is_some());
+                Response::success(if stable {
+                    self.saved_rules()
+                } else {
+                    &self.rules
+                })
+            }
             Request::Replace { rules } => changed(self, rules, saved_on),
             Request::Switch { on } => changed(self, saved, on),
             Request::Put { rule } => {
@@ -1124,6 +1160,13 @@ mod tests {
         assert!(!state.on);
         assert!(!state.handle(Request::Switch { on: true }, true).ok);
         assert!(read_policy(&saved).unwrap().unwrap().on);
+
+        state.enforcer.loaded = None;
+        assert!(state.load().is_err());
+        let recovering = state.status_revision();
+        state.restore();
+        assert_eq!(state.enforcer.loaded, None);
+        assert_eq!(state.status_revision(), recovering);
 
         fs::remove_dir(&state.options.rules).unwrap();
         fs::rename(&saved, &state.options.rules).unwrap();

@@ -279,7 +279,8 @@ impl Policy {
 }
 
 /// Windows does not tell upper and lower case apart in paths and package names.
-fn app_key(app: &str) -> String {
+/// Canonical key for matching supported executable aliases and application IDs.
+pub fn app_key(app: &str) -> String {
     if cfg!(windows) {
         app.to_lowercase()
     } else {
