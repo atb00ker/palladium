@@ -423,6 +423,10 @@ pub fn run(options: Options) -> Result<(), String> {
     let history = Arc::new(Mutex::new(api::history::History::default()));
     let state = State::open(options.firewall, nftables)?;
     let shared: Shared = Arc::new(Mutex::new(state));
+    spawn("container-inventory", {
+        let inventory = lock(&shared).inventory.clone();
+        move || inventory.watch()
+    });
 
     spawn("classify", {
         let shared = shared.clone();
