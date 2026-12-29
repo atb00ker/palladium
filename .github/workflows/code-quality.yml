@@ -26,6 +26,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       web: ${{ steps.scope.outputs.web }}
       markdown: ${{ steps.scope.outputs.markdown }}
+      go: ${{ steps.scope.outputs.go }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -97,6 +98,48 @@ jobs:
       - name: Build web
         if: needs.scope.outputs.web == 'true'
         run: pnpm --filter @palladium/web build
+
+  android-firewall:
+    name: Android firewall engine
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.go == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/firewall-android
+    steps:
+      - name: Require a successful scope check
+        if: needs.scope.result != 'success'
+        working-directory: .
+        run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/firewall-android/go.mod
+          cache-dependency-path: packages/firewall-android/go.sum
+
+      - name: Check formatting and dependencies
+        run: |
+          unformatted=$(gofmt -l .)
+          test -z "$unformatted"
+          go mod tidy -diff
+          modules=$(go list -m -f '{{.Path}}' all)
+          if rg -x 'tailscale\.com(/.*)?|github\.com/tailscale/wireguard-go(/.*)?' <<< "$modules"; then
+            exit 1
+          fi
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Compile for Android
+        run: GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./...
 
   rust:
     name: Engine, desktop and packages
