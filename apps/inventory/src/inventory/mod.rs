@@ -3,6 +3,7 @@
 mod config;
 mod endpoint;
 mod runtime;
+mod stream;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -224,6 +225,11 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    async fn sample(&mut self) -> io::Result<Report> {
+        self.refresh(Config::read(Path::new(CONFIG))?).await?;
+        self.report()
+    }
+
     async fn refresh(&mut self, config: Config) -> io::Result<()> {
         self.cycle = self
             .cycle
@@ -286,8 +292,7 @@ async fn inspect(watch: bool) -> io::Result<()> {
     let mut inventory = Inventory::default();
     let mut previous = String::new();
     loop {
-        inventory.refresh(Config::read(Path::new(CONFIG))?).await?;
-        let report = inventory.report()?;
+        let report = inventory.sample().await?;
         if previous != report.revision {
             let mut out = io::stdout().lock();
             serde_json::to_writer(&mut out, &report)?;
@@ -301,12 +306,23 @@ async fn inspect(watch: bool) -> io::Result<()> {
     }
 }
 
-pub(crate) fn diagnose(watch: bool) -> Result<(), String> {
+pub(crate) enum Mode {
+    Once,
+    Watch,
+    Stream,
+}
+
+pub(crate) fn run(mode: Mode) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Cannot initialize inventory.")?;
-    runtime.block_on(inspect(watch)).map_err(|error| {
+    let result = match mode {
+        Mode::Once => runtime.block_on(inspect(false)),
+        Mode::Watch => runtime.block_on(inspect(true)),
+        Mode::Stream => runtime.block_on(stream::run()),
+    };
+    result.map_err(|error| {
         format!(
             "Cannot read inventory. Check {CONFIG} and the output stream ({}).",
             error.kind()
