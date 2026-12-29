@@ -121,10 +121,18 @@ public final class VpnProbe {
         click(fixture);
         scrollTo(By.text("Remove Rule"));
         click("Remove Rule");
+        assertTrue("Rule removal should finish",
+            Boolean.TRUE.equals(device.wait(Until.gone(By.text("Remove Rule")), 15_000)));
         assertTrue("After rule removal the app should reach the echo server through Palladium",
             connects(PERMITTED));
         assertFalse("The app without a rule should still have no direct path", connects(DIRECT));
-        assertEquals("Removing a rule must keep the same VPN active", tunnel, awaitPalladium(manager));
+        // Android 10 may report an underlying network as the default. Check the
+        // original VPN directly, then confirm the app still reaches the VPN-only echo.
+        assertTrue("Removing the last rule must retain the original VPN interface " + tunnel
+                + " (reported default: " + manager.getActiveNetwork() + ")",
+            hasAddress(manager, tunnel, PALLADIUM_VPN));
+        assertTrue("The original VPN should still carry unbound traffic after the direct-path check",
+            connects(PERMITTED));
         assertNotNull("Palladium should remain active", find("Protection active"));
 
         click("Activity");
