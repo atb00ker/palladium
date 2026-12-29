@@ -74,6 +74,7 @@ struct Trial {
     revision: String,
     deadline: Option<u64>,
     bindings: Vec<Binding>,
+    application_change: bool,
 }
 
 impl Trial {
@@ -81,7 +82,7 @@ impl Trial {
         json!({
             "revision": self.revision,
             "deadline": self.deadline.map(crate::cli::rfc3339_timestamp),
-            "effective": effective,
+            "effective": effective && self.application_change,
         })
     }
 }
@@ -477,12 +478,10 @@ impl<E: Enforcer> State<E> {
     pub fn expire(&mut self) {
         if self.pending.as_ref().is_some_and(|pending| {
             pending.deadline <= Instant::now()
-                || pending.session.as_ref().is_some_and(|trial| {
-                    trial
-                        .bindings
-                        .iter()
-                        .any(|binding| !binding.live(&self.inventory))
-                })
+                || pending
+                    .session
+                    .as_ref()
+                    .is_some_and(|trial| !Binding::current(&trial.bindings, &self.inventory))
         }) {
             let _ = self.rollback();
         }
@@ -576,8 +575,12 @@ impl<E: Enforcer> State<E> {
             });
             if let Some(trial) = &pending.session {
                 let mut trial_status = trial.status(enforcing);
-                trial_status["confirmable"] =
-                    json!(enforcing && !pending.recovering && Instant::now() < pending.deadline);
+                trial_status["confirmable"] = json!(
+                    (enforcing || !trial.application_change)
+                        && !pending.recovering
+                        && Instant::now() < pending.deadline
+                        && Binding::current(&trial.bindings, &self.inventory)
+                );
                 status["pending"] = trial_status;
             }
         }
@@ -766,11 +769,7 @@ impl<E: Enforcer> State<E> {
                         "One of the container incarnations is missing.",
                     )
                 })?;
-                view.verify(&target, Some(incarnation))?;
-                bindings.push(Binding {
-                    target,
-                    incarnation: incarnation.clone(),
-                });
+                bindings.push(view.bind(&target, Some(incarnation))?);
             }
         }
         enforced(&rules, saved.on).map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
@@ -879,8 +878,9 @@ impl<E: Enforcer> State<E> {
         permitted: impl Fn() -> bool,
     ) -> Result<Value, v2::Error> {
         let inventory = self.inventory.clone();
-        let result = self.api_change(Some(candidate), None, token, owner, local, || {
-            permitted() && bindings.iter().all(|binding| binding.live(&inventory))
+        let application_change = candidate.on != self.on || candidate.rules != self.rules;
+        let mut result = self.api_change(Some(candidate), None, token, owner, local, || {
+            permitted() && Binding::current(&bindings, &inventory)
         })?;
         if let Some(trial) = self
             .pending
@@ -888,6 +888,10 @@ impl<E: Enforcer> State<E> {
             .and_then(|pending| pending.session.as_mut())
         {
             trial.bindings = bindings;
+            trial.application_change = application_change;
+            if !application_change {
+                result["pending"]["effective"] = json!(false);
+            }
         }
         Ok(result)
     }
@@ -926,6 +930,7 @@ impl<E: Enforcer> State<E> {
                     .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
                     .map(|time| time.as_secs()),
                 bindings: Vec::new(),
+                application_change: true,
             };
             response["pending"] = trial.status(enforcing);
             pending.session = Some(trial);
@@ -967,18 +972,7 @@ impl<E: Enforcer> State<E> {
                 "The pending firewall revision changed.",
             ));
         }
-        if confirm
-            && trial
-                .bindings
-                .iter()
-                .any(|binding| !binding.live(&self.inventory))
-        {
-            return Err(api_error(
-                ErrorCode::StaleTarget,
-                "The pending container was replaced or went offline.",
-            ));
-        }
-        if confirm && !self.enforcer.enforcing(&self.policy) {
+        if confirm && trial.application_change && !self.enforcer.enforcing(&self.policy) {
             return Err(api_error(
                 ErrorCode::Unavailable,
                 "The pending firewall policy is no longer enforced.",
@@ -988,6 +982,12 @@ impl<E: Enforcer> State<E> {
             return Err(api_error(
                 ErrorCode::PermissionDenied,
                 "Firewall access changed before resolving this operation.",
+            ));
+        }
+        if confirm && !Binding::current(&trial.bindings, &self.inventory) {
+            return Err(api_error(
+                ErrorCode::StaleTarget,
+                "The pending container identity or availability changed.",
             ));
         }
         if confirm && Instant::now() >= pending.deadline {
@@ -1280,6 +1280,9 @@ mod tests {
                 || true,
             )
             .unwrap();
+        assert_eq!(trial["pending"]["effective"], false);
+        assert_eq!(state.api_status()["pending"]["effective"], false);
+        assert_eq!(state.api_status()["pending"]["confirmable"], true);
         let pending = trial["pending"]["revision"].as_str().unwrap();
         assert!(state.api_export().containers.is_empty());
         state
@@ -1307,7 +1310,7 @@ mod tests {
         assert_eq!(state.api_rules(true)["rules"].as_array().unwrap().len(), 2);
 
         let backup = v2::Import::Versioned(state.api_export());
-        let refs = BTreeMap::from([(id.clone(), binding.incarnation)]);
+        let refs = BTreeMap::from([(id.clone(), binding.incarnation.unwrap())]);
         assert!(state.api_import(backup.clone(), &refs).is_ok());
         state.inventory.seed_container("replacement", &id);
         assert_eq!(
@@ -1351,6 +1354,50 @@ mod tests {
         assert!(state.pending.is_none());
         assert!(state.api_export().containers.is_empty());
         assert!(state.containers.is_empty());
+        remove_directory(state, directory);
+    }
+
+    #[test]
+    fn offline_removal_rechecks_inventory_after_authorization() {
+        let directory = directory("versioned-offline-container");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let binding = state.inventory.seed_container("watcher", &id);
+        let allowed = v2::Rule {
+            mode: palladium_firewall::rules::Mode::Allow,
+            sites: vec![],
+        };
+        let candidate = state
+            .container_candidate(id.clone(), Some(allowed))
+            .unwrap();
+        state
+            .api_container_change(candidate, vec![binding], "owner", owner, true, || true)
+            .unwrap();
+
+        let offline = state.inventory.seed_workload("watcher", &id, false);
+        assert!(offline.incarnation.is_none());
+        let candidate = state.container_candidate(id.clone(), None).unwrap();
+        let response = state
+            .api_container_change(candidate, vec![offline], "owner", owner, false, || true)
+            .unwrap();
+        let pending = response["pending"]["revision"].as_str().unwrap();
+        let inventory = state.inventory.clone();
+        let error = state
+            .api_finish(pending, "owner", owner, true, false, || {
+                inventory.seed_container("watcher", &id);
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::StaleTarget);
+        assert_eq!(state.api_status()["pending"]["confirmable"], false);
+        state.expire();
+        assert!(state.pending.is_none());
+        assert_eq!(state.api_export().containers.len(), 1);
+        assert_eq!(state.containers.len(), 1);
         remove_directory(state, directory);
     }
 

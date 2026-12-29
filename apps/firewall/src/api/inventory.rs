@@ -119,14 +119,19 @@ fn valid(report: &Report) -> bool {
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub target: Target,
-    pub incarnation: String,
+    pub incarnation: Option<String>,
+    watcher: Arc<str>,
 }
 
 impl Binding {
-    pub fn live(&self, inventory: &Inventory) -> bool {
-        inventory
-            .snapshot()
-            .is_some_and(|view| view.verify(&self.target, Some(&self.incarnation)).is_ok())
+    pub fn current(bindings: &[Self], inventory: &Inventory) -> bool {
+        bindings.is_empty()
+            || inventory.snapshot().is_some_and(|view| {
+                bindings.iter().all(|binding| {
+                    binding.watcher == view.watcher
+                        && view.matches(&binding.target, binding.incarnation.as_deref())
+                })
+            })
     }
 }
 
@@ -172,14 +177,32 @@ impl View {
         })
     }
 
-    pub fn verify(&self, target: &Target, incarnation: Option<&str>) -> Result<(), v2::Error> {
-        let workload = self.report.workloads.iter().find(|workload| {
-            matches!(workload.reason, Reason::FirstPacketUnverified) && workload.target == *target
-        });
-        if workload.is_some_and(|workload| {
-            incarnation.is_some() && self.incarnation(workload).as_deref() == incarnation
-        }) {
-            Ok(())
+    fn matches(&self, target: &Target, incarnation: Option<&str>) -> bool {
+        self.report.workloads.iter().any(|workload| {
+            if workload.target != *target {
+                return false;
+            }
+            if let Some(incarnation) = incarnation {
+                return matches!(workload.reason, Reason::FirstPacketUnverified)
+                    && self.incarnation(workload).as_deref() == Some(incarnation);
+            }
+            matches!(
+                workload.reason,
+                Reason::ContainerStopped | Reason::MissingContainer
+            ) && matches!(
+                self.report.endpoints.get(&workload.instance),
+                Some(Endpoint::Online)
+            )
+        })
+    }
+
+    pub fn bind(&self, target: &Target, incarnation: Option<&str>) -> Result<Binding, v2::Error> {
+        if self.matches(target, incarnation) {
+            Ok(Binding {
+                target: target.clone(),
+                incarnation: incarnation.map(str::to_owned),
+                watcher: Arc::clone(&self.watcher),
+            })
         } else {
             Err(v2::Error {
                 code: ErrorCode::StaleTarget,
@@ -272,6 +295,11 @@ pub struct Inventory(Arc<Mutex<Option<View>>>);
 impl Inventory {
     #[cfg(test)]
     pub(crate) fn seed_container(&self, watcher: &str, id: &str) -> Binding {
+        self.seed_workload(watcher, id, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_workload(&self, watcher: &str, id: &str, online: bool) -> Binding {
         let target = Target {
             kind: WorkloadKind::Container,
             id: id.into(),
@@ -285,9 +313,17 @@ impl Inventory {
                 runtime: Runtime::Docker,
                 owner_uid: 0,
                 display_name: "Worker".into(),
-                incarnation: Some("b".repeat(64)),
-                coverage: Coverage::Unsupported,
-                reason: Reason::FirstPacketUnverified,
+                incarnation: online.then(|| "b".repeat(64)),
+                coverage: if online {
+                    Coverage::Unsupported
+                } else {
+                    Coverage::Offline
+                },
+                reason: if online {
+                    Reason::FirstPacketUnverified
+                } else {
+                    Reason::ContainerStopped
+                },
             }],
         };
         let view = Stream::new(watcher.into())
@@ -300,12 +336,10 @@ impl Inventory {
                 Instant::now(),
             )
             .unwrap();
-        let incarnation = view.incarnation(&view.report.workloads[0]).unwrap();
+        let incarnation = view.incarnation(&view.report.workloads[0]);
+        let binding = view.bind(&target, incarnation.as_deref()).unwrap();
         *self.lock() = Some(view);
-        Binding {
-            target,
-            incarnation,
-        }
+        binding
     }
 
     pub fn snapshot(&self) -> Option<View> {
@@ -459,9 +493,9 @@ mod tests {
         let row = one.workloads().next().unwrap();
         let target = serde_json::from_value(row["target"].clone()).unwrap();
         let old = row["incarnation"].as_str().unwrap();
-        assert!(one.verify(&target, Some(old)).is_ok());
+        assert!(one.bind(&target, Some(old)).is_ok());
         assert_eq!(
-            two.verify(&target, Some(old)).unwrap_err().code,
+            two.bind(&target, Some(old)).unwrap_err().code,
             ErrorCode::StaleTarget
         );
     }
