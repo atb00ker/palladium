@@ -1,10 +1,12 @@
 # CLAUDE.md
 
-Before starting a substantial task, check the current [DotMCP development working agreement](https://github.com/atb00ker/dotmcp/blob/main/development/CLAUDE.md) and its linked rules and skills on the default branch. Follow the guidance relevant to the task alongside the user’s latest instructions and this repository’s instructions. If DotMCP is unavailable, use the owner’s reviewed brief and local guidance, and report the access limitation.
+Before starting a substantial task, read the [development working agreement](.claude/DEVELOPMENT.md) and follow the guidance relevant to the task alongside the user's latest instructions and this repository's instructions.
 
-Start with the [DotMCP development working agreement](https://github.com/atb00ker/dotmcp/blob/main/development/CLAUDE.md). Follow its links for the current task, including planning, review and shipping. This file maps those steps to the workspace. When private DotMCP access is unavailable, use the owner's reviewed brief and the repository's own instructions.
+Start with the [development working agreement](.claude/DEVELOPMENT.md). Follow its links for the current task, including planning, review and shipping. This file maps those steps to the workspace.
 
 Palladium: a Linux desktop editor for AppArmor permissions. A Rust engine with a root helper, and a web app in a Tauri window.
+
+What it should be is in [docs/IDEA.md](docs/IDEA.md) and how it is built is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Workspace
 
@@ -25,7 +27,7 @@ Read applicable [path rules](.claude/rules/) for the files you touch.
 
 ## Local Checks
 
-Select checks using [DotMCP's verification guidance](https://github.com/atb00ker/dotmcp/blob/main/development/skills/run-checks/SKILL.md) and the repository's [CI path selection](scripts/ci-scope.sh). Run commands from the workspace root. `make help` lists all targets.
+Select checks using [verification guidance](.claude/skills/run-checks/SKILL.md) and the repository's [CI path selection](scripts/ci-scope.sh). Run commands from the workspace root. `make help` lists all targets.
 
 | Change | Commands |
 | --- | --- |
@@ -60,4 +62,4 @@ Run `make check` before considering work done. If a check cannot run here, say s
 ## Local Safeguards
 
 - [Claude permissions](.claude/settings.json) govern local commands. Never run `make install`, `make install-helper`, `make uninstall`, `scripts/tests/package.sh`, `scripts/tests/appimage.sh` or `scripts/tests/flatpak.sh` on a person's machine, and do not load AppArmor profiles there.
-- Husky runs [staged checks](.husky/pre-commit) and the [push guard](.husky/pre-push). Refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [DotMCP shipping](https://github.com/atb00ker/dotmcp/blob/main/development/skills/ship-change/SKILL.md) for rebased changes.
+- Husky runs [staged checks](.husky/pre-commit) and the [push guard](.husky/pre-push). Refresh the cached default after a branch change with `git remote set-head origin --auto`. The [local deletion helper](scripts/delete-merged-branch) requires verified ancestry. Follow [shipping](.claude/skills/ship-change/SKILL.md) for rebased changes.
