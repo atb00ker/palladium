@@ -39,7 +39,10 @@ The service adds a named access entry for the UID to the existing Unix socket. T
 
 ## Workloads and Changes
 
+If configured, the Linux daemon supervises the local `palladium-inventory --stream` binary over an inherited Unix stream. Only a fixed root-owned executable can supply the feed. Sequence gaps, an invalid frame, a missing heartbeat, or child exit discard its live references. The `workloads` and `rules` responses include an inventory revision when a current snapshot is available. The response omits engine socket paths and raw runtime identifiers.
+
 A target is a typed, device-local identifier. The container inventory projects the runtime, owner, display name and current incarnation separately. A name, address or runtime event alone does not establish a binding. Rule reads include saved mode, effective mode and coverage. Status reports enforcement and any reason for degraded availability. Rules, workload inventory and status share revision markers so clients can detect a change between reads. An unavailable or unsupported workload cannot report active protection.
+Container rules can be saved as **Allow Everything** against a live bound workload while the restrictive enforcement backend is unavailable. A restrictive request returns an unsupported result and leaves confirmed policy intact. A container trial requires the same live incarnation at confirmation. Use `remove` with a null incarnation for a known saved container that is now offline.
 
 A rule revision identifies the authoritative policy snapshot. For a change, send the revision used to prepare the request and the current incarnation of the affected container. Use a null incarnation only when requesting an operation that can apply to a saved rule for an offline container. The daemon checks the revision, target binding, current incarnation and authorization together before changing any policy. A stale reference returns an error and the client reloads before retrying. An older client can edit its application rules without changing container rules. A replacement or restore that would silently discard policy is refused.
 
@@ -51,7 +54,7 @@ Lifecycle operations that must work while the daemon is stopped use a narrowly s
 
 ### Rules-Only Backup
 
-`export` returns the last confirmed rules document. Version 2 backups have an envelope with `version: 2`, the shared `policy` document and a `containers` array. The policy's own version selects destination semantics independently of the backup format. Both formats carry rules only. `validate_replace` and `replace` accept this envelope or the legacy version 1 rules-only backup in the `backup` field. A service refuses a backup whose policy version or workloads it cannot preserve. Send `expected_revision` for both operations and a session token for `replace`.
+`export` returns the last confirmed rules document. Version 2 backups have an envelope with `version: 2`, the shared `policy` document and a `containers` array. The policy's own version selects destination semantics independently of the backup format. Both formats carry rules only. Include a `container_incarnations` object keyed by target ID when previewing or restoring a backup with container rules. Remove a saved container rule explicitly before restoring a backup that omits it. `validate_replace` and `replace` accept this envelope or the legacy version 1 rules-only backup in the `backup` field. A service refuses a backup whose policy version or workloads it cannot preserve. Send `expected_revision` for both operations and a session token for `replace`.
 
 ## Activity and Consumer Caches
 
