@@ -155,18 +155,42 @@ private fun ProtectionCard(state: FirewallState, actions: FirewallActions) {
 
 @Composable
 private fun DestinationCoverage(version: Int, supportsExit: Boolean, actions: FirewallActions) {
+    var showDetails by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Destination coverage", style = MaterialTheme.typography.titleMedium)
-        if (version == 2) {
-            val peers = if (supportsExit) " and VPN peers" else ""
-            Text("Version 2 rules apply to TCP and UDP routed through this VPN, including public, private and link-local addresses$peers.")
-            TextButton(onClick = actions::reviewLegacyPolicy) { Text("Review restore of version 1") }
-        } else {
-            Text("Version 1 rules apply to public internet traffic. Review version 2 to include private destinations.")
-            TextButton(onClick = actions::reviewDestinationPolicy) { Text("Review version 2") }
+        Text("Local network access", style = MaterialTheme.typography.titleMedium)
+        Text(
+            if (version == 2) "Captured local traffic follows your rules."
+            else "Local traffic is usually allowed.",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (version == 2) {
+                TextButton(onClick = actions::reviewLegacyPolicy, modifier = Modifier.weight(1f, fill = false)) {
+                    Text("Review restore")
+                }
+            } else {
+                TextButton(onClick = actions::reviewDestinationPolicy, modifier = Modifier.weight(1f, fill = false)) {
+                    Text("Review local access")
+                }
+            }
+            TextButton(onClick = { showDetails = true }, modifier = Modifier.weight(1f, fill = false)) {
+                Text("Coverage details")
+            }
         }
-        Text("Android can keep loopback, system services and traffic from other profiles outside this VPN.",
-            style = MaterialTheme.typography.bodySmall)
+    }
+    if (showDetails) {
+        val peers = if (supportsExit) " and VPN peers" else ""
+        AlertDialog(
+            onDismissRequest = { showDetails = false },
+            title = { Text("Destination coverage") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("With local rules on, Palladium checks public, private and link-local TCP and UDP traffic$peers routed into its VPN.")
+                    Text("Android can keep loopback, system services and traffic from other profiles outside the VPN.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDetails = false }) { Text("Done") } },
+        )
     }
 }
 
@@ -178,7 +202,7 @@ private fun PolicyReviewDialog(state: FirewallState, review: PolicyReview, actio
         text = {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
-                    Text("These examples compare the saved rules on Wi-Fi and mobile data. Review access to local services and DNS resolvers before applying.")
+                    Text("Review example changes on Wi-Fi and mobile data.")
                 }
                 if (review.changes.isEmpty()) {
                     item { Text("The example destinations have the same verdicts.") }
@@ -186,15 +210,16 @@ private fun PolicyReviewDialog(state: FirewallState, review: PolicyReview, actio
                 items(review.changes, key = { it.app }) { change ->
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(state.name(change.app), style = MaterialTheme.typography.titleSmall)
-                        change.examples.forEach { example ->
-                            val before = if (example.before) "Allowed" else "Blocked"
-                            val after = if (example.after) "Allowed" else "Blocked"
-                            Text("${example.label}: $before → $after", style = MaterialTheme.typography.bodySmall)
+                        change.examples.groupBy { it.before to it.after }.forEach { (verdicts, examples) ->
+                            val before = if (verdicts.first) "Allowed" else "Blocked"
+                            val after = if (verdicts.second) "Allowed" else "Blocked"
+                            Text("$before → $after", style = MaterialTheme.typography.labelMedium)
+                            Text(examples.joinToString(", ") { it.label }, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
                 if (review.additionalChanges > 0) {
-                    item { Text("Other apps with changed verdicts for these examples (${review.additionalChanges})") }
+                    item { Text("Other applications with changed access (${review.additionalChanges})") }
                 }
                 state.error?.let { error -> item { Warning(error) } }
             }
