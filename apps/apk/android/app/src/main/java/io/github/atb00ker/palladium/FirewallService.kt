@@ -47,10 +47,6 @@ internal class FirewallService : VpnService() {
             publishActive()
             return START_STICKY
         }
-        if (prepare(this) != null) {
-            revoke()
-            return START_NOT_STICKY
-        }
         FirewallRuntime.phase(VpnState.Starting)
         try {
             startForeground(NOTIFICATION, notification())
@@ -63,7 +59,11 @@ internal class FirewallService : VpnService() {
                 .addRoute("0.0.0.0", 0).addRoute("::", 0).setConfigureIntent(openApp())
             underlying?.let { builder.setUnderlyingNetworks(arrayOf(it.network)) }
             // Android retains its DNS and Private DNS configuration.
-            val tunnel = builder.establish() ?: error("Android declined the VPN interface.")
+            val tunnel = builder.establish()
+            if (tunnel == null) {
+                revoke()
+                return START_NOT_STICKY
+            }
             descriptor = tunnel
             FirewallRuntime.service = this
             engine.start(tunnel.fd, underlying?.routes.orEmpty(), underlying?.interfaceName.orEmpty())
@@ -115,6 +115,7 @@ internal class FirewallService : VpnService() {
 
     private fun revoke() {
         FirewallRuntime.recordRequest(this, false, revoked = true)
+        FirewallRuntime.error(null)
         stop(VpnState.Revoked)
     }
 
@@ -122,11 +123,10 @@ internal class FirewallService : VpnService() {
         val closed = descriptor
         handler.post {
             if (closed == null || descriptor !== closed) return@post
-            if (prepare(this) != null) revoke()
-            else {
-                FirewallRuntime.error("The VPN interface closed. Turn on the firewall to reconnect.")
-                stop(VpnState.Failed)
-            }
+            // Android can close the TUN before onRevoke arrives. Calling
+            // prepare here can reclaim the slot from the incoming VPN.
+            FirewallRuntime.error("The VPN interface closed. Turn on the firewall to reconnect.")
+            stop(VpnState.Failed)
         }
     }
 

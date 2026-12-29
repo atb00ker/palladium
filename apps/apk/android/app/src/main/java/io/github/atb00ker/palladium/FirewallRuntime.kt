@@ -68,10 +68,7 @@ internal object FirewallRuntime {
     }
 
     fun restorePhase(context: Context) {
-        if (service != null) return
-        if (prefs(context).getBoolean("revoked", false)) phase(VpnState.Revoked)
-        else if (wantsVpn(context) && android.net.VpnService.prepare(context) != null) {
-            recordRequest(context, false, revoked = true)
+        if (service == null && prefs(context).getBoolean("revoked", false)) {
             phase(VpnState.Revoked)
         }
     }

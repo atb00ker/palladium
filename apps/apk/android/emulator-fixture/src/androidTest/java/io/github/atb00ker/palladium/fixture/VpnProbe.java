@@ -13,7 +13,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
-import android.net.VpnService;
+import android.net.NetworkCapabilities;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -236,17 +236,16 @@ public final class VpnProbe {
         var instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
         context.startActivity(new Intent(context, TakeoverActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        acceptTakeoverConsent(context);
+        acceptTakeoverConsent();
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-        long deadline = SystemClock.elapsedRealtime() + 15_000;
-        while (!hasAddress(manager, "198.19.0.2") && SystemClock.elapsedRealtime() < deadline) {
-            SystemClock.sleep(200);
-        }
-        assertTrue("The competing VPN should establish a real interface", hasAddress(manager, "198.19.0.2"));
+        Network competing = awaitCompetingVpn(manager);
+        assertNotNull("The competing VPN should establish a real interface", competing);
 
         shell(LAUNCH);
         assertNotNull("Palladium should explain the takeover",
             find("Another VPN took over or Android revoked access"));
+        assertTrue("Opening Palladium should leave the competing VPN active until the user takes it back",
+            hasAddress(manager, competing, FixtureVpn.ADDRESS));
         activate("Take Back VPN");
         assertFalse("The block rule should apply again after taking back the VPN", connects(PERMITTED));
 
@@ -335,17 +334,30 @@ public final class VpnProbe {
         return null;
     }
 
-    private boolean hasAddress(ConnectivityManager manager, String expected) {
-        return hasAddress(manager, manager.getActiveNetwork(), expected);
+    @SuppressWarnings("deprecation") // The Android 10 fixture looks up the VPN even when it is not the default.
+    private Network awaitCompetingVpn(ConnectivityManager manager) {
+        long deadline = SystemClock.elapsedRealtime() + 30_000;
+        do {
+            for (Network network : manager.getAllNetworks()) {
+                NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+                if (capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        && hasAddress(manager, network, FixtureVpn.ADDRESS)) {
+                    return network;
+                }
+            }
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return null;
     }
 
     private boolean hasAddress(ConnectivityManager manager, Network current, String expected) {
         LinkProperties properties = current == null ? null : manager.getLinkProperties(current);
-        return properties != null && properties.getLinkAddresses().stream().map(LinkAddress::getAddress)
+        return properties != null && properties.getInterfaceName() != null
+            && properties.getLinkAddresses().stream().map(LinkAddress::getAddress)
             .anyMatch(address -> expected.equals(address.getHostAddress()));
     }
 
-    private void acceptTakeoverConsent(Context context) {
+    private void acceptTakeoverConsent() {
         String dialogs = "com.android.vpndialogs";
         BySelector prompt = By.res(dialogs, "warning").pkg(dialogs).textStartsWith(FIXTURE);
         BySelector approval = By.res("android:id/button1").pkg(dialogs).clickable(true).enabled(true);
@@ -353,8 +365,6 @@ public final class VpnProbe {
             15_000);
         assertNotNull("Android should show the competing fixture VPN consent prompt", accept);
         accept.click();
-        assertTrue("Android should grant the competing VPN consent",
-            Boolean.TRUE.equals(device.wait(current -> VpnService.prepare(context) == null, 15_000)));
     }
 
     private void clickRuleSave() {

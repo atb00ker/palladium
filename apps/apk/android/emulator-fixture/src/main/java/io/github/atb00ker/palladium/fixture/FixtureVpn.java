@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor;
 import java.io.IOException;
 
 public final class FixtureVpn extends VpnService {
+    static final String ADDRESS = "198.19.0.2";
     private ParcelFileDescriptor descriptor;
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -18,7 +19,8 @@ public final class FixtureVpn extends VpnService {
         startForeground(1, new Notification.Builder(this, channel)
             .setSmallIcon(android.R.drawable.stat_sys_warning).setContentTitle("VPN fixture").build());
         descriptor = new Builder().setSession("Emulator VPN fixture")
-            .addAddress("198.19.0.2", 32).addRoute("198.19.0.255", 32).establish();
+            .addAddress(ADDRESS, 32).addRoute("198.19.0.255", 32).establish();
+        if (descriptor == null) throw new IllegalStateException("Android declined the competing VPN interface");
         return START_NOT_STICKY;
     }
 
