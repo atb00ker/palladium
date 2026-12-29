@@ -91,7 +91,7 @@ func TestVersion2PreviewConfirmationAndRestore(t *testing.T) {
 	if err := engine.SetRules(candidate); err == nil {
 		t.Fatal("enabled version 2 without a reviewed confirmation")
 	}
-	preview, err := engine.PolicyPreview(candidate)
+	preview, err := engine.PolicyPreview(candidate, "[]")
 	if err != nil || !strings.Contains(preview, "Private IPv4 (Wi-Fi)") || engine.Rules() != original {
 		t.Fatalf("preview = %s, error = %v, rules = %s", preview, err, engine.Rules())
 	}
@@ -130,7 +130,7 @@ func TestPolicyPreviewListsConcretePolicyChanges(t *testing.T) {
 	if err := engine.SetRules(original); err != nil {
 		t.Fatal(err)
 	}
-	out, err := engine.PolicyPreview(candidate)
+	out, err := engine.PolicyPreview(candidate, "[]")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,5 +152,58 @@ func TestPolicyPreviewListsConcretePolicyChanges(t *testing.T) {
 		if !found {
 			t.Errorf("%s should lose access in the preview: %s", label, out)
 		}
+	}
+}
+
+func TestPolicyPreviewAppliesLegacySystemUIDExemption(t *testing.T) {
+	engine, err := Open(t.TempDir(), testPlatform{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(engine.fw.Close)
+	const apps = `"apps":[
+		{"app":"com.example.system","mode":"except","sites":["198.51.100.8"]},
+		{"app":"com.example.system.peer","mode":"except","sites":["198.51.100.8"]}
+	]`
+	const legacy = `{` + apps + `}`
+	const local = `{"version":2,` + apps + `}`
+	for _, tc := range []struct {
+		name, current, candidate    string
+		beforeAllowed, afterAllowed bool
+	}{
+		{"upgrade", legacy, local, true, false},
+		{"restore", local, legacy, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := engine.ConfirmRules(engine.Rules(), tc.current); err != nil {
+				t.Fatal(err)
+			}
+			current := engine.Rules()
+			out, err := engine.PolicyPreview(tc.candidate, `["com.example.system"]`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var preview policyPreview
+			if err := json.Unmarshal([]byte(out), &preview); err != nil {
+				t.Fatal(err)
+			}
+			if engine.Rules() != current || preview.Previous != current {
+				t.Fatal("preview changed the active rules")
+			}
+			if len(preview.Changes) != 1 || preview.Changes[0].App != "com.example.system" ||
+				preview.Changes[0].RuleChange != "" {
+				t.Fatalf("want an example for only the exempt package's unchanged rule: %s", out)
+			}
+			examples := preview.Changes[0].Examples
+			if len(examples) != 2 {
+				t.Fatalf("expected the listed public destination on both networks: %s", out)
+			}
+			for i, label := range []string{"198.51.100.8 (Wi-Fi)", "198.51.100.8 (mobile)"} {
+				example := examples[i]
+				if example.Label != label || example.Before.Allow != tc.beforeAllowed || example.After.Allow != tc.afterAllowed {
+					t.Errorf("want %s to change from allow=%t to allow=%t: %+v", label, tc.beforeAllowed, tc.afterAllowed, example)
+				}
+			}
+		})
 	}
 }

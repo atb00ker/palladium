@@ -130,11 +130,10 @@ internal object FirewallRuntime {
         }
     }
 
-    @Suppress("DEPRECATION")
     fun readApps(context: Context) {
         val manager = context.packageManager
         val packagesByUid = mutableMapOf<Int, Set<String>>()
-        val apps = manager.getInstalledApplications(0).filter { it.packageName != context.packageName }.map { app ->
+        val apps = installedApplications(context).filter { it.packageName != context.packageName }.map { app ->
             val packages = packagesByUid.getOrPut(app.uid) {
                 if (app.uid < 0) emptySet() else manager.getPackagesForUid(app.uid).orEmpty().toSet()
             }
@@ -143,7 +142,7 @@ internal object FirewallRuntime {
                 app.loadLabel(manager).toString(),
                 system = app.flags and ApplicationInfo.FLAG_SYSTEM != 0,
                 attributable = app.packageName in packages,
-                legacyExempt = app.uid >= 0 && app.uid % 100_000 < 10_000,
+                legacyExempt = app.hasLegacyExemptUid(),
             )
         }
         state.update { it.copy(apps = apps) }
@@ -161,23 +160,25 @@ internal object FirewallRuntime {
 
     fun reviewBackup(context: Context, backup: String) {
         val engine = engine(context)
-        reviewPolicy(engine, engine.readBackup(backup), "Review imported rules", "Import rules")
+        reviewPolicy(context, engine, engine.readBackup(backup), "Review imported rules", "Import rules")
     }
 
     fun reviewDestinationPolicy(context: Context) {
         val engine = engine(context)
         val candidate = JSONObject(engine.rules()).put("version", 2).toString()
-        reviewPolicy(engine, candidate, "Review local access", "Apply to local traffic")
+        reviewPolicy(context, engine, candidate, "Review local access", "Apply to local traffic")
     }
 
     fun reviewLegacyPolicy(context: Context) {
         val engine = engine(context)
-        reviewPolicy(engine, engine.legacyRules(), "Review previous rules", "Restore previous rules")
+        reviewPolicy(context, engine, engine.legacyRules(), "Review previous rules", "Restore previous rules")
     }
 
     @Synchronized
-    private fun reviewPolicy(engine: Engine, candidate: String, title: String, confirmation: String) {
-        val preview = JSONObject(engine.policyPreview(candidate))
+    private fun reviewPolicy(context: Context, engine: Engine, candidate: String, title: String, confirmation: String) {
+        val legacyExemptPackages = installedApplications(context).filter { it.hasLegacyExemptUid() }
+            .map { it.packageName }
+        val preview = JSONObject(engine.policyPreview(candidate, JSONArray(legacyExemptPackages).toString()))
         val changes = objects(preview.getJSONArray("changes")).map { change ->
             val examples = objects(change.getJSONArray("examples")).map { example ->
                 PolicyExample(example.getString("label"), example.getJSONObject("before").getBoolean("allow"),
@@ -216,6 +217,12 @@ internal object FirewallRuntime {
         engine(context).clearActivity()
         refresh(context)
     }
+
+    @Suppress("DEPRECATION")
+    private fun installedApplications(context: Context): List<ApplicationInfo> =
+        context.packageManager.getInstalledApplications(0)
+
+    private fun ApplicationInfo.hasLegacyExemptUid(): Boolean = uid >= 0 && uid % 100_000 < 10_000
 
     private fun objects(array: JSONArray) = List(array.length(), array::getJSONObject)
 
