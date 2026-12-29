@@ -25,6 +25,7 @@ use crate::netlink::{Log, OWNER, Queue, Queued};
 use crate::ruleset::{
     self, ALLOWED_LOG_GROUP, CLASSIFY_QUEUE, Inputs, LOG_GROUP, SITE_INPUT_QUEUE,
 };
+use crate::sessions::{Principal, Sessions};
 use crate::site::{self, SiteFlow};
 use crate::state::{self, Enforcer, Routes, State, lock};
 use crate::system;
@@ -417,6 +418,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut grants = Store::new(options.grants, socket);
     grants.refresh(|uid| authorized(uid, group));
     let grants = Arc::new(Mutex::new(grants));
+    let sessions = Arc::new(Mutex::new(Sessions::default()));
     let state = State::open(options.firewall, nftables)?;
     let shared: Shared = Arc::new(Mutex::new(state));
 
@@ -446,7 +448,8 @@ pub fn run(options: Options) -> Result<(), String> {
     spawn("timer", {
         let shared = shared.clone();
         let grants = Arc::clone(&grants);
-        move || timer_loop(&shared, &grants, group)
+        let sessions = Arc::clone(&sessions);
+        move || timer_loop(&shared, &grants, &sessions, group)
     });
     crate::linux::notify_ready().map_err(|error| error.to_string())?;
 
@@ -465,9 +468,17 @@ pub fn run(options: Options) -> Result<(), String> {
         let in_flight = Arc::clone(&connections);
         let activity_controls = Arc::clone(&activity_controls);
         let grants = Arc::clone(&grants);
+        let sessions = Arc::clone(&sessions);
         if thread::Builder::new()
             .spawn(move || {
-                serve(&stream, &shared, group, &grants, &activity_controls);
+                serve(
+                    &stream,
+                    &shared,
+                    group,
+                    &grants,
+                    &sessions,
+                    &activity_controls,
+                );
                 in_flight.fetch_sub(1, Ordering::Relaxed);
             })
             .is_err()
@@ -823,12 +834,17 @@ fn allowed_log_loop(mut log: Log, shared: &Shared) -> io::Result<()> {
 
 /// Rolls back unconfirmed remote changes, puts back rules that are gone, follows route changes and forgets
 /// cgroups that are gone.
-fn timer_loop(shared: &Shared, grants: &Mutex<Store>, group: Option<Gid>) -> io::Result<()> {
+fn timer_loop(
+    shared: &Shared,
+    grants: &Mutex<Store>,
+    sessions: &Mutex<Sessions>,
+    group: Option<Gid>,
+) -> io::Result<()> {
     let mut tick: u64 = 0;
     loop {
         thread::sleep(Duration::from_secs(1));
         tick += 1;
-        drop(refresh_grants(grants, group));
+        check_trials(shared, grants, sessions, group);
         let network = tick.is_multiple_of(15).then(|| {
             (
                 system::routes(),
@@ -899,6 +915,30 @@ fn authorized(uid: u32, group: Option<Gid>) -> bool {
     getgrouplist(&name, user.gid).is_ok_and(|groups| groups.contains(&group))
 }
 
+fn check_trials(
+    shared: &Shared,
+    grants: &Mutex<Store>,
+    sessions: &Mutex<Sessions>,
+    group: Option<Gid>,
+) {
+    let store = refresh_grants(grants, group);
+    let sessions = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = lock(shared).revoke_trial(|token, owner| {
+        sessions.valid_for(token, owner, Instant::now())
+            && match owner.grant_generation {
+                Some(generation) => {
+                    generation == store.generation()
+                        && store
+                            .grants_for(owner.uid)
+                            .is_some_and(|grants| grants.contains(&Grant::PolicyManage))
+                }
+                None => authorized(owner.uid, group),
+            }
+    });
+}
+
 fn refresh_grants(grants: &Mutex<Store>, group: Option<Gid>) -> std::sync::MutexGuard<'_, Store> {
     let mut store = grants
         .lock()
@@ -922,6 +962,7 @@ fn serve(
     shared: &Shared,
     group: Option<Gid>,
     grants: &Mutex<Store>,
+    sessions: &Mutex<Sessions>,
     activity_controls: &Mutex<()>,
 ) {
     let timeout = Duration::from_secs(10);
@@ -940,12 +981,24 @@ fn serve(
     } else {
         store.grants_for(uid).cloned().unwrap_or_default()
     };
-    drop(store);
     match request {
         Ok(Incoming::Versioned(request)) => {
             let response = match request {
                 Ok(request) if !scopes.is_empty() => {
-                    api::serve(&mut lock(shared), &scopes, generation, request.operation)
+                    let mut sessions = sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let owner = Principal {
+                        uid,
+                        grant_generation: (!administrator).then_some(generation),
+                    };
+                    let caller = api::Caller {
+                        scopes: &scopes,
+                        generation,
+                        owner,
+                        local: administrator && system::local_caller(pid, uid),
+                    };
+                    api::serve(&mut lock(shared), caller, &mut sessions, request)
                 }
                 Ok(_) => v2::Reply::failure(
                     ErrorCode::PermissionDenied,
@@ -956,6 +1009,7 @@ fn serve(
                     "Invalid versioned firewall request.",
                 ),
             };
+            drop(store);
             let current = refresh_grants(grants, group);
             let unchanged = if administrator {
                 authorized(uid, group)
@@ -974,6 +1028,7 @@ fn serve(
             let _ = control::write_versioned_response(stream, &response);
         }
         request => {
+            drop(store);
             let response = if !administrator {
                 tracing::warn!(uid, "firewall.control.denied");
                 Response::failure(

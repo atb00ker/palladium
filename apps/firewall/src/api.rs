@@ -1,21 +1,57 @@
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use palladium_firewall::contract::v2::{self, ErrorCode, Grant, Operation};
 use serde_json::{Value, json};
 
+use crate::sessions::{Principal, Sessions};
 use crate::state::{Enforcer, State};
+
+pub struct Caller<'a> {
+    pub scopes: &'a BTreeSet<Grant>,
+    pub generation: u64,
+    pub owner: Principal,
+    pub local: bool,
+}
+
+impl Caller<'_> {
+    fn permits(&self, operation: &Operation) -> bool {
+        operation
+            .required_grants()
+            .iter()
+            .all(|grant| self.scopes.contains(grant))
+    }
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> v2::Error {
+    v2::Error {
+        code,
+        message: message.into(),
+    }
+}
+
+fn token<'a>(
+    sessions: &Sessions,
+    candidate: Option<&'a str>,
+    owner: Principal,
+) -> Result<&'a str, v2::Error> {
+    candidate
+        .filter(|candidate| sessions.valid_for(candidate, owner, Instant::now()))
+        .ok_or_else(|| {
+            error(
+                ErrorCode::PermissionDenied,
+                "Open an authorized local firewall session before sending this request.",
+            )
+        })
+}
 
 pub fn serve<E: Enforcer>(
     state: &mut State<E>,
-    scopes: &BTreeSet<Grant>,
-    generation: u64,
-    operation: Operation,
+    caller: Caller<'_>,
+    sessions: &mut Sessions,
+    request: v2::Request,
 ) -> v2::Reply<Value> {
-    if !operation
-        .required_grants()
-        .iter()
-        .all(|grant| scopes.contains(grant))
-    {
+    if !caller.permits(&request.operation) {
         return v2::Reply::failure(
             ErrorCode::PermissionDenied,
             "The caller lacks the grants required for this operation.",
@@ -23,56 +59,140 @@ pub fn serve<E: Enforcer>(
     }
 
     state.expire();
-    let result = match operation {
-        Operation::Capabilities {} => {
-            let mut revisions = json!({});
-            if scopes.contains(&Grant::PolicyRead) {
-                revisions["rules_revision"] = json!(state.rules_revision());
-            }
-            if scopes.contains(&Grant::StatusRead) {
-                revisions["status_revision"] = json!(state.status_revision());
-            }
-            let operations = [
-                ("capabilities", Operation::Capabilities {}),
-                ("status", Operation::Status {}),
-                ("rules", Operation::Rules {}),
-            ]
-            .into_iter()
-            .filter_map(|(name, operation)| {
-                operation
-                    .required_grants()
-                    .iter()
-                    .all(|grant| scopes.contains(grant))
-                    .then_some(name)
-            })
-            .collect::<Vec<_>>();
-            json!({
-                "version": 2,
-                "device": state.api_device(),
-                "permissions": scopes,
-                "grant_generation": format!("{}:grants:{generation}", state.api_epoch()),
-                "workload_kinds": ["application"],
-                "policy_versions": [1],
-                "operations": operations,
-                "revisions": revisions,
-                "cache": {
-                    "enabled": false,
-                    "status_ttl_seconds": 0,
-                    "rules_ttl_seconds": 0,
-                    "activity_ttl_seconds": 0,
-                    "max_memory_mb": 0,
-                    "generation": state.api_epoch(),
-                }
-            })
+    match dispatch(state, caller, sessions, request) {
+        Ok(result) => v2::Reply::success(result),
+        Err(error) => v2::Reply::failure(error.code, error.message),
+    }
+}
+
+fn dispatch<E: Enforcer>(
+    state: &mut State<E>,
+    caller: Caller<'_>,
+    sessions: &mut Sessions,
+    request: v2::Request,
+) -> Result<Value, v2::Error> {
+    let v2::Request {
+        operation, session, ..
+    } = request;
+    let get_token = || token(sessions, session.as_deref(), caller.owner);
+
+    match operation {
+        Operation::Capabilities {} => Ok(capabilities(state, &caller)),
+        Operation::OpenSession {} => sessions
+            .open(caller.owner, caller.generation, Instant::now())
+            .map(|session| json!({"session": session}))
+            .map_err(|message| error(ErrorCode::Unavailable, message)),
+        Operation::CloseSession {} => {
+            let session = get_token()?;
+            sessions.close(session, caller.owner, Instant::now());
+            state
+                .revoke_trial(|candidate, owner| owner != caller.owner || candidate != session)
+                .map_err(|message| error(ErrorCode::Unavailable, message))?;
+            Ok(json!({"closed": true}))
         }
-        Operation::Status {} => state.api_status(),
-        Operation::Rules {} => state.api_rules(scopes.contains(&Grant::DestinationsRead)),
-        _ => {
-            return v2::Reply::failure(
-                ErrorCode::Unsupported,
-                "This operation is unavailable on the current service.",
-            );
+        Operation::Status {} => Ok(state.api_status()),
+        Operation::Rules {} => {
+            Ok(state.api_rules(caller.scopes.contains(&Grant::DestinationsRead)))
         }
-    };
-    v2::Reply::success(result)
+        Operation::Validate {
+            target,
+            expected_revision,
+            expected_incarnation,
+            rule,
+        } => {
+            state.check_revision(&expected_revision)?;
+            match state.app_candidate(target, expected_incarnation.as_deref(), Some(rule)) {
+                Ok(_) => Ok(json!({"can_activate": true})),
+                Err(error) if error.code == ErrorCode::Unsupported => Ok(json!({
+                    "can_activate": false,
+                    "reason": "container_enforcement_unavailable",
+                })),
+                Err(error) => Err(error),
+            }
+        }
+        Operation::Apply {
+            target,
+            expected_revision,
+            expected_incarnation,
+            rule,
+        } => {
+            let token = get_token()?;
+            state.check_revision(&expected_revision)?;
+            let candidate =
+                state.app_candidate(target, expected_incarnation.as_deref(), Some(rule))?;
+            state.api_change(Some(candidate), None, token, caller.owner, caller.local)
+        }
+        Operation::Remove {
+            target,
+            expected_revision,
+            expected_incarnation,
+        } => {
+            let token = get_token()?;
+            state.check_revision(&expected_revision)?;
+            let candidate = state.app_candidate(target, expected_incarnation.as_deref(), None)?;
+            state.api_change(Some(candidate), None, token, caller.owner, caller.local)
+        }
+        Operation::Switch {
+            on,
+            expected_revision,
+        } => {
+            let token = get_token()?;
+            state.check_revision(&expected_revision)?;
+            state.api_change(None, Some(on), token, caller.owner, caller.local)
+        }
+        Operation::Confirm { pending_revision } => {
+            state.api_finish(&pending_revision, get_token()?, caller.owner, true, false)
+        }
+        Operation::Rollback { pending_revision } => state.api_finish(
+            &pending_revision,
+            get_token()?,
+            caller.owner,
+            false,
+            caller.local,
+        ),
+        _ => Err(error(
+            ErrorCode::Unsupported,
+            "This operation is unavailable on the current service.",
+        )),
+    }
+}
+
+fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
+    let mut revisions = json!({});
+    if caller.scopes.contains(&Grant::PolicyRead) {
+        revisions["rules_revision"] = json!(state.rules_revision());
+    }
+    if caller.scopes.contains(&Grant::StatusRead) {
+        revisions["status_revision"] = json!(state.status_revision());
+    }
+    let mut operations = vec!["capabilities", "open_session", "close_session"];
+    if caller.scopes.contains(&Grant::StatusRead) {
+        operations.push("status");
+    }
+    if caller.scopes.contains(&Grant::PolicyRead) {
+        operations.push("rules");
+    }
+    if caller.scopes.contains(&Grant::PolicyManage) {
+        operations.extend([
+            "validate", "apply", "remove", "switch", "confirm", "rollback",
+        ]);
+    }
+    json!({
+        "version": 2,
+        "device": state.api_device(),
+        "permissions": caller.scopes,
+        "grant_generation": format!("{}:grants:{}", state.api_epoch(), caller.generation),
+        "workload_kinds": ["application"],
+        "policy_versions": [1],
+        "operations": operations,
+        "revisions": revisions,
+        "cache": {
+            "enabled": false,
+            "status_ttl_seconds": 0,
+            "rules_ttl_seconds": 0,
+            "activity_ttl_seconds": 0,
+            "max_memory_mb": 0,
+            "generation": state.api_epoch(),
+        }
+    })
 }

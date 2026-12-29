@@ -71,6 +71,8 @@ pub struct Rule {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Capabilities {},
+    OpenSession {},
+    CloseSession {},
     Status {},
     Workloads {},
     Rules {},
@@ -125,7 +127,7 @@ impl Operation {
     pub fn required_grants(&self) -> &'static [Grant] {
         use Grant::*;
         match self {
-            Self::Capabilities {} => &[],
+            Self::Capabilities {} | Self::OpenSession {} | Self::CloseSession {} => &[],
             Self::Status {} => &[StatusRead],
             Self::Workloads {} | Self::Rules {} => &[PolicyRead],
             Self::Export {} => &[PolicyRead, DestinationsRead],
@@ -144,6 +146,8 @@ impl Operation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     version: Version,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     #[serde(flatten)]
     pub operation: Operation,
 }
@@ -152,6 +156,7 @@ impl From<Operation> for Request {
     fn from(operation: Operation) -> Self {
         Self {
             version: Version,
+            session: None,
             operation,
         }
     }

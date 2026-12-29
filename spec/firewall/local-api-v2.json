@@ -177,7 +177,8 @@
         "rule": {
           "mode": "block",
           "sites": []
-        }
+        },
+        "session": "session-manager-1"
       },
       "response": {
         "ok": false,
@@ -193,7 +194,8 @@
       "request": {
         "version": 2,
         "op": "confirm",
-        "pending_revision": "pending-5"
+        "pending_revision": "pending-5",
+        "session": "session-viewer-1"
       },
       "response": {
         "ok": false,
@@ -377,7 +379,8 @@
         "rule": {
           "mode": "block",
           "sites": []
-        }
+        },
+        "session": "session-manager-1"
       },
       "response": {
         "ok": true,
@@ -420,7 +423,8 @@
       "request": {
         "version": 2,
         "op": "confirm",
-        "pending_revision": "pending-5"
+        "pending_revision": "pending-5",
+        "session": "session-manager-1"
       },
       "response": {
         "ok": true,
@@ -492,6 +496,35 @@
             "activity_generation": "activity-1",
             "activity_sequence": "14"
           }
+        }
+      }
+    },
+    {
+      "name": "open_management_session",
+      "actor": "remote_admin",
+      "request": {
+        "version": 2,
+        "op": "open_session"
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "session": "session-manager-1"
+        }
+      }
+    },
+    {
+      "name": "close_management_session",
+      "actor": "remote_admin",
+      "request": {
+        "version": 2,
+        "op": "close_session",
+        "session": "session-manager-1"
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "closed": true
         }
       }
     }
