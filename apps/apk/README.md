@@ -14,6 +14,10 @@ DNS stay under their existing configuration. Domain rules use DNS answers
 visible to the firewall engine. IP addresses and CIDR ranges can be matched
 directly.
 
+The firewall needs broad package visibility to attribute traffic to installed
+apps, including apps without launcher activities. Google Play publication
+would require a declaration for `QUERY_ALL_PACKAGES`.
+
 ## Build and test
 
 Use JDK 21, the Go version in [go.mod](go.mod), and the Android SDK with
