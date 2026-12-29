@@ -128,6 +128,11 @@ impl Inspection {
         if self.id != expected || !identifier(name) || self.image.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let stopped = self.state.pid == 0
+            && matches!(
+                self.state.status.as_str(),
+                "created" | "exited" | "stopped" | "configured"
+            );
         let stamp = digest(&(
             self.id.as_str(),
             self.image,
@@ -140,6 +145,7 @@ impl Inspection {
             display_name: name.to_owned(),
             slot: self.config.labels.and_then(Labels::slot),
             running,
+            stopped,
             stamp,
         })
     }

@@ -5,16 +5,24 @@ mod inventory;
 fn main() -> Result<(), String> {
     use crate::inventory::Mode;
 
+    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --verify-stopped-binding INSTANCE TARGET FULL_ID]";
+    if !rustix::process::geteuid().is_root() {
+        return Err("Only a local administrator can inspect runtime endpoints.".into());
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mode = match args.as_slice() {
         [] => Mode::Once,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
-        _ => return Err("Usage: palladium-inventory [--watch | --stream]".into()),
+        [arg, instance, target, container] if arg == "--verify-stopped-binding" => {
+            Mode::VerifyStopped {
+                instance: instance.to_str().ok_or(USAGE)?,
+                target: target.to_str().ok_or(USAGE)?,
+                container: container.to_str().ok_or(USAGE)?,
+            }
+        }
+        _ => return Err(USAGE.into()),
     };
-    if !rustix::process::geteuid().is_root() {
-        return Err("Only a local administrator can inspect runtime endpoints.".into());
-    }
     inventory::run(mode)
 }
 

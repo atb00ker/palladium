@@ -63,6 +63,23 @@ The watcher checks the configuration and polls for event hints three seconds aft
 
 Runtime responses can include private data. The diagnostic omits socket paths, full runtime IDs, credentials, command lines, environment, addresses, raw labels and mounts from output. Keep snapshots local. A future supervised consumer must recheck the trusted configuration, live endpoint, binding and incarnation at admission, then verify the external guard and placement before startup under [ADR 002](adr/002-container-enforcement.md). A cached observation cannot authorize a launch.
 
+## Verify a stopped binding locally
+
+A local administrator can check an exact configured binding before preparing
+a host-managed guard. Pass the configured instance ID, the opaque target ID
+from the inventory report, and the full runtime ID from the trusted deployment.
+
+```sh
+sudo palladium-inventory --verify-stopped-binding "$PALLADIUM_INSTANCE" "$PALLADIUM_TARGET" "$CONTAINER_ID"
+```
+
+The command takes a fresh snapshot through the configured engine socket and
+checks the binding again against the current configuration. It returns success
+without writing any runtime data to stdout. The selected workload must have
+a stopped lifecycle state and no process. A changed ID or an ambiguous Compose
+slot requires explicit reconciliation. The launcher still needs to verify
+placement, the guard and its own admission immediately before startup.
+
 ## Verification
 
 Run `cargo test --locked -p palladium-inventory` for the Unix socket fixtures and reconciliation tests. A disposable Debian 13 guest with Docker 26.1.5 and Podman 5.4.2 exercised the four local endpoints. The same image and name appeared under four separate targets. The watcher observed rootless Docker start and stop, and loss and restoration of the rootful Podman socket. Running as a non-root account was refused.

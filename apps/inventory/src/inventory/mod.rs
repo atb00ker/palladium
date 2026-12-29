@@ -14,7 +14,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
-use crate::inventory::config::{Config, Instance, Runtime, Slot};
+use crate::inventory::config::{Binding, Config, Instance, Runtime, Slot, full_id, identifier};
 
 const CONFIG: &str = "/etc/palladium/firewall-inventory.json";
 const PERIOD: Duration = Duration::from_secs(30);
@@ -34,6 +34,7 @@ struct Observation {
     display_name: String,
     slot: Option<Slot>,
     running: bool,
+    stopped: bool,
     stamp: String,
 }
 
@@ -67,6 +68,18 @@ impl Instance {
         (self.runtime, &self.id, self.owner_uid, &self.socket)
     }
 
+    fn target_id(&self, key: impl Serialize) -> io::Result<String> {
+        let (runtime, instance, owner, socket) = self.scope();
+        digest(&(
+            "palladium.inventory.v1",
+            runtime,
+            instance,
+            owner,
+            socket,
+            key,
+        ))
+    }
+
     fn workload(
         &self,
         key: impl Serialize,
@@ -74,19 +87,10 @@ impl Instance {
         incarnation: Option<String>,
         reason: &'static str,
     ) -> io::Result<Workload> {
-        let (runtime, instance, owner, socket) = self.scope();
-        let id = digest(&(
-            "palladium.inventory.v1",
-            runtime,
-            instance,
-            owner,
-            socket,
-            key,
-        ))?;
         Ok(Workload {
             target: Target {
                 kind: "container",
-                id,
+                id: self.target_id(key)?,
             },
             instance: self.id.clone(),
             runtime: self.runtime,
@@ -108,18 +112,8 @@ impl Instance {
         let mut claimed = BTreeSet::new();
         for binding in &self.bindings {
             let exact = rows.iter().find(|row| row.id == binding.container_id);
-            let verified = match &binding.compose {
-                None => exact,
-                Some(slot) => exact.filter(|row| {
-                    row.slot.as_ref() == Some(slot)
-                        && rows
-                            .iter()
-                            .filter(|other| other.slot.as_ref() == Some(slot))
-                            .count()
-                            == 1
-                }),
-            };
-            let key = ("bound", &binding.deployment, &binding.compose);
+            let verified = exact.filter(|row| binding.matches_slot(row, rows));
+            let key = binding.target_key();
             if let Some(row) = verified {
                 claimed.insert(&row.id);
                 result.push(self.live(key, row, epoch, true)?);
@@ -145,6 +139,25 @@ impl Instance {
         Ok(result)
     }
 
+    fn verifies_stopped(
+        &self,
+        target: &str,
+        container: &str,
+        rows: &[Observation],
+    ) -> io::Result<bool> {
+        let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|binding| binding.container_id == container)
+        else {
+            return Ok(false);
+        };
+        Ok(self.target_id(binding.target_key())? == target
+            && rows
+                .iter()
+                .any(|row| row.id == container && row.stopped && binding.matches_slot(row, rows)))
+    }
+
     fn live(
         &self,
         key: impl Serialize,
@@ -164,6 +177,23 @@ impl Instance {
             "first_packet_unverified"
         };
         self.workload(key, &row.display_name, incarnation, reason)
+    }
+}
+
+impl Binding {
+    fn target_key(&self) -> impl Serialize + '_ {
+        ("bound", &self.deployment, &self.compose)
+    }
+
+    fn matches_slot(&self, row: &Observation, observations: &[Observation]) -> bool {
+        self.compose.as_ref().is_none_or(|slot| {
+            row.slot.as_ref() == Some(slot)
+                && observations
+                    .iter()
+                    .filter(|other| other.slot.as_ref() == Some(slot))
+                    .count()
+                    == 1
+        })
     }
 }
 
@@ -306,13 +336,38 @@ async fn inspect(watch: bool) -> io::Result<()> {
     }
 }
 
-pub(crate) enum Mode {
+async fn verify_stopped_binding(instance: &str, target: &str, container: &str) -> io::Result<()> {
+    let invalid = || io::Error::from(io::ErrorKind::PermissionDenied);
+    if !identifier(instance) || !full_id(target) || !full_id(container) {
+        return Err(invalid());
+    }
+    let configured = || {
+        Config::read(Path::new(CONFIG))?
+            .instances
+            .into_iter()
+            .find(|entry| entry.id == instance)
+            .ok_or_else(invalid)
+    };
+    let approved = configured()?;
+    let snapshot = runtime::snapshot(&approved).await?;
+    if !approved.verifies_stopped(target, container, &snapshot.rows)? || approved != configured()? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) enum Mode<'a> {
     Once,
     Watch,
     Stream,
+    VerifyStopped {
+        instance: &'a str,
+        target: &'a str,
+        container: &'a str,
+    },
 }
 
-pub(crate) fn run(mode: Mode) -> Result<(), String> {
+pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -321,6 +376,11 @@ pub(crate) fn run(mode: Mode) -> Result<(), String> {
         Mode::Once => runtime.block_on(inspect(false)),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run()),
+        Mode::VerifyStopped {
+            instance,
+            target,
+            container,
+        } => runtime.block_on(verify_stopped_binding(instance, target, container)),
     };
     result.map_err(|error| {
         format!(
