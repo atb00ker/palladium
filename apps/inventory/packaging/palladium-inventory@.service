@@ -1,0 +1,28 @@
+[Unit]
+Description=Palladium local container inventory
+CollectMode=inactive-or-failed
+PartOf=palladium-inventory.socket
+
+[Service]
+ExecStart=/usr/bin/palladium-inventory --stream
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Connecting to user-owned sockets requires overriding their access mode.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/run/user
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+# RestrictSUIDSGID would disable the openat2 checks used to pin runtime sockets.
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

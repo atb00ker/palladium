@@ -80,8 +80,11 @@ fi
 /usr/bin/palladiumctl
 /usr/bin/palladium-firewalld
 /usr/bin/palladium-firewall-web
+/usr/bin/palladium-inventory
 /usr/lib/systemd/system/palladium-firewalld.service
 /usr/lib/systemd/system/palladium-firewall-web.service
+/usr/lib/systemd/system/palladium-inventory.socket
+/usr/lib/systemd/system/palladium-inventory@.service
 /usr/lib/sysusers.d/palladium.conf
 /usr/lib/sysusers.d/palladium-web.conf
 /usr/share/doc/palladium-firewall/NOTICE
@@ -97,8 +100,11 @@ fi
 /usr/bin/palladiumctl
 /usr/bin/palladium-firewalld
 /usr/bin/palladium-firewall-web
+/usr/bin/palladium-inventory
 /usr/lib/systemd/system/palladium-firewalld.service
 /usr/lib/systemd/system/palladium-firewall-web.service
+/usr/lib/systemd/system/palladium-inventory.socket
+/usr/lib/systemd/system/palladium-inventory@.service
 /usr/lib/sysusers.d/palladium.conf
 /usr/lib/sysusers.d/palladium-web.conf
 /usr/share/doc/palladium-firewall/NOTICE

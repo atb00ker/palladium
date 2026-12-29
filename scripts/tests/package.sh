@@ -44,8 +44,16 @@ check_web_disabled() {
   test ! -e /etc/systemd/system/multi-user.target.wants/palladium-firewall-web.service
 }
 
+check_inventory() {
+  [[ "$(stat -c '%u:%g %a' /usr/bin/palladium-inventory)" == "0:0 755" ]]
+  test -f /usr/lib/systemd/system/palladium-inventory.socket
+  test -f /usr/lib/systemd/system/palladium-inventory@.service
+  test ! -e /run/palladium-inventory.sock
+}
+
 install_package "$helper"
 check_web_disabled
+check_inventory
 test -x /usr/lib/palladium/apply
 test -x /usr/bin/palladium-firewalld
 getent group palladium >/dev/null
@@ -61,6 +69,7 @@ install_package "$package"
 [[ "$(basename "$package")" == palladium[-_]"$(installed_version)"[-_]* ]]
 install_package "$package"
 check_web_disabled
+check_inventory
 
 for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium /usr/bin/palladium-firewalld /usr/bin/palladium-firewall-web; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
@@ -95,6 +104,9 @@ if grep -qE "dca\.app\.failed|panicked|error while loading" /tmp/window.log; the
 fi
 
 remove_package
+test ! -e /usr/bin/palladium-inventory
+test ! -e /usr/lib/systemd/system/palladium-inventory.socket
+test ! -e /usr/lib/systemd/system/palladium-inventory@.service
 test ! -e /usr/lib/palladium/apply
 test ! -e /usr/bin/palladium-firewalld
 test ! -e /usr/bin/palladium-firewall-web
