@@ -93,7 +93,10 @@ byId("logout").addEventListener("click", async () => {
     await request("auth/logout", {}, current.csrf);
     view(null);
   } catch {
-    view(null, "Sign-out could not be confirmed. Close this browser session or sign in again to retry.");
+    view(
+      null,
+      "Sign-out could not be confirmed. Close this browser session or sign in again to retry."
+    );
   }
 });
 byId("disable").addEventListener("click", () => byId("shutdown").showModal());
