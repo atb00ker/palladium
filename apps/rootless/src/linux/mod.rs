@@ -1,0 +1,84 @@
+mod broker;
+mod isolation;
+mod peer;
+mod protocol;
+mod runtime;
+mod store;
+
+use std::ffi::OsString;
+
+use serde::{Deserialize, Serialize};
+
+const ROOT: &str = "/run/palladium-rootless";
+const WRAPPER: &str = "/usr/lib/palladium/palladium-rootless";
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("Unsupported rootless runtime operation.")]
+    Operation,
+    #[error("The rootless admission peer could not be verified.")]
+    Peer,
+    #[error("The host assignment or one-use approval is missing or stale.")]
+    Approval,
+    #[error("The workload requires an unsupported isolation configuration.")]
+    Isolation,
+    #[error("The initial process is outside its approved placement.")]
+    Placement,
+    #[error("The unprivileged runtime command failed.")]
+    Runtime,
+    #[error("A required local resource is unavailable: {0}.")]
+    Io(#[from] std::io::Error),
+    #[error("A required local resource is unavailable ({0}): {1}.")]
+    Resource(&'static str, std::io::Error),
+    #[error(transparent)]
+    Guard(#[from] palladium_firewall_guard::Error),
+    #[error(transparent)]
+    Oci(#[from] palladium_firewall_oci::Error),
+}
+
+impl Error {
+    fn resource(self, name: &'static str) -> Self {
+        match self {
+            Self::Io(error) => Self::Resource(name, error),
+            error => error,
+        }
+    }
+}
+
+impl From<rustix::io::Errno> for Error {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Engine {
+    Docker,
+    Podman,
+}
+
+fn full_id(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn owner(uid: u32) -> bool {
+    !matches!(uid, 0 | 65534 | u32::MAX)
+}
+
+pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
+    let args: Vec<_> = args
+        .iter()
+        .map(|arg| arg.to_str().ok_or(Error::Operation))
+        .collect::<Result<_, _>>()?;
+    match args.as_slice() {
+        ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
+        [action @ ("install" | "arm" | "disarm" | "retire"), uid, id] => {
+            broker::admin(action, uid.parse().map_err(|_| Error::Operation)?, id)
+        }
+        _ => runtime::wrap(&args),
+    }
+}

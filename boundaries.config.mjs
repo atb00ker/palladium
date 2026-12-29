@@ -69,6 +69,22 @@ export default {
       ],
     },
     {
+      name: "firewall-rootless-approved-only",
+      severity: "error",
+      comment: "Rootless OCI admission is outside the firewall service and inventory",
+      from: "palladium-rootless",
+      only: [
+        "palladium-firewall",
+        "palladium-firewall-guard",
+        "palladium-firewall-oci",
+        "rustix",
+        "serde",
+        "serde_json",
+        "sha2",
+        "thiserror",
+      ],
+    },
+    {
       name: "firewall-service-approved-only",
       severity: "error",
       comment: "The privileged firewall service may reach platform adapters and local storage",
