@@ -41,7 +41,15 @@ A local server can create a restricted session with `open_scoped_session` and a 
 
 ## Workloads and Changes
 
-If configured, the Linux daemon supervises the local `palladium-inventory --stream` binary over an inherited Unix stream. Only a fixed root-owned executable can supply the feed. Sequence gaps, an invalid frame, a missing heartbeat, or child exit discard its live references. The `workloads` and `rules` responses include an inventory revision when a current snapshot is available. The response omits engine socket paths and raw runtime identifiers.
+When configured, the installed Linux daemon reads the inventory worker's
+versioned feed from a root-owned Unix socket accessible only to root. The
+worker runs in a separate sandbox so it can reach selected rootless runtimes.
+A manual installation without the systemd socket unit can still use the
+fixed root-owned `palladium-inventory --stream` binary over an inherited Unix
+stream. Sequence gaps, invalid frames, missing heartbeats or a disconnected
+feed discard its live references. The `workloads` and `rules` responses include
+an inventory revision when a current snapshot is available. The response
+omits engine socket paths and raw runtime identifiers.
 
 A target is a typed, device-local identifier. The container inventory projects the runtime, owner, display name and current incarnation separately. A name, address or runtime event alone does not establish a binding. Rule reads include saved mode, effective mode and coverage. Status reports enforcement and any reason for degraded availability. Rules, workload inventory and status share revision markers so clients can detect a change between reads. An unavailable or unsupported workload cannot report active protection.
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Palladium local container inventory socket
+DefaultDependencies=no
+After=local-fs.target
+Before=shutdown.target
+Conflicts=shutdown.target
+PartOf=palladium-firewalld.service
+
+[Socket]
+ListenStream=/run/palladium-inventory.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes

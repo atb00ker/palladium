@@ -2,7 +2,16 @@
 
 [Palladium's inventory diagnostic](../apps/inventory/src/main.rs) reads Docker and Podman on the current machine. It lists running and stopped workloads, tracks replacements and reports which ones match a local administrator's binding. It never writes to the runtime, applies rules or reports active protection. It works independently of the firewall daemon and web access.
 
-Build it from the workspace with `cargo build --locked -p palladium-inventory`. This is a separate diagnostic binary. Installation in server packages belongs to [#142](https://github.com/atb00ker/palladium/issues/142).
+The native desktop and helper packages install the diagnostic and a root-only
+local inventory socket. Palladium starts the socket when the firewall service
+starts. It opens no TCP port. The inventory worker reads the selected runtime
+sockets inside a separate systemd sandbox. The firewall service continues to
+hide home directories and `/run/user` from its own processes. The worker has
+read-only access to `/run/user` for explicitly configured rootless sockets and
+cannot reach the owners' home directories.
+
+To build the diagnostic independently, run
+`cargo build --locked -p palladium-inventory`.
 
 ## Choose local endpoints
 
@@ -66,3 +75,19 @@ Runtime responses can include private data. The diagnostic omits socket paths, f
 ## Verification
 
 Run `cargo test --locked -p palladium-inventory` for the Unix socket fixtures and reconciliation tests. A disposable Debian 13 guest with Docker 26.1.5 and Podman 5.4.2 exercised the four local endpoints. The same image and name appeared under four separate targets. The watcher observed rootless Docker start and stop, and loss and restoration of the rootful Podman socket. Running as a non-root account was refused.
+
+To check the installed service boundary in a disposable systemd guest, start
+rootless Docker and Podman under one test account. Create one running
+container with the same name in each engine and configure both exact IDs as
+bindings. Start `palladium-firewalld.service`, then run this check with the
+test account and workload name.
+
+```sh
+sudo python3 scripts/tests/inventory-socket.py verifier pd142-inventory
+```
+
+The check exercises the actual read-only worker, root-only feed, runtime
+separation, socket shutdown and reconnect. It confirms the daemon does not
+see the user runtime socket from its own mount namespace, and its firewall
+state stays stable when the feed is stopped. A restored feed issues fresh
+live incarnations.

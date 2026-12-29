@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use palladium_firewall::contract::MAX_REQUEST;
 use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
 use serde::Deserialize;
@@ -16,6 +17,8 @@ use serde_json::{Value, json};
 
 use crate::sessions::new_token;
 
+const INVENTORY_SOCKET: &str = "/run/palladium-inventory.sock";
+const INVENTORY_UNIT: &str = "/usr/lib/systemd/system/palladium-inventory.socket";
 const INVENTORY_BIN: &str = "/usr/bin/palladium-inventory";
 const INVENTORY_CONFIG: &str = "/etc/palladium/firewall-inventory.json";
 const WATCH_DEADLINE: Duration = Duration::from_secs(30);
@@ -359,7 +362,7 @@ impl Inventory {
         let mut previous_error = None;
         loop {
             if Path::new(INVENTORY_CONFIG).exists() {
-                let error = self.run(INVENTORY_BIN).err().map(|error| error.kind());
+                let error = self.connect().err().map(|error| error.kind());
                 if error != previous_error
                     && let Some(kind) = error
                 {
@@ -372,6 +375,37 @@ impl Inventory {
             *self.lock() = None;
             thread::sleep(Duration::from_secs(3));
         }
+    }
+
+    fn connect(&self) -> io::Result<()> {
+        let path = Path::new(INVENTORY_SOCKET);
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && !Path::new(INVENTORY_UNIT).exists() =>
+            {
+                return self.run(INVENTORY_BIN);
+            }
+            Err(error) => return Err(error),
+        };
+        let invalid = || io::Error::other("the local inventory socket is not root-only");
+        if !metadata.file_type().is_socket() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0
+        {
+            return Err(invalid());
+        }
+        let socket = UnixStream::connect(path)?;
+        if getsockopt(&socket, PeerCredentials)?.uid() != 0 {
+            return Err(invalid());
+        }
+        let mut stream = Stream::new(new_token()?);
+        self.receive(
+            &mut stream,
+            BufReader::new(TimedInput {
+                stream: socket,
+                deadline: Instant::now() + WATCH_DEADLINE,
+            }),
+        )
     }
 
     fn run(&self, program: impl AsRef<Path>) -> io::Result<()> {
@@ -413,7 +447,7 @@ impl Inventory {
                 .read_until(b'\n', &mut line)?
                 == 0
             {
-                return Ok(());
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
             if line.len() as u64 > MAX_REQUEST || !line.ends_with(b"\n") {
                 return Err(invalid_frame());
