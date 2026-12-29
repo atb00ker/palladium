@@ -32,3 +32,29 @@ fn the_window_gets_no_file_shell_or_dialog_permission() {
         json!(["core:default", "core:window:allow-destroy"])
     );
 }
+
+#[test]
+fn the_windows_window_can_run_only_its_registered_commands() {
+    let capability = read("capabilities/windows-firewall.json");
+    assert_eq!(capability["platforms"], json!(["windows"]));
+    assert_eq!(capability["windows"], json!(["main"]));
+    assert!(capability.get("remote").is_none());
+    assert_eq!(capability["permissions"], json!(["allow-windows-firewall"]));
+
+    let permission = include_str!("../acl/windows.toml");
+    assert!(permission.contains("identifier = \"allow-windows-firewall\""));
+    let names = permission
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","));
+    let handlers = include_str!("../src/main.rs").lines().filter_map(|line| {
+        let command = line.trim().strip_prefix("windows::")?.strip_suffix(',')?;
+        command.rsplit("::").next()
+    });
+    assert!(names.eq(handlers));
+}
+
+#[test]
+fn the_windows_window_starts_under_the_callers_token() {
+    let manifest = include_str!("../windows-app-manifest.xml");
+    assert!(manifest.contains("requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\""));
+}

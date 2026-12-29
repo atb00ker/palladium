@@ -205,6 +205,17 @@ pub(crate) fn running_pid() -> io::Result<u32> {
     Ok(status.dwProcessId)
 }
 
+/// Queries the local service registration without starting or changing the service.
+pub fn is_service_installed() -> io::Result<bool> {
+    match service_status() {
+        Ok(_) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.cast_signed()) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Refuses offline maintenance unless the registered firewall service stopped or is absent.
 pub fn require_service_stopped() -> io::Result<()> {
     match service_status() {

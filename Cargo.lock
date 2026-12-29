@@ -2568,12 +2568,16 @@ version = "0.1.0"
 dependencies = [
  "palladium-assistant",
  "palladium-domain",
+ "palladium-firewall",
+ "palladium-firewall-windows-control",
  "palladium-host",
  "palladium-native",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

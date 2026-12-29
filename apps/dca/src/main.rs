@@ -1,8 +1,14 @@
-//! Palladium for Linux: the web app in a Tauri 2 window. It runs as the normal user. Changes go
-//! through the root helper, which checks everything again.
+//! Palladium in a Tauri 2 window under the person's account. System changes go through the
+//! platform service or helper, which checks them again.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(target_os = "linux")]
 mod assistant;
+#[cfg(target_os = "linux")]
 mod commands;
+#[cfg(windows)]
+mod windows;
 
 use tracing_subscriber::EnvFilter;
 
@@ -11,8 +17,17 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let result = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    let result = register_commands(builder).run(tauri::generate_context!());
+    if let Err(error) = result {
+        tracing::error!(error = %error, "dca.app.failed");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder
         .manage(std::sync::Arc::new(
             palladium_assistant::Assistant::default(),
         ))
@@ -46,9 +61,16 @@ fn main() {
             assistant::stop_assistant,
             assistant::reset_assistant,
         ])
-        .run(tauri::generate_context!());
-    if let Err(error) = result {
-        tracing::error!(error = %error, "dca.app.failed");
-        std::process::exit(1);
-    }
+}
+
+#[cfg(windows)]
+fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder.invoke_handler(tauri::generate_handler![
+        windows::firewall_snapshot,
+        windows::firewall_activity,
+        windows::firewall_change,
+        windows::dialogs::firewall_pick_executable,
+        windows::dialogs::firewall_export_rules,
+        windows::dialogs::firewall_import_rules,
+    ])
 }

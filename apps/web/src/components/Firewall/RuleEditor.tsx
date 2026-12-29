@@ -14,26 +14,35 @@ export default function RuleEditor({
   app,
   name,
   rule,
+  isWindows = false,
+  onRemove,
 }: {
   app: string;
   name: string;
   rule?: FirewallRule;
+  isWindows?: boolean;
+  onRemove?: () => void;
 }) {
-  const { change, isBusy } = useFirewall();
+  const { change, isBusy, snapshot } = useFirewall();
   const [mode, setMode] = useState(rule?.mode ?? "allow");
   const [sites, setSites] = useState(rule?.sites?.join("\n") ?? "");
   const [review, setReview] = useState<FirewallRule | null>(null);
+  const isLocked =
+    isBusy ||
+    (isWindows && snapshot?.status.kind === "available" && snapshot.status.pending !== undefined);
   const addresses = Array.from(new Set(sites.split(/[\s,]+/).filter(Boolean)));
   const usesSites = mode === "limit" || mode === "except";
   const changed =
+    (isWindows && !rule) ||
     mode !== (rule?.mode ?? "allow") ||
     (usesSites && addresses.join(",") !== (rule?.sites ?? []).join(","));
+  const canReview = !isLocked && changed && (!usesSites || addresses.length > 0);
   return (
     <form
       className="card flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        setReview({ ...rule, app, mode, sites: usesSites ? addresses : [] });
+        if (canReview) setReview({ ...rule, app, mode, sites: usesSites ? addresses : [] });
       }}
     >
       <label className="flex flex-col gap-1">
@@ -41,14 +50,16 @@ export default function RuleEditor({
         <select
           className="field max-w-sm"
           value={mode}
-          disabled={isBusy}
+          disabled={isLocked}
           onChange={(event) => setMode(event.target.value as FirewallMode)}
         >
-          {Object.entries(MODES).map(([key, title]) => (
-            <option key={key} value={key}>
-              {title}
-            </option>
-          ))}
+          {Object.entries(MODES)
+            .filter(([key]) => !isWindows || key !== "except")
+            .map(([key, title]) => (
+              <option key={key} value={key}>
+                {title}
+              </option>
+            ))}
         </select>
       </label>
       {usesSites && (
@@ -61,32 +72,25 @@ export default function RuleEditor({
             rows={4}
             maxLength={8192}
             required
-            disabled={isBusy}
+            disabled={isLocked}
             onChange={(event) => setSites(event.target.value)}
           />
-          <span className="hint">
-            {mode === "limit"
-              ? "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are allowed."
-              : "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are blocked."}
-          </span>
+          <span className="hint">{sitesHint(mode, isWindows)}</span>
         </label>
       )}
       <p className="hint">Local and private network access stays available.</p>
-      <Button
-        type="submit"
-        className="self-start"
-        disabled={isBusy || !changed || (usesSites && !addresses.length)}
-      >
-        Review Change
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" disabled={!canReview}>
+          Review Change
+        </Button>
+        {isWindows && rule && (
+          <RemoveRule app={app} name={name} disabled={isLocked} onRemove={onRemove} />
+        )}
+      </div>
       {review && (
         <ConfirmDialog
           title={`Change Internet Access for ${name}?`}
-          description={
-            review.sites?.length
-              ? `${MODES[review.mode]} · ${review.sites.join(", ")}`
-              : MODES[review.mode]
-          }
+          description={[MODES[review.mode], review.sites?.join(", ")].filter(Boolean).join(" · ")}
           action="Apply Rule"
           isLocked={isBusy}
           onClose={() => setReview(null)}
@@ -96,5 +100,51 @@ export default function RuleEditor({
         />
       )}
     </form>
+  );
+}
+
+function sitesHint(mode: FirewallMode, isWindows: boolean) {
+  if (isWindows)
+    return "Enter one domain, IP address, or CIDR range per line. Sites sharing an IP address can share access.";
+  return mode === "limit"
+    ? "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are allowed."
+    : "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are blocked.";
+}
+
+function RemoveRule({
+  app,
+  name,
+  disabled,
+  onRemove,
+}: {
+  app: string;
+  name: string;
+  disabled: boolean;
+  onRemove?: () => void;
+}) {
+  const { isBusy, change } = useFirewall();
+  const [removing, setRemoving] = useState(false);
+  return (
+    <>
+      <Button variant="white" disabled={disabled} onClick={() => setRemoving(true)}>
+        Remove Rule
+      </Button>
+      {removing && (
+        <ConfirmDialog
+          title={`Remove Firewall Rule for ${name}?`}
+          description="Palladium will stop restricting this application’s internet access."
+          action="Remove Rule"
+          cancel="Cancel"
+          isLocked={isBusy}
+          onClose={() => setRemoving(false)}
+          onConfirm={() => {
+            void change({ op: "remove", app }).then((saved) => {
+              setRemoving(false);
+              if (saved) onRemove?.();
+            });
+          }}
+        />
+      )}
+    </>
   );
 }

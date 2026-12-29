@@ -5,10 +5,25 @@ import { AppRouter } from "@web/routes";
 import { ActivityProvider } from "@web/state/ActivityProvider";
 import { AssistantProvider } from "@web/state/AssistantProvider";
 import { FirewallProvider } from "@web/state/FirewallProvider";
-import { ProfilesProvider } from "@web/state/ProfilesProvider";
+import { ProfilesProvider, useProfiles } from "@web/state/ProfilesProvider";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
+
+function Desktop() {
+  const { isPractice } = useProfiles();
+  return (
+    <FirewallProvider isPractice={isPractice}>
+      <ActivityProvider>
+        <AssistantProvider>
+          <Layout>
+            <AppRouter />
+          </Layout>
+        </AssistantProvider>
+      </ActivityProvider>
+    </FirewallProvider>
+  );
+}
 
 const container = document.getElementById("root");
 if (container) {
@@ -17,15 +32,7 @@ if (container) {
       <BrowserRouter>
         <ErrorBoundary>
           <ProfilesProvider>
-            <FirewallProvider>
-              <ActivityProvider>
-                <AssistantProvider>
-                  <Layout>
-                    <AppRouter />
-                  </Layout>
-                </AssistantProvider>
-              </ActivityProvider>
-            </FirewallProvider>
+            <Desktop />
           </ProfilesProvider>
         </ErrorBoundary>
       </BrowserRouter>

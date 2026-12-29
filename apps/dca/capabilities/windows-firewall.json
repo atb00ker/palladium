@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "windows-firewall",
+  "description": "The firewall commands for Palladium's Windows window.",
+  "windows": ["main"],
+  "permissions": ["allow-windows-firewall"],
+  "platforms": ["windows"]
+}

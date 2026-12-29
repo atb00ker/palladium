@@ -102,5 +102,12 @@ export default {
       from: "palladium-dca",
       to: NETWORK,
     },
+    {
+      name: "desktop-no-windows-enforcement",
+      severity: "error",
+      comment: "The Windows desktop reaches the firewall through its authenticated control adapter",
+      from: "palladium-dca",
+      to: ["palladium-firewall-windows"],
+    },
   ],
 };

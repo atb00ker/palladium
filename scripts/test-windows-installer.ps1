@@ -1,0 +1,209 @@
+# Run as administrator on a disposable Windows VM with no existing Palladium installation.
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)] [string] $FirstInstaller,
+  [Parameter(Mandatory)] [string] $UpgradeInstaller,
+  [Parameter(Mandatory)] [string] $BrokenInstaller,
+  [Parameter(Mandatory)] [string] $UpgradeVersion
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+. "$PSScriptRoot/windows-wfp-smoke.ps1"
+
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'Run this test in an elevated PowerShell on a disposable Windows VM.'
+}
+
+$serviceName = 'PalladiumFirewall'
+$installPath = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Palladium'
+$statePath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PalladiumFirewall'
+$desktop = Join-Path $installPath 'palladium.exe'
+$firewall = Join-Path $installPath 'palladium-firewalld.exe'
+$uninstaller = Join-Path $installPath 'palladium-uninstall.exe'
+$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Palladium.lnk'
+$registration = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Palladium'
+$system = [Environment]::SystemDirectory
+$initialService = Get-Service -Name $serviceName -ErrorAction Ignore
+if ($initialService -or (Test-Path -LiteralPath $statePath) -or (Test-Path -LiteralPath $installPath) -or
+    (Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $shortcut)) {
+  throw 'Palladium is already present. Use a disposable VM with no existing Palladium files or settings.'
+}
+
+function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDirectory) {
+  $program = (Get-Item -LiteralPath $Path).FullName
+  $arguments = if ($InstallDirectory) { "/S /D=$InstallDirectory" } else { '/S' }
+  $setup = Start-Process -FilePath $program -ArgumentList $arguments -Wait -PassThru
+  Assert-Check "$(Split-Path -Leaf $program) exited with $Expected (got $($setup.ExitCode))" ($setup.ExitCode -eq $Expected)
+}
+
+function Invoke-Firewall {
+  $output = & $firewall @args 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) { throw "palladium-firewalld $($args -join ' '): $($output.Trim())" }
+  $output.Trim()
+}
+
+function Set-Policy {
+  Invoke-Firewall @args | Out-Null
+  $status = Invoke-Firewall status --json | ConvertFrom-Json
+  if ($null -ne $status.pending) {
+    Invoke-Firewall confirm | Out-Null
+    $status = Invoke-Firewall status --json | ConvertFrom-Json
+  }
+  Assert-Check 'the change was confirmed' ($null -eq $status.pending)
+}
+
+function Assert-Installation([string] $Version) {
+  $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+  Assert-Check 'the installed SCM service is running as LocalSystem with an exact quoted path' (
+    $service.State -eq 'Running' -and $service.ProcessId -gt 0 -and $service.StartName -eq 'LocalSystem' -and
+    $service.StartMode -eq 'Auto' -and $service.PathName -ceq ('"{0}" service' -f $firewall)
+  )
+  Assert-Check 'the service depends on BFE' ('BFE' -in (Get-Service $serviceName).ServicesDependedOn.Name)
+  $metadata = Get-ItemProperty -LiteralPath $registration
+  Assert-Check "Installed apps reports Palladium $Version" (
+    $metadata.DisplayVersion -eq $Version -and $metadata.InstallLocation -ceq $installPath -and
+    $metadata.UninstallString -ceq ('"{0}"' -f $uninstaller)
+  )
+  Assert-Check 'desktop and uninstall executables are present' (
+    (Test-Path -LiteralPath $desktop -PathType Leaf) -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)
+  )
+  $shell = New-Object -ComObject 'WScript.Shell'
+  Assert-Check 'the common Start menu points to the installed desktop' (
+    (Test-Path -LiteralPath $shortcut -PathType Leaf) -and $shell.CreateShortcut($shortcut).TargetPath -ieq $desktop
+  )
+  Assert-Check 'administrative setup did not auto-launch the desktop' (-not (Get-Process -Name 'palladium' -ErrorAction Ignore))
+  $service.ProcessId
+}
+
+function Assert-Policy {
+  $status = Invoke-Firewall status --json | ConvertFrom-Json
+  Assert-Check 'the same configured rule is enforcing' (
+    $status.on -and $status.enforcing -and $status.apps -eq 1 -and
+    (Invoke-Firewall list) -ceq $savedRule -and (Get-FileHash -LiteralPath $policyFile).Hash -eq $policyHash
+  )
+  $filters = @(Select-Persistent (Select-Filters (Read-Wfp)))
+  $layers = $filters | ForEach-Object { ([string]$_.layerKey).Trim('{}') }
+  Assert-Check 'Palladium owns persistent IPv4 and IPv6 filters' (
+    'FWPM_LAYER_ALE_AUTH_CONNECT_V4' -in $layers -and 'FWPM_LAYER_ALE_AUTH_CONNECT_V6' -in $layers
+  )
+  Assert-Block $application $allowedV4 'the saved app rule blocks an IPv4 connection'
+}
+
+$scratch = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "palladium-install-$([Guid]::NewGuid())")
+try {
+  $initial = Read-Wfp
+  Assert-Removed $initial
+  $windowsFilters = @(Read-WindowsFilters $initial)
+  Assert-Check 'Windows Firewall owns persistent filters before installation' ($windowsFilters.Count -gt 0)
+
+  # A junction at the fixed destination must never direct administrative file writes elsewhere.
+  $redirect = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'redirected files')
+  New-Item -ItemType Junction -Path $installPath -Target $redirect.FullName | Out-Null
+  try {
+    Invoke-Setup $FirstInstaller 1
+    Assert-Check 'the installer refused a redirected install root' (
+      @(Get-ChildItem -LiteralPath $redirect.FullName -Force).Count -eq 0 -and
+      -not (Get-Service -Name $serviceName -ErrorAction Ignore)
+    )
+  } finally {
+    [IO.Directory]::Delete($installPath)
+  }
+
+  $foreignPath = '"{0}\cmd.exe" /c exit 0' -f $system
+  $foreign = New-Service -Name $serviceName -BinaryPathName $foreignPath -StartupType Manual
+  $foreign.Dispose()
+  try {
+    Invoke-Setup $FirstInstaller 1
+    $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    Assert-Check 'an unrelated service using the name was left alone' (
+      $service.PathName -ceq $foreignPath -and $service.State -eq 'Stopped' -and
+      -not (Test-Path -LiteralPath $installPath)
+    )
+  } finally {
+    & "$system/sc.exe" delete $serviceName | Out-Null
+    Assert-Check 'the foreign service fixture was removed' ($LASTEXITCODE -eq 0)
+  }
+
+  # A first payload may fail both to start and to run its own cleanup. A later
+  # installer needs enough protected metadata to identify and repair this copy.
+  Invoke-Setup $BrokenInstaller 1
+  $failed = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+  Assert-Check 'the failed first install left a repairable service and uninstall entry' (
+    $failed.State -eq 'Stopped' -and $failed.PathName -ceq ('"{0}" service' -f $firewall) -and
+    (Get-ItemProperty -LiteralPath $registration).UninstallString -ceq ('"{0}"' -f $uninstaller) -and
+    (Test-Path -LiteralPath $uninstaller -PathType Leaf)
+  )
+  Assert-Removed (Read-Wfp)
+
+  Invoke-Setup $FirstInstaller -InstallDirectory $redirect.FullName
+  Assert-Check 'the setup directory cannot be redirected from the command line' (
+    @(Get-ChildItem -LiteralPath $redirect.FullName -Force).Count -eq 0
+  )
+  $firstProcess = Assert-Installation '0.0.0'
+  $fresh = Invoke-Firewall status --json | ConvertFrom-Json
+  Assert-Check 'enforcement is off on a clean installation' (-not $fresh.on -and -not $fresh.enforcing -and $fresh.apps -eq 0)
+
+  $application = Join-Path $scratch.FullName 'blocked-client.exe'
+  Copy-Item -LiteralPath "$system/curl.exe" -Destination $application
+  Assert-Connect $application $allowedV4 'the app reaches the pinned IPv4 destination before blocking'
+  Set-Policy block $application
+  Set-Policy on
+  $savedRule = Invoke-Firewall list
+  Assert-Check 'the saved rule names the test executable' (($savedRule | ConvertFrom-Json).apps[0].app -ieq $application)
+  $policyFile = Join-Path $statePath 'firewall.json'
+  $policyHash = (Get-FileHash -LiteralPath $policyFile).Hash
+  $firstBinary = (Get-FileHash -LiteralPath $firewall).Hash
+  Assert-Policy
+
+  Invoke-Setup $BrokenInstaller 1
+  $restoredProcess = Assert-Installation '0.0.0'
+  Assert-Check 'a failed replacement restarted the original service binary' (
+    $restoredProcess -ne $firstProcess -and (Get-FileHash -LiteralPath $firewall).Hash -eq $firstBinary
+  )
+  Assert-Policy
+
+  Invoke-Setup $UpgradeInstaller
+  $upgradedProcess = Assert-Installation $UpgradeVersion
+  Assert-Check 'the upgrade restarted the service' ($upgradedProcess -ne $restoredProcess)
+  Assert-Policy
+
+  Invoke-Setup $UpgradeInstaller
+  $repairedProcess = Assert-Installation $UpgradeVersion
+  Assert-Check 'repair restarted the service' ($repairedProcess -ne $upgradedProcess)
+  Assert-Policy
+
+  $unowned = Join-Path $installPath 'keep.txt'
+  Set-Content -LiteralPath $unowned -Value 'Unrelated file'
+  $acl = Get-Acl -LiteralPath $unowned
+  $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+  Set-Acl -LiteralPath $unowned -AclObject $acl
+  for ($pass = 0; $pass -lt 2; $pass++) {
+    Invoke-Setup $uninstaller
+    Assert-Check 'uninstall removed the service, registration, shortcut and shipped executables' (
+      -not (Get-Service -Name $serviceName -ErrorAction Ignore) -and -not (Test-Path -LiteralPath $registration) -and
+      -not (Test-Path -LiteralPath $shortcut) -and -not (Test-Path -LiteralPath $desktop) -and
+      -not (Test-Path -LiteralPath $firewall) -and -not (Test-Path -LiteralPath $uninstaller)
+    )
+    Assert-Check 'uninstall kept the saved rules and unowned file' (
+      (Get-FileHash -LiteralPath $policyFile).Hash -eq $policyHash -and (Get-Content -LiteralPath $unowned) -eq 'Unrelated file'
+    )
+    $after = Read-Wfp
+    Assert-Removed $after
+    $windowsAfter = @(Read-WindowsFilters $after)
+    Assert-Check 'the original Windows Firewall filters are still present' (@($windowsFilters | Where-Object {
+      $_ -notin $windowsAfter
+    }).Count -eq 0)
+    Assert-Connect $application $allowedV4 'the previously blocked app reaches the same destination after uninstall'
+
+    if ($pass -eq 0) {
+      Invoke-Setup $UpgradeInstaller
+      Assert-Installation $UpgradeVersion | Out-Null
+      Assert-Check 'reinstallation left the unowned file in place' ((Get-Content -LiteralPath $unowned) -eq 'Unrelated file')
+      Assert-Policy
+    }
+  }
+} finally {
+  Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
