@@ -132,27 +132,17 @@ internal object FirewallRuntime {
         val apps = JSONArray()
         objects(current.getJSONArray("apps")).filter { it.getString("app") != app }.forEach { apps.put(it) }
         if (replacement != null) apps.put(replacement.toJson())
-        changeRules(context) { it.setRules(JSONObject().put("apps", apps).toString()) }
+        engine.setRules(JSONObject().put("apps", apps).toString())
+        refresh(context)
     }
 
-    fun importRules(context: Context, backup: String) = changeRules(context) { it.importRules(backup) }
-
-    private fun changeRules(context: Context, change: (Engine) -> Unit) {
-        val vpn = service
-        vpn?.ensureFullRouting()
-        try {
-            change(engine(context))
-        } finally {
-            vpn?.refreshPackageRouting()
-        }
+    fun importRules(context: Context, backup: String) {
+        engine(context).importRules(backup)
         refresh(context)
     }
 
     fun saveActivitySettings(context: Context, settings: ActivitySettings) {
-        val vpn = service
-        if (settings.allowed) vpn?.ensureFullRouting()
         engine(context).setActivitySettings(settings.retentionDays, settings.allowed)
-        vpn?.refreshPackageRouting()
         refresh(context)
     }
 

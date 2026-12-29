@@ -1,5 +1,6 @@
 package io.github.atb00ker.palladium.fixture;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -11,7 +12,6 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.VpnService;
-import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -111,19 +111,20 @@ public final class VpnProbe {
         click("Activity Settings");
         click(By.res("activity-record-allowed"));
         assertNotNull("Allowed capture can be turned off", find("Blocked only. Firewall and network changes are still recorded."));
-        saveBlockedOnlyWithoutBypass(manager);
+        Network tunnel = saveBlockedOnlyWithoutBypass(manager);
+        click("Activity Settings");
+        assertNotNull("Blocked only should remain selected after saving",
+            find("Blocked only. Firewall and network changes are still recorded."));
+        click("Cancel");
         click("Firewall");
         scrollTo(fixture);
         click(fixture);
         scrollTo(By.text("Remove Rule"));
         click("Remove Rule");
-        deadline = SystemClock.elapsedRealtime() + 15_000;
-        while (hasAddress(manager, PALLADIUM_VPN) && SystemClock.elapsedRealtime() < deadline) {
-            SystemClock.sleep(200);
-        }
-        assertFalse("An app without a rule should bypass Palladium in Blocked only mode",
-            hasAddress(manager, PALLADIUM_VPN));
-        assertTrue("The app without a rule should reach the direct echo server", connects(DIRECT));
+        assertTrue("After rule removal the app should reach the echo server through Palladium",
+            connects(PERMITTED));
+        assertFalse("The app without a rule should still have no direct path", connects(DIRECT));
+        assertEquals("Removing a rule must keep the same VPN active", tunnel, awaitPalladium(manager));
         assertNotNull("Palladium should remain active", find("Protection active"));
 
         click("Activity");
@@ -138,8 +139,8 @@ public final class VpnProbe {
         assertNotNull("Palladium should report an active VPN", find("Protection active"));
     }
 
-    private void saveBlockedOnlyWithoutBypass(ConnectivityManager manager) throws Exception {
-        Network original = awaitPalladium(manager, null);
+    private Network saveBlockedOnlyWithoutBypass(ConnectivityManager manager) throws Exception {
+        Network original = awaitPalladium(manager);
         assertNotNull("The blocked app should start on the Palladium VPN", original);
         var finished = new AtomicBoolean();
         var probing = new CountDownLatch(1);
@@ -156,24 +157,25 @@ public final class VpnProbe {
             click("Save");
             assertTrue("Activity settings should finish saving",
                 Boolean.TRUE.equals(device.wait(Until.gone(By.text("Save")), 15_000)));
-            assertNotNull("The blocked app must still use Palladium", awaitPalladium(manager, original));
+            assertEquals("Changing Activity capture must keep the same VPN active",
+                original, awaitPalladium(manager));
+            assertFalse("Changing Activity capture must preserve the block rule", connects(PERMITTED));
             assertFalse("The blocked app must not reach the direct echo server", connects(DIRECT));
             finished.set(true);
             assertFalse("Changing Activity capture must not give the blocked app a direct path",
                 bypassed.get(5, TimeUnit.SECONDS));
+            return original;
         } finally {
             finished.set(true);
             executor.shutdownNow();
         }
     }
 
-    private Network awaitPalladium(ConnectivityManager manager, Network replaced) {
-        // Android 10 replaces its NetworkAgent when the application's VPN allowlist changes.
+    private Network awaitPalladium(ConnectivityManager manager) {
         long deadline = SystemClock.elapsedRealtime() + 15_000;
         do {
             Network current = manager.getActiveNetwork();
-            if ((replaced == null || Build.VERSION.SDK_INT != 29 || !replaced.equals(current))
-                    && hasAddress(manager, current, PALLADIUM_VPN)) {
+            if (hasAddress(manager, current, PALLADIUM_VPN)) {
                 return current;
             }
             SystemClock.sleep(100);

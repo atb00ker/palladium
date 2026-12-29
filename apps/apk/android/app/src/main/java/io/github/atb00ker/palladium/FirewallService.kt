@@ -4,11 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -19,17 +16,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import io.github.atb00ker.firewall.VpnState
-import io.github.atb00ker.palladium.mobileengine.Engine
-import org.json.JSONObject
 
 internal class FirewallService : VpnService() {
     private val handler = Handler(Looper.getMainLooper())
     private val manager by lazy { getSystemService(ConnectivityManager::class.java) }
     @Volatile private var descriptor: ParcelFileDescriptor? = null
     private var watching = false
-    private var watchingPackages = false
     private var active = false
-    private var routedPackages: Set<String>? = null
     @Volatile var underlying: UnderlyingNetwork? = null
         private set
 
@@ -38,13 +31,6 @@ internal class FirewallService : VpnService() {
         override fun onLost(network: Network) { refreshUnderlying() }
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) { refreshUnderlying() }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) { refreshUnderlying() }
-    }
-
-    private val packageChanges = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val app = intent.data?.schemeSpecificPart
-            refreshPackageRouting(force = app != null && routedPackages?.contains(app) == true)
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -58,7 +44,7 @@ internal class FirewallService : VpnService() {
             return START_NOT_STICKY
         }
         if (descriptor != null) {
-            refreshPackageRouting()
+            publishActive()
             return START_STICKY
         }
         if (prepare(this) != null) {
@@ -70,14 +56,22 @@ internal class FirewallService : VpnService() {
             startForeground(NOTIFICATION, notification())
             val engine = FirewallRuntime.engine(this)
             underlying = manager.physicalNetwork()
+            // Keep one VPN for all apps. Changing Android's per-app routing while the
+            // VPN is active can briefly send protected traffic outside the tunnel.
+            val builder = Builder().setSession("Palladium Firewall").setMtu(1280)
+                .addAddress("198.18.0.1", 32).addAddress("fd85:bcad:9910::1", 128)
+                .addRoute("0.0.0.0", 0).addRoute("::", 0).setConfigureIntent(openApp())
+            underlying?.let { builder.setUnderlyingNetworks(arrayOf(it.network)) }
+            // Android retains its DNS and Private DNS configuration.
+            val tunnel = builder.establish() ?: error("Android declined the VPN interface.")
+            descriptor = tunnel
             FirewallRuntime.service = this
-            replaceTunnel(engine, desiredPackages(engine))
+            engine.start(tunnel.fd, underlying?.routes.orEmpty())
             manager.registerNetworkCallback(
                 NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), changes,
             )
             watching = true
-            watchPackages()
             active = true
             FirewallRuntime.recordVpn(this, true)
             publishActive()
@@ -87,82 +81,6 @@ internal class FirewallService : VpnService() {
             stop(VpnState.Failed)
             return START_NOT_STICKY
         }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun watchPackages() {
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_PACKAGE_ADDED)
-            addAction(Intent.ACTION_PACKAGE_REMOVED)
-            addAction(Intent.ACTION_PACKAGE_REPLACED)
-            addDataScheme("package")
-        }
-        // These broadcasts can only be sent by Android.
-        registerReceiver(packageChanges, filter)
-        watchingPackages = true
-    }
-
-    private fun desiredPackages(engine: Engine): Set<String>? {
-        // The standalone service carries no private-network tunnel. Lockdown
-        // still needs full routing because Android blocks all bypass traffic.
-        if (engine.recordsAllowed() || isLockdownEnabled) return null
-        val rules = JSONObject(engine.rules()).getJSONArray("apps")
-        return buildSet {
-            for (index in 0 until rules.length()) add(rules.getJSONObject(index).getString("app"))
-        }
-    }
-
-    private fun replaceTunnel(engine: Engine, packages: Set<String>?, force: Boolean = false) {
-        val builder = Builder().setSession("Palladium Firewall").setMtu(1280)
-            .addAddress("198.18.0.1", 32).addAddress("fd85:bcad:9910::1", 128)
-            .addRoute("0.0.0.0", 0).addRoute("::", 0).setConfigureIntent(openApp())
-        val included = packages?.filterTo(mutableSetOf()) { app ->
-            try {
-                builder.addAllowedApplication(app)
-                true
-            } catch (_: PackageManager.NameNotFoundException) {
-                false
-            }
-        }?.apply {
-            // With no eligible app, keep only the service package on the
-            // tunnel. An empty builder allowlist means all applications.
-            if (isEmpty()) {
-                builder.addAllowedApplication(packageName)
-                add(packageName)
-            }
-        }
-        if (!force && descriptor != null && included == routedPackages) return
-        underlying?.let { builder.setUnderlyingNetworks(arrayOf(it.network)) }
-        // Android retains its DNS and Private DNS configuration.
-        val next = builder.establish() ?: error("Android declined the VPN interface.")
-        try {
-            if (descriptor != null) engine.stop()
-            descriptor?.close()
-            descriptor = next
-            engine.start(next.fd, underlying?.routes.orEmpty())
-            routedPackages = included
-        } catch (error: Exception) {
-            runCatching { next.close() }
-            stop(VpnState.Failed)
-            throw error
-        }
-    }
-
-    fun ensureFullRouting() {
-        if (routedPackages != null && descriptor != null) {
-            replaceTunnel(FirewallRuntime.engine(this), null)
-        }
-    }
-
-    fun refreshPackageRouting(force: Boolean = false) {
-        if (descriptor == null) return
-        try {
-            val engine = FirewallRuntime.engine(this)
-            replaceTunnel(engine, desiredPackages(engine), force)
-        } catch (_: Exception) {
-            FirewallRuntime.error("The VPN could not update its application routing.")
-        }
-        if (descriptor != null) publishActive()
     }
 
     private fun refreshUnderlying() {
@@ -185,11 +103,13 @@ internal class FirewallService : VpnService() {
                     return@post
                 }
             }
-            refreshPackageRouting()
+            publishActive()
         }
     }
 
-    private fun publishActive() { FirewallRuntime.phase(VpnState.Active, isAlwaysOn, isLockdownEnabled) }
+    fun publishActive() {
+        if (active) FirewallRuntime.phase(VpnState.Active, isAlwaysOn, isLockdownEnabled)
+    }
 
     override fun onRevoke() { handler.post { revoke() } }
 
@@ -222,10 +142,6 @@ internal class FirewallService : VpnService() {
             manager.unregisterNetworkCallback(changes)
             watching = false
         }
-        if (watchingPackages) {
-            unregisterReceiver(packageChanges)
-            watchingPackages = false
-        }
         if (FirewallRuntime.service === this) {
             FirewallRuntime.service = null
             runCatching { FirewallRuntime.engine(this).stop() }
@@ -233,7 +149,6 @@ internal class FirewallService : VpnService() {
         descriptor?.let { runCatching { it.close() } }
         descriptor = null
         underlying = null
-        routedPackages = null
         if (active) {
             active = false
             FirewallRuntime.recordVpn(this, false)

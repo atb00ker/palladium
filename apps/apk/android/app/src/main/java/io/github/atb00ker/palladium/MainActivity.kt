@@ -70,7 +70,7 @@ class MainActivity : ComponentActivity(), FirewallActions {
     override fun onResume() {
         super.onResume()
         FirewallRuntime.restorePhase(this)
-        FirewallRuntime.service?.refreshPackageRouting()
+        FirewallRuntime.service?.publishActive()
     }
 
     override fun startVpn() {
