@@ -56,6 +56,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/firewall-android` | Filters and forwards Android VPN packets using the shared rule vectors | Go engine for Palladium and VPN hosts | gVisor, Go libraries |
 | `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
+| [`apps/rootful`](rootful-launch.md) | Checks a dedicated Docker or Podman OCI launch against a host assignment | Keeps engine inspection and start authority out of the service and inventory | `firewall`, `firewall-guard`, `firewall-oci`, Linux platform and serialization libraries |
 | `apps/inventory` | Local Docker and Podman inventory on Linux | Keeps runtime socket access and HTTP parsing outside the firewall service | Approved local transport and serialization libraries only |
 | `apps/ctl` | `palladiumctl`, the engine without a window | Separate program | `domain`, `native`, `tools` |
 | `apps/dca` | The Tauri window, its commands and the packages | Desktop shell | `assistant`, `domain`, `host`, `native` |

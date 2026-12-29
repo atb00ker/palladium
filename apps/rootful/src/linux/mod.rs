@@ -1,0 +1,184 @@
+mod bundle;
+mod engine;
+mod placement;
+mod runtime;
+mod store;
+
+use std::os::unix::process::CommandExt;
+
+use palladium_firewall::contract::v2::{Rule, Target};
+use palladium_firewall_guard::{Binding, Guard};
+use serde::Deserialize;
+
+use crate::linux::runtime::Operation;
+use crate::linux::store::Assignment;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("Unsupported rootful runtime operation.")]
+    Operation,
+    #[error("The host assignment or one-use start approval is missing or stale.")]
+    Approval,
+    #[error("The local engine or stopped container does not match the assignment.")]
+    Engine,
+    #[error("The workload requires an unsupported launch or socket configuration.")]
+    Isolation,
+    #[error("The initial process is outside its approved placement.")]
+    Placement,
+    #[error("The local runtime operation failed.")]
+    Runtime,
+    #[error("A required local resource is unavailable.")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Guard(#[from] palladium_firewall_guard::Error),
+    #[error(transparent)]
+    Oci(#[from] palladium_firewall_oci::Error),
+}
+
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Engine {
+    Docker,
+    Podman,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    engine: Engine,
+    target: Target,
+    container_id: String,
+    image_id: String,
+    network: String,
+    nonce: [u8; 16],
+    generation: u64,
+    rule: Rule,
+}
+
+fn full_id(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl Plan {
+    fn guard(&self) -> Result<Guard, Error> {
+        Ok(Guard::new(
+            Binding {
+                engine: match self.engine {
+                    Engine::Docker => palladium_firewall_guard::Engine::Docker,
+                    Engine::Podman => palladium_firewall_guard::Engine::Podman,
+                },
+                owner_uid: 0,
+                target: self.target.clone(),
+                container_id: self.container_id.clone(),
+                nonce: self.nonce,
+                generation: self.generation,
+            },
+            &self.rule,
+        )?)
+    }
+
+    fn slice(&self) -> String {
+        Guard::slice(self.nonce)
+    }
+}
+
+pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
+    if !rustix::process::getuid().is_root() || !rustix::process::geteuid().is_root() {
+        return Err(Error::Approval);
+    }
+    if args == ["features"] {
+        return Err(Engine::Docker.runtime().arg("features").exec().into());
+    }
+    let id = args
+        .last()
+        .filter(|id| full_id(id))
+        .ok_or(Error::Operation)?;
+    let assignment = Assignment::open(id)?;
+    let plan = &assignment.plan;
+    let guard = plan.guard()?;
+    match plan.operation(&args)? {
+        Operation::Install => {
+            plan.inspect()?;
+            guard.install()?;
+        }
+        Operation::Arm => {
+            let socket = plan.inspect()?;
+            let _reservation = guard.admit()?;
+            assignment.arm(socket)?;
+        }
+        Operation::Cancel => {
+            let _reservation = guard.admit()?;
+            assignment.cancel()?;
+        }
+        Operation::Retire => {
+            assignment.require_idle()?;
+            guard.retire()?;
+        }
+        Operation::Create => {
+            if let Err(error) = assignment.create(&guard, &args) {
+                if plan.engine == Engine::Docker {
+                    plan.report(&error);
+                }
+                return Err(error);
+            }
+        }
+        Operation::Start => assignment.start(&guard, &args)?,
+        Operation::Cleanup => return Err(plan.engine.runtime().args(args).exec().into()),
+    }
+    Ok(())
+}
+
+impl Assignment {
+    fn create(&self, guard: &Guard, args: &[String]) -> Result<(), Error> {
+        let plan = &self.plan;
+        let mut ticket = self.consume("armed")?;
+        let (bundle, config) = plan.config()?;
+        plan.isolate(&bundle)?;
+        let admission = guard.admit()?;
+        ticket.check(self)?;
+        if !plan.engine.runtime().args(args).status()?.success() {
+            return Err(Error::Runtime);
+        }
+        drop(admission);
+        ticket.process = Some(plan.placement(&bundle)?);
+        ticket.config = Some(config);
+        guard.verify()?;
+        ticket.check(self)?;
+        self.save("created", &ticket)
+    }
+
+    fn start(&self, guard: &Guard, args: &[String]) -> Result<(), Error> {
+        let ticket = self.consume("created")?;
+        let plan = &self.plan;
+        let (bundle, hash) = plan.config()?;
+        if ticket.config != Some(hash) || ticket.process != Some(plan.placement(&bundle)?) {
+            return Err(Error::Placement);
+        }
+        guard.verify()?;
+        ticket.check(self)?;
+        Err(plan.engine.runtime().args(args).exec().into())
+    }
+}
+
+#[cfg(test)]
+fn fixture(engine: Engine) -> Plan {
+    Plan {
+        engine,
+        target: Target {
+            kind: palladium_firewall::contract::v2::WorkloadKind::Container,
+            id: "a".repeat(64),
+        },
+        container_id: "b".repeat(64),
+        image_id: "c".repeat(64),
+        network: "bridge1".to_owned(),
+        nonce: [1; 16],
+        generation: 1,
+        rule: Rule {
+            mode: palladium_firewall::rules::Mode::Block,
+            sites: vec![],
+        },
+    }
+}

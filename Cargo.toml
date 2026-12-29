@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/ctl", "apps/dca", "apps/firewall", "apps/helper", "apps/host", "apps/inventory", "packages/*"]
+members = ["apps/ctl", "apps/dca", "apps/firewall", "apps/helper", "apps/host", "apps/inventory", "apps/rootful", "packages/*"]
 exclude = ["packages/firewall-android"]
 
 [workspace.package]

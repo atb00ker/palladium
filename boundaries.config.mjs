@@ -36,6 +36,22 @@ export default {
       only: ["rustix", "serde_json", "thiserror"],
     },
     {
+      name: "firewall-rootful-approved-only",
+      severity: "error",
+      comment: "The dedicated rootful runtime checks placement outside the service and inventory",
+      from: "palladium-rootful",
+      only: [
+        "palladium-firewall",
+        "palladium-firewall-guard",
+        "palladium-firewall-oci",
+        "rustix",
+        "serde",
+        "serde_json",
+        "sha2",
+        "thiserror",
+      ],
+    },
+    {
       name: "firewall-inventory-approved-only",
       severity: "error",
       comment:
