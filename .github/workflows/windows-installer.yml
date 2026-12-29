@@ -106,28 +106,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
       - name: Install the pinned Rust toolchain
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = bash scripts/rust-version.sh
           rustup toolchain install $version --profile minimal --no-self-update
 
-      - name: Build the production Windows window and service
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          pnpm install --frozen-lockfile
-          pnpm --filter @palladium/web build:windows
-          cargo test --locked -p palladium-dca
-          cargo build --locked --release -p palladium-dca -p palladium-firewalld --features tauri/custom-protocol
-
-      - name: Build the unsigned NSIS installer and test fixtures
+      - name: Install the pinned NSIS compiler
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $tools = Join-Path $env:RUNNER_TEMP 'palladium-nsis'
@@ -150,20 +135,49 @@ jobs:
             throw 'Neither NSIS mirror returned the archive with the pinned SHA-256.'
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $tools
+      - name: Verify trusted paths and first-install recovery with a small fixture
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'palladium-nsis'
+          $nsis = Join-Path $tools 'nsis-3.13/makensis.exe'
+          # This payload exits before it can register with SCM and also fails cleanup.
+          Set-Content -LiteralPath "$tools/exit.rs" -Value 'fn main() { std::process::exit(1); }'
+          $broken = "$tools/broken-service.exe"
+          rustc "$tools/exit.rs" -o $broken
+          ./apps/dca/packaging/windows/build.ps1 -MakeNsis $nsis -Output "$tools/bootstrap-setup.exe" `
+            -Desktop $broken -Firewall $broken
+          ./scripts/test-windows-installer.ps1 -BootstrapOnly -BrokenInstaller "$tools/bootstrap-setup.exe"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Build the production Windows window and service
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm install --frozen-lockfile
+          pnpm --filter @palladium/web build:windows
+          cargo test --locked -p palladium-dca
+          cargo build --locked --release -p palladium-dca -p palladium-firewalld --features tauri/custom-protocol
+
+      - name: Build the unsigned NSIS installer and upgrade fixtures
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tools = Join-Path $env:RUNNER_TEMP 'palladium-nsis'
           $nsis = Join-Path $tools 'nsis-3.13/makensis.exe'
           $pack = './apps/dca/packaging/windows/build.ps1'
           & $pack -MakeNsis $nsis -Output './target/packages/palladium-windows-x64-setup.exe'
           & $pack -MakeNsis $nsis -Output "$tools/first-setup.exe" -Version '0.0.0'
-          # An executable that exits before registering with SCM exercises rollback after replacement.
-          Set-Content -LiteralPath "$tools/exit.rs" -Value 'fn main() { std::process::exit(1); }'
-          rustc "$tools/exit.rs" -o "$tools/broken-service.exe"
           & $pack -MakeNsis $nsis -Output "$tools/broken-setup.exe" -Firewall "$tools/broken-service.exe"
 
       - name: Verify install, failed upgrade recovery, upgrade, repair and uninstall
         run: |
           $tools = Join-Path $env:RUNNER_TEMP 'palladium-nsis'
           $version = (Get-Content -LiteralPath './apps/dca/tauri.conf.json' -Raw | ConvertFrom-Json).version
-          ./scripts/test-windows-installer.ps1 -FirstInstaller "$tools/first-setup.exe" `
+          ./scripts/test-windows-installer.ps1 -ContinueFromBootstrap -FirstInstaller "$tools/first-setup.exe" `
             -UpgradeInstaller './target/packages/palladium-windows-x64-setup.exe' `
             -BrokenInstaller "$tools/broken-setup.exe" -UpgradeVersion $version
 

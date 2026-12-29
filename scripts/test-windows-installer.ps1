@@ -1,10 +1,15 @@
 # Run as administrator on a disposable Windows VM with no existing Palladium installation.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Full')]
 param(
-  [Parameter(Mandatory)] [string] $FirstInstaller,
-  [Parameter(Mandatory)] [string] $UpgradeInstaller,
+  [Parameter(Mandatory, ParameterSetName = 'Full')]
+  [Parameter(Mandatory, ParameterSetName = 'Continue')] [string] $FirstInstaller,
+  [Parameter(Mandatory, ParameterSetName = 'Full')]
+  [Parameter(Mandatory, ParameterSetName = 'Continue')] [string] $UpgradeInstaller,
   [Parameter(Mandatory)] [string] $BrokenInstaller,
-  [Parameter(Mandatory)] [string] $UpgradeVersion
+  [Parameter(Mandatory, ParameterSetName = 'Full')]
+  [Parameter(Mandatory, ParameterSetName = 'Continue')] [string] $UpgradeVersion,
+  [Parameter(Mandatory, ParameterSetName = 'Bootstrap')] [switch] $BootstrapOnly,
+  [Parameter(Mandatory, ParameterSetName = 'Continue')] [switch] $ContinueFromBootstrap
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +22,8 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 $serviceName = 'PalladiumFirewall'
-$installPath = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Palladium'
+$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+$installPath = Join-Path $programFiles 'Palladium'
 $statePath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'PalladiumFirewall'
 $desktop = Join-Path $installPath 'palladium.exe'
 $firewall = Join-Path $installPath 'palladium-firewalld.exe'
@@ -25,17 +31,61 @@ $uninstaller = Join-Path $installPath 'palladium-uninstall.exe'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Palladium.lnk'
 $registration = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Palladium'
 $system = [Environment]::SystemDirectory
-$initialService = Get-Service -Name $serviceName -ErrorAction Ignore
-if ($initialService -or (Test-Path -LiteralPath $statePath) -or (Test-Path -LiteralPath $installPath) -or
-    (Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $shortcut)) {
-  throw 'Palladium is already present. Use a disposable VM with no existing Palladium files or settings.'
+
+function Get-SetupStages {
+  Get-ChildItem -LiteralPath $programFiles -Directory -Filter '*.tmp.palladium-setup'
 }
 
-function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDirectory) {
+function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDirectory, [string] $Diagnostic) {
   $program = (Get-Item -LiteralPath $Path).FullName
   $arguments = if ($InstallDirectory) { "/S /D=$InstallDirectory" } else { '/S' }
+  $before = @(Get-SetupStages | ForEach-Object Name)
   $setup = Start-Process -FilePath $program -ArgumentList $arguments -Wait -PassThru
+  $stages = @(Get-SetupStages | Where-Object Name -NotIn $before)
+  $details = foreach ($stage in $stages) {
+    $log = Join-Path $stage.FullName 'failure.txt'
+    if (Test-Path -LiteralPath $log -PathType Leaf) {
+      $message = [IO.File]::ReadAllText($log)
+      Assert-Check 'the setup diagnostic is bounded' ($message.Length -le 900)
+      Write-Host "Palladium setup details: $message"
+      $message
+    } else {
+      Write-Host "Palladium setup left staging at $($stage.FullName) without a diagnostic."
+    }
+  }
+  if ($setup.ExitCode -eq 1 -or $setup.ExitCode -in 11..14) {
+    for ($path = [IO.DirectoryInfo]::new($programFiles); $path; $path = $path.Parent) {
+      $acl = Get-Acl -LiteralPath $path.FullName
+      Write-Host "Program Files preflight examined $($path.FullName) ($($path.Attributes)): $($acl.Sddl)"
+    }
+  }
   Assert-Check "$(Split-Path -Leaf $program) exited with $Expected (got $($setup.ExitCode))" ($setup.ExitCode -eq $Expected)
+  if ($Diagnostic) {
+    Assert-Check 'the installer reported the expected failure' (@($details).Count -eq 1 -and $details -match $Diagnostic)
+  }
+}
+
+function Assert-BrokenFirstInstall {
+  $failed = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+  Assert-Check 'the failed first install left a repairable service and uninstall entry' (
+    $failed.State -eq 'Stopped' -and $failed.PathName -ceq ('"{0}" service' -f $firewall) -and
+    (Get-ItemProperty -LiteralPath $registration).UninstallString -ceq ('"{0}"' -f $uninstaller) -and
+    (Test-Path -LiteralPath $uninstaller -PathType Leaf)
+  )
+  Assert-Check 'the failed first install left the desktop, shortcut and settings untouched' (
+    -not (Test-Path -LiteralPath $desktop) -and -not (Test-Path -LiteralPath $shortcut) -and
+    -not (Test-Path -LiteralPath $statePath)
+  )
+}
+
+if ($ContinueFromBootstrap) {
+  Assert-BrokenFirstInstall
+} else {
+  $initialService = Get-Service -Name $serviceName -ErrorAction Ignore
+  if ($initialService -or (Test-Path -LiteralPath $statePath) -or (Test-Path -LiteralPath $installPath) -or
+      (Test-Path -LiteralPath $registration) -or (Test-Path -LiteralPath $shortcut)) {
+    throw 'Palladium is already present. Use a disposable VM with no existing Palladium files or settings.'
+  }
 }
 
 function Invoke-Firewall {
@@ -98,44 +148,42 @@ try {
   $windowsFilters = @(Read-WindowsFilters $initial)
   Assert-Check 'Windows Firewall owns persistent filters before installation' ($windowsFilters.Count -gt 0)
 
-  # A junction at the fixed destination must never direct administrative file writes elsewhere.
   $redirect = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'redirected files')
-  New-Item -ItemType Junction -Path $installPath -Target $redirect.FullName | Out-Null
-  try {
-    Invoke-Setup $FirstInstaller 1
-    Assert-Check 'the installer refused a redirected install root' (
-      @(Get-ChildItem -LiteralPath $redirect.FullName -Force).Count -eq 0 -and
-      -not (Get-Service -Name $serviceName -ErrorAction Ignore)
-    )
-  } finally {
-    [IO.Directory]::Delete($installPath)
-  }
+  if (-not $ContinueFromBootstrap) {
+    # A junction at the fixed destination must never direct administrative file writes elsewhere.
+    New-Item -ItemType Junction -Path $installPath -Target $redirect.FullName | Out-Null
+    try {
+      Invoke-Setup $BrokenInstaller 20 -Diagnostic 'Preflight failed. Palladium found an unexpected file type'
+      Assert-Check 'the installer refused a redirected install root' (
+        @(Get-ChildItem -LiteralPath $redirect.FullName -Force).Count -eq 0 -and
+        -not (Get-Service -Name $serviceName -ErrorAction Ignore)
+      )
+    } finally {
+      [IO.Directory]::Delete($installPath)
+    }
 
-  $foreignPath = '"{0}\cmd.exe" /c exit 0' -f $system
-  $foreign = New-Service -Name $serviceName -BinaryPathName $foreignPath -StartupType Manual
-  $foreign.Dispose()
-  try {
-    Invoke-Setup $FirstInstaller 1
-    $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
-    Assert-Check 'an unrelated service using the name was left alone' (
-      $service.PathName -ceq $foreignPath -and $service.State -eq 'Stopped' -and
-      -not (Test-Path -LiteralPath $installPath)
-    )
-  } finally {
-    & "$system/sc.exe" delete $serviceName | Out-Null
-    Assert-Check 'the foreign service fixture was removed' ($LASTEXITCODE -eq 0)
-  }
+    $foreignPath = '"{0}\cmd.exe" /c exit 0' -f $system
+    $foreign = New-Service -Name $serviceName -BinaryPathName $foreignPath -StartupType Manual
+    $foreign.Dispose()
+    try {
+      Invoke-Setup $BrokenInstaller 20 -Diagnostic "Preflight failed. A Windows service called $serviceName has a different configuration"
+      $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+      Assert-Check 'an unrelated service using the name was left alone' (
+        $service.PathName -ceq $foreignPath -and $service.State -eq 'Stopped' -and
+        -not (Test-Path -LiteralPath $installPath)
+      )
+    } finally {
+      & "$system/sc.exe" delete $serviceName | Out-Null
+      Assert-Check 'the foreign service fixture was removed' ($LASTEXITCODE -eq 0)
+    }
 
-  # A first payload may fail both to start and to run its own cleanup. A later
-  # installer needs enough protected metadata to identify and repair this copy.
-  Invoke-Setup $BrokenInstaller 1
-  $failed = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
-  Assert-Check 'the failed first install left a repairable service and uninstall entry' (
-    $failed.State -eq 'Stopped' -and $failed.PathName -ceq ('"{0}" service' -f $firewall) -and
-    (Get-ItemProperty -LiteralPath $registration).UninstallString -ceq ('"{0}"' -f $uninstaller) -and
-    (Test-Path -LiteralPath $uninstaller -PathType Leaf)
-  )
-  Assert-Removed (Read-Wfp)
+    # A first payload may fail both to start and to run its own cleanup. A later
+    # installer needs enough protected metadata to identify and repair this copy.
+    Invoke-Setup $BrokenInstaller 22 -Diagnostic 'Provisioning failed.*Recovery failed.*cleanup failed'
+    Assert-BrokenFirstInstall
+    Assert-Removed (Read-Wfp)
+  }
+  if ($BootstrapOnly) { return }
 
   Invoke-Setup $FirstInstaller -InstallDirectory $redirect.FullName
   Assert-Check 'the setup directory cannot be redirected from the command line' (
@@ -157,7 +205,7 @@ try {
   $firstBinary = (Get-FileHash -LiteralPath $firewall).Hash
   Assert-Policy
 
-  Invoke-Setup $BrokenInstaller 1
+  Invoke-Setup $BrokenInstaller 21 -Diagnostic 'Provisioning failed.*sc.exe start PalladiumFirewall failed'
   $restoredProcess = Assert-Installation '0.0.0'
   Assert-Check 'a failed replacement restarted the original service binary' (
     $restoredProcess -ne $firstProcess -and (Get-FileHash -LiteralPath $firewall).Hash -eq $firstBinary

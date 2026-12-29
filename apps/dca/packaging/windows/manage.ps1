@@ -21,6 +21,7 @@ $registration = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Palladium'
 $registry = [Microsoft.Win32.Registry]::LocalMachine
 $trustedSids = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 $timeout = [TimeSpan]::FromSeconds(45)
+$phase = 'Preflight'
 
 function Test-TrustedPath([string] $Path, [bool] $Directory, [int] $WriteMask) {
   try {
@@ -241,6 +242,7 @@ function Invoke-Setup {
     throw 'The firewall binary is missing. Run the Palladium installer again before uninstalling.'
   }
 
+  $script:phase = 'Provisioning'
   $moves = [Collections.Generic.Stack[string[]]]::new()
   $backups = [Collections.Generic.List[string]]::new()
   $createdDirectory = $newService = $started = $deletedService = $newRegistration = $false
@@ -336,8 +338,11 @@ try {
     $lock.Dispose()
   }
 } catch {
-  $message = $_.Exception.Message -replace '[\r\n]+', ' '
-  [IO.File]::WriteAllText((Join-Path $stage 'failure.txt'), $message, [Text.Encoding]::Unicode)
-  if ($_.Exception.Data['KeepStage']) { exit 2 }
-  exit 1
+  $message = ("$phase failed. $($_.Exception.Message) (setup line $($_.InvocationInfo.ScriptLineNumber))" -replace '[\r\n]+', ' ')
+  [IO.File]::WriteAllText(
+    (Join-Path $stage 'failure.txt'), $message.Substring(0, [Math]::Min($message.Length, 900)), [Text.Encoding]::Unicode
+  )
+  if ($_.Exception.Data['KeepStage']) { exit 22 }
+  if ($phase -eq 'Provisioning') { exit 21 }
+  exit 20
 }
