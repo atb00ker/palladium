@@ -23,8 +23,9 @@ Palladium's own table.
 
 ## Rules and Backups
 
-An application can allow internet access, block it, or limit it to specified
-CIDRs or domain names. Domains also cover their subdomains. A rule uses a
+An application can allow internet access, block it, allow only listed sites,
+or block only listed sites. A site list accepts CIDRs and domain names,
+including their subdomains. A rule uses a
 desktop application ID or the full path of a program. Terminal programs can
 use their own scope with `palladium-firewalld run <app> -- <command>`.
 
@@ -44,11 +45,25 @@ authorized user runs `palladium-firewalld confirm`.
 
 ## Site Rules and Activity
 
-The initial domain rule mode learns destination addresses from visible DNS
-answers. Separate names sharing an address can share an allowance. DNS over
-HTTPS or TLS can hide these answers, in which case explicit CIDRs remain
-available. Hostname enforcement is tracked in
-[#105](https://github.com/atb00ker/palladium/issues/105).
+Only These Sites permits listed addresses and visible TLS names.
+Everything Except These Sites blocks listed addresses and visible TLS names.
+An address or CIDR entry applies to every connection to that address. A DNS
+answer never makes the address match a domain entry.
+
+Palladium reads the visible name in the first TCP TLS ClientHello, including
+when it spans several packets. Inspection can buffer up to 8 KiB and waits
+up to two seconds for a partial ClientHello. TCP may start its handshake
+before the name is available. The firewall uses the name offered by the
+client during that handshake. Requests that reuse the connection share its
+decision while the policy is unchanged.
+
+QUIC, other protocols, ECH offers including GREASE, and incomplete
+ClientHellos can have an unknown name. Only These Sites denies unknown
+names unless the address is listed. Everything Except These Sites allows
+unknown names unless the address is listed. Separate hosts can therefore
+share the decision of an explicit address rule. Palladium leaves DNS, TLS
+and ECH settings and protocol bytes intact. Encrypted resolver connections
+follow the same site and address rules as other internet connections.
 
 Activity shows allowed connections, blocked attempts and recent network,
 VPN and firewall changes. The service folds repeats and keeps seven days

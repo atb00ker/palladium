@@ -7,6 +7,7 @@ export const MODES: Record<FirewallMode, string> = {
   allow: "Allow Everything",
   block: "Block Everything",
   limit: "Only These Sites",
+  except: "Everything Except These Sites",
 };
 
 export default function RuleEditor({
@@ -23,15 +24,16 @@ export default function RuleEditor({
   const [sites, setSites] = useState(rule?.sites?.join("\n") ?? "");
   const [review, setReview] = useState<FirewallRule | null>(null);
   const addresses = Array.from(new Set(sites.split(/[\s,]+/).filter(Boolean)));
+  const usesSites = mode === "limit" || mode === "except";
   const changed =
     mode !== (rule?.mode ?? "allow") ||
-    (mode === "limit" && addresses.join(",") !== (rule?.sites ?? []).join(","));
+    (usesSites && addresses.join(",") !== (rule?.sites ?? []).join(","));
   return (
     <form
       className="card flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        setReview({ ...rule, app, mode, sites: mode === "limit" ? addresses : [] });
+        setReview({ ...rule, app, mode, sites: usesSites ? addresses : [] });
       }}
     >
       <label className="flex flex-col gap-1">
@@ -49,7 +51,7 @@ export default function RuleEditor({
           ))}
         </select>
       </label>
-      {mode === "limit" && (
+      {usesSites && (
         <label className="flex flex-col gap-1">
           <span className="font-medium">Sites and IP Ranges</span>
           <textarea
@@ -63,7 +65,9 @@ export default function RuleEditor({
             onChange={(event) => setSites(event.target.value)}
           />
           <span className="hint">
-            Enter one per line. A site can share an address with other sites.
+            {mode === "limit"
+              ? "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are allowed."
+              : "Enter one per line. If the firewall cannot read a site name, only listed IP ranges are blocked."}
           </span>
         </label>
       )}
@@ -71,7 +75,7 @@ export default function RuleEditor({
       <Button
         type="submit"
         className="self-start"
-        disabled={isBusy || !changed || (mode === "limit" && !addresses.length)}
+        disabled={isBusy || !changed || (usesSites && !addresses.length)}
       >
         Review Change
       </Button>

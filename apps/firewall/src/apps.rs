@@ -3,7 +3,9 @@
 //! start each app in its own systemd unit under the user's `app.slice`, so the unit name
 //! carries the application ID.
 
+use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -40,6 +42,48 @@ impl Processes {
             root: PathBuf::from("/proc"),
             snap_menu: PathBuf::from(SNAP_MENU),
         }
+    }
+
+    /// Local TCP flows that still have a receiving socket. Either failing to read a
+    /// table or seeing a live socket keeps the corresponding inbound watch in place.
+    pub fn active_tcp(&self) -> io::Result<HashSet<Flow>> {
+        let mut active = HashSet::new();
+        for table in ["tcp", "tcp6"] {
+            let content = match fs::read_to_string(self.root.join("net").join(table)) {
+                Ok(content) => content,
+                Err(error) if table == "tcp6" && error.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for line in content.lines().skip(1) {
+                let mut fields = line.split_whitespace().skip(1);
+                let Some(((source, source_port), (destination, destination_port), state)) =
+                    (|| {
+                        Some((
+                            endpoint(fields.next()?)?,
+                            endpoint(fields.next()?)?,
+                            fields.next()?,
+                        ))
+                    })()
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid TCP socket table",
+                    ));
+                };
+                if !matches!(state, "06" | "07" | "0A") {
+                    active.insert(Flow {
+                        protocol: TCP,
+                        source,
+                        source_port,
+                        destination,
+                        destination_port,
+                    });
+                }
+            }
+        }
+        Ok(active)
     }
 
     /// The cgroup of the process holding the socket that sent `flow`.
@@ -596,6 +640,27 @@ mod tests {
             None
         );
         assert_eq!(find_inode([wildcard].into_iter(), &flow, Some(4242)), None);
+    }
+
+    #[test]
+    fn active_tcp_preserves_receiving_sockets_and_omits_time_wait() {
+        let fixture = tempfile::tempdir().expect("proc fixture");
+        let root = fixture.path();
+        fs::create_dir(root.join("net")).expect("network directory");
+        fs::write(
+            root.join("net/tcp"),
+            "header\n0: 0200000A:9C40 08080808:01BB 01\n1: 0200000A:9C41 08080808:01BB 06\n",
+        )
+        .expect("table");
+        let processes = Processes {
+            root: root.into(),
+            snap_menu: root.join("menu"),
+        };
+        let active = processes.active_tcp().expect("active sockets");
+        assert_eq!(active.len(), 1);
+        assert!(active.iter().any(|flow| flow.source_port == 40000));
+        fs::write(root.join("net/tcp"), "header\ntruncated row\n").expect("bad table");
+        assert!(processes.active_tcp().is_err());
     }
 
     #[test]

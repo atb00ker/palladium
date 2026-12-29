@@ -17,7 +17,7 @@ pub const ICMPV6: u8 = 58;
 
 /// The addresses and ports of one packet. For ICMP echo requests the source port is the echo
 /// identifier, which is how the kernel lists ping sockets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Flow {
     pub protocol: u8,
     pub source: IpAddr,
@@ -26,9 +26,8 @@ pub struct Flow {
     pub destination_port: u16,
 }
 
-/// The flow and the transport payload of an IPv4 or IPv6 packet.
-pub fn parse(packet: &[u8]) -> Option<(Flow, &[u8])> {
-    let (protocol, source, destination, rest) = match packet.first()? >> 4 {
+fn ip_payload(packet: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8])> {
+    Some(match packet.first()? >> 4 {
         4 => {
             let header_length = usize::from(packet[0] & 0x0f) * 4;
             if header_length < 20 || packet.len() < header_length {
@@ -63,7 +62,12 @@ pub fn parse(packet: &[u8]) -> Option<(Flow, &[u8])> {
             )
         }
         _ => return None,
-    };
+    })
+}
+
+/// The flow and the transport payload of an IPv4 or IPv6 packet.
+pub fn parse(packet: &[u8]) -> Option<(Flow, &[u8])> {
+    let (protocol, source, destination, rest) = ip_payload(packet)?;
     let (source_port, destination_port, payload) = match protocol {
         TCP => {
             let offset = usize::from(*rest.get(12)? >> 4) * 4;
@@ -87,6 +91,50 @@ pub fn parse(packet: &[u8]) -> Option<(Flow, &[u8])> {
         destination_port,
     };
     Some((flow, payload))
+}
+
+/// TCP control information and application bytes from one complete IP packet.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tcp<'a> {
+    pub flow: Flow,
+    pub sequence: u32,
+    pub syn: bool,
+    pub ack: bool,
+    pub fin: bool,
+    pub reset: bool,
+    pub payload: &'a [u8],
+}
+
+pub fn tcp(packet: &[u8]) -> Option<Tcp<'_>> {
+    let end = match packet.first()? >> 4 {
+        4 if port(packet, 6)? & 0x2000 == 0 => usize::from(port(packet, 2)?),
+        6 => 40 + usize::from(port(packet, 4)?),
+        _ => return None,
+    };
+    let (protocol, source, destination, bytes) = ip_payload(packet.get(..end)?)?;
+    if protocol != TCP {
+        return None;
+    }
+    let header = usize::from(*bytes.get(12)? >> 4) * 4;
+    if header < 20 {
+        return None;
+    }
+    let flags = *bytes.get(13)?;
+    Some(Tcp {
+        flow: Flow {
+            protocol,
+            source,
+            source_port: port(bytes, 0)?,
+            destination,
+            destination_port: port(bytes, 2)?,
+        },
+        sequence: u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?),
+        syn: flags & 0x02 != 0,
+        ack: flags & 0x10 != 0,
+        fin: flags & 0x01 != 0,
+        reset: flags & 0x04 != 0,
+        payload: bytes.get(header..)?,
+    })
 }
 
 fn port(bytes: &[u8], at: usize) -> Option<u16> {

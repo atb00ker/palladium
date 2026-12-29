@@ -98,7 +98,7 @@ The [firewall decision record](adr/001-firewall.md) defines one native installat
 | Log | SQLite on the device with the service as its only writer, root readable, kept out of the system log. Kept 7 days unless the person chooses otherwise, within a size limit | [#104](https://github.com/atb00ker/palladium/issues/104) |
 | Windows service | Windows Filtering Platform filters from user space, with Palladium's own provider, sublayer, service and named pipes, over the same rule model | [#112](https://github.com/atb00ker/palladium/issues/112) |
 | Windows app | The window with the firewall pages and no AppArmor pages, in one installer with the service | [#113](https://github.com/atb00ker/palladium/issues/113) |
-| Site names | DNS redirection and the name in the first TLS packet | [#105](https://github.com/atb00ker/palladium/issues/105), [#109](https://github.com/atb00ker/palladium/issues/109) |
+| Site names | Explicit address rules and visible names in each TLS ClientHello, with policy for unknown names | [#105](https://github.com/atb00ker/palladium/issues/105), [#109](https://github.com/atb00ker/palladium/issues/109) |
 | Android engine | One Go module with its own packet interface and a dialer the caller can pass in, free of Tailscale modules | [#106](https://github.com/atb00ker/palladium/issues/106) |
 | Android app | `apps/apk` with a local VPN service and no root, with screens in a library that ZTNET can also build | [#107](https://github.com/atb00ker/palladium/issues/107), [#108](https://github.com/atb00ker/palladium/issues/108) |
 

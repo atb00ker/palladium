@@ -2,7 +2,7 @@
 //! records Activity from the log group and serves the local API.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
@@ -21,14 +21,17 @@ use nix::unistd::{Gid, Group, Uid, User, getgrouplist};
 use crate::activity;
 use crate::apps::{self, Cgroup, Processes};
 use crate::control::{self, Response};
-use crate::netlink::{FAIL_OPEN, Log, OWNER, Queue, Queued};
-use crate::ruleset::{self, ALLOWED_LOG_GROUP, CLASSIFY_QUEUE, DNS_QUEUE, Inputs, LOG_GROUP};
-use crate::state::{self, Enforcer, Resolved, Routes, State, lock};
+use crate::netlink::{Log, OWNER, Queue, Queued};
+use crate::ruleset::{
+    self, ALLOWED_LOG_GROUP, CLASSIFY_QUEUE, Inputs, LOG_GROUP, SITE_INPUT_QUEUE,
+};
+use crate::site::{self, SiteFlow};
+use crate::state::{self, Enforcer, Routes, State, lock};
 use crate::system;
 use palladium_firewall::contract::{ActivityChange, ActivityFilter, Request};
-use palladium_firewall::packet;
-use palladium_firewall::rules::{Policy, Reason};
-use palladium_firewall::verdict::{Connection, Scope};
+use palladium_firewall::packet::{self, Flow, Tcp};
+use palladium_firewall::rules::{Mode, Policy, Reason};
+use palladium_firewall::tls::Hostname;
 
 pub struct Options {
     pub firewall: state::Options,
@@ -65,6 +68,11 @@ struct Nftables {
     next_activity_app: u64,
     networks: Option<[BTreeSet<String>; 2]>,
     vpns: Option<BTreeSet<String>>,
+    watched: HashMap<Flow, String>,
+    site_flows: HashMap<Flow, SiteFlow>,
+    held: usize,
+    deferred: Vec<u32>,
+    policy: Option<Policy>,
 }
 
 type Shared = state::Shared<Nftables>;
@@ -110,20 +118,101 @@ impl Nftables {
     }
 }
 
-impl Enforcer for Nftables {
+impl Nftables {
+    fn watch(&mut self, flow: Flow, app: &str) -> bool {
+        if let Some(known) = self.watched.get_mut(&flow) {
+            *known = app.to_owned();
+            return true;
+        }
+        if self.watched.len() >= ruleset::MAX_INPUT_WATCHES
+            || system::nft(&ruleset::input_watch(&flow, true)).is_err()
+        {
+            return false;
+        }
+        self.watched.insert(flow, app.to_owned());
+        true
+    }
+
+    fn unwatch(&mut self, flow: &Flow) -> bool {
+        if !self.watched.contains_key(flow) {
+            return true;
+        }
+        if system::nft(&ruleset::input_watch(flow, false)).is_err() {
+            return false;
+        }
+        self.watched.remove(flow);
+        true
+    }
+
+    fn approve(&mut self, flow: &Flow, index: usize) -> bool {
+        let mut commands = ruleset::approved_flow(index, flow, true);
+        if self.watched.contains_key(flow) {
+            commands.push_str(&ruleset::input_watch(flow, false));
+        }
+        if system::nft(&commands).is_err() {
+            return false;
+        }
+        self.watched.remove(flow);
+        true
+    }
+
+    fn forget_approval(&self, flow: &Flow) -> bool {
+        !self.site_flows.get(flow).is_some_and(|site| {
+            site.verdict == Some(true)
+                && system::nft(&ruleset::approved_flow(site.app, flow, false)).is_err()
+        })
+    }
+
+    fn update_policy(&mut self, policy: &Policy) {
+        if self.policy.as_ref() != Some(policy) {
+            self.deferred
+                .extend(self.site_flows.drain().flat_map(|(_, flow)| flow.pending));
+            self.held = 0;
+            self.watched.retain(|flow, app| {
+                policy.find(app).is_some_and(|(_, rule)| {
+                    rule.mode == Mode::Limit && rule.needs_flow_name(flow.destination)
+                })
+            });
+            self.policy = Some(policy.clone());
+        }
+    }
+
     /// If a cgroup vanished in between, the table is loaded again without the learned entries;
     /// they come back through the queues.
-    fn load(&mut self, policy: &Policy, resolved: &[Resolved]) -> Result<(), String> {
+    fn replace_rules(&mut self, policy: &Policy) -> Result<(), String> {
         self.forget_gone();
         self.activity_apps
             .retain(|_, (path, _)| apps::exists(&self.cgroup_root, path));
         let cgroups: Vec<Cgroup> = self.cgroups.values().cloned().collect();
         let routed = self.routed_policy(policy);
+        let watched: Vec<_> = self
+            .watched
+            .iter()
+            .filter_map(|(flow, app)| {
+                policy
+                    .find(app)
+                    .is_some_and(|(_, rule)| {
+                        rule.mode == Mode::Limit && rule.needs_flow_name(flow.destination)
+                    })
+                    .then_some(*flow)
+            })
+            .collect();
+        let approved: Vec<_> = if self.policy.as_ref() == Some(policy) {
+            self.site_flows
+                .iter()
+                .filter_map(|(flow, site)| {
+                    (site.verdict == Some(true)).then_some((site.app, *flow))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let full = Inputs {
             policy: &routed,
             routes: &self.routes,
             cgroups: &cgroups,
-            resolved,
+            watched: &watched,
+            approved: &approved,
             uid_min: self.uid_min,
             allowed_activity: self.allowed_activity,
             activity_apps: &self.activity_apps,
@@ -153,7 +242,6 @@ impl Enforcer for Nftables {
         self.cgroups.clear();
         let bare = Inputs {
             cgroups: &[],
-            resolved: &[],
             ..no_activity_apps
         };
         if system::nft(&ruleset::generate(&bare)).is_ok() {
@@ -170,13 +258,13 @@ impl Enforcer for Nftables {
         self.activity_apps.clear();
         Ok(())
     }
+}
 
-    fn open(&mut self, policy: &Policy, resolved: &[Resolved]) -> Result<(), String> {
-        let commands = ruleset::add_resolved(policy, resolved);
-        if commands.is_empty() {
-            return Ok(());
-        }
-        system::nft(&commands)
+impl Enforcer for Nftables {
+    fn load(&mut self, policy: &Policy) -> Result<(), String> {
+        self.replace_rules(policy)?;
+        self.update_policy(policy);
+        Ok(())
     }
 
     fn enforcing(&self, policy: &Policy) -> bool {
@@ -191,42 +279,43 @@ impl Enforcer for Nftables {
 impl State<Nftables> {
     /// The verdict for a queued packet from a cgroup the table did not know; the cgroup is
     /// added to the table so its next packets do not wait.
-    fn classify(&mut self, cgroup: Cgroup, flow: &packet::Flow) -> bool {
+    fn classify(&mut self, cgroup: Cgroup) -> Result<Option<usize>, ()> {
         let found = self
             .policy
             .lookup(&cgroup.app_ids, cgroup.executable.as_deref())
-            .map(|(index, app)| (index, app.app.clone()));
+            .map(|(index, _)| index);
         let path_rules_may_match = self.policy.apps.iter().any(|app| app.app.starts_with('/'));
         if found.is_none()
             && cgroup.executable.is_none()
             && (cgroup.app_ids.is_empty() || path_rules_may_match)
         {
-            return !ruleset::restrictive(&self.policy);
+            return if ruleset::restrictive(&self.policy) {
+                Err(())
+            } else {
+                Ok(None)
+            };
         }
-        if let Some(commands) =
-            ruleset::add_cgroup(&self.enforcer.routed_policy(&self.policy), &cgroup)
-            && system::nft(&commands).is_err()
+        if !self
+            .enforcer
+            .cgroups
+            .get(&cgroup.path)
+            .is_some_and(|known| known == &cgroup)
         {
-            tracing::debug!("firewall.cgroup.add_failed");
+            if let Some(commands) =
+                ruleset::add_cgroup(&self.enforcer.routed_policy(&self.policy), &cgroup)
+                && system::nft(&commands).is_err()
+            {
+                tracing::debug!("firewall.cgroup.add_failed");
+                return Ok(found);
+            }
+            if self.enforcer.allowed_activity
+                && let Some(app) = cgroup.app_ids.first()
+            {
+                self.enforcer.learn_activity_app(&cgroup, app);
+            }
+            self.enforcer.cgroups.insert(cgroup.path.clone(), cgroup);
         }
-        if self.enforcer.allowed_activity
-            && let Some(app) = cgroup.app_ids.first()
-        {
-            self.enforcer.learn_activity_app(&cgroup, app);
-        }
-        self.enforcer.cgroups.insert(cgroup.path.clone(), cgroup);
-        let (index, app) = found.unzip();
-        let verdict = self.policy.verdict(&Connection {
-            app,
-            destination: flow.destination,
-            domain: self.domain(flow.destination),
-            path: Scope::Internet,
-            network: None,
-        });
-        if let (false, Some(index), Some(reason)) = (verdict.allow, index, verdict.reason) {
-            self.blocked(index, flow.destination, reason);
-        }
-        verdict.allow
+        Ok(found)
     }
 
     /// An entry from the log group: `palladium <app index> <reason>`.
@@ -239,10 +328,11 @@ impl State<Nftables> {
         let reason = match words.next() {
             Some("app") => Reason::App,
             Some("sites") => Reason::Sites,
+            Some("except") => Reason::Except,
             _ => return,
         };
         if let (Some(index), Some((flow, _))) = (index, packet::parse(payload)) {
-            self.blocked(index, flow.destination, reason);
+            self.blocked(index, flow.destination, None, reason);
         }
     }
 }
@@ -274,10 +364,13 @@ pub fn run(options: Options) -> Result<(), String> {
 
     // The queues and the log group are bound before the table exists, so no packet waits in a
     // queue nobody reads.
-    let classify = Queue::open(CLASSIFY_QUEUE, 256, OWNER)
+    let classify = Queue::open(CLASSIFY_QUEUE, 0xffff, OWNER)
         .map_err(|error| format!("cannot bind queue {CLASSIFY_QUEUE}: {error}"))?;
-    let dns = Queue::open(DNS_QUEUE, 0xffff, FAIL_OPEN)
-        .map_err(|error| format!("cannot bind queue {DNS_QUEUE}: {error}"))?;
+    classify
+        .timeout(Duration::from_millis(100))
+        .map_err(|error| error.to_string())?;
+    let site_input = Queue::open(SITE_INPUT_QUEUE, 256, 0)
+        .map_err(|error| format!("cannot bind queue {SITE_INPUT_QUEUE}: {error}"))?;
     let log = Log::open(LOG_GROUP, 128)
         .map_err(|error| format!("cannot bind log group {LOG_GROUP}: {error}"))?;
 
@@ -295,6 +388,11 @@ pub fn run(options: Options) -> Result<(), String> {
         next_activity_app: 0,
         networks: system::default_routes(),
         vpns: system::vpn_links(),
+        watched: HashMap::new(),
+        site_flows: HashMap::new(),
+        held: 0,
+        deferred: Vec::new(),
+        policy: None,
     };
     match fs::symlink_metadata(&socket) {
         Ok(metadata) => {
@@ -319,10 +417,7 @@ pub fn run(options: Options) -> Result<(), String> {
         let shared = shared.clone();
         move || classify_loop(classify, &shared)
     });
-    spawn("dns", {
-        let shared = shared.clone();
-        move || dns_loop(dns, &shared)
-    });
+    spawn("site-input", move || site_input_loop(site_input));
     spawn("log", {
         let shared = shared.clone();
         move || log_loop(log, &shared)
@@ -388,31 +483,262 @@ fn spawn(name: &str, work: impl FnOnce() -> io::Result<()> + Send + 'static) {
 
 fn classify_loop(mut queue: Queue, shared: &Shared) -> io::Result<()> {
     let processes = Processes::new();
+    let mut last_sweep = Instant::now();
+    let mut last_reap = last_sweep;
     loop {
-        for Queued { id, uid, payload } in queue.receive()? {
-            let accept = packet::parse(&payload).is_some_and(|(flow, _)| {
-                // The /proc search runs outside the lock.
-                let owner = processes.owner(&flow, uid);
-                let mut state = lock(shared);
-                match owner {
-                    Some(cgroup) => state.classify(cgroup, &flow),
-                    None => !ruleset::restrictive(&state.policy),
-                }
-            });
-            queue.verdict(id, accept)?;
+        let packets = match queue.receive() {
+            Ok(packets) => packets,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        for packet in packets {
+            verdicts_for_packet(&mut queue, shared, &processes, packet)?;
+        }
+        if last_sweep.elapsed() >= Duration::from_millis(100) {
+            let verdicts = lock(shared).expire_sites(Instant::now());
+            deliver(&mut queue, verdicts)?;
+            last_sweep = Instant::now();
+        }
+        if last_reap.elapsed() >= Duration::from_secs(10) {
+            let has_sites = {
+                let state = lock(shared);
+                !state.enforcer.site_flows.is_empty() || !state.enforcer.watched.is_empty()
+            };
+            if has_sites && let Ok(sockets) = processes.active_tcp() {
+                let verdicts = lock(shared).reap_sites(&sockets);
+                deliver(&mut queue, verdicts)?;
+            }
+            last_reap = Instant::now();
         }
     }
 }
 
-fn dns_loop(mut queue: Queue, shared: &Shared) -> io::Result<()> {
+fn verdicts_for_packet(
+    queue: &mut Queue,
+    shared: &Shared,
+    processes: &Processes,
+    packet: Queued,
+) -> io::Result<()> {
+    let Some((flow, _)) = packet::parse(&packet.payload) else {
+        return queue.verdict(packet.id, false);
+    };
+    let tcp = packet::tcp(&packet.payload);
+    if let Some(tcp) = &tcp {
+        let mut state = lock(shared);
+        if state
+            .enforcer
+            .site_flows
+            .get(&flow)
+            .is_some_and(|known| !tcp.syn || tcp.ack || known.syn == tcp.sequence)
+        {
+            let verdicts = state.inspect_site(tcp, packet.id, Instant::now());
+            drop(state);
+            return deliver(queue, verdicts);
+        }
+    }
+    let owner = processes.owner(&flow, packet.uid);
+    let verdicts = lock(shared).new_packet(flow, tcp.as_ref(), packet.id, owner);
+    deliver(queue, verdicts)
+}
+
+fn deliver(queue: &mut Queue, verdicts: Vec<(u32, bool)>) -> io::Result<()> {
+    for (id, allow) in verdicts {
+        queue.verdict(id, allow)?;
+    }
+    Ok(())
+}
+
+impl State<Nftables> {
+    fn new_packet(
+        &mut self,
+        flow: Flow,
+        tcp: Option<&Tcp<'_>>,
+        id: u32,
+        owner: Option<Cgroup>,
+    ) -> Vec<(u32, bool)> {
+        let index = match owner {
+            Some(owner) => self.classify(owner),
+            None if !ruleset::restrictive(&self.policy) => Ok(None),
+            None => Err(()),
+        };
+        let index = match index {
+            Err(()) => return vec![(id, false)],
+            Ok(None) => return vec![(id, true)],
+            Ok(Some(index)) => index,
+        };
+        let app = &self.policy.apps[index];
+        if let Some(tcp) =
+            tcp.filter(|tcp| tcp.syn && !tcp.ack && app.needs_flow_name(flow.destination))
+        {
+            if !self.enforcer.forget_approval(&flow) {
+                return vec![(id, false)];
+            }
+            let now = Instant::now();
+            let previous = self.enforcer.site_flows.remove(&flow);
+            let mut verdicts = previous
+                .into_iter()
+                .flat_map(|flow| flow.pending)
+                .map(|held| (held, false))
+                .collect::<Vec<_>>();
+            self.enforcer.held -= verdicts.len();
+            if self.enforcer.site_flows.len() < site::MAX_FLOWS
+                && if app.mode == Mode::Limit {
+                    self.enforcer.watch(flow, &app.app)
+                } else {
+                    self.enforcer.unwatch(&flow)
+                }
+            {
+                self.enforcer
+                    .site_flows
+                    .insert(flow, SiteFlow::new(index, tcp.sequence));
+                verdicts.extend(self.inspect_site(tcp, id, now));
+                return verdicts;
+            }
+            let reason = app.block_reason(flow.destination, None);
+            if let Some(reason) = reason {
+                self.blocked(index, flow.destination, None, reason);
+            }
+            verdicts.push((id, reason.is_none()));
+            return verdicts;
+        }
+        let reason = app.block_reason(flow.destination, None);
+        if let Some(reason) = reason {
+            self.blocked(index, flow.destination, None, reason);
+        }
+        vec![(id, reason.is_none())]
+    }
+
+    fn inspect_site(&mut self, tcp: &Tcp<'_>, id: u32, now: Instant) -> Vec<(u32, bool)> {
+        let flow = &tcp.flow;
+        if tcp.reset && tcp.payload.is_empty() && !self.enforcer.forget_approval(flow) {
+            return vec![(id, false)];
+        }
+        let Some(site) = self.enforcer.site_flows.get_mut(flow) else {
+            return vec![(id, false)];
+        };
+        if tcp.reset && tcp.payload.is_empty() {
+            let pending = site.settle(false);
+            self.enforcer.held -= pending.len();
+            self.enforcer.site_flows.remove(flow);
+            let _ = self.enforcer.unwatch(flow);
+            return pending
+                .into_iter()
+                .map(|id| (id, false))
+                .chain([(id, true)])
+                .collect();
+        }
+        if tcp.fin && tcp.payload.is_empty() && site.verdict.is_none() {
+            let mut verdicts = self.finish_site(flow, None, None);
+            verdicts.push((id, true));
+            return verdicts;
+        }
+        if tcp.payload.is_empty() {
+            return vec![(id, true)];
+        }
+        if let Some(allow) = site.verdict {
+            return vec![(id, allow)];
+        }
+        match site.inspect(tcp, id, self.enforcer.held < site::MAX_HELD, now) {
+            Hostname::Incomplete => {
+                self.enforcer.held += 1;
+                Vec::new()
+            }
+            Hostname::Unknown => self.finish_site(flow, None, Some(id)),
+            Hostname::Visible(name) => self.finish_site(flow, Some(name), Some(id)),
+        }
+    }
+
+    fn finish_site(
+        &mut self,
+        flow: &Flow,
+        domain: Option<String>,
+        id: Option<u32>,
+    ) -> Vec<(u32, bool)> {
+        let Some(site) = self.enforcer.site_flows.get(flow) else {
+            return id.into_iter().map(|id| (id, false)).collect();
+        };
+        let index = site.app;
+        let app = &self.policy.apps[index];
+        let reason = app.block_reason(flow.destination, domain.as_deref());
+        let allow = reason.is_none() && self.enforcer.approve(flow, index);
+        if allow && self.enforcer.allowed_activity {
+            self.activity
+                .connection(&app.app, flow.destination, domain, None);
+        } else if let Some(reason) = reason {
+            self.blocked(index, flow.destination, domain, reason);
+        }
+        let pending = self
+            .enforcer
+            .site_flows
+            .get_mut(flow)
+            .expect("the flow stays in the table")
+            .settle(allow);
+        self.enforcer.held -= pending.len();
+        pending
+            .into_iter()
+            .chain(id)
+            .map(|id| (id, allow))
+            .collect()
+    }
+
+    fn expire_sites(&mut self, now: Instant) -> Vec<(u32, bool)> {
+        let mut verdicts: Vec<_> = std::mem::take(&mut self.enforcer.deferred)
+            .into_iter()
+            .map(|id| (id, false))
+            .collect();
+        let timed_out: Vec<_> = self
+            .enforcer
+            .site_flows
+            .iter()
+            .filter_map(|(flow, site)| site.timed_out(now).then_some(*flow))
+            .collect();
+        for flow in timed_out {
+            verdicts.extend(self.finish_site(&flow, None, None));
+        }
+        verdicts
+    }
+
+    fn reap_sites(&mut self, sockets: &HashSet<Flow>) -> Vec<(u32, bool)> {
+        let mut commands = String::new();
+        for flow in self
+            .enforcer
+            .watched
+            .keys()
+            .filter(|flow| !sockets.contains(flow))
+        {
+            commands.push_str(&ruleset::input_watch(flow, false));
+        }
+        for (flow, site) in &self.enforcer.site_flows {
+            if !sockets.contains(flow) && site.verdict == Some(true) {
+                commands.push_str(&ruleset::approved_flow(site.app, flow, false));
+            }
+        }
+        if !commands.is_empty() && system::nft(&commands).is_err() {
+            return Vec::new();
+        }
+        self.enforcer
+            .watched
+            .retain(|flow, _| sockets.contains(flow));
+        let mut verdicts = Vec::new();
+        self.enforcer.site_flows.retain(|flow, site| {
+            if sockets.contains(flow) {
+                return true;
+            }
+            verdicts.extend(site.pending.iter().map(|&id| (id, false)));
+            false
+        });
+        self.enforcer.held -= verdicts.len();
+        verdicts
+    }
+}
+
+fn site_input_loop(mut queue: Queue) -> io::Result<()> {
     loop {
         for Queued { id, payload, .. } in queue.receive()? {
-            if let Some(answer) =
-                packet::parse(&payload).and_then(|(flow, data)| packet::dns(&flow, data))
-            {
-                lock(shared).learn(answer);
-            }
-            queue.verdict(id, true)?;
+            queue.verdict(
+                id,
+                packet::tcp(&payload).is_some_and(|tcp| tcp.payload.is_empty()),
+            )?;
         }
     }
 }
@@ -459,7 +785,7 @@ fn allowed_log_loop(mut log: Log, shared: &Shared) -> io::Result<()> {
                 .then(|| processes.owner(&flow, entry.uid))
                 .flatten();
             let mut state = lock(shared);
-            if !state.enforcer.allowed_activity {
+            if !state.enforcer.allowed_activity || state.enforcer.site_flows.contains_key(&flow) {
                 continue;
             }
             let app = app_id
@@ -475,12 +801,9 @@ fn allowed_log_loop(mut log: Log, shared: &Shared) -> io::Result<()> {
                     })
                 });
             if let Some(app) = app {
-                state.activity.connection(
-                    &app,
-                    flow.destination,
-                    state.domain(flow.destination),
-                    None,
-                );
+                state
+                    .activity
+                    .connection(&app, flow.destination, None, None);
                 if let Some(owner) = owner {
                     state.enforcer.learn_activity_app(&owner, &app);
                 }
@@ -547,7 +870,6 @@ fn timer_loop(shared: &Shared) -> io::Result<()> {
                 }
             }
             state.enforcer.forget_gone();
-            state.forget_expired();
         }
     }
 }

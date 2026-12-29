@@ -26,6 +26,8 @@ Per-app firewall rules on this machine. Apps without a rule are allowed.
   block <app>                    Block Everything for the app
   limit <app> <site>... [--skip-exit]
                                  Only These Sites: domain names (subdomains included) and CIDRs
+  except <app> <site>... [--skip-exit]
+                                 Everything Except These Sites
   reset <app>                    Remove the app's rule, so it is allowed again
   set <file|->                   Replace all rules with a rule document
   confirm                        Keep a change made from a remote session (SSH); without it the
@@ -130,6 +132,9 @@ pub fn firewall(
         },
         ["limit", app, sites @ ..] if !sites.is_empty() => Request::Put {
             rule: rule(app, Mode::Limit, sites),
+        },
+        ["except", app, sites @ ..] if !sites.is_empty() => Request::Put {
+            rule: rule(app, Mode::Except, sites),
         },
         ["reset", app] => Request::Remove {
             app: app.to_string(),
