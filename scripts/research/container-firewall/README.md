@@ -1,0 +1,87 @@
+# Reproduce the container egress experiment
+
+Read [ADR 002](../../../docs/adr/002-container-enforcement.md) for the scope, packet paths and results. These programs only test a fixed set of destinations. They make no changes to Palladium.
+
+## Guest
+
+Use a fresh x86-64 QEMU guest with systemd, unified cgroups, bpffs and a local administrator with passwordless sudo. Use an ordinary login with a user systemd instance, subordinate IDs and lingering enabled. Use clean local runtime contexts. Keep the guest isolated from other machines and their runtime sockets. Stage packages and the image first, then disconnect external networking. The reference guest used a private copy of Debian 13 Generic, QEMU TCG, 2 virtual CPUs, 2200 MiB memory and restricted user networking for SSH only. The test addresses belong to a second namespace inside that guest.
+
+Install Docker Engine and its CLI, Podman with Netavark, catatonit, RootlessKit, passt, slirp4netns, uidmap, dbus-user-session, iproute2, nftables, bpftool, util-linux and Python 3. Use a kernel with cgroup BPF, network namespaces, veth pairs and nftables ingress. Build the two objects on a compatible Linux system with Clang, Linux UAPI and libbpf headers, then copy this directory and the objects into the guest.
+
+```sh
+for side in 0 1; do
+    clang-19 -O2 -g -Wall -Werror -target bpf -I/usr/include/x86_64-linux-gnu \
+        -DPUBLIC="$side" -c egress.c -o "$side.o"
+done
+```
+
+All four local image stores need the same unmodified Docker Official Image, `docker.io/library/python@sha256:8f4d8ec8d5b2dfa4e337d6d8daf296a1f71203635ba2a1986873e3f617ec8391` (Python 3.13 Alpine, linux/amd64). The harness pins its configuration ID and specifies `--pull=never`. It runs a Python command as the workload. No helper, rule, privileged option, mount or new layer goes inside the container.
+
+The reference run used a preloaded image archive compatible with both engines. In the example below, `image.tar` is a Docker save archive of that image. Start each daemon only in its own phase. Run the scripts from this directory. Use a fresh guest or reboot between configurations that change forwarding. Never flush a firewall to get a positive control.
+
+## Podman phase
+
+Start with both Docker services and their sockets inactive since boot. Run the following in the guest.
+
+```sh
+sudo podman load < image.tar
+podman load < image.tar
+sudo podman network create --ipv6 --subnet=172.27.0.0/24 --subnet=fdff:27::/64 pd131
+./prepare.sh --disposable-guest
+python3 measure.py init
+python3 measure.py negative
+python3 measure.py podman
+python3 measure.py podman --once --network pod
+python3 measure.py pasta
+python3 measure.py slirp4netns
+python3 interface.py podman
+python3 interface.py pasta
+python3 interface.py slirp4netns
+```
+
+The rootless pasta trial explicitly selects the test link `pdroute`. Repeat with `python3 measure.py pasta --network pasta` to check automatic selection. The slirp4netns trial enables IPv6. The pod case uses Podman's native infra process with separate cgroup parents.
+
+## Docker phase
+
+Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
+
+```sh
+socket="unix:///run/user/$(id -u)/docker.sock"
+sudo docker load < image.tar
+docker -H "$socket" load < image.tar
+sudo docker network create --ipv6 --subnet=172.26.0.0/24 --subnet=fdff:26::/64 pd131
+docker -H "$socket" network create --ipv6 --subnet=172.28.0.0/24 --subnet=fdff:28::/64 pd131
+python3 measure.py docker
+python3 interface.py docker
+```
+
+Check the RootlessKit child namespace routes after network creation. With slirp4netns and forwarding enabled, this isolated guest lost its IPv6 default route. For this configuration only, verify the helper PID and namespace, then route just the two test addresses through the helper's IPv6 gateway. Repeat this step after a user daemon restart if the routes disappear.
+
+```sh
+child=$(cat "$XDG_RUNTIME_DIR/dockerd-rootless/child_pid")
+sudo nsenter -t "$child" -n ip -6 route
+sudo nsenter -t "$child" -n ip -6 route add fdab::2/128 via fd00::2 dev tap0
+sudo nsenter -t "$child" -n ip -6 route add 2001:db8::2/128 via fd00::2 dev tap0
+python3 measure.py rootlesskit
+python3 interface.py rootlesskit
+```
+
+With those trials finished, restart the guest's system Docker service and rerun the bridge case. Check replacement at the same name and IPv4 address, host networking, a shared container network namespace and a second internal bridge.
+
+```sh
+sudo systemctl restart docker
+for network in pd131 reuse host shared multi; do
+    python3 measure.py docker --once --network "$network" || exit 1
+done
+```
+
+## Read the evidence
+
+Run one command at a time. Run `python3 -B -m unittest` for the unprivileged checks of the evidence criteria. Two concurrent sibling clients use different ports. Only the replacement check deliberately runs them in sequence. The first request always targets a denied address. TCP sends a synthetic ClientHello in two writes and waits for a test acknowledgement. UDP expects an echo. The receiver counts incoming SYNs and datagrams independently of the application.
+
+- `hook` contains TCP deny, TCP allow, UDP deny and UDP allow counts for IPv4, then IPv6. The final two counters indicate that the fixture name was visible on allowed TCP packets in each family. Any zero fails the trial.
+- `sink` counts TCP SYN and UDP arrivals in pairs for private IPv4, simulated public IPv4, private IPv6 and simulated public IPv6. Side 0 allows private addresses. Side 1 allows the two documentation addresses. Each allowed pair must be positive with both replies. Each denied pair must be zero with a TCP timeout and UDP permission error. Missing routes fail the trial.
+- `negative` checks a missing program and a different slice's program, without detaching anything. Neither may admit the requested launch.
+- `interface.py` deliberately measures a different case. An initial IPv6 SYN to an unserved test port must reach the receiver. The harness checks that it traversed guest FORWARD on a rootful bridge or guest OUTPUT on a helper path. It then attaches a drop rule to a verified rootful veth, if present, and repeats the connection. The rootful trial requires a positive drop count and unchanged receiver and forwarding counters. The rootless trial requires a second arrival through OUTPUT. Run without other link changes to avoid ambiguous observations.
+
+Discard the guest after the run. Preparation leaves two test links, the receiver namespace and service, temporary slice holders and guest kernel pins until shutdown. Save only aggregate results. A failed trial or a missing prerequisite leaves that configuration unverified.
