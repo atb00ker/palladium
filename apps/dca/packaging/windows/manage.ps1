@@ -253,6 +253,7 @@ function Invoke-Setup {
   $moves = [Collections.Generic.Stack[string[]]]::new()
   $backups = [Collections.Generic.List[string]]::new()
   $createdDirectory = $newService = $started = $deletedService = $newRegistration = $false
+  $cleanupAttempted = $false
   try {
     if (-not $hasDirectory) {
       $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -286,14 +287,23 @@ function Invoke-Setup {
         Publish-Registration $true
       }
     } else {
-      Invoke-Native $firewall @('cleanup') | Out-Null
       if ($service) {
         Invoke-Native $sc @('delete', $serviceName) | Out-Null
         $deletedService = $true
         Wait-ServiceRemoved
       }
       foreach ($path in @($firewall, $uninstaller, $shortcut)) { Save-Previous $path }
-      $registry.DeleteSubKey($registration)
+      # Persistent filters stay in place until the service and its files can be removed.
+      $maintenanceBinary = Join-Path $stage ('previous-' + [IO.Path]::GetFileName($firewall))
+      $cleanupAttempted = $true
+      Invoke-Native $maintenanceBinary @('cleanup') | Out-Null
+      try {
+        $registry.DeleteSubKey($registration)
+      } catch {
+        throw [InvalidOperationException]::new(
+          "Palladium could not remove its Installed apps entry. $($_.Exception.Message)", $_.Exception
+        )
+      }
     }
   } catch {
     $problem = $_
@@ -311,7 +321,20 @@ function Invoke-Setup {
         Wait-ServiceRemoved
         Register-Service
       }
-      if ($wasRunning) { Start-Firewall }
+      if ($wasRunning -or $cleanupAttempted) {
+        # Starting reapplies the confirmed policy. A stopped service still owns its persistent filters.
+        $temporaryService = -not $service
+        if ($temporaryService) { Register-Service }
+        try {
+          Start-Firewall
+        } finally {
+          if (-not $wasRunning) { Stop-Firewall }
+          if ($temporaryService) {
+            Invoke-Native $sc @('delete', $serviceName) | Out-Null
+            Wait-ServiceRemoved
+          }
+        }
+      }
     } catch {
       $recovery = [InvalidOperationException]::new("$problem Recovery failed. $_")
       $recovery.Data['KeepStage'] = $true

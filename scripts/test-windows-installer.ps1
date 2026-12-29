@@ -118,10 +118,11 @@ function Set-Policy {
   Assert-Check 'the change was confirmed' ($null -eq $status.pending)
 }
 
-function Assert-Installation([string] $Version) {
+function Assert-Installation([string] $Version, [ValidateSet('Running', 'Stopped')] [string] $State = 'Running') {
   $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
-  Assert-Check 'the installed SCM service is running as LocalSystem with an exact quoted path' (
-    $service.State -eq 'Running' -and $service.ProcessId -gt 0 -and $service.StartName -eq 'LocalSystem' -and
+  Assert-Check "the installed SCM service is $State with its LocalSystem configuration" (
+    $service.State -eq $State -and ($service.ProcessId -gt 0) -eq ($State -eq 'Running') -and
+    $service.StartName -eq 'LocalSystem' -and
     $service.StartMode -eq 'Auto' -and $service.PathName -ceq ('"{0}" service' -f $firewall)
   )
   Assert-Check 'the service depends on BFE' ('BFE' -in (Get-Service $serviceName).ServicesDependedOn.Name)
@@ -141,11 +142,9 @@ function Assert-Installation([string] $Version) {
   $service.ProcessId
 }
 
-function Assert-Policy {
-  $status = Invoke-Firewall status --json | ConvertFrom-Json
-  Assert-Check 'the same configured rule is enforcing' (
-    $status.on -and $status.enforcing -and $status.apps -eq 1 -and
-    (Invoke-Firewall list) -ceq $savedRule -and (Get-FileHash -LiteralPath $policyFile).Hash -eq $policyHash
+function Assert-PersistentPolicy {
+  Assert-Check 'the saved policy stays unchanged' (
+    (Get-FileHash -LiteralPath $policyFile).Hash -eq $policyHash
   )
   $filters = @(Select-Persistent (Select-Filters (Read-Wfp)))
   $layers = $filters | ForEach-Object { ([string]$_.layerKey).Trim('{}') }
@@ -153,6 +152,14 @@ function Assert-Policy {
     'FWPM_LAYER_ALE_AUTH_CONNECT_V4' -in $layers -and 'FWPM_LAYER_ALE_AUTH_CONNECT_V6' -in $layers
   )
   Assert-Block $application $allowedV4 'the saved app rule blocks an IPv4 connection'
+}
+
+function Assert-Policy {
+  $status = Invoke-Firewall status --json | ConvertFrom-Json
+  Assert-Check 'the same configured rule is enforcing' (
+    $status.on -and $status.enforcing -and $status.apps -eq 1 -and (Invoke-Firewall list) -ceq $savedRule
+  )
+  Assert-PersistentPolicy
 }
 
 $scratch = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "palladium-install-$([Guid]::NewGuid())")
@@ -235,6 +242,22 @@ try {
   $repairedProcess = Assert-Installation $UpgradeVersion
   Assert-Check 'repair restarted the service' ($repairedProcess -ne $upgradedProcess)
   Assert-Policy
+
+  Stop-Service -Name $serviceName
+  Assert-Installation $UpgradeVersion -State Stopped | Out-Null
+  Assert-PersistentPolicy
+  # A child key makes Windows refuse the final nonrecursive removal of the Installed apps entry.
+  $childKey = Join-Path $registration 'PalladiumRollbackProbe'
+  New-Item -Path $childKey | Out-Null
+  try {
+    # NSIS's uninstall launcher returns after spawning its worker. Check the worker's diagnostic.
+    Invoke-Setup $uninstaller -Diagnostic '^Provisioning failed\. Palladium could not remove its Installed apps entry\.'
+    Assert-Check 'failed uninstall kept the unrelated registration subkey' (Test-Path -LiteralPath $childKey)
+    Assert-Installation $UpgradeVersion -State Stopped | Out-Null
+    Assert-PersistentPolicy
+  } finally {
+    if (Test-Path -LiteralPath $childKey) { Remove-Item -LiteralPath $childKey }
+  }
 
   $unowned = Join-Path $installPath 'keep.txt'
   Set-Content -LiteralPath $unowned -Value 'Unrelated file'
