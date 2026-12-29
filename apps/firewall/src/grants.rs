@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use nix::libc;
 use palladium_firewall::contract::v2::Grant;
@@ -81,36 +82,34 @@ fn read(path: &Path) -> io::Result<Principals> {
     parse(&config)
 }
 
-const ACCESS_ACL: &str = "system.posix_acl_access";
-
-fn acl_bytes(principals: &Principals) -> Vec<u8> {
-    fn append(acl: &mut Vec<u8>, tag: u16, permissions: u16, id: u32) {
-        acl.extend_from_slice(&tag.to_le_bytes());
-        acl.extend_from_slice(&permissions.to_le_bytes());
-        acl.extend_from_slice(&id.to_le_bytes());
-    }
-
-    // Linux's posix_acl_xattr format orders named users before the owning group and mask.
-    let mut acl = 2_u32.to_le_bytes().to_vec();
-    append(&mut acl, 0x01, 6, u32::MAX);
-    for uid in principals.keys() {
-        append(&mut acl, 0x02, 6, *uid);
-    }
-    append(&mut acl, 0x04, 6, u32::MAX);
-    append(&mut acl, 0x10, 6, u32::MAX);
-    append(&mut acl, 0x20, 0, u32::MAX);
-    acl
-}
-
 fn set_acl(socket: &Path, principals: &Principals) -> io::Result<()> {
-    if !principals.is_empty() {
-        return xattr::set(socket, ACCESS_ACL, &acl_bytes(principals));
+    if !std::fs::symlink_metadata(socket)?.file_type().is_socket() {
+        return Err(io::Error::other("the local firewall socket was replaced"));
     }
-    match xattr::remove(socket, ACCESS_ACL) {
-        Err(error) if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) => {
-            Ok(())
+    let mut command = Command::new("/usr/bin/setfacl");
+    if principals.is_empty() {
+        command.arg("--remove-all");
+    } else {
+        let mut acl = String::from("user::rw-,group::rw-,mask::rw-,other::---");
+        for uid in principals.keys() {
+            use std::fmt::Write as _;
+            write!(acl, ",user:{uid}:rw-").expect("writing to a String cannot fail");
         }
-        result => result,
+        command.arg("--set").arg(acl);
+    }
+    let status = command
+        .arg("--")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "setfacl could not configure access to the firewall socket",
+        ))
     }
 }
 

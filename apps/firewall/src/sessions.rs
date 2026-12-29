@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 const MAX_SESSIONS: usize = 1024;
 const MAX_PER_UID: usize = 64;
@@ -20,6 +20,10 @@ struct Session {
 #[derive(Default)]
 pub struct Sessions {
     live: BTreeMap<String, Session>,
+}
+
+pub fn new_token() -> io::Result<String> {
+    fs::read_to_string("/proc/sys/kernel/random/uuid").map(|id| id.trim().to_owned())
 }
 
 impl Sessions {
@@ -46,10 +50,8 @@ impl Sessions {
         {
             return Err("The service has reached its limit for local firewall sessions.".into());
         }
-        let token = fs::read_to_string("/proc/sys/kernel/random/uuid")
-            .map_err(|error| format!("Cannot create a local firewall session: {error}"))?
-            .trim()
-            .to_owned();
+        let token = new_token()
+            .map_err(|error| format!("Cannot create a local firewall session: {error}"))?;
         if self.live.contains_key(&token) {
             return Err("Could not allocate a unique firewall session.".into());
         }

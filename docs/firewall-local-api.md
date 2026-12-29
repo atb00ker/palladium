@@ -1,6 +1,6 @@
 # Local Firewall API Proposal
 
-The [contract fixtures](../spec/firewall/local-api-v2.json) include proposed operations for [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). Linux serves capability negotiation, status, application inventory, revisioned rule edits and rules-only export or replacement. Use the capability response's `operations` to discover the operations available to the authenticated caller. The examples also cover future container inventory and Activity. The [container research](https://github.com/atb00ker/palladium/issues/131) records the verified packet paths for container enforcement.
+The [contract fixtures](../spec/firewall/local-api-v2.json) include proposed operations for [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). Linux serves capability negotiation, status, application inventory, revisioned rule edits, rules-only export or replacement, and authorized historical Activity reads. Use the capability response's `operations` to discover the operations available to the authenticated caller. The examples also cover future container inventory and Activity. The [container research](https://github.com/atb00ker/palladium/issues/131) records the verified packet paths for container enforcement.
 
 ## Access and Transport
 
@@ -35,7 +35,7 @@ Root and members of the `palladium` group retain administrator access. Give a lo
 }
 ```
 
-The service adds a named access entry for the UID to the existing Unix socket. The socket filesystem must support POSIX access control lists. The daemon checks the peer UID and current grants independently of the filesystem entry. Invalid configuration disables scoped access. Grant changes take effect on the next access check, and the daemon refreshes the socket entries once per second. Scoped callers use version 2. They receive destination details only with `destinations.read`.
+The service adds a named access entry for the UID to the existing Unix socket. The socket filesystem must support POSIX access control lists. Palladium packages include the system ACL utility as a dependency. The daemon checks the peer UID and current grants independently of the filesystem entry. Invalid configuration disables scoped access. Grant changes take effect on the next access check, and the daemon refreshes the socket entries once per second. Scoped callers use version 2. They receive destination details only with `destinations.read`.
 
 ## Workloads and Changes
 
@@ -54,6 +54,8 @@ Lifecycle operations that must work while the daemon is stopped use a narrowly s
 `export` returns the last confirmed rules document. Version 2 backups have an envelope with `version: 2`, the shared `policy` document and a `containers` array. The policy's own version selects destination semantics independently of the backup format. Both formats carry rules only. `validate_replace` and `replace` accept this envelope or the legacy version 1 rules-only backup in the `backup` field. A service refuses a backup whose policy version or workloads it cannot preserve. Send `expected_revision` for both operations and a session token for `replace`.
 
 ## Activity and Consumer Caches
+
+Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page snapshot remains on the managed device in memory for up to 60 seconds. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The service advertises incremental reads only after they are available.
 
 The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. Incremental reads return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
 

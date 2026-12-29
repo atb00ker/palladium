@@ -13,7 +13,7 @@ Requires: glibc >= 2.39
 Requires: libgtk-3.so.0()(64bit)
 Requires: libwebkit2gtk-4.1.so.0()(64bit)
 Requires: /usr/bin/pkexec
-Requires: nftables
+Requires: nftables, acl
 Requires: (iproute or iproute2)
 Requires: (shadow-utils or shadow)
 Recommends: apparmor-parser
@@ -34,7 +34,7 @@ Summary: Root helper of Palladium without its window
 Requires: /usr/bin/pkexec
 Recommends: apparmor-parser
 Conflicts: palladium
-Requires: nftables
+Requires: nftables, acl
 Requires: (iproute or iproute2)
 Requires: (shadow-utils or shadow)
 AutoReqProv: no

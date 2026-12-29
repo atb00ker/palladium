@@ -8,11 +8,9 @@ use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
@@ -74,14 +72,14 @@ struct Trial {
     owner: Principal,
     token: String,
     revision: String,
-    deadline: OffsetDateTime,
+    deadline: Option<u64>,
 }
 
 impl Trial {
     fn status(&self, effective: bool) -> Value {
         json!({
             "revision": self.revision,
-            "deadline": self.deadline.format(&Rfc3339).ok(),
+            "deadline": self.deadline.map(crate::cli::rfc3339_timestamp),
             "effective": effective,
         })
     }
@@ -727,8 +725,10 @@ impl<E: Enforcer> State<E> {
                 owner,
                 token: token.to_owned(),
                 revision,
-                deadline: OffsetDateTime::now_utc()
-                    + pending.deadline.saturating_duration_since(Instant::now()),
+                deadline: SystemTime::now()
+                    .checked_add(pending.deadline.saturating_duration_since(Instant::now()))
+                    .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
+                    .map(|time| time.as_secs()),
             };
             response["pending"] = trial.status(enforcing);
             pending.session = Some(trial);

@@ -10,6 +10,7 @@ from pathlib import Path
 
 MANAGER = 60601
 VIEWER = 60602
+READER = 60603
 TARGET = {"kind": "application", "id": "test.api-trial"}
 
 
@@ -58,6 +59,7 @@ def run(path, grants_path, rules_path):
         "grants": ["status.read", "policy.read", "destinations.read", "policy.manage"],
     }
     viewer = {"uid": VIEWER, "grants": ["policy.read"]}
+    reader = {"uid": READER, "grants": ["activity.read"]}
 
     def write_grants(*principals):
         pending = grants_path.with_suffix(".new")
@@ -104,13 +106,31 @@ def run(path, grants_path, rules_path):
                 raise
             return True
 
-    write_grants(manager, viewer)
+    write_grants(manager, viewer, reader)
     wait_until(admitted)
     assert api(VIEWER, "status")["error"]["code"] == "permission_denied"
     assert api(VIEWER, "activity")["error"]["code"] == "permission_denied"
     assert all("sites" not in rule for rule in api(VIEWER, "rules")["result"]["rules"])
     assert any("sites" in rule for rule in api(0, "rules")["result"]["rules"])
     assert not call(path, VIEWER, {"op": "rules"})["ok"]
+    assert api(READER, "rules")["error"]["code"] == "permission_denied"
+    traffic = api(READER, "open_session")["result"]["session"]
+    page = api(READER, "activity", session=traffic, limit=1)["result"]
+    assert page["entries"][0].get("destination") is None
+    assert page["entries"][0].get("domain") is None
+    older = page["older_cursor"]
+    assert older
+    other_traffic = api(READER, "open_session")["result"]["session"]
+    assert (
+        api(READER, "activity", session=other_traffic, before=older, limit=1)["error"][
+            "code"
+        ]
+        == "cursor_reset"
+    )
+    next_page = api(READER, "activity", session=traffic, before=older, limit=1)[
+        "result"
+    ]
+    assert page["entries"][0]["id"] != next_page["entries"][0]["id"]
     assert (
         exchange(path, {"version": None, "op": "status"})["error"]["code"]
         == "invalid_request"

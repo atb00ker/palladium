@@ -37,7 +37,7 @@ EOF
 }
 
 package palladium install <<EOF
-Depends: libc6 (>= 2.39), libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, apparmor (>= 3.0), pkexec | policykit-1, nftables, iproute2, passwd
+Depends: libc6 (>= 2.39), libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, apparmor (>= 3.0), pkexec | policykit-1, nftables, iproute2, passwd, acl
 Provides: palladium-helper (= $version)
 Conflicts: palladium-helper
 Replaces: palladium-helper
@@ -47,7 +47,7 @@ Description: Desktop editor for AppArmor permissions
 EOF
 
 package palladium-helper install-helper <<EOF
-Depends: apparmor (>= 3.0), pkexec | policykit-1, nftables, iproute2, passwd
+Depends: apparmor (>= 3.0), pkexec | policykit-1, nftables, iproute2, passwd, acl
 Conflicts: palladium
 Replaces: palladium
 Description: Root helper of Palladium without its window

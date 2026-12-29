@@ -18,8 +18,6 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "user", "fs"] }
-xattr = "1.6.1"
-time = { version = "0.3.55", features = ["formatting"] }
 
 [target.'cfg(windows)'.dependencies]
 palladium-firewall-windows = { path = "../../packages/firewall-windows" }
