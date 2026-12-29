@@ -473,3 +473,17 @@ fn stopped_verification_requires_exact_target_id_and_unambiguous_binding() {
             .unwrap()
     );
 }
+
+#[test]
+fn stopped_verification_rejects_rewritten_socket_spelling() {
+    let original = config(entry()).instances.remove(0);
+    let mut rewritten = original.clone();
+    rewritten.socket = "/run/user/1001//docker.sock".into();
+    assert!(original == rewritten);
+    assert!(!original.same_configuration(&rewritten));
+    let binding = &original.bindings[0];
+    assert_ne!(
+        original.target_id(binding.target_key()).unwrap(),
+        rewritten.target_id(binding.target_key()).unwrap()
+    );
+}

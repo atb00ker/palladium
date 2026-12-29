@@ -68,6 +68,11 @@ impl Instance {
         (self.runtime, &self.id, self.owner_uid, &self.socket)
     }
 
+    fn same_configuration(&self, current: &Self) -> bool {
+        // The target hash uses the socket spelling, while Path equality normalizes it.
+        self == current && self.socket.as_os_str() == current.socket.as_os_str()
+    }
+
     fn target_id(&self, key: impl Serialize) -> io::Result<String> {
         let (runtime, instance, owner, socket) = self.scope();
         digest(&(
@@ -350,7 +355,9 @@ async fn verify_stopped_binding(instance: &str, target: &str, container: &str) -
     };
     let approved = configured()?;
     let snapshot = runtime::snapshot(&approved).await?;
-    if !approved.verifies_stopped(target, container, &snapshot.rows)? || approved != configured()? {
+    if !approved.verifies_stopped(target, container, &snapshot.rows)?
+        || !approved.same_configuration(&configured()?)
+    {
         return Err(invalid());
     }
     Ok(())
