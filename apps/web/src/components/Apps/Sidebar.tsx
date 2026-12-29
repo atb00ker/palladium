@@ -18,6 +18,7 @@ import {
   LuPlus,
   LuRefreshCw,
   LuSearch,
+  LuShield,
   LuShieldCheck,
   LuSparkles,
   LuUndo2,
@@ -27,6 +28,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 const PAGES = [
   { to: path.home, label: "Overview", icon: LuHouse },
   { to: path.apps, label: "Applications", icon: LuGrid2X2 },
+  { to: path.firewall, label: "Firewall", icon: LuShield },
   { to: path.blocked, label: "Blocked Actions", icon: LuBan },
   { to: path.sets, label: "Shared Rules", icon: LuLayers },
   { to: path.system, label: "This Machine", icon: LuActivity },

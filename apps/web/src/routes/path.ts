@@ -3,6 +3,7 @@ const path = {
   apps: "/apps",
   app: "/apps/:filename",
   blocked: "/blocked",
+  firewall: "/firewall",
   abstraction: "/shared-rules/:name",
   sets: "/rule-sets",
   set: "/rule-sets/:filename",

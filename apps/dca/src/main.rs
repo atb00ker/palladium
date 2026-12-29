@@ -19,6 +19,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::overview,
             commands::activity,
+            commands::firewall_snapshot,
+            commands::firewall_change,
             commands::review,
             commands::abstraction,
             commands::fragment,

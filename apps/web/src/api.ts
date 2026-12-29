@@ -38,10 +38,17 @@ export type Profile = {
 export type Origin = "user" | "system";
 
 /** An application without a profile that limits it. */
-export type Application = { name: string; path: string; origin: Origin; icon?: string };
+export type Application = {
+  name: string;
+  path: string;
+  origin: Origin;
+  icon?: string;
+  desktop_id?: string;
+};
 
 export type Subject = {
   icon?: string;
+  desktop_id?: string;
   /** The name in the desktop's menu. */
   name: string | null;
   path: string | null;

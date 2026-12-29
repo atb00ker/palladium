@@ -37,6 +37,8 @@ const SHARED: [&str; 14] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Application {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub name: String,
     pub path: String,
@@ -46,6 +48,8 @@ pub struct Application {
 /// What a profile is about, for a person who does not know its file name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Subject {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// The name in the desktop's menu.
@@ -83,6 +87,10 @@ impl System {
             .zip(&programs)
             .map(|((filename, items), program)| {
                 let subject = Subject {
+                    desktop_id: program
+                        .as_ref()
+                        .and_then(|path| menu.get(path))
+                        .and_then(|entry| entry.2.clone()),
                     icon: program
                         .as_ref()
                         .and_then(|path| menu.get(path))
@@ -109,7 +117,8 @@ impl System {
         let mut unprotected: Vec<Application> = menu
             .iter()
             .filter(|(path, _)| !is_limited(path))
-            .map(|(path, (name, icon))| Application {
+            .map(|(path, (name, icon, desktop_id))| Application {
+                desktop_id: desktop_id.clone(),
                 name: name.clone(),
                 icon: icon.clone(),
                 path: path.clone(),
@@ -137,7 +146,7 @@ impl System {
     }
 
     /// Name by program. An entry in an earlier folder hides one with the same file name.
-    fn menu(&self) -> BTreeMap<String, (String, Option<String>)> {
+    fn menu(&self) -> BTreeMap<String, MenuEntry> {
         let mut seen = BTreeSet::new();
         let mut menu = BTreeMap::new();
         for folder in &self.applications {
@@ -166,13 +175,18 @@ impl System {
                         name
                     };
                     menu.entry(program)
-                        .and_modify(|known: &mut (String, Option<String>)| {
-                            known.0 = shared_name(&known.0, &name)
+                        .and_modify(|known: &mut MenuEntry| {
+                            known.0 = shared_name(&known.0, &name);
+                            known.2 = None;
                         })
                         .or_insert_with(|| {
                             (
                                 name,
                                 icon.and_then(|icon| desktop_icon(&icon, &self.applications)),
+                                entry
+                                    .file_stem()
+                                    .and_then(|id| id.to_str())
+                                    .map(str::to_owned),
                             )
                         });
                 }
@@ -181,6 +195,8 @@ impl System {
         menu
     }
 }
+
+type MenuEntry = (String, Option<String>, Option<String>);
 
 fn desktop_icon(icon: &str, applications: &[PathBuf]) -> Option<String> {
     let candidate = Path::new(icon);

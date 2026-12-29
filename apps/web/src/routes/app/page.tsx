@@ -4,6 +4,7 @@ import { AppTabs, type Tab } from "@web/components/Apps/AppTabs";
 import { BlockedTab } from "@web/components/Blocked/BlockedTab";
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
+import InternetTab from "@web/components/Firewall/InternetTab";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
@@ -119,6 +120,13 @@ const AppView: FC = () => {
       {tab === "Blocked" && <BlockedTab title={title} filename={profile.filename} />}
       {tab === "Built-In Rules" && <BuiltInRules rules={profile.existing} />}
       {tab === "Source Text" && <ProfileSource profile={profile} />}
+      {tab === "Internet" && (
+        <InternetTab
+          name={title}
+          subject={overview.applications.subjects[profile.filename]}
+          program={profile.app}
+        />
+      )}
     </>
   );
 };

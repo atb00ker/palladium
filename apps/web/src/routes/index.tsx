@@ -4,6 +4,7 @@ import AppPage from "@web/routes/app/page";
 import AppsPage from "@web/routes/apps/page";
 import AssistantPage from "@web/routes/assistant/page";
 import BlockedPage from "@web/routes/blocked/page";
+import FirewallPage from "@web/routes/firewall/page";
 import HomePage from "@web/routes/home/page";
 import path from "@web/routes/path";
 import SetPage from "@web/routes/set/page";
@@ -27,6 +28,7 @@ export function AppRouter() {
         <Route path={path.home} element={<HomePage />} />
         <Route path={path.apps} element={<AppsPage />} />
         <Route path={path.app} element={<AppPage />} />
+        <Route path={path.firewall} element={<FirewallPage />} />
         <Route path={path.blocked} element={<BlockedPage />} />
         <Route path={path.abstraction} element={<AbstractionPage />} />
         <Route path={path.sets} element={<SetsPage />} />

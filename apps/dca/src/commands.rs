@@ -3,7 +3,7 @@
 //! prompt waits for a person.
 
 use palladium_domain::rule::Rule;
-use palladium_host::{Call, Failure, PathKind};
+use palladium_host::{Call, Failure, FirewallOperation, PathKind};
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::fragment::{FragmentEdit, Target};
@@ -18,6 +18,16 @@ type Answer = Result<Value, Failure>;
 #[tauri::command]
 pub async fn overview() -> Answer {
     ask(Call::Overview).await
+}
+
+#[tauri::command]
+pub async fn firewall_snapshot() -> Answer {
+    ask(Call::FirewallSnapshot).await
+}
+
+#[tauri::command]
+pub async fn firewall_change(operation: FirewallOperation) -> Answer {
+    ask(Call::FirewallChange(operation)).await
 }
 
 #[tauri::command]

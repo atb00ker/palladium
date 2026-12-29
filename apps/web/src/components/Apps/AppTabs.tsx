@@ -1,6 +1,6 @@
 import type { FC } from "react";
 
-const TABS = ["Your Rules", "Blocked", "Built-In Rules", "Source Text"] as const;
+const TABS = ["Your Rules", "Blocked", "Built-In Rules", "Source Text", "Internet"] as const;
 
 export type Tab = (typeof TABS)[number];
 
@@ -12,7 +12,7 @@ type AppTabsProps = {
 };
 
 export const AppTabs: FC<AppTabsProps> = ({ current, blocked, onChange }) => (
-  <nav aria-label="Rules" className="-mb-px mt-3 flex gap-5">
+  <nav aria-label="Rules" className="-mb-px mt-3 flex flex-wrap gap-x-5">
     {TABS.map((name) => (
       <button
         key={name}

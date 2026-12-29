@@ -2600,8 +2600,10 @@ version = "0.1.0"
 dependencies = [
  "blocking",
  "palladium-domain",
+ "palladium-firewall",
  "palladium-native",
  "palladium-tools",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

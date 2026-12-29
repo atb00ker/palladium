@@ -26,7 +26,7 @@ pub use error::Error;
 pub use system::System;
 
 /// Change this when the host messages, helper requests or policy generation become incompatible.
-pub const FORMAT_VERSION: &str = "palladium-10";
+pub const FORMAT_VERSION: &str = "palladium-11";
 
 /// Guidance shared by desktop, Setup and Flatpak.
 pub const MATCH_HELPER: &str = "The installed Palladium helper is incompatible. Install the helper that matches this application.";
