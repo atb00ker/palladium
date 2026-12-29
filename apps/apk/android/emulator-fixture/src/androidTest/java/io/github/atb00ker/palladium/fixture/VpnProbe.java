@@ -12,15 +12,20 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.VpnService;
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.view.accessibility.AccessibilityWindowInfo;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.uiautomator.By;
 import androidx.test.uiautomator.BySelector;
+import androidx.test.uiautomator.Direction;
+import androidx.test.uiautomator.StaleObjectException;
 import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
@@ -30,7 +35,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TestWatcher;
+import org.junit.runner.Description;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
@@ -42,22 +50,39 @@ public final class VpnProbe {
     private static final String DIRECT = "198.51.100.43";
     private static final String PALLADIUM_VPN = "198.18.0.1";
     private static final String FIXTURE = "Palladium Emulator Fixture";
+    private static final String FIXTURE_PACKAGE = PACKAGE + ".fixture";
+    private static final String EDIT_TEXT = "android.widget.EditText";
     private final UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
+
+    @Rule public final TestWatcher diagnose = new TestWatcher() {
+        @Override protected void failed(Throwable failure, Description description) {
+            String details;
+            try (var window = new ByteArrayOutputStream()) {
+                device.dumpWindowHierarchy(window);
+                details = new String(window.toByteArray(), StandardCharsets.UTF_8);
+                if (details.length() > 16_384) {
+                    details = details.substring(0, 16_384) + " … (truncated)";
+                }
+            } catch (IOException | RuntimeException error) {
+                details = "Could not dump the current window: " + error;
+            }
+            var status = new Bundle();
+            status.putString("stream", "\nWindow at " + description.getMethodName() + " failure:\n" + details + "\n");
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, status);
+        }
+    };
 
     @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws Exception {
         assertTrue("The direct probe must echo before enabling protection", connects(DIRECT));
         shell(LAUNCH);
         click("Add Rule");
-        UiObject2 search = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 15_000);
-        assertNotNull("The app search field should be visible", search);
-        search.setText(FIXTURE);
-        click(By.textStartsWith(FIXTURE));
-        click("Only These Sites");
-        UiObject2 destinations = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 15_000);
-        assertNotNull("The destinations field should be visible", destinations);
-        destinations.click();
-        destinations.setText(PERMITTED);
-        device.pressBack();
+        // Searching by package keeps the EditText value distinct from the row label.
+        enterText(FIXTURE_PACKAGE);
+        openFixtureRuleEditor();
+        BySelector onlyTheseSites = By.text("Only These Sites").pkg(PACKAGE);
+        scrollTo(onlyTheseSites);
+        click(onlyTheseSites);
+        enterText(PERMITTED);
         clickRuleSave();
         click("Firewall");
         activate("Turn On");
@@ -70,9 +95,7 @@ public final class VpnProbe {
         assertNotNull("Activity should identify the unlisted destination", find(UNLISTED));
 
         click("Firewall");
-        BySelector fixture = By.textStartsWith(FIXTURE);
-        scrollTo(fixture);
-        click(fixture);
+        openFixtureRuleEditor();
         click("Block Everything");
         clickRuleSave();
         assertFalse("The updated rule should block the previously allowed destination", connects(PERMITTED));
@@ -117,8 +140,7 @@ public final class VpnProbe {
             find("Blocked only. Firewall and network changes are still recorded."));
         click("Cancel");
         click("Firewall");
-        scrollTo(fixture);
-        click(fixture);
+        openFixtureRuleEditor();
         scrollTo(By.text("Remove Rule"));
         click("Remove Rule");
         assertTrue("Rule removal should finish",
@@ -211,11 +233,64 @@ public final class VpnProbe {
         click("Save Rule");
     }
 
+    private void enterText(String value) {
+        BySelector editor = By.clazz(EDIT_TEXT).pkg(PACKAGE);
+        UiObject2 field = device.wait(Until.findObject(editor), 3_000);
+        if (field == null) {
+            scrollTo(editor);
+            field = device.wait(Until.findObject(editor), 15_000);
+        }
+        assertNotNull("The app text field should be visible", field);
+        field.setText(value);
+        assertTrue("The app should accept the text",
+            Boolean.TRUE.equals(device.wait(Until.hasObject(By.clazz(EDIT_TEXT).pkg(PACKAGE).textContains(value)), 15_000)));
+        dismissKeyboard();
+    }
+
+    private void dismissKeyboard() {
+        var keyboard = By.Window.type(AccessibilityWindowInfo.TYPE_INPUT_METHOD);
+        if (device.hasWindow(keyboard)) {
+            device.pressBack();
+            assertTrue("The keyboard should close",
+                Boolean.TRUE.equals(device.wait(current -> !current.hasWindow(keyboard), 5_000)));
+        }
+    }
+
+    private void openFixtureRuleEditor() {
+        BySelector row = By.textStartsWith(FIXTURE).pkg(PACKAGE);
+        BySelector back = By.text("Back").pkg(PACKAGE);
+        BySelector editorApp = By.text(FIXTURE_PACKAGE).pkg(PACKAGE);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            scrollTo(row);
+            try {
+                click(row);
+            } catch (StaleObjectException changed) {
+                // The asynchronous app list may have been laid out again. Find a fresh row.
+            }
+            if (Boolean.TRUE.equals(device.wait(current -> current.hasObject(back)
+                    && current.hasObject(editorApp), 5_000))) {
+                return;
+            }
+            if (device.hasObject(back)) break;
+        }
+        assertTrue("The rule editor must be open for " + FIXTURE_PACKAGE,
+            device.hasObject(back) && device.hasObject(editorApp));
+    }
+
     private void scrollTo(BySelector selector) {
-        if (!device.hasObject(selector)) {
-            int x = device.getDisplayWidth() / 2;
-            int h = device.getDisplayHeight();
-            device.swipe(x, h * 3 / 4, x, h / 3, 20);
+        for (int attempt = 0; attempt < 4 && !device.hasObject(selector); attempt++) {
+            UiObject2 content = device.findObject(By.scrollable(true).pkg(PACKAGE));
+            try {
+                if (content != null) {
+                    if (!content.scroll(Direction.DOWN, 0.65f)) break;
+                } else {
+                    int x = device.getDisplayWidth() / 2;
+                    int h = device.getDisplayHeight();
+                    device.swipe(x, h * 3 / 4, x, h / 3, 20);
+                }
+            } catch (StaleObjectException changed) {
+                // The next pass finds the current scroll container.
+            }
         }
     }
 
