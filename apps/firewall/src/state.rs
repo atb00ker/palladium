@@ -18,6 +18,7 @@ use crate::control::{Changed, Damage, Request, Response, Status};
 use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
 use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
+use palladium_firewall::policy::PolicyVersion;
 use palladium_firewall::rules::{AppRule, Network, Policy, Reason, Rules, same_app};
 
 /// The tailnet's own addresses.
@@ -568,6 +569,49 @@ impl<E: Enforcer> State<E> {
         })
     }
 
+    pub fn api_workloads(&self) -> Value {
+        let saved = &self.saved_rules().apps;
+        let workloads: Vec<_> = saved
+            .iter()
+            .map(|rule| {
+                json!({
+                    "target": {"kind": "application", "id": rule.app},
+                    "display_name": rule.app,
+                })
+            })
+            .collect();
+        json!({
+            "workloads": workloads,
+            "rules_revision": self.rules_revision(),
+            "status_revision": self.status_revision(),
+        })
+    }
+
+    pub fn api_export(&self) -> v2::Backup {
+        self.saved_rules().clone().into()
+    }
+
+    pub fn api_import(&self, backup: v2::Import) -> Result<Rules, v2::Error> {
+        let rules = match backup {
+            v2::Import::Legacy(backup) => backup
+                .restore()
+                .map_err(|message| api_error(ErrorCode::InvalidRequest, message))?,
+            v2::Import::Versioned(backup) => {
+                if !backup.containers.is_empty() || backup.policy.version != PolicyVersion::V1 {
+                    return Err(api_error(
+                        ErrorCode::Unsupported,
+                        "The backup contains workloads or policy semantics unavailable in this service.",
+                    ));
+                }
+                Rules {
+                    apps: backup.policy.apps,
+                }
+            }
+        };
+        enforced(&rules, self.on).map_err(|error| api_error(ErrorCode::InvalidRequest, error))?;
+        Ok(rules)
+    }
+
     pub fn check_revision(&self, expected: &str) -> Result<(), v2::Error> {
         if self.rules_revision() == expected {
             Ok(())
@@ -895,6 +939,50 @@ mod tests {
         flush_test_activity(&state);
         drop(state);
         fs::remove_dir_all(directory).expect("removed");
+    }
+
+    #[test]
+    fn rules_backup_preserves_confirmed_document_and_refuses_unsupported_intent() {
+        let directory = directory("versioned-backup");
+        let mut state = open(&directory);
+        block(&mut state, "one");
+        let original = state.saved_rules().clone();
+        let exported = serde_json::to_value(state.api_export()).unwrap();
+        assert_eq!(exported["version"], 2);
+        assert!(exported.get("activity").is_none());
+        assert!(exported.get("on").is_none());
+        assert_eq!(
+            state
+                .api_import(serde_json::from_value(exported.clone()).unwrap())
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            state
+                .api_import(v2::Import::Legacy(
+                    palladium_firewall::contract::RuleBackup {
+                        version: 1,
+                        rules: original.clone(),
+                    }
+                ))
+                .unwrap(),
+            original
+        );
+        let mut unified = exported.clone();
+        unified["policy"]["version"] = json!(2);
+        let mut containers = exported;
+        containers["containers"] = json!([{"id":"c1","rule":{"mode":"block"}}]);
+        for unsupported in [unified, containers] {
+            assert_eq!(
+                state
+                    .api_import(serde_json::from_value(unsupported).unwrap())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Unsupported
+            );
+        }
+        assert_eq!(state.saved_rules(), &original);
+        remove_directory(state, directory);
     }
 
     #[test]

@@ -98,6 +98,9 @@ fn dispatch<E: Enforcer>(
             Ok(json!({"closed": true}))
         }
         Operation::Status {} => Ok(state.api_status()),
+        Operation::Workloads {} => Ok(state.api_workloads()),
+        Operation::Export {} => serde_json::to_value(state.api_export())
+            .map_err(|message| error(ErrorCode::Unavailable, message.to_string())),
         Operation::Rules {} => {
             Ok(state.api_rules(caller.scopes.contains(&Grant::DestinationsRead)))
         }
@@ -127,6 +130,30 @@ fn dispatch<E: Enforcer>(
             state.check_revision(&expected_revision)?;
             let candidate =
                 state.app_candidate(target, expected_incarnation.as_deref(), Some(rule))?;
+            state.api_change(
+                Some(candidate),
+                None,
+                token,
+                caller.owner,
+                caller.local,
+                recheck,
+            )
+        }
+        Operation::ValidateReplace {
+            expected_revision,
+            backup,
+        } => {
+            state.check_revision(&expected_revision)?;
+            state.api_import(backup)?;
+            Ok(json!({"can_activate": true}))
+        }
+        Operation::Replace {
+            expected_revision,
+            backup,
+        } => {
+            let token = get_token()?;
+            state.check_revision(&expected_revision)?;
+            let candidate = state.api_import(backup)?;
             state.api_change(
                 Some(candidate),
                 None,
@@ -197,7 +224,13 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         operations.push("status");
     }
     if caller.scopes.contains(&Grant::PolicyRead) {
-        operations.push("rules");
+        operations.extend(["workloads", "rules"]);
+        if caller.scopes.contains(&Grant::DestinationsRead) {
+            operations.push("export");
+            if caller.scopes.contains(&Grant::PolicyManage) {
+                operations.extend(["validate_replace", "replace"]);
+            }
+        }
     }
     if caller.scopes.contains(&Grant::PolicyManage) {
         operations.extend([

@@ -55,7 +55,7 @@ def wait_until(check):
 def run(path, grants_path, rules_path):
     manager = {
         "uid": MANAGER,
-        "grants": ["status.read", "policy.read", "policy.manage"],
+        "grants": ["status.read", "policy.read", "destinations.read", "policy.manage"],
     }
     viewer = {"uid": VIEWER, "grants": ["policy.read"]}
 
@@ -117,6 +117,19 @@ def run(path, grants_path, rules_path):
     )
 
     original = status()["rules_revision"]
+    assert api(VIEWER, "export")["error"]["code"] == "permission_denied"
+    backup = api(MANAGER, "export")["result"]
+    assert backup["version"] == 2 and "activity" not in backup
+    assert api(MANAGER, "validate_replace", expected_revision=original, backup=backup)[
+        "result"
+    ]["can_activate"]
+    unsupported = {**backup, "containers": [{"id": "c1", "rule": {"mode": "block"}}]}
+    assert (
+        api(
+            MANAGER, "validate_replace", expected_revision=original, backup=unsupported
+        )["error"]["code"]
+        == "unsupported"
+    )
     first = open_session()
     other = open_session()
     pending = trial(first)
@@ -139,6 +152,17 @@ def run(path, grants_path, rules_path):
     assert api(MANAGER, "confirm", session=other, pending_revision=pending)["ok"]
     assert activated()
     assert status()["rules_revision"] != original
+    replacement = api(
+        MANAGER,
+        "replace",
+        session=other,
+        expected_revision=status()["rules_revision"],
+        backup=backup,
+    )["result"]["pending"]["revision"]
+    assert api(MANAGER, "confirm", session=other, pending_revision=replacement)["ok"]
+    assert not activated()
+    pending = trial(other)
+    assert api(MANAGER, "confirm", session=other, pending_revision=pending)["ok"]
     removal = api(
         MANAGER,
         "remove",

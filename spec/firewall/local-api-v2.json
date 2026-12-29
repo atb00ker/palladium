@@ -187,7 +187,7 @@
           "message": "The workload changed. Refresh and review it again."
         }
       },
-      "actor": "admin"
+      "actor": "remote_admin"
     },
     {
       "name": "denied_confirmation",
@@ -525,6 +525,56 @@
         "ok": true,
         "result": {
           "closed": true
+        }
+      }
+    },
+    {
+      "name": "authorized_rules_only_export",
+      "actor": "admin",
+      "request": {
+        "version": 2,
+        "op": "export"
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "version": 2,
+          "policy": {
+            "apps": [
+              {
+                "app": "example-browser",
+                "mode": "limit",
+                "sites": ["example.test"]
+              }
+            ]
+          },
+          "containers": []
+        }
+      }
+    },
+    {
+      "name": "preview_legacy_rules_restore",
+      "actor": "remote_admin",
+      "request": {
+        "version": 2,
+        "op": "validate_replace",
+        "expected_revision": "rules-3",
+        "backup": {
+          "version": 1,
+          "rules": {
+            "apps": [
+              {
+                "app": "example-browser",
+                "mode": "block"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "can_activate": true
         }
       }
     }

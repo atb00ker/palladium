@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{ActivityFilter, ActivitySettings};
-use crate::rules::Mode;
+use crate::contract::{ActivityFilter, ActivitySettings, RuleBackup};
+use crate::policy::{PolicyDocument, PolicyVersion};
+use crate::rules::{Mode, Rules};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
@@ -68,6 +69,41 @@ pub struct Rule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRule {
+    pub id: String,
+    pub rule: Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    version: Version,
+    pub policy: PolicyDocument,
+    pub containers: Vec<ContainerRule>,
+}
+
+impl From<Rules> for Backup {
+    fn from(rules: Rules) -> Self {
+        Self {
+            version: Version,
+            policy: PolicyDocument {
+                version: PolicyVersion::V1,
+                apps: rules.apps,
+            },
+            containers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Import {
+    Legacy(RuleBackup),
+    Versioned(Backup),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Capabilities {},
@@ -87,6 +123,14 @@ pub enum Operation {
         expected_revision: String,
         expected_incarnation: Option<String>,
         rule: Rule,
+    },
+    ValidateReplace {
+        expected_revision: String,
+        backup: Import,
+    },
+    Replace {
+        expected_revision: String,
+        backup: Import,
     },
     Remove {
         target: Target,
@@ -131,6 +175,9 @@ impl Operation {
             Self::Status {} => &[StatusRead],
             Self::Workloads {} | Self::Rules {} => &[PolicyRead],
             Self::Export {} => &[PolicyRead, DestinationsRead],
+            Self::ValidateReplace { .. } | Self::Replace { .. } => {
+                &[PolicyRead, DestinationsRead, PolicyManage]
+            }
             Self::Validate { .. }
             | Self::Apply { .. }
             | Self::Remove { .. }
