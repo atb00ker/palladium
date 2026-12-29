@@ -1,0 +1,68 @@
+# Linux container inventory
+
+[Palladium's inventory diagnostic](../apps/inventory/src/main.rs) reads Docker and Podman on the current machine. It lists running and stopped workloads, tracks replacements and reports which ones match a local administrator's binding. It never writes to the runtime, applies rules or reports active protection. It works independently of the firewall daemon and web access.
+
+Build it from the workspace with `cargo build --locked -p palladium-inventory`. This is a separate diagnostic binary. Installation in server packages belongs to [#142](https://github.com/atb00ker/palladium/issues/142).
+
+## Choose local endpoints
+
+Create `/etc/palladium/firewall-inventory.json` as a regular file owned by root, mode `0600`, under a root-controlled directory. Use an atomic replacement when updating the file. No endpoint is discovered automatically. The configuration accepts up to 16 distinct instances and 512 bindings per instance within 256 KiB. An empty `instances` array opts out.
+
+Use a unique, permanent instance ID for each engine installation. Keep it unchanged through routine restarts. Assign a new ID when changing the engine installation or reassigning a UID. A rootful socket must be under `/run` outside `/run/user`. A rootless socket must be under the specified owner's `/run/user/<uid>`. The example assumes one instance of each kind.
+
+```json
+{
+  "version": 1,
+  "instances": [
+    {"id":"docker-main","runtime":"docker","owner_uid":0,"socket":"/run/docker.sock"},
+    {"id":"podman-main","runtime":"podman","owner_uid":0,"socket":"/run/podman/podman.sock"},
+    {"id":"docker-dev","runtime":"docker","owner_uid":1001,"socket":"/run/user/1001/docker.sock"},
+    {"id":"podman-dev","runtime":"podman","owner_uid":1001,"socket":"/run/user/1001/podman/podman.sock"}
+  ]
+}
+```
+
+Only configure trusted engines and runtime owners. Use the actual socket path without symlinks. The Linux client needs `openat2` and `/proc/self/fd`. It pins the socket and verifies both filesystem owner and connected peer UID before sending any HTTP request. Rootless owners can control what their own runtime reports. A successful UID check does not authenticate container labels or prove process placement.
+
+The client uses local Unix sockets exclusively. It accepts no endpoint from a client, environment variable or engine response. Its requests are limited to GET for the version, container list including stopped containers, inspection by validated full ID and events. It expects Docker API 1.44 or Podman's Docker-compatible API 1.41. An unavailable or incompatible runtime is offline. Keep runtime sockets private. A supervised reader must have access to each selected socket. Never grant a UI or a read-only administrator access to the underlying engine socket.
+
+## Bind a deployment
+
+To bind a standalone workload, obtain its full 64-character ID from the trusted deployment process or the administrator's local runtime CLI. Add a `bindings` array to its instance. Each entry has a deployment ID and the exact current container ID. For Compose add the project, service and replica slot. Example IDs below are placeholders.
+
+```json
+[
+  {
+    "deployment": "nightly-import",
+    "container_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "deployment": "billing-worker-2",
+    "container_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "compose": {"project":"billing","service":"worker","replica":2}
+  }
+]
+```
+
+Use a permanent deployment ID per independently managed slot. Do not recycle it for a different workload. Keep deployment and instance IDs to 1–128 ASCII letters, digits, hyphens, underscores or periods. A Compose binding requires an exact match for the three slot labels and `com.docker.compose.oneoff=false`. Duplicate slots, mismatched labels and replacements awaiting a new pin require repair. Stop and remove obsolete duplicates, then have the trusted administrator or deployer approve the replacement's exact ID by updating the file. No combination of name, image, address or labels grants a replacement the old binding.
+
+The opaque target ID includes runtime, instance ID, owner, socket path, deployment and any declared Compose slot. A verified replacement keeps the same target. Unbound containers use a separate ID space. The opaque incarnation changes on replacement, process restart, socket replacement, a detected outage or changes to the observed image, network endpoints or namespace metadata. A rename updates the display name. Stopped, missing and unavailable targets have no live incarnation.
+
+## Inspect and watch
+
+Run the trusted build as root. The first command prints a JSON snapshot. The second prints a complete snapshot when the observed inventory changes.
+
+```sh
+sudo ./target/debug/palladium-inventory
+sudo ./target/debug/palladium-inventory --watch
+```
+
+The report contains an opaque revision, endpoint availability by configured instance ID and workload rows. A running bound workload reports `unsupported` with `first_packet_unverified`. An unbound observation reports `unbound`. An offline binding can report `runtime_offline`, `missing_container`, `container_stopped` or `repair_binding`. Check the endpoint map even when the command succeeds. A cold socket-activated service may appear offline until a subsequent sample. A missing, unsafe or invalid configuration stops the command. Discard previous results when the watcher exits.
+
+The watcher checks the configuration and polls for event hints three seconds after each cycle. Events only request a fresh snapshot. A delayed or replayed event cannot install, move or remove a binding. Full snapshots at startup, after failures and at least once per 30-second refresh interval recover missed hints. Slow reads can extend the interval. Each instance has a 12-second snapshot deadline, with six seconds per request. A failed, oversized, malformed or partial snapshot marks that instance offline and removes live references. The client limits a list to 4 MiB and 512 containers, an inspection to 512 KiB, version metadata to 64 KiB and event reads to 128 KiB. Unrelated instances reconcile independently.
+
+Runtime responses can include private data. The diagnostic omits socket paths, full runtime IDs, credentials, command lines, environment, addresses, raw labels and mounts from output. Keep snapshots local. A future supervised consumer must recheck the trusted configuration, live endpoint, binding and incarnation at admission, then verify the external guard and placement before startup under [ADR 002](adr/002-container-enforcement.md). A cached observation cannot authorize a launch.
+
+## Verification
+
+Run `cargo test --locked -p palladium-inventory` for the Unix socket fixtures and reconciliation tests. A disposable Debian 13 guest with Docker 26.1.5 and Podman 5.4.2 exercised the four local endpoints. The same image and name appeared under four separate targets. The watcher observed rootless Docker start and stop, and loss and restoration of the rootful Podman socket. Running as a non-root account was refused.

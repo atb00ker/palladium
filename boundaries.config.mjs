@@ -21,6 +21,23 @@ export default {
       only: ["serde", "serde_json", "thiserror"],
     },
     {
+      name: "firewall-inventory-approved-only",
+      severity: "error",
+      comment:
+        "Inventory reads local runtime metadata through Unix sockets outside the firewall service",
+      from: "palladium-inventory",
+      only: [
+        "http-body-util",
+        "hyper",
+        "hyper-util",
+        "rustix",
+        "serde",
+        "serde_json",
+        "sha2",
+        "tokio",
+      ],
+    },
+    {
       name: "firewall-service-approved-only",
       severity: "error",
       comment: "The privileged firewall service may reach platform adapters and local storage",
