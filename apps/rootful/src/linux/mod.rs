@@ -1,6 +1,7 @@
 mod bundle;
 mod engine;
 mod placement;
+mod restore;
 mod runtime;
 mod store;
 
@@ -8,7 +9,7 @@ use std::os::unix::process::CommandExt;
 
 use palladium_firewall::contract::v2::{Rule, Target};
 use palladium_firewall_guard::{Binding, Guard};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::linux::runtime::Operation;
 use crate::linux::store::Assignment;
@@ -21,6 +22,8 @@ pub(crate) enum Error {
     Approval,
     #[error("The local engine or stopped container does not match the assignment.")]
     Engine,
+    #[error("The experimental restore intent is missing, unsupported or stale.")]
+    Restore,
     #[error("The workload requires an unsupported launch or socket configuration.")]
     Isolation,
     #[error("The initial process is outside its approved placement.")]
@@ -35,7 +38,7 @@ pub(crate) enum Error {
     Oci(#[from] palladium_firewall_oci::Error),
 }
 
-#[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Engine {
     Docker,
@@ -104,6 +107,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
             plan.inspect()?;
             guard.install()?;
         }
+        Operation::SealRestore => assignment.seal_restore(&guard)?,
+        Operation::RestoreGuard => assignment.restore_guard(&guard)?,
         Operation::Arm => {
             let socket = plan.inspect()?;
             let _reservation = guard.admit()?;

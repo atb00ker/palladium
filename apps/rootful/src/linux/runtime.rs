@@ -8,6 +8,8 @@ use crate::linux::{Engine, Error, Plan};
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Operation {
     Install,
+    SealRestore,
+    RestoreGuard,
     Arm,
     Cancel,
     Retire,
@@ -51,7 +53,7 @@ pub(crate) fn inspect(program: &str, args: &[&str]) -> Result<Value, Error> {
 }
 
 pub(crate) const DOCKER_ROOT: &str = "/var/run/docker/runtime-runc/moby";
-pub(crate) const PODMAN_RUNTIME: &str = "/usr/lib/palladium/palladium-rootful";
+pub(crate) const ADAPTER_RUNTIME: &str = "/usr/lib/palladium/palladium-rootful";
 
 impl Engine {
     pub(crate) fn path(self) -> &'static str {
@@ -114,6 +116,12 @@ impl Plan {
         if options == ["install"] {
             return Ok(Operation::Install);
         }
+        if options == ["seal-restore"] {
+            return Ok(Operation::SealRestore);
+        }
+        if options == ["restore-guard"] {
+            return Ok(Operation::RestoreGuard);
+        }
         if options == ["arm"] {
             return Ok(Operation::Arm);
         }
@@ -165,6 +173,26 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::linux::fixture;
+
+    #[test]
+    fn restore_verbs_are_exact_administrator_operations() {
+        let plan = fixture(Engine::Docker);
+        for (verb, operation) in [
+            ("seal-restore", Operation::SealRestore),
+            ("restore-guard", Operation::RestoreGuard),
+        ] {
+            let id = plan.container_id.as_str();
+            let args = |words: &[&str]| {
+                words
+                    .iter()
+                    .map(|word| String::from(*word))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(plan.operation(&args(&[verb, id])).unwrap(), operation);
+            assert!(plan.operation(&args(&[verb, "--force", id])).is_err());
+            assert!(plan.operation(&args(&[verb, "other"])).is_err());
+        }
+    }
 
     #[test]
     fn rejects_other_oci_commands_and_runtime_overrides() {
