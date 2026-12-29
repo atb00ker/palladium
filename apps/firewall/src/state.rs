@@ -481,11 +481,28 @@ mod tests {
         path
     }
 
+    fn flush_test_activity(state: &State<Kernel>) {
+        // A List request can wake the worker just after it checked the event queue. The next
+        // List runs after another pass, so the test's queued events cannot write during cleanup.
+        for _ in 0..2 {
+            state.activity.list(Default::default()).expect("activity");
+        }
+    }
+
+    fn remove_directory(state: State<Kernel>, directory: PathBuf) {
+        flush_test_activity(&state);
+        drop(state);
+        fs::remove_dir_all(directory).expect("removed");
+    }
+
     #[test]
     fn an_empty_or_cut_file_leaves_the_last_good_rules() {
         for (name, damaged) in [("empty", ""), ("cut", "{\"apps\": [{\"app\"")] {
             let directory = directory(name);
-            block(&mut open(&directory), "one");
+            let mut original = open(&directory);
+            block(&mut original, "one");
+            flush_test_activity(&original);
+            drop(original);
             fs::write(directory.join("firewall.json"), damaged).expect("damage");
             let mut state = open(&directory);
             assert_eq!(state.enforcer.loaded, Some(1));
@@ -497,7 +514,7 @@ mod tests {
                 damaged
             );
             assert_eq!(open(&directory).enforcer.loaded, Some(2));
-            fs::remove_dir_all(directory).expect("removed");
+            remove_directory(state, directory);
         }
     }
 
@@ -524,7 +541,7 @@ mod tests {
             let saved = fs::metadata(directory.join("firewall.json")).expect("saved");
             assert_eq!(saved.permissions().mode() & 0o777, 0o600);
         }
-        fs::remove_dir_all(directory).expect("removed");
+        remove_directory(state, directory);
     }
 
     #[test]
@@ -548,7 +565,7 @@ mod tests {
         assert!(state.handle(Request::Put { rule }, true).error.is_some());
         assert_eq!(state.enforcer.loaded, Some(1));
         assert_eq!(state.rules.apps.len(), 1);
-        fs::remove_dir_all(directory).expect("removed");
+        remove_directory(state, directory);
     }
 
     #[test]
