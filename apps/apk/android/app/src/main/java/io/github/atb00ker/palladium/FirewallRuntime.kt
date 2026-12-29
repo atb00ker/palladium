@@ -157,12 +157,12 @@ internal object FirewallRuntime {
     fun reviewDestinationPolicy(context: Context) {
         val engine = engine(context)
         val candidate = JSONObject(engine.rules()).put("version", 2).toString()
-        reviewPolicy(engine, candidate, "Review version 2", "Enable version 2")
+        reviewPolicy(engine, candidate, "Review local access", "Apply to local traffic")
     }
 
     fun reviewLegacyPolicy(context: Context) {
         val engine = engine(context)
-        reviewPolicy(engine, engine.legacyRules(), "Review saved version 1", "Restore version 1")
+        reviewPolicy(engine, engine.legacyRules(), "Review previous rules", "Restore previous rules")
     }
 
     @Synchronized

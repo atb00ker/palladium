@@ -87,20 +87,20 @@ public final class VpnProbe {
         shell("svc data enable");
         shell(LAUNCH);
         activate("Turn On");
-        BySelector review = By.text("Review version 2").pkg(PACKAGE);
+        BySelector review = By.text("Review local access").pkg(PACKAGE);
         scrollTo(review);
-        assertNotNull("Version 1 should leave LAN traffic accessible", find("Review version 2"));
+        assertNotNull("Version 1 should leave LAN traffic accessible", find("Review local access"));
         assertTrue("Version 1 preserves private access for the peer UID", peerConnects(LAN));
         screenshot("legacy");
         click(review);
-        assertNotNull("Review must show confirmation", find("Enable version 2"));
+        assertNotNull("Review must show confirmation", find("Apply to local traffic"));
         screenshot("preview");
         click("Cancel");
         assertEquals("Cancel must preserve legacy rules", 1, savedPolicyVersion());
         click(review);
-        click("Enable version 2");
+        click("Apply to local traffic");
         assertEquals(2, savedPolicyVersion());
-        assertNotNull("Activated coverage should be visible", find("Review restore of version 1"));
+        assertNotNull("Activated coverage should be visible", find("Review restore"));
         screenshot("active");
         assertOppositeCoverage();
 
@@ -125,11 +125,11 @@ public final class VpnProbe {
             assertEquals("Version 2 should survive a VPN reconnect", 2, savedPolicyVersion());
             assertTrue("The first UID permits the same LAN after reconnecting", connects(LAN));
             assertFalse("The second UID remains restricted over mobile after reconnecting", peerConnects(UNLISTED));
-            BySelector rollback = By.text("Review restore of version 1").pkg(PACKAGE);
+            BySelector rollback = By.text("Review restore").pkg(PACKAGE);
             scrollTo(rollback);
             click(rollback);
             screenshot("rollback");
-            click("Restore version 1");
+            click("Restore previous rules");
             assertEquals("Restore should apply the original policy", 1, savedPolicyVersion());
             assertTrue("Restored legacy policy preserves private access for the peer UID", peerConnects(LAN));
         } finally {

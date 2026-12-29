@@ -10,11 +10,11 @@ Android force stop, reopen Palladium and turn protection on again.
 ## Destination coverage
 
 Existing installs and new rule sets start with version 1. Its per-app rules
-apply to public internet traffic. Open **Review version 2** to see how
+apply to public internet traffic. Open **Review local access** to see how
 current rules would change for example public, private, link-local, VPN and
-DNS destinations on Wi-Fi and mobile data. Review services that apps need and
-add their addresses or ranges to allowlists before confirming. **Enable version
-2** keeps the original rules on the device. **Review restore of version 1**
+DNS destinations on Wi-Fi and mobile data. Review the services your applications
+need and add their addresses or ranges to allowlists before confirming.
+**Apply to local traffic** keeps the original rules on the device. **Review restore**
 shows the rollback before restoring that original. Export any version 2 edits
 you want to keep before restoring.
 
