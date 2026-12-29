@@ -55,7 +55,7 @@ Lifecycle operations that must work while the daemon is stopped use a narrowly s
 
 ## Activity and Consumer Caches
 
-Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page snapshot remains on the managed device in memory for up to 60 seconds. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The service advertises incremental reads only after they are available.
+Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page cursor expires after 60 seconds. A periodic sweep purges its snapshot from managed-device memory. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The service advertises incremental reads only after they are available.
 
 Use an activity-management session to update recording and retention with `set_activity`. Read or reconcile the effective settings with `activity_settings`. Both operations return settings without Activity records. To clear records, obtain `activity_generation` through capability negotiation, then send it as `expected_generation` with `clear_activity`, `confirm: true`, and the session token. The service rechecks the grant and generation at the storage worker before deletion. A stale generation requires a fresh review.
 
