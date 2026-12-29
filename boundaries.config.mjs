@@ -21,6 +21,13 @@ export default {
       only: ["serde", "serde_json", "thiserror"],
     },
     {
+      name: "firewall-guard-approved-only",
+      severity: "error",
+      comment: "The Linux cgroup adapter has no runtime, service or network client",
+      from: "palladium-firewall-guard",
+      only: ["palladium-firewall", "rustix", "serde_json", "sha2", "thiserror"],
+    },
+    {
       name: "firewall-inventory-approved-only",
       severity: "error",
       comment:

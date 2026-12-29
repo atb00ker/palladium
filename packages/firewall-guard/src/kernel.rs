@@ -1,0 +1,204 @@
+use std::fs::File;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::Error;
+use crate::policy::Policy;
+
+// Inherit an already checked directory rather than resolving a second cgroup path.
+const CGROUP: &str = "/proc/self/fd/0";
+const EGRESS: &str = "cgroup_inet_egress";
+pub(crate) const OBJECT: &str = "/usr/lib/palladium/egress.o";
+
+fn tool() -> Command {
+    let mut command = Command::new("/usr/bin/timeout");
+    command
+        .env_clear()
+        .args(["--kill-after=1", "10", "/usr/sbin/bpftool"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn run(group: Option<&File>, args: &[&str]) -> Result<Value, Error> {
+    let mut command = tool();
+    if let Some(directory) = group {
+        command.stdin(directory.try_clone()?);
+    }
+    let output = command.arg("-j").args(args).output()?;
+    if !output.status.success() {
+        return Err(Error::Kernel);
+    }
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| Error::Kernel)
+}
+
+fn populate(batch: String) -> Result<(), Error> {
+    // All keys are fixed-length numeric fields. Keep destinations out of argv and logs.
+    let mut child = tool()
+        .args(["batch", "file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or(Error::Kernel)
+        .and_then(|mut pipe| pipe.write_all(batch.as_bytes()).map_err(Error::Io));
+    let status = child.wait()?;
+    result?;
+    if !status.success() {
+        return Err(Error::Kernel);
+    }
+    Ok(())
+}
+
+pub(crate) fn require_unclaimed(group: &File) -> Result<(), Error> {
+    let hooks = run(Some(group), &["cgroup", "show", CGROUP])?;
+    if !hooks.is_null() && hooks.as_array().is_none_or(|hooks| !hooks.is_empty()) {
+        return Err(Error::Occupied);
+    }
+    Ok(())
+}
+
+fn verify_maps(program: &Value, prefixes: &Value, counts: &Value) -> Result<(), Error> {
+    let map = prefixes["id"].as_u64().ok_or(Error::Kernel)?;
+    let stats = counts["id"].as_u64().ok_or(Error::Kernel)?;
+    if counts["type"] != "array"
+        || counts["max_entries"] != 8
+        || counts["name"] != "counts"
+        || stats == map
+    {
+        return Err(Error::Mismatch);
+    }
+    if program["name"] != "pd_egress"
+        || program["type"] != "cgroup_skb"
+        || program["id"].as_u64().is_none_or(|id| id == 0)
+        || prefixes["type"] != "lpm_trie"
+        || prefixes["frozen"] != 1
+        || prefixes["flags"] != 129 // BPF_F_NO_PREALLOC | BPF_F_RDONLY_PROG
+        || prefixes["max_entries"] != 258
+        || prefixes["bytes_key"] != 24
+        || prefixes["bytes_value"] != 1
+        || !program["map_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.len() == 2 && ids.contains(&Value::from(map)) && ids.contains(&Value::from(stats)))
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+fn verify_hook(hooks: &Value, program: &Value) -> Result<(), Error> {
+    let [hook] = hooks.as_array().map(Vec::as_slice).ok_or(Error::Mismatch)? else {
+        return Err(Error::Mismatch);
+    };
+    if hook["id"] != program["id"]
+        || hook["attach_type"] != EGRESS
+        || hook["attach_flags"] != "multi"
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+pub(crate) struct Pins {
+    pub(crate) directory: String,
+    pub(crate) program: String,
+    pub(crate) prefixes: String,
+}
+
+impl Pins {
+    fn program(&self, policy: &Policy) -> Result<Value, Error> {
+        let program = run(None, &["prog", "show", "pinned", &self.program])?;
+        let prefixes = run(None, &["map", "show", "pinned", &self.prefixes])?;
+        let counts = run(
+            None,
+            &[
+                "map",
+                "show",
+                "pinned",
+                &format!("{}/counts", self.directory),
+            ],
+        )?;
+        verify_maps(&program, &prefixes, &counts)?;
+        policy.verify(&run(None, &["map", "dump", "pinned", &self.prefixes])?)?;
+        Ok(program)
+    }
+
+    pub(crate) fn install(&self, group: &File, policy: &Policy) -> Result<(), Error> {
+        run(
+            None,
+            &[
+                "prog",
+                "load",
+                OBJECT,
+                &self.program,
+                "pinmaps",
+                &self.directory,
+            ],
+        )?;
+        populate(policy.batch(&self.prefixes))?;
+        self.program(policy)?;
+        run(
+            Some(group),
+            &[
+                "cgroup",
+                "attach",
+                CGROUP,
+                EGRESS,
+                "pinned",
+                &self.program,
+                "multi",
+            ],
+        )?;
+        self.verify(group, policy)
+    }
+
+    pub(crate) fn verify(&self, group: &File, policy: &Policy) -> Result<(), Error> {
+        let program = self.program(policy)?;
+        let hooks = run(Some(group), &["cgroup", "show", CGROUP])?;
+        verify_hook(&hooks, &program)
+    }
+
+    pub(crate) fn detach(&self, group: &File) -> Result<(), Error> {
+        run(
+            Some(group),
+            &["cgroup", "detach", CGROUP, EGRESS, "pinned", &self.program],
+        )?;
+        require_unclaimed(group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_detached_or_mismatched_program() {
+        let program = json!({"id":4,"name":"pd_egress","type":"cgroup_skb","map_ids":[30,31]});
+        let mut map = json!({"id":30,"type":"lpm_trie","bytes_key":24,"bytes_value":1,"frozen":1,"max_entries":258,"flags":129});
+        let counts = json!({"id":31,"type":"array","max_entries":8,"name":"counts"});
+        let hook = json!({"id":4,"attach_type":"cgroup_inet_egress","attach_flags":"multi"});
+        verify_maps(&program, &map, &counts).unwrap();
+        verify_hook(&json!([hook]), &program).unwrap();
+        map["frozen"] = json!(0);
+        assert!(verify_maps(&program, &map, &counts).is_err());
+        map["frozen"] = json!(1);
+        map["id"] = json!(32);
+        assert!(verify_maps(&program, &map, &counts).is_err());
+        for hooks in [
+            json!([]),
+            json!([hook, hook]),
+            json!([{"id":5,"attach_type":"cgroup_inet_egress","attach_flags":"multi"}]),
+            json!([{"id":4,"attach_type":"cgroup_inet_ingress","attach_flags":"multi"}]),
+        ] {
+            assert!(verify_hook(&hooks, &program).is_err());
+        }
+    }
+}

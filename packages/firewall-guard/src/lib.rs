@@ -1,0 +1,291 @@
+//! Host-only Linux guard for a trusted placement supervisor.
+//!
+//! The caller owns start serialization, exclusive placement, runtime trust,
+//! launch restrictions and draining. Inventory alone proves none of those.
+#![cfg(target_os = "linux")]
+
+mod group;
+mod kernel;
+mod policy;
+
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt;
+
+use palladium_firewall::contract::v2::{Rule, Target, WorkloadKind};
+use sha2::{Digest, Sha256};
+
+use crate::group::Group;
+use crate::kernel::Pins;
+use crate::policy::Policy;
+
+const ROOT: &str = "/sys/fs/bpf/palladium";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("The workload identity or policy generation is incomplete.")]
+    InvalidIdentity,
+    #[error("The address policy is inconsistent or too large.")]
+    InvalidPolicy,
+    #[error("This guard requires explicit IP addresses or CIDRs.")]
+    UnsupportedSite,
+    #[error("The local guard installation is missing or unsafe.")]
+    UnsafeHost,
+    #[error("The dedicated cgroup or its guard is in use.")]
+    Occupied,
+    #[error("The kernel could not install or inspect the guard.")]
+    Kernel,
+    #[error("The current cgroup, policy or attachment differs from the expected guard.")]
+    Mismatch,
+    #[error("A local guard resource could not be accessed.")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, Copy)]
+pub enum Engine {
+    Docker,
+    Podman,
+}
+
+/// Supplied by a trusted local supervisor. The target includes the runtime
+/// instance and deployment. The nonce is allocated before container creation.
+#[derive(Clone)]
+pub struct Binding {
+    pub engine: Engine,
+    pub owner_uid: u32,
+    pub target: Target,
+    pub container_id: String,
+    pub nonce: [u8; 16],
+    pub generation: u64,
+}
+
+fn full_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A guard never accepts a caller-selected path or cgroup ancestor.
+pub struct Guard {
+    binding: Binding,
+    policy: Policy,
+}
+
+/// Hold this across a single trusted launch. The pin and attachment survive drop.
+#[must_use]
+pub struct Admission {
+    _group: Group,
+}
+
+impl Guard {
+    pub fn new(binding: Binding, rule: &Rule) -> Result<Self, Error> {
+        if binding.target.kind != WorkloadKind::Container
+            || !full_id(&binding.target.id)
+            || !full_id(&binding.container_id)
+            || binding.nonce == [0; 16]
+            || binding.generation == 0
+            || binding.owner_uid == u32::MAX
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(Self {
+            binding,
+            policy: Policy::compile(rule)?,
+        })
+    }
+
+    pub fn slice(nonce: [u8; 16]) -> String {
+        format!("palladium{}.slice", hex(&nonce))
+    }
+
+    fn pins(&self, inode: u64) -> Pins {
+        let binding = &self.binding;
+        let mut hash = Sha256::new();
+        hash.update(b"palladium.guard.v1");
+        hash.update([match binding.engine {
+            Engine::Docker => 1,
+            Engine::Podman => 2,
+        }]);
+        hash.update(binding.owner_uid.to_be_bytes());
+        hash.update(binding.target.id.as_bytes());
+        hash.update(binding.container_id.as_bytes());
+        hash.update(binding.nonce);
+        hash.update(binding.generation.to_be_bytes());
+        hash.update(inode.to_be_bytes());
+        self.policy.digest(&mut hash);
+        let directory = format!("{ROOT}/{}", hex(&binding.nonce));
+        Pins {
+            program: format!("{directory}/{}", hex(&hash.finalize())),
+            prefixes: format!("{directory}/prefixes"),
+            directory,
+        }
+    }
+
+    // A failed setup may leave partial pins. Never overwrite or adopt those
+    // resources, and never detach in a failure path.
+    pub fn install(&self) -> Result<(), Error> {
+        let group = Group::open(&self.binding)?;
+        group.require_empty()?;
+        kernel::require_unclaimed(&group.file)?;
+        let pins = self.pins(group.inode);
+        DirBuilder::new().mode(0o700).create(&pins.directory)?;
+        pins.install(&group.file, &self.policy)?;
+        group.recheck()?;
+        group.require_empty()
+    }
+
+    fn verified(&self) -> Result<(Group, Pins), Error> {
+        let group = Group::open(&self.binding)?;
+        let pins = self.pins(group.inode);
+        group::private_directory(&pins.directory)?;
+        pins.verify(&group.file, &self.policy)?;
+        group.recheck()?;
+        Ok((group, pins))
+    }
+
+    /// Check the live guard while the workload may be running.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.verified().map(|_| ())
+    }
+
+    /// Verify the same guarded parent just before a start or explicit restart.
+    pub fn admit(&self) -> Result<Admission, Error> {
+        let (group, _) = self.verified()?;
+        group.require_empty()?;
+        Ok(Admission { _group: group })
+    }
+
+    /// The supervisor must first inhibit starts and drain all workload sockets.
+    pub fn retire(&self) -> Result<(), Error> {
+        let (group, pins) = self.verified()?;
+        group.require_empty()?;
+        pins.detach(&group.file)?;
+        fs::remove_file(pins.program)?;
+        fs::remove_file(pins.prefixes)?;
+        fs::remove_file(format!("{}/counts", pins.directory))?;
+        fs::remove_dir(pins.directory)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use palladium_firewall::rules::Mode;
+
+    fn fixture() -> (Binding, Rule) {
+        (
+            Binding {
+                engine: Engine::Docker,
+                owner_uid: 1000,
+                target: Target {
+                    kind: WorkloadKind::Container,
+                    id: "a".repeat(64),
+                },
+                container_id: "b".repeat(64),
+                nonce: [1; 16],
+                generation: 1,
+            },
+            Rule {
+                mode: Mode::Block,
+                sites: vec![],
+            },
+        )
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_binding() {
+        let (binding, rule) = fixture();
+        for candidate in [
+            Binding {
+                nonce: [0; 16],
+                ..binding.clone()
+            },
+            Binding {
+                owner_uid: u32::MAX,
+                ..binding.clone()
+            },
+            Binding {
+                generation: 0,
+                ..binding.clone()
+            },
+            Binding {
+                container_id: "name".into(),
+                ..binding.clone()
+            },
+            Binding {
+                target: Target {
+                    kind: WorkloadKind::Application,
+                    id: "a".repeat(64),
+                },
+                ..binding.clone()
+            },
+            Binding {
+                target: Target {
+                    kind: WorkloadKind::Container,
+                    id: "../".into(),
+                },
+                ..binding.clone()
+            },
+        ] {
+            assert!(matches!(
+                Guard::new(candidate, &rule),
+                Err(Error::InvalidIdentity)
+            ));
+        }
+    }
+
+    #[test]
+    fn pin_binds_placement_and_policy() {
+        let (binding, rule) = fixture();
+        let guard = Guard::new(binding.clone(), &rule).unwrap();
+        let expected = guard.pins(12).program;
+        assert_ne!(guard.pins(13).program, expected);
+        for candidate in [
+            Binding {
+                nonce: [2; 16],
+                ..binding.clone()
+            },
+            Binding {
+                owner_uid: 1001,
+                ..binding.clone()
+            },
+            Binding {
+                generation: 2,
+                ..binding.clone()
+            },
+            Binding {
+                container_id: "c".repeat(64),
+                ..binding.clone()
+            },
+            Binding {
+                engine: Engine::Podman,
+                ..binding.clone()
+            },
+            Binding {
+                target: Target {
+                    kind: WorkloadKind::Container,
+                    id: "d".repeat(64),
+                },
+                ..binding.clone()
+            },
+        ] {
+            assert_ne!(
+                Guard::new(candidate, &rule).unwrap().pins(12).program,
+                expected
+            );
+        }
+        let other = Rule {
+            mode: Mode::Allow,
+            sites: vec![],
+        };
+        assert_ne!(
+            Guard::new(binding, &other).unwrap().pins(12).program,
+            expected
+        );
+    }
+}

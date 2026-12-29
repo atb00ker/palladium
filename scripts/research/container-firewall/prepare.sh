@@ -22,6 +22,11 @@ sudo ip -n pd131 route add default via 10.211.0.1
 sudo ip -n pd131 -6 route add default via fdab::1
 sudo systemd-run --unit=pd131receiver ip netns exec pd131 python3 "$PWD/traffic.py" serve
 
+# The host-guard test owns its own slices and attachments.
+if [[ ${2:-} == --receiver-only ]]; then
+    exit 0
+fi
+
 for mode in system user; do
     manager=(sudo)
     flags=()
