@@ -100,7 +100,7 @@ data class FirewallState(
         val others = (ruleApps + counts.keys).filter { it !in known && it.isNotEmpty() }
         return (apps + others.map { InstalledApp(it, it) }).sortedWith(
             compareByDescending<InstalledApp> { it.id in ruleApps }
-                .thenByDescending { counts[it.id] ?: 0 }
+                .thenByDescending { counts[it.id] ?: 0L }
                 .thenBy { it.system }
                 .thenBy { it.name.lowercase(Locale.ROOT) },
         )
