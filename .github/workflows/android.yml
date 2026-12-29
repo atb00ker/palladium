@@ -1,0 +1,114 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/android.yml
+      - apps/apk/**
+      - packages/firewall-android/**
+      - package.json
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/android.yml
+      - apps/apk/**
+      - packages/firewall-android/**
+      - package.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Build and test the standalone APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SYSTEM_IMAGE: system-images;android-29;default;x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/apk/go.mod
+          cache-dependency-path: |
+            apps/apk/go.sum
+            packages/firewall-android/go.sum
+
+      - name: Install Android toolchain and emulator
+        run: |
+          sdk="$RUNNER_TEMP/android-sdk"
+          tools="$sdk/cmdline-tools/latest/bin"
+          download=$(mktemp -d "$RUNNER_TEMP/android-tools.XXXXXX")
+          export ANDROID_HOME="$sdk"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/android-avd"
+          mkdir -p "$sdk/cmdline-tools" "$ANDROID_AVD_HOME"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip \
+            --output "$download/tools.zip"
+          printf '%s  %s\n' c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3 "$download/tools.zip" | sha256sum --check
+          unzip -q "$download/tools.zip" -d "$download"
+          mv "$download/cmdline-tools" "$sdk/cmdline-tools/latest"
+
+          # sdkmanager closes stdin once the license prompts finish.
+          (set +o pipefail; yes | timeout 120 "$tools/sdkmanager" --sdk_root="$sdk" --licenses)
+          "$tools/sdkmanager" --sdk_root="$sdk" --install 'platform-tools' 'platforms;android-29' 'platforms;android-37.0' \
+            'build-tools;36.0.0' 'ndk;28.2.13676358' 'emulator' "$SYSTEM_IMAGE"
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          "$sdk/emulator/emulator" -accel-check
+          "$tools/avdmanager" create avd --name palladium-test --package "$SYSTEM_IMAGE" <<< no
+          printf 'ANDROID_HOME=%s\nANDROID_AVD_HOME=%s\n' "$sdk" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$sdk/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Check the Go bridge
+        working-directory: apps/apk
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go vet ./...
+          go test -race ./...
+
+      - name: Build APKs
+        working-directory: apps/apk/android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease \
+            :emulator-fixture:assembleDebug :emulator-fixture:assembleDebugAndroidTest
+          for apk in app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release-unsigned.apk; do
+            entries=$(unzip -Z1 "$apk")
+            for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+              rg -Fx "lib/$abi/libgojni.so" <<< "$entries"
+            done
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          done
+
+      - name: Exercise firewall on Android 10
+        run: |
+          "$ANDROID_HOME/emulator/emulator" -avd palladium-test -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader > "$RUNNER_TEMP/palladium-emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 180 bash -c '
+            adb wait-for-device
+            until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 2; done
+          ' || { cat "$RUNNER_TEMP/palladium-emulator.log"; exit 1; }
+          apps/apk/test-emulator.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: palladium-android
+          path: |
+            apps/apk/android/app/build/outputs/apk/debug/app-debug.apk
+            apps/apk/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error

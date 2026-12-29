@@ -1,0 +1,170 @@
+package io.github.atb00ker.palladium
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.ParcelFileDescriptor
+import io.github.atb00ker.firewall.AccessMode
+import io.github.atb00ker.firewall.AppRule
+import io.github.atb00ker.firewall.BlockedAttempt
+import io.github.atb00ker.firewall.FirewallState
+import io.github.atb00ker.firewall.InstalledApp
+import io.github.atb00ker.firewall.VpnState
+import io.github.atb00ker.palladium.mobileengine.Engine
+import io.github.atb00ker.palladium.mobileengine.Mobileengine
+import io.github.atb00ker.palladium.mobileengine.Platform
+import java.io.File
+import java.net.InetSocketAddress
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal object FirewallRuntime {
+    val state = MutableStateFlow(FirewallState())
+    @Volatile var service: FirewallService? = null
+    @Volatile private var opened: Engine? = null
+
+    @Synchronized
+    fun engine(context: Context): Engine {
+        opened?.let { return it }
+        val app = context.applicationContext
+        val dir = File(app.noBackupFilesDir, "firewall")
+        if (!dir.exists() && !dir.mkdirs()) error("The local firewall directory could not be created.")
+        return Mobileengine.open(dir.absolutePath, AndroidPlatform(app)).also { opened = it }
+    }
+
+    fun prefs(context: Context) = context.getSharedPreferences("vpn-lifecycle", Context.MODE_PRIVATE)
+
+    fun wantsVpn(context: Context): Boolean = prefs(context).getBoolean("wanted", false)
+
+    fun recordRequest(context: Context, wanted: Boolean, revoked: Boolean = false) {
+        prefs(context).edit().putBoolean("wanted", wanted).putBoolean("revoked", revoked).commit()
+    }
+
+    fun restorePhase(context: Context) {
+        if (service != null) return
+        if (prefs(context).getBoolean("revoked", false)) phase(VpnState.Revoked)
+        else if (wantsVpn(context) && android.net.VpnService.prepare(context) != null) {
+            recordRequest(context, false, revoked = true)
+            phase(VpnState.Revoked)
+        }
+    }
+
+    fun phase(value: VpnState, alwaysOn: Boolean = false, lockdown: Boolean = false) {
+        state.update { it.copy(vpn = value, alwaysOn = alwaysOn, lockdown = lockdown) }
+    }
+
+    fun error(message: String?) { state.update { it.copy(error = message) } }
+
+    fun refresh(context: Context) {
+        val engine = engine(context)
+        val rules = objects(JSONObject(engine.rules()).getJSONArray("apps")).map { obj ->
+            val network = obj.optJSONObject("networks")
+            AppRule(
+                obj.getString("app"),
+                when (obj.getString("mode")) {
+                    "block" -> AccessMode.Block
+                    "limit" -> AccessMode.Limit
+                    else -> AccessMode.Allow
+                },
+                obj.optJSONArray("sites")?.let { sites -> List(sites.length(), sites::getString) }.orEmpty(),
+                network?.getBoolean("wifi") ?: true,
+                network?.getBoolean("mobile") ?: true,
+                obj.optBoolean("skip_exit"),
+            )
+        }
+        val attempts = objects(JSONArray(engine.activity())).map { obj ->
+            BlockedAttempt(obj.getString("app"), obj.getString("destination"), obj.optString("domain"),
+                obj.getString("reason"), obj.getLong("count"), obj.getLong("last"))
+        }
+        val damaged = JSONObject(engine.status()).optBoolean("damaged")
+        state.update { it.copy(rules = rules, attempts = attempts, damaged = damaged) }
+    }
+
+    @Suppress("DEPRECATION")
+    fun readApps(context: Context) {
+        val manager = context.packageManager
+        val apps = manager.getInstalledApplications(0).filter { it.packageName != context.packageName }.map { app ->
+            InstalledApp(app.packageName, app.loadLabel(manager).toString(), app.flags and ApplicationInfo.FLAG_SYSTEM != 0)
+        }
+        state.update { it.copy(apps = apps) }
+    }
+
+    fun replaceRule(context: Context, app: String, replacement: AppRule?) {
+        val engine = engine(context)
+        val current = JSONObject(engine.rules())
+        val apps = JSONArray()
+        objects(current.getJSONArray("apps")).filter { it.getString("app") != app }.forEach { apps.put(it) }
+        if (replacement != null) apps.put(replacement.toJson())
+        engine.setRules(JSONObject().put("apps", apps).toString())
+        refresh(context)
+    }
+
+    private fun objects(array: JSONArray) = List(array.length(), array::getJSONObject)
+
+    private fun AppRule.toJson(): JSONObject = JSONObject()
+        .put("app", app)
+        .put("mode", mode.name.lowercase(java.util.Locale.ROOT)).apply {
+            if (sites.isNotEmpty()) put("sites", JSONArray(sites))
+            if (!wifi || !mobile) put("networks", JSONObject().put("wifi", wifi).put("mobile", mobile))
+            if (skipExit) put("skip_exit", true)
+        }
+
+    private class AndroidPlatform(private val context: Context) : Platform {
+        private val manager = context.getSystemService(ConnectivityManager::class.java)
+
+        override fun owner(protocol: Int, source: String, sourcePort: Int, destination: String, destinationPort: Int): Int =
+            try {
+                manager.getConnectionOwnerUid(protocol, InetSocketAddress(source, sourcePort),
+                    InetSocketAddress(destination, destinationPort))
+            } catch (_: RuntimeException) {
+                -1
+            }
+
+        override fun packages(uid: Int): String = JSONArray(context.packageManager.getPackagesForUid(uid)?.toList().orEmpty()).toString()
+
+        override fun network(): String = service?.underlying?.medium.orEmpty()
+
+        override fun protect(fd: Int): Boolean {
+            val vpn = service ?: return false
+            val network = vpn.underlying?.network ?: return false
+            return try {
+                if (!vpn.protect(fd)) return false
+                ParcelFileDescriptor.fromFd(fd).use { duplicate -> network.bindSocket(duplicate.fileDescriptor) }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        override fun tunnelClosed() { service?.tunnelClosed() }
+    }
+}
+
+internal data class UnderlyingNetwork(val network: Network, val medium: String, val routes: String)
+
+@Suppress("DEPRECATION")
+internal fun ConnectivityManager.physicalNetwork(): UnderlyingNetwork? {
+    fun caps(network: Network) = getNetworkCapabilities(network)?.takeIf {
+        it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    }
+    val network = activeNetwork?.takeIf { caps(it) != null }
+        ?: allNetworks.mapNotNull { network -> caps(network)?.let { network to it } }.sortedWith(
+            compareByDescending<Pair<Network, NetworkCapabilities>> { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
+                .thenByDescending { it.second.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) },
+        ).firstOrNull()?.first ?: return null
+    val capabilities = caps(network) ?: return null
+    val medium = when {
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+        else -> ""
+    }
+    val routes = getLinkProperties(network)?.linkAddresses.orEmpty().joinToString(" ") { address ->
+        "${address.address.hostAddress?.substringBefore('%')}/${address.prefixLength}"
+    }
+    return UnderlyingNetwork(network, medium, routes)
+}

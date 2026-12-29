@@ -237,18 +237,27 @@ func readRules(path string) (Rules, *Policy, error) {
 	return ParseRules(data)
 }
 
+// StopForwarding releases protected sockets and cached decisions after the
+// host closes its wrapped packet device. The host may wrap a new device later.
+func (f *Firewall) StopForwarding() {
+	f.mu.Lock()
+	fwd := f.fwd
+	f.fwd = nil
+	f.resetLocked()
+	f.mu.Unlock()
+	if fwd != nil {
+		fwd.close()
+	}
+}
+
 // Close saves Activity and stops the forwarder. Close wrapped devices first
 // to finish any pending packet I/O.
 func (f *Firewall) Close() {
 	f.closeOnce.Do(func() {
 		f.mu.Lock()
 		f.closed = true
-		fwd := f.fwd
-		f.fwd = nil
 		f.mu.Unlock()
-		if fwd != nil {
-			fwd.close()
-		}
+		f.StopForwarding()
 		close(f.stopSave)
 		<-f.saveDone
 		if err := f.activity.save(); err != nil {

@@ -44,6 +44,9 @@ A rule set holds rules once for many apps. Changing the set changes every app th
 
 The [firewall design](docs/adr/001-firewall.md) adds per-application internet rules to Linux and Android. When a user enables the firewall, its service runs in the background. Disabling it stops enforcement and keeps saved firewall rules. Firewall blocks preserve local and private network access. AppArmor's **No Internet** rule set also restricts IPv4 and IPv6 sockets on loopback and local networks.
 
+The [Android app](apps/apk/README.md) uses Android's VPN permission to filter
+application traffic on Android 10 and later.
+
 ## Ask an AI
 
 Choose **Assistant** from the three-dot menu next to **Palladium**. Connect your own AI provider and say what you want, such as "keep my photo viewer off the internet". It can read your rules and propose changes, never apply them. You see each rule in plain language and decide. Read [what the provider sees](docs/assistant.md#what-your-provider-sees) first. Without a provider Palladium makes no network request.
