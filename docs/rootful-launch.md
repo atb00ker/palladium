@@ -54,3 +54,5 @@ Run `python3 scripts/tests/rootful-guard.py docker`. Discard the isolated guest 
 In the Debian 13 guest, Docker 26 with runc 1.1.15 and Podman 5.4 with crun 1.21 issued separate create and start calls. Podman's default conmon placement occupied the parent before create, so the guard refused it. The verified path used `--cgroups=no-conmon`.
 
 Both engines passed a first start and a second approved start for each of two same-image siblings with opposite address rules. Every run had both allows and drops at cgroup egress on IPv4 and IPv6 with TCP and UDP. The external receiver observed the allowed SYNs and datagrams and zero denied arrivals. All four additional unarmed starts returned an approval error with unchanged hook and receiver counters. Separate manual trials set the deadline to zero or changed the approved generation after arming. Both engines refused each of these starts without increasing the hook counters.
+
+The [additional bridge and publication tests](rootful-flows.md) cover host and peer traffic through the same interlock. They measure published replies separately with the guard test driver. The interlock continues to refuse published ports.

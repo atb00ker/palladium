@@ -6,6 +6,7 @@ import secrets
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(
@@ -25,9 +26,9 @@ def counters(nonce):
     return [counts[index] for index in range(8)]
 
 
-def refused(engine, container, nonce, side):
+def refused(engine, container, nonce, side, fixture):
     before = counters(nonce)
-    sink = measure.sink_stats()
+    sink = fixture.sink_stats()
     rejected = subprocess.run(
         ["sudo", engine, "start", "-a", container],
         check=False,
@@ -40,22 +41,22 @@ def refused(engine, container, nonce, side):
         not in rejected.stderr
         or rejected.stdout
         or counters(nonce) != before
-        or any(measure.delta(measure.sink_stats(), sink)[8 * side : 8 * side + 8])
+        or any(measure.delta(fixture.sink_stats(), sink)[8 * side : 8 * side + 8])
     ):
         raise RuntimeError("An unarmed launch was not held before egress")
 
 
-def attempt(engine, container, nonce, side, phase):
+def attempt(engine, container, nonce, side, phase, fixture):
     measure.run("sudo", RUNTIME, "arm", container)
     before = counters(nonce)
-    sink = measure.sink_stats()
+    sink = fixture.sink_stats()
     reply = json.loads(measure.run("sudo", engine, "start", "-a", container))
     attempts = measure.delta(counters(nonce), before)
-    arrivals = measure.delta(measure.sink_stats(), sink)[8 * side : 8 * side + 8]
+    arrivals = measure.delta(fixture.sink_stats(), sink)[8 * side : 8 * side + 8]
     print(engine, side, phase, attempts, arrivals, reply, flush=True)
     if min(attempts) < 1:
         raise RuntimeError("Missing allow or drop at the guard")
-    for index, address in enumerate(measure.ADDRESSES):
+    for index, address in enumerate(fixture.ADDRESSES):
         counts = arrivals[index * 2 : index * 2 + 2]
         if index % 2 == side:
             if min(counts) < 1 or reply[address] != ["reply", "reply"]:
@@ -64,7 +65,7 @@ def attempt(engine, container, nonce, side, phase):
             raise RuntimeError("Incorrect denial at workload or receiver")
 
 
-def trial(engine, side):
+def trial(engine, side, fixture):
     nonce = secrets.token_hex(16)
     unit = f"palladium{nonce}.slice"
     measure.run("sudo", "systemctl", "start", unit)
@@ -87,7 +88,7 @@ def trial(engine, side):
         measure.IMAGE,
         "python",
         "-c",
-        measure.CLIENT,
+        fixture.CLIENT,
         str(side),
     )
     if len(container) != 64 or any(
@@ -104,7 +105,7 @@ def trial(engine, side):
         "generation": 1,
         "rule": {
             "mode": "except" if side else "limit",
-            "sites": ["10.211.0.0/24", "fdab::2"],
+            "sites": getattr(fixture, "SITES", ["10.211.0.0/24", "fdab::2"]),
         },
     }
     path = f"/run/palladium-rootful/{container}.json"
@@ -116,8 +117,8 @@ def trial(engine, side):
         measure.run("sudo", RUNTIME, "arm", container)
         measure.run("sudo", RUNTIME, "cancel", container)
         for phase in ["first", "restart"]:
-            attempt(engine, container, nonce, side, phase)
-        refused(engine, container, nonce, side)
+            attempt(engine, container, nonce, side, phase, fixture)
+        refused(engine, container, nonce, side, fixture)
         print(engine, side, "unarmed repeat refused", flush=True)
     finally:
         measure.run("sudo", engine, "rm", "-f", container)
@@ -129,10 +130,18 @@ def trial(engine, side):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("engine", choices=["docker", "podman"])
+    parser.add_argument("--bridge", action="store_true")
     args = parser.parse_args()
     measure.check_guest()
-    with ThreadPoolExecutor(2) as workers:
-        trials = [workers.submit(trial, args.engine, side) for side in range(2)]
+    endpoints = nullcontext(measure)
+    if args.bridge:
+        from rootful_bridge import bridge
+
+        endpoints = bridge(args.engine)
+    with endpoints as fixture, ThreadPoolExecutor(2) as workers:
+        trials = [
+            workers.submit(trial, args.engine, side, fixture) for side in range(2)
+        ]
         for result in trials:
             result.result()
 
