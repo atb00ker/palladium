@@ -21,7 +21,7 @@ classify() (
       apps/web/tests/fixtures/*) rust=true web=true ;;
       apps/web/*) web=true ;;
       apps/dca/package.json) rust=true web=true ;;
-      apps/ctl/*|apps/dca/*|apps/helper/*|apps/host/*|packages/*|scripts/tests/*|\
+      apps/ctl/*|apps/dca/*|apps/firewall/*|spec/firewall/*|apps/helper/*|apps/host/*|packages/*|scripts/tests/*|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|rustfmt.toml|Makefile)
         rust=true ;;
       *) return 1 ;;

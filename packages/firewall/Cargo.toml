@@ -1,0 +1,16 @@
+[package]
+name = "palladium-firewall"
+description = "Portable rules and packet decoding for Palladium's firewall"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

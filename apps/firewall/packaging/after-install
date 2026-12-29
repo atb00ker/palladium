@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+if ! getent group palladium >/dev/null; then
+    if command -v systemd-sysusers >/dev/null; then
+        systemd-sysusers /usr/lib/sysusers.d/palladium.conf
+    else
+        groupadd --system palladium
+    fi
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    # Refresh a running instance on upgrades. A fresh install leaves it off.
+    if systemctl is-active --quiet palladium-firewalld.service; then
+        systemctl restart palladium-firewalld.service
+    fi
+fi
