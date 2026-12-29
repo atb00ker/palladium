@@ -1,0 +1,67 @@
+# Local Firewall API Proposal
+
+The request and response examples are in [the contract fixtures](../spec/firewall/local-api-v2.json). They are for client development under [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). The daemon does not serve this version yet. The [container research](https://github.com/atb00ker/palladium/issues/131) determines which workloads can be enforced. Clients can implement discovery, editing and Activity against the fixtures without choosing a kernel hook.
+
+## Access and Transport
+
+Version 2 uses the existing local Unix socket framing. Each connection carries one newline-terminated JSON request and response, with each line limited to 1 MiB including the newline. Version 2 requests include `version: 2` and an operation. Unversioned requests retain their wire format and string errors. Both versions use the same authorization boundary. Negotiate capabilities before sending a version 2 mutation. A denial, timeout or unknown result cannot trigger a fallback write or an automatic replay.
+
+The daemon derives caller identity from the authenticated local connection and configured grants. One logical session can span multiple socket connections. The service binds it to the verified principal and current grant. A caller cannot grant itself access or identify itself as a console session in a request body. The web and agent adapters need opt-in grants and use remote confirmation even when their socket connection is local. The web adapter remains separate from the privileged daemon.
+
+| Grant | Operations or data |
+| --- | --- |
+| `status.read` | `status` |
+| `policy.read` | `workloads`, `rules` |
+| `destinations.read` | Destinations in an authorized policy or Activity read |
+| `policy.manage` | `validate`, `apply`, `remove`, `confirm`, `rollback`, `switch` |
+| `activity.read` | `activity`, `activity_changes`, Activity metadata on an authorized status read |
+| `activity.manage` | `set_activity`, `clear_activity` |
+| `lifecycle.manage` | Start, stop and recovery through the local helper |
+
+Any eligible local session can negotiate capabilities. The response includes the cache policy, grant generation and current revision markers for the caller's authorized resources. Consumers can use this lightweight check without requiring access to other resources. Export requires policy and destination reads. Whole-set replacement or import requires policy management and access to review the full policy. A redacted policy view cannot be exported or used as a replacement. Clearing Activity is destructive. Require explicit confirmation and the current Activity generation before clearing.
+
+Do not return destination details to callers without the relevant grant. Omit those fields and restrict search to fields the caller can see. Return an explicit authorization error when the entire operation is unavailable. The CLI and authorized clients read the same underlying records. Rules exports contain only policy data.
+
+## Workloads and Changes
+
+A target is a typed, device-local identifier. The container inventory projects the runtime, owner, display name and current incarnation separately. A name, address or runtime event alone does not establish a binding. Rule reads include saved mode, effective mode and coverage. Status reports enforcement and any reason for degraded availability. Rules, workload inventory and status share revision markers so clients can detect a change between reads. An unavailable or unsupported workload cannot report active protection.
+
+A rule revision identifies the authoritative policy snapshot. For a change, send the revision used to prepare the request and the current incarnation of the affected container. Use a null incarnation only when requesting an operation that can apply to a saved rule for an offline container. The daemon checks the revision, target binding, current incarnation and authorization together before changing any policy. A stale reference returns an error and the client reloads before retrying. An older client can edit its application rules without changing container rules. A replacement or restore that would silently discard policy is refused.
+
+A remote change has one pending revision and a server-owned confirmation deadline of at most 60 seconds. Status distinguishes staged rules from any rules already being tried. Confirm or roll back the exact pending revision through the authorized session. Reject competing writes while a change waits. An unversioned confirmation cannot approve a version 2 change. On expiry, or if a restart cannot recover the pending session safely, restore the last confirmed policy and advance the affected revisions.
+
+Lifecycle operations that must work while the daemon is stopped use a narrowly scoped local helper. The API does not expose the CLI's launch-program operation or general shell or filesystem access.
+
+## Activity and Consumer Caches
+
+The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. Incremental reads return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
+
+The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Use the sequence for incremental refresh within a generation. Revisions and cursors have meaning only to the issuing service.
+
+The cache policy is administered on the device. Consumer caches are volatile. Check the live session, current authorization and applicable revisions before serving a hit or delivering a response. Scope entries and concurrent reads to the device, live session, principal, grant generation, resource, projection, filter and page or cursor. Writes and manual refresh bypass cached reads. Do not queue writes. Invalidate affected entries after changes from any client, enforcement changes, rollback, event expiry and retention changes. Purge on logout, disconnect, revocation, restart or cache-policy change. Discard later replies from invalidated sessions. A hit does not renew its original lifetime. Do not log request payloads, sensitive filters or activity records, or keep durable copies outside the device.
+
+| Device setting | Default |
+| --- | --- |
+| `PALLADIUM_CACHE_ENABLED` | `true` |
+| `PALLADIUM_CACHE_STATUS_TTL_SECONDS` | `3600` |
+| `PALLADIUM_CACHE_RULES_TTL_SECONDS` | `3600` |
+| `PALLADIUM_CACHE_ACTIVITY_TTL_SECONDS` | `3600` |
+| `PALLADIUM_CACHE_MAX_MEMORY_MB` | `64` |
+
+A false value disables caching and a zero lifetime disables its category. Evict least recently used entries across categories within the device budget and any smaller consumer limit. Reject invalid or overflowing settings without discarding confirmed firewall policy. Cache lifetime does not change local history retention or the range an authorized client can request.
+
+## CLI Parity
+
+| CLI operation | Version 2 operation or boundary |
+| --- | --- |
+| Status and list | `status`, `workloads`, `rules` |
+| Allow, block, limit and except | `validate`, `apply` |
+| Reset | `remove` |
+| Set and import | `validate`, then `replace` |
+| Export | `export` with rules only |
+| On and off | `switch` |
+| Confirm and rollback | `confirm`, `rollback` |
+| Activity and filters | `activity`, `activity_changes` |
+| Activity settings and clear | `set_activity`, `clear_activity` |
+| Enable, disable and recovery | Authorized local lifecycle helper |
+| Run a program | Local CLI only |
