@@ -39,16 +39,22 @@ pub struct Web {
     cache: Mutex<Cache>,
     access: RwLock<bool>,
     stop: watch::Sender<bool>,
+    drained: watch::Receiver<Option<bool>>,
 }
 
 impl Web {
-    pub fn new(config: Config, stop: watch::Sender<bool>) -> Self {
+    pub fn new(
+        config: Config,
+        stop: watch::Sender<bool>,
+        drained: watch::Receiver<Option<bool>>,
+    ) -> Self {
         Self {
             config,
             sessions: Mutex::new(BTreeMap::new()),
             cache: Mutex::new(Cache::default()),
             access: RwLock::new(true),
             stop,
+            drained,
         }
     }
 
@@ -120,6 +126,10 @@ impl Web {
                 self.close(&id).await;
                 return error(StatusCode::UNAUTHORIZED, "session_expired");
             }
+            let sessions = self.sessions.lock().await;
+            if !sessions.contains_key(&id) || !credential_live(&session) {
+                return error(StatusCode::UNAUTHORIZED, "session_expired");
+            }
             return json_response(
                 StatusCode::OK,
                 json!({"csrf": session.csrf, "role": session.credential.role}),
@@ -164,9 +174,9 @@ impl Web {
             self.close(&id).await;
             return error(StatusCode::SERVICE_UNAVAILABLE, "firewall_unavailable");
         }
-        if let Err(failure) = self.live(&session).await {
-            self.close(&id).await;
-            return local_error(failure);
+        let sessions = self.sessions.lock().await;
+        if !sessions.contains_key(&id) || !credential_live(&session) {
+            return error(StatusCode::UNAUTHORIZED, "session_expired");
         }
         match result {
             Ok(value) => json_response(StatusCode::OK, value),
@@ -193,7 +203,9 @@ impl Web {
             if changes_device(&operation) {
                 self.cache.lock().await.invalidate();
             }
-            return local::call(Some(&session.daemon), operation).await;
+            let result = local::call(Some(&session.daemon), operation).await;
+            self.live(session).await?;
+            return result;
         };
         let action = self.cache.lock().await.begin(&initial, refresh);
         let mut pending = None;
@@ -213,25 +225,26 @@ impl Web {
                 None
             }
         };
-        if let Some(bytes) = cached {
-            let current = self.live(session).await?;
-            if versions(&current).is_some_and(|current| {
-                current.key == initial.key
-                    && current.revision == initial.revision
-                    && current.policy == initial.policy
-            }) {
-                return serde_json::from_slice(&bytes).map_err(|_| local::Failure::Disconnected);
-            }
-        }
-        let result = local::call(Some(&session.daemon), operation.clone()).await;
-        if let Some(id) = pending {
-            let current = self.live(session).await;
-            let info = current.as_ref().ok().and_then(versions);
+        let result = match cached {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| local::Failure::Disconnected),
+            None => local::call(Some(&session.daemon), operation.clone()).await,
+        };
+        let current = self.live(session).await;
+        let info = current.as_ref().ok().and_then(versions);
+        let accepted = if let Some(id) = pending {
             self.cache
                 .lock()
                 .await
-                .finish(&initial, &id, info.as_ref(), result.as_ref().ok());
-            current?;
+                .finish(&initial, &id, info.as_ref(), result.as_ref().ok())
+        } else {
+            true
+        };
+        current?;
+        if result.is_ok() && (!accepted || info.as_ref() != Some(&initial)) {
+            return Err(local::Failure::Denied(v2::Error {
+                code: v2::ErrorCode::StaleRevision,
+                message: "Firewall state changed while loading. Refresh and retry.".into(),
+            }));
         }
         result
     }
@@ -285,7 +298,7 @@ impl Web {
             StatusCode::OK,
             json!({"csrf": session.csrf, "role": session.credential.role}),
         );
-        let cookie = self.cookie(&id, LIFETIME.as_secs());
+        let cookie = self.cookie(&id, false);
         response.headers_mut().insert(header::SET_COOKIE, cookie);
         sessions.insert(id, session);
         response
@@ -334,6 +347,10 @@ impl Web {
             .filter_map(|(id, session)| (!credential_live(session)).then_some(id.clone()))
             .collect();
         for id in stale {
+            let active = self.access.read().await;
+            if !*active {
+                break;
+            }
             self.close(&id).await;
         }
     }
@@ -375,27 +392,44 @@ impl Web {
             return error(StatusCode::SERVICE_UNAVAILABLE, "web_disable_failed");
         }
         *active = false;
+        let _ = self.stop.send(true);
+        drop(active);
+        let mut drained = self.drained.clone();
+        let result = drained
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|state| *state)
+            .unwrap_or(false);
+        self.signed_out(json!({"disabled": true, "rollback_checked": result}))
+    }
+
+    pub async fn drain(&self) -> bool {
+        *self.access.write().await = false;
         self.cache.lock().await.invalidate();
         let sessions = std::mem::take(&mut *self.sessions.lock().await);
-        let mut tasks = tokio::task::JoinSet::new();
-        for session in sessions.into_values() {
-            tasks.spawn(async move {
-                local::call(Some(&session.daemon), v2::Operation::CloseSession {})
-                    .await
-                    .is_ok()
-            });
-        }
-        let result = timeout(Duration::from_secs(9), async {
+        let mut sessions: Vec<_> = sessions.into_values().collect();
+        sessions.sort_by_key(|session| session.credential.role != Role::Administrator);
+        timeout(Duration::from_secs(12), async {
             let mut rollback_checked = true;
-            while let Some(done) = tasks.join_next().await {
-                rollback_checked &= done.unwrap_or(false);
+            for batch in sessions.chunks(4) {
+                let mut tasks = tokio::task::JoinSet::new();
+                for session in batch {
+                    let token = session.daemon.clone();
+                    tasks.spawn(async move {
+                        local::call(Some(&token), v2::Operation::CloseSession {})
+                            .await
+                            .is_ok()
+                    });
+                }
+                while let Some(done) = tasks.join_next().await {
+                    rollback_checked &= done.unwrap_or(false);
+                }
             }
             rollback_checked
         })
         .await
-        .unwrap_or(false);
-        let _ = self.stop.send(true);
-        self.signed_out(json!({"disabled": true, "rollback_checked": result}))
+        .unwrap_or(false)
     }
 
     fn same_origin(&self, request: &Request<Incoming>, csrf: &str) -> bool {
@@ -404,14 +438,15 @@ impl Web {
                 .is_some_and(|value| bool::from(value.as_bytes().ct_eq(csrf.as_bytes())))
     }
 
-    fn cookie(&self, value: &str, max_age: u64) -> HeaderValue {
+    fn cookie(&self, value: &str, delete: bool) -> HeaderValue {
         let secure = if self.config.tls.is_some() {
             "; Secure"
         } else {
             ""
         };
+        let expiry = if delete { "; Max-Age=0" } else { "" };
         HeaderValue::from_str(&format!(
-            "{COOKIE}={value}; Path={}/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
+            "{COOKIE}={value}; Path={}/; HttpOnly; SameSite=Strict{expiry}{secure}",
             self.config.base
         ))
         .expect("validated cookie attributes")
@@ -421,7 +456,7 @@ impl Web {
         let mut response = json_response(StatusCode::OK, value);
         response
             .headers_mut()
-            .insert(header::SET_COOKIE, self.cookie("", 0));
+            .insert(header::SET_COOKIE, self.cookie("", true));
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));

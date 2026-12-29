@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 use nix::unistd::{Group, User};
 use palladium_firewall::contract::v2::Grant;
+use rustix::fs::{CWD, FlockOperation, Mode, OFlags, ResolveFlags, flock, openat2};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -15,6 +16,8 @@ use crate::linux::credentials::{Credentials, Role};
 const SERVICE: &str = "palladium-firewall-web.service";
 const ACCOUNT: &str = "palladium-web";
 const GRANTS: &str = "/etc/palladium/firewall-grants.json";
+const MAX_GRANTS_BYTES: u64 = 64 * 1024;
+const MAX_PRINCIPALS: usize = 128;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,9 +34,17 @@ struct Principal {
 }
 
 pub fn command(words: &[&str]) -> Result<(), String> {
+    if !nix::unistd::geteuid().is_root() {
+        return Err("Run this configuration command as root.".into());
+    }
     match words {
         ["status"] => {
-            let enabled = Path::new(GATE).is_file();
+            let enabled = match root_file(Path::new(GATE), 32) {
+                Ok(bytes) if bytes == b"enabled\n" => true,
+                Ok(_) => return Err("The web activation marker is invalid.".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.to_string()),
+            };
             let running = Command::new("/usr/bin/systemctl")
                 .args(["is-active", "--quiet", SERVICE])
                 .stderr(Stdio::null())
@@ -49,16 +60,14 @@ pub fn command(words: &[&str]) -> Result<(), String> {
         ["enable" | "disable" | "recover"] | ["grant-reader" | "revoke-reader", _] => {}
         _ => return Err("Usage: palladium-firewall-web enable|status|disable|recover|grant-reader <name>|revoke-reader <name>".into()),
     }
-    if !nix::unistd::geteuid().is_root() {
-        return Err("Run this configuration command as root.".into());
+    let _lock = lock_configuration().map_err(|error| error.to_string())?;
+    if words == ["disable"] {
+        super::disable_gate().map_err(|error| error.to_string())?;
+        return systemctl(&["disable", "--now", SERVICE]);
     }
     let (_, gid) = account()?;
     match words {
         ["enable"] => enable(gid),
-        ["disable"] => {
-            super::disable_gate().map_err(|error| error.to_string())?;
-            systemctl(&["disable", "--now", SERVICE])
-        }
         ["recover"] => {
             issue("admin", Role::Administrator, gid).map_err(|error| error.to_string())?;
             enable(gid)
@@ -126,7 +135,7 @@ fn enable(gid: u32) -> Result<(), String> {
 
 fn register_grants(uid: u32) -> Result<(), String> {
     let path = Path::new(GRANTS);
-    let mut store_data = match root_file(path, 256 * 1024) {
+    let mut store_data = match root_file(path, MAX_GRANTS_BYTES) {
         Ok(bytes) => {
             serde_json::from_slice::<FileGrants>(&bytes).map_err(|error| error.to_string())?
         }
@@ -136,9 +145,7 @@ fn register_grants(uid: u32) -> Result<(), String> {
         },
         Err(error) => return Err(error.to_string()),
     };
-    if store_data.version != 1 {
-        return Err("Unsupported firewall grants file.".into());
-    }
+    validate_grants(&store_data)?;
     let grants = Role::Administrator.grants();
     if store_data
         .principals
@@ -151,8 +158,58 @@ fn register_grants(uid: u32) -> Result<(), String> {
         .principals
         .retain(|principal| principal.uid != uid);
     store_data.principals.push(Principal { uid, grants });
-    let bytes = serde_json::to_vec_pretty(&store_data).map_err(|error| error.to_string())?;
+    let bytes = encode_grants(&store_data)?;
     store(path, &bytes, 0o600, 0).map_err(|error| error.to_string())
+}
+
+fn validate_grants(config: &FileGrants) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    if config.version != 1
+        || config.principals.len() > MAX_PRINCIPALS
+        || config.principals.iter().any(|principal| {
+            matches!(principal.uid, 0 | u32::MAX)
+                || principal.grants.is_empty()
+                || !ids.insert(principal.uid)
+        })
+    {
+        return Err("The firewall grants file has invalid or too many principals.".into());
+    }
+    Ok(())
+}
+
+fn encode_grants(config: &FileGrants) -> Result<Vec<u8>, String> {
+    validate_grants(config)?;
+    let bytes = serde_json::to_vec_pretty(config).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_GRANTS_BYTES {
+        return Err("The firewall grants file would exceed 64 KiB.".into());
+    }
+    Ok(bytes)
+}
+
+fn lock_configuration() -> io::Result<fs::File> {
+    let directory = Path::new("/etc/palladium");
+    fs::create_dir_all(directory)?;
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "The configuration directory must be writable only by root.",
+        ));
+    }
+    let file = fs::File::from(openat2(
+        CWD,
+        directory.join(".firewall-web.lock"),
+        OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "The web configuration lock must be accessible only to root.",
+        ));
+    }
+    flock(&file, FlockOperation::LockExclusive)?;
+    Ok(file)
 }
 
 fn issue(id: &str, role: Role, gid: u32) -> io::Result<()> {
@@ -237,4 +294,23 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
         .success()
         .then_some(())
         .ok_or_else(|| "Could not change the web service. Inspect its local systemd status.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileGrants, Grant, Principal, encode_grants};
+
+    #[test]
+    fn rejects_a_registration_that_would_overflow_the_daemon_acl() {
+        let config = FileGrants {
+            version: 1,
+            principals: (1..=129)
+                .map(|uid| Principal {
+                    uid,
+                    grants: vec![Grant::StatusRead],
+                })
+                .collect(),
+        };
+        assert!(encode_grants(&config).is_err());
+    }
 }

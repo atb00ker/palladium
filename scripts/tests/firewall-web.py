@@ -96,7 +96,7 @@ def verify(database):
     administrator = Browser()
     reader = Browser()
     admin_key = next(
-        line for line in run_web("enable").splitlines() if line.startswith("admin.")
+        line for line in run_web("recover").splitlines() if line.startswith("admin.")
     )
     reader_key = run_web("grant-reader", "smoke").strip()
 
@@ -194,6 +194,56 @@ def verify(database):
     )
 
 
+def verify_shutdown_paths():
+    for method in ("local", "disconnected browser"):
+        token = next(
+            line
+            for line in run_web("recover").splitlines()
+            if line.startswith("admin.")
+        )
+        clients = [Browser() for _ in range(20)]
+        for client in clients:
+            assert client.login(token) == "administrator"
+        owner = clients[-1]
+        revision = owner.call("firewall/status")["rules_revision"]
+        owner.call(
+            "firewall/switch",
+            {"op": "switch", "on": False, "expected_revision": revision},
+        )
+        assert not local("status")["result"]["on"]
+        if method == "local":
+            run_web("disable")
+        else:
+            cookie = next(
+                cookie
+                for handler in owner.opener.handlers
+                if isinstance(handler, HTTPCookieProcessor)
+                for cookie in handler.cookiejar
+            )
+            body = b'{"confirm":true}'
+            with socket.create_connection(("127.0.0.1", 24817), timeout=1) as stream:
+                stream.sendall(
+                    (
+                        f"POST {BASE}auth/disable HTTP/1.1\r\n"
+                        "Host: 127.0.0.1:24817\r\n"
+                        f"Origin: {ORIGIN}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"X-Palladium-CSRF: {owner.csrf}\r\n"
+                        f"Cookie: {cookie.name}={cookie.value}\r\n"
+                        f"Content-Length: {len(body)}\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                wait(lambda: not MARKER.exists())
+            # Disconnect before receiving the shutdown acknowledgment.
+        wait(no_listener)
+        wait(lambda: local("status")["result"]["on"])
+        assert run_web("status").strip() == "disabled"
+    print(
+        "PASS local and disconnected-browser shutdown roll back pending policy with 20 sessions"
+    )
+
+
 def verify_https():
     import grp
     import tempfile
@@ -257,7 +307,7 @@ def verify_https():
             )
             assert browser.login(token) == "administrator"
             assert any(
-                cookie.secure and cookie.path == "/managed/"
+                cookie.secure and cookie.discard and cookie.path == "/managed/"
                 for handler in browser.opener.handlers
                 if isinstance(handler, HTTPCookieProcessor)
                 for cookie in handler.cookiejar
@@ -279,6 +329,7 @@ if __name__ == "__main__":
     assert os.geteuid() == 0 and not MARKER.exists() and no_listener()
     try:
         verify(Path(sys.argv[1]))
+        verify_shutdown_paths()
         verify_https()
     finally:
         if MARKER.exists():

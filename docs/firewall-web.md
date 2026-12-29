@@ -32,7 +32,7 @@ sudo palladium-firewall-web revoke-reader review
 
 Use `sudo palladium-firewall-web recover` to replace the administrator key and reopen web access.
 The prior key and its sessions become invalid. Use
-`palladium-firewall-web status` for current availability.
+`sudo palladium-firewall-web status` for current availability.
 
 ## HTTPS and a Base Path
 

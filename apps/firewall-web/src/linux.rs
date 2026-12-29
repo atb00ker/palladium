@@ -65,11 +65,13 @@ async fn serve() -> Result<(), String> {
     let listener = TcpListener::bind(config.bind)
         .await
         .map_err(|error| error.to_string())?;
-    notify_ready().map_err(|error| error.to_string())?;
-    let (stop, mut shutdown) = watch::channel(false);
-    let web = Arc::new(Web::new(config, stop.clone()));
-    let capacity = Arc::new(Semaphore::new(64));
     let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+    let (stop, mut shutdown) = watch::channel(false);
+    let (drained, drain_state) = watch::channel(None);
+    let (disconnect, connection_stop) = watch::channel(false);
+    let web = Arc::new(Web::new(config, stop, drain_state));
+    let capacity = Arc::new(Semaphore::new(64));
+    notify_ready().map_err(|error| error.to_string())?;
     let mut expire = interval(Duration::from_secs(10));
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -86,7 +88,7 @@ async fn serve() -> Result<(), String> {
                 if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
                     let tls = tls.clone();
                     let web = Arc::clone(&web);
-                    let shutdown = shutdown.clone();
+                    let shutdown = connection_stop.clone();
                     connections.spawn(async move {
                         let _permit = permit;
                         if let Some(tls) = tls {
@@ -102,7 +104,8 @@ async fn serve() -> Result<(), String> {
         }
     }
     drop(listener);
-    let _ = stop.send(true);
+    let _ = drained.send(Some(web.drain().await));
+    let _ = disconnect.send(true);
     let _ = timeout(Duration::from_secs(2), async {
         while connections.join_next().await.is_some() {}
     })
