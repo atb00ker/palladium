@@ -16,10 +16,10 @@ def channel(address, protocol):
     return socket.socket(family, protocol)
 
 
-def serve():
+def serve(base=27131):
     events = selectors.DefaultSelector()
     for address in ADDRESSES:
-        for port in (27131, 27132):
+        for port in (base, base + 1):
             for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                 listener = channel(address, protocol)
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -66,7 +66,7 @@ def request(address, protocol, port, hello):
         return error.errno or "timeout"
 
 
-def client(side):
+def client(side, base=27131):
     output = ssl.MemoryBIO()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     stream = context.wrap_bio(ssl.MemoryBIO(), output, server_hostname=NAME)
@@ -79,7 +79,7 @@ def client(side):
     for index in (1 - side, side, 3 - side, 2 + side):
         address = ADDRESSES[index]
         results[address] = [
-            request(address, protocol, 27131 + side, hello)
+            request(address, protocol, base + side, hello)
             for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM)
         ]
     print(json.dumps(results), flush=True)
