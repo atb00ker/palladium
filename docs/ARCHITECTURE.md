@@ -49,6 +49,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/assistant` | The conversation with the provider and the key | Keeps network libraries away from everything else | `tools` |
 | `packages/host` | The typed questions the window may ask, answered here or over D-Bus from the Flatpak | Shared by the window and the host service | `domain`, `native`, `tools` |
 | `packages/enforcement` | Tries each kind of rule against a real kernel | Runs only inside a test virtual machine | `domain`, `native` |
+| `packages/firewall-android` | Filters and forwards Android VPN packets using the shared rule vectors | Go engine for Palladium and VPN hosts | gVisor, Go libraries |
 | `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
 | `apps/ctl` | `palladiumctl`, the engine without a window | Separate program | `domain`, `native`, `tools` |

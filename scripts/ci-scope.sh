@@ -14,20 +14,22 @@ classify() (
   trap 'rm -f -- "$paths"' EXIT
   git diff --no-renames --name-only -z "$2" HEAD -- > "$paths" || return 1
   [[ -s "$paths" ]] || return 1
-  rust=false web=false markdown=false
+  rust=false web=false markdown=false go=false
   while IFS= read -r -d '' path; do
     case "$path" in
       *.md) markdown=true ;;
       apps/web/tests/fixtures/*) rust=true web=true ;;
       apps/web/*) web=true ;;
+      packages/firewall-android/*) go=true ;;
+      spec/firewall/*) rust=true go=true ;;
       apps/dca/package.json) rust=true web=true ;;
-      apps/ctl/*|apps/dca/*|apps/firewall/*|spec/firewall/*|apps/helper/*|apps/host/*|packages/*|scripts/tests/*|\
+      apps/ctl/*|apps/dca/*|apps/firewall/*|apps/helper/*|apps/host/*|packages/*|scripts/tests/*|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|rustfmt.toml|Makefile)
         rust=true ;;
       *) return 1 ;;
     esac
   done < "$paths"
-  printf 'rust=%s\nweb=%s\nmarkdown=%s\n' "$rust" "$web" "$markdown"
+  printf 'rust=%s\nweb=%s\nmarkdown=%s\ngo=%s\n' "$rust" "$web" "$markdown" "$go"
 )
 
-classify "${1-}" "${2-}" || printf 'rust=true\nweb=true\nmarkdown=true\n'
+classify "${1-}" "${2-}" || printf 'rust=true\nweb=true\nmarkdown=true\ngo=true\n'
