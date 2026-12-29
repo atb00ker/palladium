@@ -23,7 +23,7 @@ $trustedSids = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-183103
 $timeout = [TimeSpan]::FromSeconds(45)
 $phase = 'Preflight'
 
-function Test-TrustedPath([string] $Path, [bool] $Directory, [int] $WriteMask) {
+function Test-TrustedPath([string] $Path, [bool] $Directory, [int] $WriteMask, [string[]] $TrustedWriters = $trustedSids) {
   try {
     $attributes = [IO.File]::GetAttributes($Path)
   } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
@@ -47,14 +47,14 @@ function Test-TrustedPath([string] $Path, [bool] $Directory, [int] $WriteMask) {
       continue
     }
     if ($aceType -ne [int][Security.AccessControl.AceType]::AccessAllowed -or
-        (($rule.AccessMask -band $WriteMask) -and $rule.SecurityIdentifier.Value -notin $trustedSids)) {
+        (($rule.AccessMask -band $WriteMask) -and $rule.SecurityIdentifier.Value -notin $TrustedWriters)) {
       throw "Palladium found untrusted write permissions at $Path."
     }
   }
   return $true
 }
 
-function Assert-TrustedDirectory([string] $Path) {
+function Assert-TrustedDirectory([string] $Path, [string[]] $TrustedWriters = $trustedSids) {
   $ancestors = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
   for ($directory = [IO.DirectoryInfo]::new($Path); $directory; $directory = $directory.Parent) {
     $ancestors.Push($directory)
@@ -62,7 +62,7 @@ function Assert-TrustedDirectory([string] $Path) {
   foreach ($directory in $ancestors) {
     # Ancestors can allow creating sibling folders, but cannot allow replacing this path.
     $writeMask = if ($directory.FullName -eq $Path) { 0x500d0156 } else { 0x500d0040 }
-    if (-not (Test-TrustedPath $directory.FullName $true $writeMask)) {
+    if (-not (Test-TrustedPath $directory.FullName $true $writeMask $TrustedWriters)) {
       throw "Palladium could not find the trusted directory $Path."
     }
   }
@@ -207,7 +207,11 @@ function Invoke-Setup {
     throw 'Palladium setup requires a staging folder in native Program Files.'
   }
   Assert-TrustedDirectory $stage
-  Assert-TrustedDirectory ([IO.Path]::GetDirectoryName($shortcut))
+  # Windows can grant its built-in local Administrator delete rights on Common Programs.
+  # The local RID 500 account always belongs to Administrators, including after a rename.
+  $localAdministrator = @(Get-LocalUser | Where-Object { $_.SID.Value.EndsWith('-500', [StringComparison]::Ordinal) })
+  $shortcutWriters = $trustedSids + @($localAdministrator | ForEach-Object { $_.SID.Value })
+  Assert-TrustedDirectory ([IO.Path]::GetDirectoryName($shortcut)) $shortcutWriters
   Assert-DesktopClosed
   $registered = Assert-Registration
   $hasDirectory = Test-TrustedPath $installPath $true 0x500d0156
