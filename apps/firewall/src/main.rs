@@ -1,6 +1,8 @@
 #[cfg(any(target_os = "linux", windows))]
 mod activity;
 #[cfg(target_os = "linux")]
+mod api;
+#[cfg(target_os = "linux")]
 mod apps;
 #[cfg(any(target_os = "linux", windows))]
 mod cli;
@@ -8,6 +10,8 @@ mod cli;
 mod control;
 #[cfg(target_os = "linux")]
 mod daemon;
+#[cfg(target_os = "linux")]
+mod grants;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

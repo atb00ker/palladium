@@ -1,6 +1,6 @@
 # Local Firewall API Proposal
 
-The request and response examples are in [the contract fixtures](../spec/firewall/local-api-v2.json). They are for client development under [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). The daemon does not serve this version yet. The [container research](https://github.com/atb00ker/palladium/issues/131) determines which workloads can be enforced. Clients can implement discovery, editing and Activity against the fixtures without choosing a kernel hook.
+The [contract fixtures](../spec/firewall/local-api-v2.json) include proposed operations for [#135](https://github.com/atb00ker/palladium/issues/135) and [#146](https://github.com/atb00ker/palladium/issues/146). Linux serves capability negotiation, status and application rule reads. Use the capability response's `operations` to discover the operations available to the authenticated caller. The examples also cover future inventory, writes and Activity. The [container research](https://github.com/atb00ker/palladium/issues/131) records the verified packet paths for container enforcement.
 
 ## Access and Transport
 
@@ -21,6 +21,21 @@ The daemon derives caller identity from the authenticated local connection and c
 Any eligible local session can negotiate capabilities. The response includes the cache policy, grant generation and current revision markers for the caller's authorized resources. Consumers can use this lightweight check without requiring access to other resources. Export requires policy and destination reads. Whole-set replacement or import requires policy management and access to review the full policy. A redacted policy view cannot be exported or used as a replacement. Clearing Activity is destructive. Require explicit confirmation and the current Activity generation before clearing.
 
 Do not return destination details to callers without the relevant grant. Omit those fields and restrict search to fields the caller can see. Return an explicit authorization error when the entire operation is unavailable. The CLI and authorized clients read the same underlying records. Rules exports contain only policy data.
+
+### Scoped Linux Clients
+
+Root and members of the `palladium` group retain administrator access. Give a local adapter a dedicated Linux account outside this group. A root-owned, non-symlink file at `/etc/palladium/firewall-grants.json` can grant this account specific permissions. It must be a regular file writable only by root. Install updates by replacing the file atomically with another root-owned file.
+
+```json
+{
+  "version": 1,
+  "principals": [
+    { "uid": 1201, "grants": ["status.read", "policy.read"] }
+  ]
+}
+```
+
+The service adds a named access entry for the UID to the existing Unix socket. The socket filesystem must support POSIX access control lists. The daemon checks the peer UID and current grants independently of the filesystem entry. Invalid configuration disables scoped access. Grant changes take effect on the next access check, and the daemon refreshes the socket entries once per second. Scoped callers use version 2. They receive destination details only with `destinations.read`.
 
 ## Workloads and Changes
 

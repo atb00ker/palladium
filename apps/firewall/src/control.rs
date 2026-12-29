@@ -1,30 +1,81 @@
 //! The authenticated local firewall stream.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use palladium_firewall::contract::MAX_REQUEST;
 pub use palladium_firewall::contract::{Changed, Damage, Request, Response, Status};
+use palladium_firewall::contract::{MAX_REQUEST, v2};
 
-/// Reads one request line, at most `MAX_REQUEST` bytes.
-pub fn read_request<T: DeserializeOwned>(stream: impl Read) -> io::Result<T> {
+pub enum Incoming {
+    Legacy(Request),
+    Versioned(Result<v2::Request, serde_json::Error>),
+}
+
+fn decode(line: &str) -> Result<Incoming, serde_json::Error> {
+    let envelope: Value = serde_json::from_str(line)?;
+    if envelope.get("version").is_some() {
+        return Ok(Incoming::Versioned(serde_json::from_str(line)));
+    }
+    serde_json::from_str(line).map(Incoming::Legacy)
+}
+
+struct RequestReader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Read for RequestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buffer)
+    }
+}
+
+pub fn read_request(stream: &UnixStream, timeout: Duration) -> io::Result<Incoming> {
+    let reader = RequestReader {
+        stream,
+        deadline: Instant::now() + timeout,
+    };
     let mut line = String::new();
-    BufReader::new(stream.take(MAX_REQUEST + 1)).read_line(&mut line)?;
+    BufReader::new(reader.take(MAX_REQUEST + 1)).read_line(&mut line)?;
     if line.len() as u64 > MAX_REQUEST || !line.ends_with('\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected one complete request under 1 MiB",
         ));
     }
-    serde_json::from_str(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    decode(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-pub fn write_response(mut stream: impl Write, response: &Response) -> io::Result<()> {
+pub fn write_response(mut stream: impl Write, response: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(response)?;
     line.push(b'\n');
+    stream.write_all(&line)
+}
+
+pub fn write_versioned_response(
+    mut stream: impl Write,
+    response: &v2::Reply<Value>,
+) -> io::Result<()> {
+    let mut line = serde_json::to_vec(response)?;
+    line.push(b'\n');
+    if line.len() as u64 > MAX_REQUEST {
+        return write_response(
+            stream,
+            &v2::Reply::<Value>::failure(
+                v2::ErrorCode::Unavailable,
+                "The versioned firewall response exceeds 1 MiB.",
+            ),
+        );
+    }
     stream.write_all(&line)
 }
 
@@ -55,6 +106,22 @@ pub fn call(mut stream: impl Read + Write, request: &impl Serialize) -> Result<V
 mod tests {
     use super::*;
     use palladium_firewall::rules::{AppRule, Mode};
+
+    #[test]
+    fn versioned_envelopes_never_fall_back_to_legacy() {
+        for value in ["null", "1", "3", r#""2""#] {
+            let frame = format!(r#"{{"version":{value},"op":"status"}}"#);
+            assert!(matches!(decode(&frame), Ok(Incoming::Versioned(Err(_)))));
+        }
+        assert!(matches!(
+            decode(r#"{"version":2,"version":2,"op":"status"}"#),
+            Ok(Incoming::Versioned(Err(_)))
+        ));
+        assert!(matches!(
+            decode(r#"{"op":"status"}"#),
+            Ok(Incoming::Legacy(Request::Status))
+        ));
+    }
 
     #[test]
     fn requests_round_trip() {
