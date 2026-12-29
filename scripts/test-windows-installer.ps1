@@ -41,6 +41,7 @@ function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDire
   $arguments = if ($InstallDirectory) { "/S /D=$InstallDirectory" } else { '/S' }
   $before = @(Get-SetupStages | ForEach-Object Name)
   $setup = Start-Process -FilePath $program -ArgumentList $arguments -Wait -PassThru
+  Write-Host "$(Split-Path -Leaf $program) returned exit code $($setup.ExitCode)."
   $stages = @(Get-SetupStages | Where-Object Name -NotIn $before)
   $details = foreach ($stage in $stages) {
     $log = Join-Path $stage.FullName 'failure.txt'
@@ -54,9 +55,15 @@ function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDire
     }
   }
   if ($setup.ExitCode -eq 1 -or $setup.ExitCode -in 11..14) {
-    for ($path = [IO.DirectoryInfo]::new($programFiles); $path; $path = $path.Parent) {
-      $acl = Get-Acl -LiteralPath $path.FullName
-      Write-Host "Program Files preflight examined $($path.FullName) ($($path.Attributes)): $($acl.Sddl)"
+    for ($directory = [IO.DirectoryInfo]::new($programFiles); $directory; $directory = $directory.Parent) {
+      $acl = Get-Acl -LiteralPath $directory.FullName
+      Write-Host "Program Files preflight examined $($directory.FullName) ($($directory.Attributes)): $($acl.Sddl)"
+    }
+    $source = Get-Content -LiteralPath "$PSScriptRoot/../apps/dca/packaging/windows/setup.nsi" -Raw
+    $command = [regex]::Match($source, '-Command "([^"]+)"').Groups[1].Value.Replace('$$', '$')
+    if ($command) {
+      $output = & "$system/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -Command $command 2>&1
+      Write-Host "Native PowerShell preflight returned exit code $LASTEXITCODE. $($output -join ' ')"
     }
   }
   Assert-Check "$(Split-Path -Leaf $program) exited with $Expected (got $($setup.ExitCode))" ($setup.ExitCode -eq $Expected)
