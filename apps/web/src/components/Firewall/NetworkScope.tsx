@@ -1,16 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failureText } from "@web/api";
 import Button from "@web/components/Button/Button";
-import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Dialog } from "@web/components/Dialog/Dialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { useFirewall } from "@web/state/FirewallProvider";
+import { type FirewallMode, useFirewall } from "@web/state/FirewallProvider";
 import { useEffect, useState } from "react";
 
 type Preview = {
   expected_revision: string;
   policy_version: 1 | 2;
-  applications_affected: number;
+  application_changes: {
+    application: string;
+    before: Decision;
+    after: Decision;
+  }[];
+};
+
+type Decision = {
+  private_mode: FirewallMode;
+  dns: { address: string; allowed: boolean }[];
+};
+
+const PRIVATE_ACCESS: Record<FirewallMode, string> = {
+  allow: "All private destinations",
+  block: "No private destinations",
+  limit: "Only listed destinations",
+  except: "All except listed destinations",
 };
 
 type Trial = {
@@ -18,7 +33,7 @@ type Trial = {
   pending: { revision: string; deadline: string };
 };
 
-export function NetworkScope() {
+export function NetworkScope({ names }: { names: Map<string, string> }) {
   const { snapshot, refresh, change, isBusy } = useFirewall();
   const [preview, setPreview] = useState<Preview | null>(null);
   const [trial, setTrial] = useState<Trial | null>(null);
@@ -40,7 +55,7 @@ export function NetworkScope() {
     return () => window.clearTimeout(timer);
   }, [trial, refresh]);
 
-  if (!version) return null;
+  if (!version || !status?.can_change_scope) return null;
 
   const review = async () => {
     setWorking(true);
@@ -82,7 +97,7 @@ export function NetworkScope() {
   const finish = async (keep: boolean) => {
     if (!trial) return;
     const done = await change({
-      op: "finish_network_scope",
+      op: "finish_trial",
       session: trial.session,
       revision: trial.pending.revision,
       keep,
@@ -107,19 +122,28 @@ export function NetworkScope() {
       </div>
       {problem && <Notice kind="error">{problem}</Notice>}
       {preview && (
-        <ConfirmDialog
+        <Dialog
           title={
             preview.policy_version === 2
               ? "Apply Rules to Private Networks?"
               : "Return to Legacy Network Rules?"
           }
-          description={scopePreview(preview)}
-          action="Try This Scope"
-          cancel="Cancel"
-          isLocked={working}
-          onConfirm={() => void start()}
           onClose={() => setPreview(null)}
-        />
+          isLocked={working}
+          className="max-w-lg"
+          footer={
+            <>
+              <Button variant="white" disabled={working} onClick={() => setPreview(null)}>
+                Cancel
+              </Button>
+              <Button disabled={working} onClick={() => void start()}>
+                Try This Scope
+              </Button>
+            </>
+          }
+        >
+          <ScopePreview preview={preview} names={names} />
+        </Dialog>
       )}
       {trial && (
         <Dialog
@@ -148,11 +172,30 @@ export function NetworkScope() {
   );
 }
 
-function scopePreview(preview: Preview) {
-  const affected = preview.applications_affected;
-  if (preview.policy_version === 1) {
-    return "Private destinations will once again use the legacy exemptions. Your application rules stay saved.";
-  }
-  const count = affected === 1 ? "One application has" : `${affected} applications have`;
-  return `${count} restrictive rules. These rules will also apply on local networks and VPNs.`;
+function ScopePreview({ preview, names }: { preview: Preview; names: Map<string, string> }) {
+  const changes = preview.application_changes ?? [];
+  if (!changes.length) return <p className="text-sm">No saved application restrictions change.</p>;
+  return (
+    <ul className="row-list max-h-56 overflow-y-auto" aria-label="Application decisions">
+      {changes.map(({ application, before, after }) => (
+        <li key={application} className="flex flex-col gap-1 py-2">
+          <span className="font-medium [overflow-wrap:anywhere]">
+            {names.get(application) ?? application}
+          </span>
+          <p className="text-sm">
+            {PRIVATE_ACCESS[before.private_mode]} → {PRIVATE_ACCESS[after.private_mode]}
+          </p>
+          {after.dns.length > 0 && (
+            <p className="hint">
+              DNS:{" "}
+              {after.dns
+                .map(({ address, allowed }) => `${address} ${allowed ? "allowed" : "blocked"}`)
+                .join(", ")}
+              .
+            </p>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
 }

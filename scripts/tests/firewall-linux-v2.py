@@ -286,6 +286,14 @@ def verify(driver, path, groups, processes, production):
         ],
         group=groups["management"],
     )
+    if production:
+        for index, executable in enumerate(
+            (path / "allowed", PYTHON, path / "blocked"), 2
+        ):
+            ordinary = start(
+                [executable, SCRIPT, "--serve", "::,0.0.0.0", str(SSH_PORT + index)]
+            )
+            ready(ordinary)
     for server in (remote, loopback, management):
         ready(server)
 
@@ -369,6 +377,14 @@ def verify(driver, path, groups, processes, production):
         preview = api("validate_replace", expected_revision=revision, backup=backup)
         assert preview["previous_policy_version"] == status["policy_version"]
         assert preview["policy_version"] == version
+        decisions = {row["application"]: row for row in preview["application_changes"]}
+        blocked = decisions[str(path / "blocked")]
+        assert blocked["before"]["private_mode"] == (
+            "allow" if version == 2 else "block"
+        )
+        assert blocked["after"]["private_mode"] == (
+            "block" if version == 2 else "allow"
+        )
         assert api("status")["policy_version"] == status["policy_version"]
         session = api("open_session")["session"]
         changed = api(
@@ -382,6 +398,15 @@ def verify(driver, path, groups, processes, production):
                 pending_revision=changed["pending"]["revision"],
             )
             assert api("status")["saved_policy_version"] == version
+            exported = json.loads(
+                subprocess.check_output(
+                    [driver, "export"],
+                    env={**os.environ, "PALLADIUM_FIREWALL_SOCKET": str(connection)},
+                )
+            )
+            assert exported["version"] == version
+            if version == 2:
+                assert exported["policy"]["version"] == 2
 
     def check(
         executable,
@@ -457,6 +482,19 @@ table inet fixture_tracking {
     for host in manager:
         check(PYTHON, host, SSH_PORT, remote_client=True)
         check(PYTHON, host, SSH_PORT + 1, expected=False, remote_client=True)
+    if production:
+        for host in manager + [addresses(network, 1)[0] for network in LINKS[1][1:]]:
+            for index in range(2, 5):
+                check(
+                    PYTHON,
+                    host,
+                    SSH_PORT + index,
+                    expected=index != 4,
+                    remote_client=True,
+                )
+        print(
+            "PASS ordinary allowed and unmatched inbound listeners work across LAN and VPN"
+        )
     check(blocked, peers[0], ordinary=False, expected=False)
     check(blocked, local[1], DNS_PORT, ordinary=False, expected=False)
     for process, status in [(p, 1) for p in held_peers] + [

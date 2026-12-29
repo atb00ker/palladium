@@ -815,17 +815,64 @@ impl<E: Enforcer> State<E> {
             .map_or(self.version, |pending| pending.previous.version)
     }
 
-    pub fn replacement_preview(&self, candidate: &SavedPolicy) -> Value {
-        json!({
+    pub fn replacement_preview(
+        &self,
+        candidate: &SavedPolicy,
+        resolvers: &[IpAddr],
+    ) -> Result<Value, v2::Error> {
+        let version = self.saved_version();
+        let mut preview = json!({
             "can_activate": true,
             "policy_version": candidate.version,
-            "previous_policy_version": self.saved_version(),
+            "previous_policy_version": version,
             "destination_scope": if candidate.version == PolicyVersion::V2 {
                 "private_and_public"
             } else {
                 "legacy_public_only"
             },
-        })
+        });
+        if version != candidate.version {
+            let validate = |rules: &Rules| {
+                enforced(rules, true).map_err(|error| api_error(ErrorCode::InvalidRequest, error))
+            };
+            let old = validate(self.saved_rules())?;
+            let new = validate(&candidate.rules)?;
+            let targets: BTreeMap<_, _> = old
+                .apps
+                .iter()
+                .chain(&new.apps)
+                .map(|rule| (app_key(&rule.app), &rule.app))
+                .collect();
+            let project = |policy: &Policy, version, id| {
+                let rule = policy.find(id).map(|(_, rule)| rule);
+                let mode = rule.map_or(palladium_firewall::rules::Mode::Allow, |rule| rule.mode);
+                let private = if version == PolicyVersion::V1 {
+                    palladium_firewall::rules::Mode::Allow
+                } else {
+                    mode
+                };
+                let dns: Vec<_> = resolvers
+                    .iter()
+                    .map(|address| {
+                        let allowed = version == PolicyVersion::V1
+                            || rule.is_none_or(|rule| rule.block_reason(*address, None).is_none());
+                        json!({"address": address, "allowed": allowed})
+                    })
+                    .collect();
+                json!({"rule_mode": mode, "private_mode": private, "dns": dns})
+            };
+            let changes: Vec<_> = targets
+                .into_values()
+                .filter_map(|id| {
+                    let before = project(&old, version, id);
+                    let after = project(&new, candidate.version, id);
+                    (before != after)
+                        .then(|| json!({"application": id, "before": before, "after": after}))
+                })
+                .collect();
+            preview["application_changes"] = json!(changes);
+        }
+        Ok(preview)
     }
 
     pub fn check_revision(&self, expected: &str) -> Result<(), v2::Error> {
@@ -1316,7 +1363,7 @@ mod tests {
                 .api_import(v2::Import::Versioned(backup.clone()), &BTreeMap::new())
                 .unwrap();
             assert_eq!(
-                state.replacement_preview(&candidate)["destination_scope"],
+                state.replacement_preview(&candidate, &[]).unwrap()["destination_scope"],
                 "private_and_public"
             );
             state

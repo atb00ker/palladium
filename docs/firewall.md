@@ -41,7 +41,7 @@ stay available. Physical exit-node verification is tracked in
 Use `palladium-firewalld status` for current enforcement and confirmation
 status, `palladium-firewalld export > firewall.json` for a rules-only backup,
 and `palladium-firewalld import firewall.json` to replace the current rules.
-For a version 2 rules-only backup, use the [versioned CLI](firewall-local-api.md#cli-parity) with `export`. Changes from outside a local session roll back after 60 seconds unless an authorized user confirms the pending change.
+The export preserves the saved network scope. Import a version 2 backup through the [versioned CLI](firewall-local-api.md#cli-parity) so you can preview and confirm it. Changes from outside a local session roll back after 60 seconds unless an authorized user confirms the pending change.
 
 ## Version 2 Destination Rules
 

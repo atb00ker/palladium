@@ -16,7 +16,7 @@ export function FirewallStatus({
   const scopeTrial =
     snapshot?.status.kind === "available" &&
     snapshot.status.policy_version !== snapshot.status.saved_policy_version;
-  useRefreshStatus(isWindows || scopeTrial ? pending : undefined);
+  useRefreshStatus(pending);
   if (!snapshot) {
     return problem ? (
       <Notice kind="error">
@@ -27,7 +27,15 @@ export function FirewallStatus({
       <p className="hint">Checking firewall…</p>
     );
   }
-  const { status } = snapshot;
+  const { status, desktop_trial: trial } = snapshot;
+  const canKeep =
+    isWindows ||
+    (status.kind === "available" &&
+      (!status.pending_revision || trial?.revision === status.pending_revision));
+  const resolve = (keep: boolean) => {
+    if (trial) return change({ op: "finish_trial", ...trial, keep });
+    return change({ op: "confirm" });
+  };
   return (
     <div className="flex flex-col gap-3">
       {problem && <Notice kind="error">{problem}</Notice>}
@@ -45,9 +53,18 @@ export function FirewallStatus({
                 ? "Confirm this change before it expires. Your current rules stay active until then."
                 : "Confirm the remote change before it rolls back."}
             </span>
-            <Button disabled={isBusy} onClick={() => void change({ op: "confirm" })}>
-              Keep Change
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {trial && (
+                <Button variant="white" disabled={isBusy} onClick={() => void resolve(false)}>
+                  Restore Previous Rule
+                </Button>
+              )}
+              {canKeep && (
+                <Button disabled={isBusy} onClick={() => void resolve(true)}>
+                  Keep Change
+                </Button>
+              )}
+            </div>
           </div>
         </Notice>
       )}

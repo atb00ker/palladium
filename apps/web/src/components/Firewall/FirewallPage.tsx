@@ -48,7 +48,7 @@ export function FirewallPage({
       <PageTitle page="Firewall" />
       <h1 className="font-semibold text-xl">Firewall</h1>
       <FirewallStatus controls isWindows={isWindows} />
-      {!isWindows && <NetworkScope />}
+      {!isWindows && <NetworkScope names={names} />}
       <FirewallViews active={activeView} isWindows={isWindows} select={setView} />
       {activeView === "Applications" && (
         <>

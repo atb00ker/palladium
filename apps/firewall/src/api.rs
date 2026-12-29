@@ -181,7 +181,7 @@ fn dispatch<E: Enforcer>(
         } => {
             state.check_revision(&expected_revision)?;
             let (candidate, _) = state.api_import(backup, &container_incarnations)?;
-            Ok(state.replacement_preview(&candidate))
+            state.replacement_preview(&candidate, &crate::system::dns_resolvers())
         }
         Operation::Replace {
             expected_revision,
