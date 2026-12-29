@@ -186,9 +186,10 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
+    use palladium_firewall::contract::v2::{self, CachePolicy};
     use serde_json::json;
 
-    use super::{Cache, CachePolicy, Read, Versions, v2};
+    use crate::linux::cache::{Cache, Read, Versions};
 
     #[test]
     fn delayed_reply_is_rejected_by_leader_and_waiter_after_revision_change() {

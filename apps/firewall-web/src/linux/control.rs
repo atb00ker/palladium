@@ -298,7 +298,9 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileGrants, Grant, Principal, encode_grants};
+    use palladium_firewall::contract::v2::Grant;
+
+    use crate::linux::control::{FileGrants, Principal, encode_grants};
 
     #[test]
     fn rejects_a_registration_that_would_overflow_the_daemon_acl() {
