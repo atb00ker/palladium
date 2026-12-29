@@ -40,10 +40,13 @@ function Test-TrustedPath([string] $Path, [bool] $Directory, [int] $WriteMask) {
     throw "Palladium found an untrusted owner or permissions at $Path."
   }
   foreach ($rule in $acl.DiscretionaryAcl) {
-    if (($rule.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -or $rule.AceType -eq 'AccessDenied') {
+    # Windows PowerShell cannot apply bitwise operators directly to byte-backed ACE flags.
+    $inheritOnly = [int]$rule.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly
+    $aceType = [int]$rule.AceType
+    if ($inheritOnly -or $aceType -eq [int][Security.AccessControl.AceType]::AccessDenied) {
       continue
     }
-    if ($rule.AceType -ne 'AccessAllowed' -or
+    if ($aceType -ne [int][Security.AccessControl.AceType]::AccessAllowed -or
         (($rule.AccessMask -band $WriteMask) -and $rule.SecurityIdentifier.Value -notin $trustedSids)) {
       throw "Palladium found untrusted write permissions at $Path."
     }
