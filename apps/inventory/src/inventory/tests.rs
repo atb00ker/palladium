@@ -428,3 +428,48 @@ fn oversized_chunked_reply_is_bounded() {
     assert!(runtime().block_on(endpoint.get("/version", 512)).is_err());
     handle.join().unwrap();
 }
+
+#[test]
+fn stopped_verification_requires_exact_target_id_and_unambiguous_binding() {
+    let original = "a".repeat(64);
+    let sibling = "b".repeat(64);
+    let mut setup = entry();
+    setup["bindings"][0]["compose"] = json!({"project": "office", "service": "sync", "replica": 1});
+    let instance = &config(setup).instances[0];
+    let mut stopped = inspect(&original);
+    stopped["State"]["Status"] = "exited".into();
+    stopped["State"]["Pid"] = 0.into();
+    let rows = [row(stopped.clone())];
+    let target = &instance.reconcile(Some(&rows), 0).unwrap()[0].target.id;
+    assert!(instance.verifies_stopped(target, &original, &rows).unwrap());
+    assert!(!instance.verifies_stopped(target, &sibling, &rows).unwrap());
+    assert!(
+        !instance
+            .verifies_stopped(&sibling, &original, &rows)
+            .unwrap()
+    );
+    assert!(
+        !instance
+            .verifies_stopped(
+                target,
+                &original,
+                &[row(stopped.clone()), row(inspect(&sibling))]
+            )
+            .unwrap()
+    );
+    for state in ["dead", "paused", "restarting", "removing"] {
+        stopped["State"]["Status"] = state.into();
+        assert!(
+            !instance
+                .verifies_stopped(target, &original, &[row(stopped.clone())])
+                .unwrap()
+        );
+    }
+    stopped["State"]["Status"] = "exited".into();
+    stopped["State"]["Pid"] = 42.into();
+    assert!(
+        !instance
+            .verifies_stopped(target, &original, &[row(stopped)])
+            .unwrap()
+    );
+}
