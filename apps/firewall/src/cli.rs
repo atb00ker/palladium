@@ -4,9 +4,9 @@ use std::io::{Read, Write};
 
 use serde_json::Value;
 
-use crate::control::{Activity, Changed, Damage, Request, Status};
 use palladium_firewall::contract::{
-    ActivityEntry as Entry, ActivityFilter, ActivityKind, ActivitySettings, MAX_REQUEST, RuleBackup,
+    Activity, ActivityEntry as Entry, ActivityFilter, ActivityKind, ActivitySettings, Changed,
+    Damage, MAX_REQUEST, Request, RuleBackup, Status,
 };
 use palladium_firewall::rules::{AppRule, Mode};
 
@@ -49,8 +49,7 @@ Usage: palladium-firewalld <command>
 
 Per-app firewall rules on this computer. Apps without a rule are allowed.
 
-  status                         Whether the rules are enforced, and a change waiting for confirmation
-  enable | disable               Start or stop the system service (administrator)
+  status [--json]                Whether the rules are enforced, and a change waiting for confirmation
   on | off                       Change enforcement while the service is running
   list                           The installed rules as JSON
   export                         A versioned rules backup as JSON
@@ -60,8 +59,7 @@ Per-app firewall rules on this computer. Apps without a rule are allowed.
   limit <app> <site>...          Only These Sites: domain names (subdomains included) and CIDRs
   reset <app>                    Remove the app's rule, so it is allowed again
   set <file|->                   Replace all rules with a rule document
-  confirm                        Keep a change made from a remote session (Remote Desktop, SSH);
-                                 without it the previous rules come back after 60 seconds
+  confirm                        Apply a change requested from a remote session within 60 seconds
   activity [--json|--blocked]     Connection and network activity, most recent first
   activity-clear                 Clear the activity history
   activity-settings <days> <on|off>  Set retention and allowed-connection recording
@@ -101,7 +99,7 @@ pub fn firewall(
             say(USAGE);
             return Ok(());
         }
-        ["status"] => Request::Status,
+        ["status"] | ["status", "--json"] => Request::Status,
         ["on"] => Request::Switch { on: true },
         ["off"] => Request::Switch { on: false },
         ["list" | "export"] => Request::Rules,
@@ -149,6 +147,9 @@ pub fn firewall(
     };
     let result = call(&request)?;
     match request {
+        Request::Status if plain == ["status", "--json"] => {
+            say(&serde_json::to_string(&result).map_err(|error| error.to_string())?);
+        }
         Request::Status => {
             show_status(serde_json::from_value(result).map_err(|error| error.to_string())?)
         }
@@ -181,14 +182,26 @@ pub fn firewall(
             let changed: Changed =
                 serde_json::from_value(result).map_err(|error| error.to_string())?;
             match changed.pending {
-                Some(seconds) => say(&format!(
-                    "Applied from a remote session. Run `palladium-firewalld confirm` within {seconds} seconds, or the previous rules come back."
-                )),
+                Some(seconds) => pending_change(seconds),
                 None => say("Applied."),
             }
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn pending_change(seconds: u64) {
+    say(&format!(
+        "Run `palladium-firewalld confirm` within {seconds} seconds to apply this change."
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn pending_change(seconds: u64) {
+    say(&format!(
+        "Applied from a remote session. Run `palladium-firewalld confirm` within {seconds} seconds, or the previous rules come back."
+    ));
 }
 
 fn read_document<T: serde::de::DeserializeOwned>(source: &str) -> Result<T, String> {

@@ -7,7 +7,7 @@ use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
@@ -81,12 +81,6 @@ pub fn lock<E>(shared: &Shared<E>) -> MutexGuard<'_, State<E>> {
     shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// The last good rule document, beside the current one. It holds when a power cut or a damaged

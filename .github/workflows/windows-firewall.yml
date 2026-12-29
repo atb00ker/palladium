@@ -1,0 +1,64 @@
+name: Windows firewall
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows-firewall.yml
+      - apps/firewall/**
+      - packages/firewall/**
+      - packages/firewall-windows*/**
+      - scripts/rust-version.sh
+      - scripts/test-windows-firewall.ps1
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-firewall.yml
+      - apps/firewall/**
+      - packages/firewall/**
+      - packages/firewall-windows*/**
+      - scripts/rust-version.sh
+      - scripts/test-windows-firewall.ps1
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-firewall-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firewall:
+    name: Build and exercise WFP enforcement
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = bash scripts/rust-version.sh
+          rustup toolchain install $version --profile minimal --no-self-update --component clippy,rustfmt
+
+      - name: Check the service and Windows adapters
+        run: cargo clippy --locked -p palladium-firewalld -p palladium-firewall-windows -p palladium-firewall-windows-control --all-targets -- -D warnings
+
+      - name: Run firewall tests
+        run: cargo test --locked -p palladium-firewall -p palladium-firewalld -p palladium-firewall-windows -p palladium-firewall-windows-control
+
+      - name: Build the service
+        run: cargo build --locked -p palladium-firewalld
+
+      - name: Exercise firewall rules with real connections
+        run: ./scripts/test-windows-firewall.ps1 -Binary ./target/debug/palladium-firewalld.exe

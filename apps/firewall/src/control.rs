@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use palladium_firewall::contract::MAX_REQUEST;
-pub use palladium_firewall::contract::{Activity, Changed, Damage, Request, Response, Status};
+pub use palladium_firewall::contract::{Changed, Damage, Request, Response, Status};
 
 /// Reads one request line, at most `MAX_REQUEST` bytes.
 pub fn read_request<T: DeserializeOwned>(stream: impl Read) -> io::Result<T> {

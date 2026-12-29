@@ -1,4 +1,4 @@
-Portions of the Linux firewall and its rule vectors are derived from ZTNET
+Portions of the Linux and Windows firewall, local control and rule vectors are derived from ZTNET
 commit d3b6858888ca, https://github.com/host39/ztnet/tree/d3b6858888ca.
 
 Copyright (c) ZTNET contributors
