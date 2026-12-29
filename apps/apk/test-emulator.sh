@@ -68,6 +68,14 @@ fixture_rule -A 198.51.100.42
 bypass_probe_rule -A
 
 # Instrumentation restarts its target process, so the fixture drives Palladium from outside.
-result=$(adb shell am instrument -w -e class "$fixture.VpnProbe" "$fixture.test/$runner" | tr -d '\r')
+status=0
+result=$(adb shell am instrument -w -e class "$fixture.VpnProbe" "$fixture.test/$runner" | tr -d '\r') || status=$?
 printf '%s\n' "$result"
-grep -Fxq 'OK (1 test)' <<< "$result"
+if (( status != 0 )) || ! grep -Fxq 'OK (1 test)' <<< "$result"; then
+  echo 'Palladium process and resumed activity:'
+  timeout 10 adb shell pidof "$pkg" || true
+  timeout 10 adb shell dumpsys activity activities | awk '/mResumedActivity|topResumedActivity/' || true
+  echo 'Android crash log:'
+  timeout 10 adb logcat -d -b crash -t 100 || true
+  exit 1
+fi
