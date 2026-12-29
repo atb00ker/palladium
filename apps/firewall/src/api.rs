@@ -208,24 +208,17 @@ fn dispatch<E: Enforcer>(
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
             if target.kind == WorkloadKind::Container {
-                let binding = if expected_incarnation.is_none()
-                    && !state
-                        .inventory
-                        .snapshot()
-                        .is_some_and(|view| view.has_live_binding(&target))
-                {
-                    None
-                } else {
-                    Some(confirm_container(
-                        state,
-                        &target,
-                        expected_incarnation.as_deref(),
-                    )?)
-                };
+                let view = state.inventory.snapshot().ok_or_else(|| {
+                    error(
+                        ErrorCode::Unavailable,
+                        "A fresh local container inventory is unavailable.",
+                    )
+                })?;
+                let binding = view.bind(&target, expected_incarnation.as_deref())?;
                 let candidate = state.container_candidate(target.id, None)?;
                 return state.api_container_change(
                     candidate,
-                    binding.into_iter().collect(),
+                    vec![binding],
                     token,
                     caller.owner,
                     caller.local,
@@ -284,17 +277,13 @@ fn confirm_container<E: Enforcer>(
             "A fresh local container inventory is unavailable.",
         )
     })?;
-    inventory.verify(target, incarnation)?;
     let Some(incarnation) = incarnation else {
         return Err(error(
             ErrorCode::StaleTarget,
             "A live container incarnation is required.",
         ));
     };
-    Ok(inventory::Binding {
-        target: target.clone(),
-        incarnation: incarnation.to_owned(),
-    })
+    inventory.bind(target, Some(incarnation))
 }
 
 fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
