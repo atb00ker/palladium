@@ -12,6 +12,7 @@ pub struct Caller<'a> {
     pub generation: u64,
     pub owner: Principal,
     pub local: bool,
+    pub reauthorize: &'a dyn Fn() -> bool,
 }
 
 impl Caller<'_> {
@@ -75,6 +76,12 @@ fn dispatch<E: Enforcer>(
         operation, session, ..
     } = request;
     let get_token = || token(sessions, session.as_deref(), caller.owner);
+    let recheck = || {
+        (caller.reauthorize)()
+            && session
+                .as_deref()
+                .is_some_and(|session| sessions.valid_for(session, caller.owner, Instant::now()))
+    };
 
     match operation {
         Operation::Capabilities {} => Ok(capabilities(state, &caller)),
@@ -120,7 +127,14 @@ fn dispatch<E: Enforcer>(
             state.check_revision(&expected_revision)?;
             let candidate =
                 state.app_candidate(target, expected_incarnation.as_deref(), Some(rule))?;
-            state.api_change(Some(candidate), None, token, caller.owner, caller.local)
+            state.api_change(
+                Some(candidate),
+                None,
+                token,
+                caller.owner,
+                caller.local,
+                recheck,
+            )
         }
         Operation::Remove {
             target,
@@ -130,7 +144,14 @@ fn dispatch<E: Enforcer>(
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
             let candidate = state.app_candidate(target, expected_incarnation.as_deref(), None)?;
-            state.api_change(Some(candidate), None, token, caller.owner, caller.local)
+            state.api_change(
+                Some(candidate),
+                None,
+                token,
+                caller.owner,
+                caller.local,
+                recheck,
+            )
         }
         Operation::Switch {
             on,
@@ -138,17 +159,23 @@ fn dispatch<E: Enforcer>(
         } => {
             let token = get_token()?;
             state.check_revision(&expected_revision)?;
-            state.api_change(None, Some(on), token, caller.owner, caller.local)
+            state.api_change(None, Some(on), token, caller.owner, caller.local, recheck)
         }
-        Operation::Confirm { pending_revision } => {
-            state.api_finish(&pending_revision, get_token()?, caller.owner, true, false)
-        }
+        Operation::Confirm { pending_revision } => state.api_finish(
+            &pending_revision,
+            get_token()?,
+            caller.owner,
+            true,
+            false,
+            recheck,
+        ),
         Operation::Rollback { pending_revision } => state.api_finish(
             &pending_revision,
             get_token()?,
             caller.owner,
             false,
             caller.local,
+            recheck,
         ),
         _ => Err(error(
             ErrorCode::Unsupported,
@@ -159,7 +186,7 @@ fn dispatch<E: Enforcer>(
 
 fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     let mut revisions = json!({});
-    if caller.scopes.contains(&Grant::PolicyRead) {
+    if caller.scopes.contains(&Grant::PolicyRead) || caller.scopes.contains(&Grant::PolicyManage) {
         revisions["rules_revision"] = json!(state.rules_revision());
     }
     if caller.scopes.contains(&Grant::StatusRead) {

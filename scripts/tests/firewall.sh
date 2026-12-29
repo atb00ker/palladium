@@ -44,6 +44,7 @@ work=$(mktemp -d)
 chmod 0755 "$work"
 # The stand-in apps run as another user, who may not read the checkout.
 install -m 0755 "$ROOT/scripts/tests/firewall-net.py" "$work/net.py"
+install -m 0644 "$ROOT/scripts/tests/firewall-api.py" "$work/api.py"
 install -m 0755 "$helper" "$work/palladium-firewalld"
 NET=$work/net.py
 helper=$work/palladium-firewalld
@@ -92,7 +93,7 @@ start_helper() {
   # Not through dev(): $! must be the helper itself, not a subshell around it.
   nsenter --net=/run/netns/palladium-dev setpriv --bounding-set "$capabilities" --inh-caps -all --no-new-privs \
     "$helper" daemon --rules "$work/rules.json" --state "$work/state" --socket "$PALLADIUM_FIREWALL_SOCKET" \
-    --confirm-seconds 4 >> "$work/daemon.log" 2>&1 &
+    --grants "$work/grants.json" --confirm-seconds 4 >> "$work/daemon.log" 2>&1 &
   daemon=$!
   for _ in $(seq 50); do
     [[ -S "$PALLADIUM_FIREWALL_SOCKET" ]] && "$helper" status >/dev/null 2>&1 && return 0
@@ -299,6 +300,8 @@ if setpriv --reuid "$APP_UID" --regid "$APP_UID" --clear-groups "$helper" block 
 fi
 grep -Eq "Permission denied|only root and members of the palladium group" "$work/error" || die "unexpected error: $(cat "$work/error")"
 check "a user outside the palladium group cannot change rules"
+python3 -I "$work/api.py" "$PALLADIUM_FIREWALL_SOCKET" "$work/grants.json" "$work/rules.json"
+check "versioned API scopes, redaction, session binding, expiry and revocation"
 
 # This script runs outside any logind session, so the helper treats it as a remote caller.
 grep -q "Applied from a remote session" <<< "$("$helper" block test.other)" || die "the change was not pending"
