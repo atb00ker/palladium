@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::Uid;
 
 use crate::{apps, cli, control, daemon, system};
@@ -46,17 +47,29 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             require_root()?;
             system::remove_table()
         }
+        ["api"] => {
+            let request = control::cli_request(io::stdin().lock())?;
+            control::call_versioned(firewall_stream()?, &request, io::stdout().lock())
+        }
         ["run", app, "--", command @ ..] if !command.is_empty() => run_application(app, command),
         _ => cli::firewall(&args, firewall_call),
     }
 }
 
 fn firewall_call(request: &control::Request) -> Result<serde_json::Value, String> {
+    control::call(firewall_stream()?, request)
+}
+
+fn firewall_stream() -> Result<UnixStream, String> {
     let path = std::env::var_os("PALLADIUM_FIREWALL_SOCKET")
         .map_or_else(|| PathBuf::from(SOCKET), PathBuf::from);
     let stream = UnixStream::connect(path).map_err(|error| {
         format!("Cannot reach the firewall service ({error}). Check that it is enabled and that your account belongs to the palladium group.")
     })?;
+    let credentials = getsockopt(&stream, PeerCredentials).map_err(|error| error.to_string())?;
+    if credentials.uid() != 0 {
+        return Err("The firewall socket does not belong to the system service.".into());
+    }
     let timeout = Some(Duration::from_secs(12));
     stream
         .set_read_timeout(timeout)
@@ -64,7 +77,7 @@ fn firewall_call(request: &control::Request) -> Result<serde_json::Value, String
     stream
         .set_write_timeout(timeout)
         .map_err(|error| error.to_string())?;
-    control::call(stream, request)
+    Ok(stream)
 }
 
 fn daemon_options(words: &[&str]) -> Result<daemon::Options, String> {
