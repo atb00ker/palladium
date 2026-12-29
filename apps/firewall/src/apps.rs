@@ -10,7 +10,8 @@ use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use palladium_firewall::packet::{Flow, ICMP, ICMPV6, TCP, UDP};
+use palladium_firewall::packet::{Flow, ICMP, ICMPV6, TCP, Tcp, UDP};
+use palladium_firewall::policy::PolicyVersion;
 
 /// Where snapd keeps the desktop files of snaps.
 const SNAP_MENU: &str = "/var/lib/snapd/desktop/applications";
@@ -88,8 +89,31 @@ impl Processes {
 
     /// The cgroup of the process holding the socket that sent `flow`.
     pub fn owner(&self, flow: &Flow, uid: Option<u32>) -> Option<Cgroup> {
-        let inode = self.socket_inode(flow, uid)?;
-        let pid = self.holder(inode, uid)?;
+        self.owner_for_version(flow, uid, None, PolicyVersion::V1)
+    }
+
+    pub fn owner_for_version(
+        &self,
+        flow: &Flow,
+        uid: Option<u32>,
+        tcp: Option<&Tcp<'_>>,
+        version: PolicyVersion,
+    ) -> Option<Cgroup> {
+        let inode = self.socket_inode(flow, uid);
+        if version == PolicyVersion::V2 && tcp.is_some_and(|tcp| loopback_syn_ack(flow, tcp)) {
+            if let Some(inode) = inode {
+                return self.unique_socket_owner(inode);
+            }
+            // A normal SYN-ACK carries an inode-less TCP request socket. Resolve its
+            // actual request tuple and a single listener before looking at descriptors.
+            let listener = self.listener_inode(flow, uid)?;
+            let owner = self.unique_socket_owner(listener)?;
+            return (self.listener_inode(flow, uid) == Some(listener)).then_some(owner);
+        }
+        self.process_owner(self.holder(inode?, uid)?)
+    }
+
+    fn process_owner(&self, pid: u32) -> Option<Cgroup> {
         let process = self.root.join(pid.to_string());
         let cgroup = fs::read_to_string(process.join("cgroup")).ok()?;
         let path = cgroup
@@ -105,6 +129,51 @@ impl Processes {
             path,
             executable: self.executable(pid),
         })
+    }
+
+    fn listener_inode(&self, flow: &Flow, uid: Option<u32>) -> Option<u64> {
+        let ipv4 = if flow.source.is_ipv4() {
+            Some(fs::read_to_string(self.root.join("net/tcp")).ok()?)
+        } else {
+            None
+        };
+        let ipv6 = match fs::read_to_string(self.root.join("net/tcp6")) {
+            Ok(content) => Some(content),
+            Err(error) if flow.source.is_ipv4() && error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        find_listener_inode(
+            [(false, ipv4.as_deref()), (true, ipv6.as_deref())]
+                .into_iter()
+                .filter_map(|(ipv6, table)| Some((ipv6, table?))),
+            flow,
+            uid,
+        )
+    }
+
+    fn unique_socket_owner(&self, inode: u64) -> Option<Cgroup> {
+        let target = PathBuf::from(format!("socket:[{inode}]"));
+        let mut found = None;
+        for entry in fs::read_dir(&self.root).ok()? {
+            let entry = entry.ok()?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            // A listener can have been inherited or passed to a different UID.
+            if !holds_socket(&entry.path(), &target).ok()? {
+                continue;
+            }
+            let owner = self.process_owner(pid)?;
+            if owner.executable.is_none() || found.as_ref().is_some_and(|known| known != &owner) {
+                return None;
+            }
+            found = Some(owner);
+        }
+        found
     }
 
     /// The program a process runs. A program inside an AppImage counts as the AppImage's file.
@@ -186,6 +255,108 @@ impl Processes {
         }
         None
     }
+}
+
+fn loopback_syn_ack(flow: &Flow, tcp: &Tcp<'_>) -> bool {
+    flow == &tcp.flow
+        && flow.protocol == TCP
+        && flow.source.is_loopback()
+        && flow.destination.is_loopback()
+        && flow.source.is_ipv4() == flow.destination.is_ipv4()
+        && tcp.syn
+        && tcp.ack
+        && !tcp.fin
+        && !tcp.reset
+        && tcp.payload.is_empty()
+}
+
+fn vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32)
+}
+
+fn holds_socket(process: &Path, target: &Path) -> io::Result<bool> {
+    let descriptors = match fs::read_dir(process.join("fd")) {
+        Ok(descriptors) => descriptors,
+        Err(error) if vanished(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for descriptor in descriptors {
+        match fs::read_link(descriptor?.path()) {
+            Ok(link) if link == target => return Ok(true),
+            Ok(_) => (),
+            Err(error) if vanished(&error) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+struct TcpSocket {
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+    state: u8,
+    uid: u32,
+    inode: u64,
+}
+
+impl TcpSocket {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_whitespace().skip(1);
+        Some(Self {
+            local: endpoint(fields.next()?)?,
+            remote: endpoint(fields.next()?)?,
+            state: u8::from_str_radix(fields.next()?, 16).ok()?,
+            uid: fields.nth(3)?.parse().ok()?,
+            inode: fields.nth(1)?.parse().ok()?,
+        })
+    }
+}
+
+fn find_listener_inode<'a>(
+    tables: impl Iterator<Item = (bool, &'a str)>,
+    flow: &Flow,
+    uid: Option<u32>,
+) -> Option<u64> {
+    let mut request = None;
+    let mut listeners = Vec::new();
+    for (ipv6, contents) in tables {
+        for line in contents.lines().skip(1) {
+            let row = TcpSocket::parse(line)?;
+            if row.local.1 != flow.source_port {
+                continue;
+            }
+            match row.state {
+                // Linux writes both the request and its parent listener in the
+                // listener's address-family table, even for mapped IPv4 clients.
+                0x03 if row.inode == 0
+                    && row.local.0 == flow.source
+                    && row.remote == (flow.destination, flow.destination_port) =>
+                {
+                    if request.replace((ipv6, row.uid)).is_some() {
+                        return None;
+                    }
+                }
+                0x0a if row.inode != 0
+                    && (row.local.0 == flow.source || row.local.0.is_unspecified())
+                    && row.remote.0.is_unspecified()
+                    && row.remote.1 == 0 =>
+                {
+                    listeners.push((ipv6, row.uid, row.inode));
+                }
+                _ => (),
+            }
+        }
+    }
+    let (family, socket_uid) = request?;
+    if uid.is_some_and(|uid| uid != socket_uid) {
+        return None;
+    }
+    let mut compatible = listeners
+        .into_iter()
+        .filter(|(ipv6, uid, _)| *ipv6 == family && *uid == socket_uid);
+    let (_, _, inode) = compatible.next()?;
+    compatible.next().is_none().then_some(inode)
 }
 
 /// `APPIMAGE` of a process environment, when `executable` lies in that image's `APPDIR`.
@@ -640,6 +811,168 @@ mod tests {
             None
         );
         assert_eq!(find_inode([wildcard].into_iter(), &flow, Some(4242)), None);
+    }
+
+    #[test]
+    fn loopback_syn_ack_needs_a_unique_listener_in_the_request_family() {
+        let addresses = [
+            ("127.0.0.1", "0100007F", "00000000", false),
+            (
+                "::1",
+                "00000000000000000000000001000000",
+                "00000000000000000000000000000000",
+                true,
+            ),
+            (
+                "127.0.0.1",
+                "0000000000000000FFFF00000100007F",
+                "00000000000000000000000000000000",
+                true,
+            ),
+        ];
+        for (address, local, wildcard, ipv6) in addresses {
+            let address = address.parse().expect("address");
+            let flow = Flow {
+                protocol: TCP,
+                source: address,
+                source_port: 18080,
+                destination: address,
+                destination_port: 40000,
+            };
+            let listen = format!("0: {wildcard}:46A0 {wildcard}:0000 0A 0 0 0 4242 0 42\n");
+            let request = format!("1: {local}:46A0 {local}:9C40 03 0 0 0 4242 0 0\n");
+            let correct = format!("header\n{listen}{request}");
+            let other_family = format!("header\n{listen}");
+            assert_eq!(
+                find_listener_inode(
+                    [(ipv6, correct.as_str()), (!ipv6, other_family.as_str())].into_iter(),
+                    &flow,
+                    None
+                ),
+                Some(42)
+            );
+            for table in [
+                other_family,
+                format!(
+                    "header\n{listen}{request}2: {local}:46A0 {wildcard}:0000 0A 0 0 0 4242 0 43\n"
+                ),
+            ] {
+                assert_eq!(
+                    find_listener_inode([(ipv6, table.as_str())].into_iter(), &flow, None),
+                    None
+                );
+            }
+            assert_eq!(
+                find_listener_inode([(ipv6, correct.as_str())].into_iter(), &flow, Some(4243)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn v2_listener_attribution_never_selects_an_unrelated_sibling() {
+        let fixture = tempfile::tempdir().expect("proc fixture");
+        let root = fixture.path();
+        fs::create_dir(root.join("net")).expect("network directory");
+        fs::write(
+            root.join("net/tcp"),
+            concat!(
+                "header\n",
+                "0: 0100007F:46A0 00000000:0000 0A 0 0 0 4242 0 42\n",
+                "1: 0100007F:46A0 0100007F:9C40 03 0 0 0 4242 0 0\n",
+            ),
+        )
+        .expect("socket table");
+        for (pid, executable, inode) in
+            [("7", "/usr/bin/server", 42), ("8", "/usr/bin/sibling", 43)]
+        {
+            let process = root.join(pid);
+            fs::create_dir_all(process.join("fd")).expect("descriptor directory");
+            fs::write(process.join("cgroup"), "0::/user.slice/session.scope\n").expect("cgroup");
+            std::os::unix::fs::symlink(executable, process.join("exe")).expect("exe");
+            std::os::unix::fs::symlink(format!("socket:[{inode}]"), process.join("fd/4"))
+                .expect("socket descriptor");
+        }
+        let processes = Processes {
+            root: root.into(),
+            snap_menu: root.join("menu"),
+        };
+        let flow = Flow {
+            protocol: TCP,
+            source: "127.0.0.1".parse().expect("address"),
+            source_port: 18080,
+            destination: "127.0.0.1".parse().expect("address"),
+            destination_port: 40000,
+        };
+        let tcp = Tcp {
+            flow,
+            sequence: 0,
+            syn: true,
+            ack: true,
+            fin: false,
+            reset: false,
+            payload: &[],
+        };
+        let owner =
+            |tcp: &Tcp<'_>| processes.owner_for_version(&flow, None, Some(tcp), PolicyVersion::V2);
+        assert!(processes.owner(&flow, None).is_none());
+        assert_eq!(
+            owner(&tcp).and_then(|owner| owner.executable).as_deref(),
+            Some("/usr/bin/server")
+        );
+        assert!(
+            owner(&Tcp {
+                payload: b"payload",
+                ..tcp
+            })
+            .is_none()
+        );
+        std::os::unix::fs::symlink("socket:[42]", root.join("8/fd/5"))
+            .expect("inherited listener descriptor");
+        assert!(owner(&tcp).is_none());
+    }
+
+    /// Run in fresh user, PID and network namespaces with loopback up. The test namespace
+    /// must queue only loopback TCP SYN-ACK packets on queue 43123 at nftables output.
+    #[test]
+    #[ignore = "requires an isolated Linux NFQUEUE fixture"]
+    fn live_loopback_syn_ack_owner() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        use palladium_firewall::packet;
+
+        use crate::netlink::{OWNER, Queue};
+
+        let processes = Processes::new();
+        let executable = std::env::current_exe().expect("test executable");
+        let mut queue = Queue::open(43123, 0xffff, OWNER).expect("queue");
+        queue.timeout(Duration::from_secs(3)).expect("timeout");
+        for (server_address, client_address) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+            ("::", "127.0.0.1"),
+        ] {
+            let listener = TcpListener::bind((server_address, 0)).expect("listener");
+            let port = listener.local_addr().expect("listening address").port();
+            let client = std::thread::spawn(move || TcpStream::connect((client_address, port)));
+            let packets = queue.receive().expect("receive SYN-ACK");
+            assert_eq!(packets.len(), 1);
+            let queued = &packets[0];
+            let tcp = packet::tcp(&queued.payload).expect("TCP packet");
+            assert!(loopback_syn_ack(&tcp.flow, &tcp));
+            assert!(processes.owner(&tcp.flow, queued.uid).is_none());
+            let owner = processes
+                .owner_for_version(&tcp.flow, queued.uid, Some(&tcp), PolicyVersion::V2)
+                .expect("v2 listener owner");
+            assert_eq!(
+                owner.executable.as_deref().map(Path::new),
+                Some(executable.as_path())
+            );
+            queue.verdict(queued.id, true).expect("accept SYN-ACK");
+            client.join().expect("client thread").expect("connected");
+            listener.accept().expect("accepted connection");
+        }
     }
 
     #[test]

@@ -1,13 +1,19 @@
 //! The nftables ruleset for a policy, as text for `nft -f`. The whole `inet palladium` table is
-//! replaced in one transaction; nothing outside it is touched (ADR-003).
+//! replaced in one transaction; nothing outside it is touched (ADR 001).
+
+#[cfg(test)]
+mod linux_v2_proof;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::num::NonZeroU16;
+
+use palladium_firewall::packet::Flow;
+use palladium_firewall::policy::PolicyVersion;
+use palladium_firewall::rules::{App, Mode, Network, Policy};
 
 use crate::apps::{Cgroup, level, shared};
 use crate::state::{Routes, TAILNET};
-use palladium_firewall::packet::Flow;
-use palladium_firewall::rules::{App, Mode, Network, Policy};
 
 pub const TABLE: &str = "inet palladium";
 /// Packets of user processes whose cgroup the table does not know yet. A restrictive
@@ -36,6 +42,16 @@ pub struct Inputs<'a> {
     pub activity_apps: &'a BTreeMap<u64, (String, String)>,
     pub watched: &'a [Flow],
     pub approved: &'a [(usize, Flow)],
+}
+
+/// Service cgroups verified by the host administrator. Each must be a dedicated unit.
+/// The service keeps control of the configured listener or client socket.
+#[derive(Default)]
+pub struct HostControl<'a> {
+    /// External TCP management replies from these (cgroup, listener port) pairs.
+    pub inbound_tcp: &'a [(&'a str, NonZeroU16)],
+    /// DHCP client datagrams from these cgroups, using the client and server port pair.
+    pub dhcp_clients: &'a [&'a str],
 }
 
 /// The cgroup path the table keys a cgroup on, and its level; `None` when nftables cannot
@@ -71,6 +87,28 @@ fn entry(policy: &Policy, path: &str) -> Option<(String, usize)> {
     key(path)
 }
 
+fn cgroup_entry(
+    policy: &Policy,
+    cgroup: &Cgroup,
+    version: PolicyVersion,
+) -> Option<(String, usize)> {
+    if version == PolicyVersion::V1 {
+        return entry(policy, &cgroup.path);
+    }
+    // An executable learned from one socket describes only that socket. Another process
+    // in the same login session, service, or desktop scope can run a different executable.
+    // Cache desktop verdicts only when the identity decides for the whole representable unit.
+    if cgroup.app_ids.is_empty()
+        || shared(&cgroup.path)
+        || level(&cgroup.path) > *LEVELS.end()
+        || (policy.lookup(&cgroup.app_ids, None).is_none()
+            && policy.apps.iter().any(|app| app.app.starts_with('/')))
+    {
+        return None;
+    }
+    key(&cgroup.path)
+}
+
 /// Whether a cgroup is one systemd puts other units in: a slice, or a user's service manager.
 fn holds_units(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -91,7 +129,15 @@ pub fn verdict(policy: &Policy, cgroup: &Cgroup) -> (String, bool) {
 
 /// Commands that add one classified cgroup to a loaded table.
 pub fn add_cgroup(policy: &Policy, cgroup: &Cgroup) -> Option<String> {
-    let (path, level) = entry(policy, &cgroup.path)?;
+    add_cgroup_for_version(policy, cgroup, PolicyVersion::V1)
+}
+
+pub fn add_cgroup_for_version(
+    policy: &Policy,
+    cgroup: &Cgroup,
+    version: PolicyVersion,
+) -> Option<String> {
+    let (path, level) = cgroup_entry(policy, cgroup, version)?;
     let (verdict, skip) = verdict(policy, cgroup);
     let mut text = format!("add element {TABLE} apps{level} {{ \"{path}\" : {verdict} }}\n");
     if skip && skips(policy) {
@@ -188,6 +234,15 @@ pub fn add_activity_app(path: &str, id: u64) -> Option<String> {
 /// The whole table. It first creates the table, so the delete always finds one, then replaces
 /// it; `nft -f` runs the file as one transaction.
 pub fn generate(inputs: &Inputs<'_>) -> String {
+    generate_for_version(inputs, PolicyVersion::V1, &HostControl::default())
+}
+
+/// Version 2 requires version-aware NFQUEUE classification and explicit service adoption.
+pub fn generate_for_version(
+    inputs: &Inputs<'_>,
+    version: PolicyVersion,
+    control: &HostControl<'_>,
+) -> String {
     let policy = inputs.policy;
     let mut text = format!("table {TABLE}\ndelete table {TABLE}\ntable {TABLE} {{\n");
     if inputs.allowed_activity {
@@ -199,45 +254,15 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
         text.push_str("}\n");
         return text;
     }
-    let mut tailnet: Vec<Network> = TAILNET
-        .iter()
-        .filter_map(|text| Network::parse(text))
-        .collect();
-    tailnet.extend(inputs.routes.tailnet.iter().copied());
-    set(
-        &mut text,
-        "tailnet4",
-        "ipv4_addr",
-        "interval",
-        &networks(&tailnet, true),
-    );
-    set(
-        &mut text,
-        "tailnet6",
-        "ipv6_addr",
-        "interval",
-        &networks(&tailnet, false),
-    );
-    set(
-        &mut text,
-        "lan4",
-        "ipv4_addr",
-        "interval",
-        &networks(&inputs.routes.lan, true),
-    );
-    set(
-        &mut text,
-        "lan6",
-        "ipv6_addr",
-        "interval",
-        &networks(&inputs.routes.lan, false),
-    );
-
     let skipping = skips(policy);
+    if skipping || version == PolicyVersion::V1 {
+        route_sets(&mut text, inputs.routes);
+    }
+
     let mut maps: Vec<Vec<String>> = vec![Vec::new(); *LEVELS.end() + 1];
     let mut skipped: Vec<Vec<String>> = vec![Vec::new(); *LEVELS.end() + 1];
     for cgroup in inputs.cgroups {
-        let Some((path, level)) = entry(policy, &cgroup.path) else {
+        let Some((path, level)) = cgroup_entry(policy, cgroup, version) else {
             continue;
         };
         let (verdict, skip) = verdict(policy, cgroup);
@@ -273,7 +298,10 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
     for (index, app) in policy.apps.iter().enumerate() {
         app_chain(&mut text, index, app);
     }
-    output_chain(&mut text, inputs.uid_min, restrictive(policy));
+    match version {
+        PolicyVersion::V1 => output_chain(&mut text, inputs.uid_min, restrictive(policy)),
+        PolicyVersion::V2 => output_v2(&mut text, restrictive(policy), control),
+    }
     if policy
         .apps
         .iter()
@@ -282,10 +310,46 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
         site_ingress(&mut text, inputs.watched);
     }
     if skipping {
-        skip_chains(&mut text);
+        skip_chains(&mut text, version);
     }
     text.push_str("}\n");
     text
+}
+
+fn route_sets(text: &mut String, routes: &Routes) {
+    let mut tailnet: Vec<Network> = TAILNET
+        .iter()
+        .filter_map(|text| Network::parse(text))
+        .collect();
+    tailnet.extend(routes.tailnet.iter().copied());
+    set(
+        text,
+        "tailnet4",
+        "ipv4_addr",
+        "interval",
+        &networks(&tailnet, true),
+    );
+    set(
+        text,
+        "tailnet6",
+        "ipv6_addr",
+        "interval",
+        &networks(&tailnet, false),
+    );
+    set(
+        text,
+        "lan4",
+        "ipv4_addr",
+        "interval",
+        &networks(&routes.lan, true),
+    );
+    set(
+        text,
+        "lan6",
+        "ipv6_addr",
+        "interval",
+        &networks(&routes.lan, false),
+    );
 }
 
 fn inbound_tuple(flow: &Flow) -> String {
@@ -462,9 +526,7 @@ fn output_chain(text: &mut String, uid_min: u32, restrictive: bool) {
         "\t\tip daddr { 224.0.0.0/4, 255.255.255.255 } accept\n",
         "\t\tip6 daddr ff00::/8 accept\n",
     ));
-    for level in LEVELS.rev() {
-        let _ = writeln!(text, "\t\tsocket cgroupv2 level {level} vmap @apps{level}");
-    }
+    app_maps(text);
     let bypass = if restrictive { "" } else { " bypass" };
     let _ = writeln!(
         text,
@@ -473,10 +535,109 @@ fn output_chain(text: &mut String, uid_min: u32, restrictive: bool) {
     text.push_str("\t}\n");
 }
 
+fn app_maps(text: &mut String) {
+    for level in LEVELS.rev() {
+        let _ = writeln!(text, "\t\tsocket cgroupv2 level {level} vmap @apps{level}");
+    }
+}
+
+fn control_cgroup(path: &str) -> Option<(String, usize)> {
+    // Never broaden a control permission to an ancestor of a too-deep service.
+    key(path).filter(|&(_, depth)| depth == level(path))
+}
+
+fn output_v2(text: &mut String, restrictive: bool, control: &HostControl<'_>) {
+    let listeners: Vec<_> = control
+        .inbound_tcp
+        .iter()
+        .filter_map(|(path, port)| control_cgroup(path).map(|(path, depth)| (path, depth, port)))
+        .collect();
+    if !listeners.is_empty() {
+        management_ingress(text, &listeners);
+    }
+    text.push_str(concat!(
+        "\tchain output {\n",
+        "\t\ttype filter hook output priority filter; policy accept;\n",
+    ));
+    if !listeners.is_empty() {
+        for (family, ip) in [(4, "ip"), (6, "ip6")] {
+            // A normal SYN-ACK has a request socket without a cgroup usable by nft.
+            // The input hook checked the listening socket for this conntrack entry.
+            let _ = writeln!(
+                text,
+                "\t\toifname != \"lo\" ct direction reply ct state established tcp flags & (syn | ack | fin | rst) == (syn | ack) {ip} daddr . tcp dport . {ip} saddr . tcp sport . ct id @management{family} accept"
+            );
+        }
+    }
+    for (path, depth, port) in listeners {
+        let _ = writeln!(
+            text,
+            "\t\toifname != \"lo\" ct direction reply ct state established tcp sport {port} socket cgroupv2 level {depth} \"{path}\" accept"
+        );
+    }
+    for path in control.dhcp_clients {
+        if let Some((path, depth)) = control_cgroup(path) {
+            for (family, client, server) in [("ipv4", 68, 67), ("ipv6", 546, 547)] {
+                let _ = writeln!(
+                    text,
+                    "\t\tmeta nfproto {family} udp sport {client} udp dport {server} socket cgroupv2 level {depth} \"{path}\" accept"
+                );
+            }
+        }
+    }
+    app_maps(text);
+    text.push_str(concat!(
+        "\t\tip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } jump kernel_control\n",
+        "\t\tip6 hoplimit 1 ip6 daddr ff02::16 icmpv6 type mld2-listener-report jump kernel_control\n",
+    ));
+    let bypass = if restrictive { "" } else { " bypass" };
+    let _ = writeln!(text, "\t\tqueue num {CLASSIFY_QUEUE}{bypass}");
+    text.push_str(concat!(
+        "\t}\n",
+        "\tchain kernel_control {\n",
+        // A missing socket owner makes the meta expression fail. A userspace-owned
+        // socket, including UID 0, returns to output for normal attribution.
+        "\t\tmeta skuid 0-4294967294 return\n",
+        "\t\taccept\n",
+        "\t}\n",
+    ));
+}
+
+fn management_ingress(text: &mut String, listeners: &[(String, usize, &NonZeroU16)]) {
+    for (family, ip) in [(4, "ip"), (6, "ip6")] {
+        let _ = writeln!(
+            text,
+            concat!(
+                "\tset management{family} {{\n",
+                "\t\ttypeof {ip} saddr . tcp sport . {ip} daddr . tcp dport . ct id\n",
+                "\t\tflags dynamic,timeout\n",
+                "\t\ttimeout 30s\n",
+                "\t\tsize 4096\n",
+                "\t}}",
+            ),
+            family = family,
+            ip = ip,
+        );
+    }
+    text.push_str(concat!(
+        "\tchain management_input {\n",
+        "\t\ttype filter hook input priority filter; policy accept;\n",
+    ));
+    for (path, depth, port) in listeners {
+        for (family, ip) in [(4, "ip"), (6, "ip6")] {
+            let _ = writeln!(
+                text,
+                "\t\tiifname != \"lo\" ct direction original ct state new tcp flags & (syn | ack | fin | rst) == syn tcp dport {port} socket cgroupv2 level {depth} \"{path}\" update @management{family} {{ {ip} saddr . tcp sport . {ip} daddr . tcp dport . ct id }}"
+            );
+        }
+    }
+    text.push_str("\t}\n");
+}
+
 /// Skip Exit Node: mark the app's internet packets with tailscaled's bypass mark so they are
 /// routed by the main table, and give them the outgoing interface's address instead of the
 /// tailnet address the socket picked while the exit node route was in place.
-fn skip_chains(text: &mut String) {
+fn skip_chains(text: &mut String, version: PolicyVersion) {
     text.push_str(concat!(
         "\tchain route {\n",
         "\t\ttype route hook output priority mangle; policy accept;\n",
@@ -485,6 +646,13 @@ fn skip_chains(text: &mut String) {
         "\t\tip daddr @lan4 return\n",
         "\t\tip6 daddr @lan6 return\n",
     ));
+    if version == PolicyVersion::V2 {
+        text.push_str(concat!(
+            "\t\toifname \"lo\" return\n",
+            "\t\tip daddr { 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } return\n",
+            "\t\tip6 daddr { fe80::/10, ff00::/8 } return\n",
+        ));
+    }
     for level in LEVELS.rev() {
         let _ = writeln!(
             text,
@@ -643,5 +811,86 @@ mod tests {
                 "add element inet palladium apps3 { \"user.slice/user-1000.slice/session-2.scope\" : jump app0 }\n"
             )
         );
+    }
+
+    #[test]
+    fn v2_queues_path_sensitive_cgroups_instead_of_granting_a_shared_session() {
+        let session = "user.slice/user-1000.slice/session-2.scope";
+        let allowed = cgroup(session, None, Some("/usr/bin/wget"));
+        let blocked = cgroup(session, None, Some("/usr/bin/curl"));
+        let desktop = cgroup(
+            &format!("{APP}/app-other-1.scope"),
+            Some("other"),
+            Some("/usr/bin/wget"),
+        );
+        let safe = cgroup(
+            &format!("{APP}/app-safe-1.scope"),
+            Some("safe"),
+            Some("/usr/bin/curl"),
+        );
+        let policy = policy(
+            r#"{"apps":[{"app":"/usr/bin/curl","mode":"block"},{"app":"safe","mode":"allow"}]}"#,
+        );
+        for owner in [&allowed, &blocked, &desktop] {
+            assert!(add_cgroup(&policy, owner).is_some());
+            assert!(add_cgroup_for_version(&policy, owner, PolicyVersion::V2).is_none());
+        }
+        assert!(
+            add_cgroup_for_version(&policy, &safe, PolicyVersion::V2)
+                .expect("desktop rule precedes executable rules")
+                .ends_with(" : accept }\n")
+        );
+    }
+
+    #[test]
+    fn v2_control_is_scoped_and_skip_routes_do_not_grant_destinations() {
+        let policy = policy(
+            r#"{"apps":[{"app":"desktop","mode":"limit","sites":["192.168.0.1","site.test"],"skip_exit":true}]}"#,
+        );
+        let inputs = Inputs {
+            policy: &policy,
+            routes: &Routes::default(),
+            cgroups: &[],
+            uid_min: 1000,
+            allowed_activity: false,
+            activity_apps: &BTreeMap::new(),
+            watched: &[],
+            approved: &[],
+        };
+        let control = HostControl {
+            inbound_tcp: &[(
+                "system.slice/sshd.service",
+                NonZeroU16::new(22).expect("port"),
+            )],
+            dhcp_clients: &["system.slice/network.service", "a/b/c/d/e/f/g/h/i/j/k"],
+        };
+        let text = generate_for_version(&inputs, PolicyVersion::V2, &control);
+        let output = text
+            .split_once("\tchain output {")
+            .expect("output chain")
+            .1
+            .split_once("\tchain kernel_control {")
+            .expect("kernel control chain")
+            .0;
+        assert!(output.contains(
+            "oifname != \"lo\" ct direction reply ct state established tcp sport 22 socket cgroupv2 level 2 \"system.slice/sshd.service\" accept"
+        ));
+        assert!(output.contains("tcp flags & (syn | ack | fin | rst) == (syn | ack) ip daddr . tcp dport . ip saddr . tcp sport . ct id @management4 accept"));
+        assert!(text.contains("ct direction original ct state new tcp flags & (syn | ack | fin | rst) == syn tcp dport 22 socket cgroupv2 level 2 \"system.slice/sshd.service\" update @management6 { ip6 saddr . tcp sport . ip6 daddr . tcp dport . ct id }"));
+        assert!(output.contains("meta nfproto ipv4 udp sport 68 udp dport 67 socket cgroupv2 level 2 \"system.slice/network.service\" accept"));
+        assert!(output.contains("meta nfproto ipv6 udp sport 546 udp dport 547 socket cgroupv2 level 2 \"system.slice/network.service\" accept"));
+        assert!(!output.contains("a/b/c/d/e/f/g/h/i/j"));
+        assert!(!output.contains("@lan"));
+        assert!(!output.contains("@tailnet"));
+        assert!(!output.contains("dport 53"));
+        assert!(!output.contains("meta skuid"));
+        assert!(output.contains("vmap @apps2\n\t\tip6 hoplimit 255"));
+        assert!(output.ends_with("\t\tqueue num 43100\n\t}\n"));
+        assert!(text.contains("meta skuid 0-4294967294 return\n\t\taccept"));
+        assert!(text.contains("ip daddr @lan4 return"));
+        assert!(text.contains("ip6 daddr @tailnet6 return"));
+        assert!(text.contains("oifname \"lo\" return"));
+        assert!(text.contains("ip daddr @app0_net4 accept"));
+        assert!(text.contains("@waiting4 queue num 43101"));
     }
 }
