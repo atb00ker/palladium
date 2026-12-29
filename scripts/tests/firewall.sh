@@ -318,6 +318,13 @@ check "a confirmed remote change stays and is saved"
 "$helper" off > /dev/null
 "$helper" confirm > /dev/null
 allowed test.blocked connect 203.0.113.1 8080
+# The Activity writer runs asynchronously. Observe its commit before testing persistence across SIGKILL.
+for _ in $(seq 50); do
+  "$helper" activity > "$work/activity"
+  grep -Fq 'Firewall turned off' "$work/activity" && break
+  sleep 0.1
+done
+grep -Fq 'Firewall turned off' "$work/activity" || die "Activity did not record the confirmed switch off"
 kill -9 "$daemon"
 wait "$daemon" 2>/dev/null || true
 allowed test.capture-down connect 203.0.113.1 8080
