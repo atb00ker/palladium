@@ -7,8 +7,17 @@ fixture=$pkg.fixture
 runner=androidx.test.runner.AndroidJUnitRunner
 
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || { echo 'A disposable emulator is required.' >&2; exit 1; }
-adb root
-adb wait-for-device
+timeout 45 bash -c '
+  for attempt in {1..4}; do
+    adb wait-for-device
+    if [[ $(adb shell id -u | tr -d "\r") == 0 ]]; then exit 0; fi
+    # adbd may close the transport before reporting that it restarted.
+    adb root || true
+    sleep 2
+  done
+  echo "The disposable emulator did not reconnect as root." >&2
+  exit 1
+'
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
 adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -49,4 +58,4 @@ fixture_rule -A 198.51.100.42
 # Instrumentation restarts its target process, so the fixture drives Palladium from outside.
 result=$(adb shell am instrument -w -e class "$fixture.VpnProbe" "$fixture.test/$runner" | tr -d '\r')
 printf '%s\n' "$result"
-rg -q '^OK \(1 test\)$' <<< "$result"
+grep -Fxq 'OK (1 test)' <<< "$result"

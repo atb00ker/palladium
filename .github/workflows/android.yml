@@ -52,7 +52,7 @@ jobs:
           sdk="$RUNNER_TEMP/android-sdk"
           tools="$sdk/cmdline-tools/latest/bin"
           download=$(mktemp -d "$RUNNER_TEMP/android-tools.XXXXXX")
-          export ANDROID_HOME="$sdk"
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/android-avd"
           mkdir -p "$sdk/cmdline-tools" "$ANDROID_AVD_HOME"
           curl --fail --silent --show-error --location --retry 3 \
@@ -69,7 +69,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /dev/kvm
           "$sdk/emulator/emulator" -accel-check
           "$tools/avdmanager" create avd --name palladium-test --package "$SYSTEM_IMAGE" <<< no
-          printf 'ANDROID_HOME=%s\nANDROID_AVD_HOME=%s\n' "$sdk" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_AVD_HOME=%s\n' "$sdk" "$sdk" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$sdk/platform-tools" >> "$GITHUB_PATH"
 
       - name: Check the Go bridge
@@ -84,12 +84,12 @@ jobs:
         working-directory: apps/apk/android
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease \
+          ./gradlew --no-daemon :app:lintDebug :app:assembleDebug :app:assembleRelease \
             :emulator-fixture:assembleDebug :emulator-fixture:assembleDebugAndroidTest
           for apk in app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release-unsigned.apk; do
             entries=$(unzip -Z1 "$apk")
             for abi in armeabi-v7a arm64-v8a x86 x86_64; do
-              rg -Fx "lib/$abi/libgojni.so" <<< "$entries"
+              grep -Fx "lib/$abi/libgojni.so" <<< "$entries"
             done
             "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
           done
