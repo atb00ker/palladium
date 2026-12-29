@@ -5,7 +5,6 @@ package firewall
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -244,8 +243,7 @@ func echoes(conn net.Conn) bool {
 // dialedConn hides concrete socket APIs from the forwarder.
 type dialedConn struct{ net.Conn }
 
-// TestFirewallOnly exercises injected TCP and UDP dialing, including DNS
-// learning, app blocks and network rules.
+// TestFirewallOnly exercises injected TCP and UDP dialing, app blocks and network rules.
 func TestFirewallOnly(t *testing.T) {
 	echo := echoServer(t)
 	resolver := dnsServer(t, netip.MustParseAddr("198.51.100.7"))
@@ -336,8 +334,13 @@ func TestFirewallOnly(t *testing.T) {
 	if udpDials.Load() == 0 {
 		t.Error("UDP did not use the injected dialer")
 	}
-	if !reach(10052, internet("198.51.100.7")) {
-		t.Error("a limited app cannot reach a listed domain")
+	if reach(10052, internet("198.51.100.7")) {
+		t.Error("a DNS answer granted access to an opaque connection")
+	}
+	host.uid.Store(10052)
+	connection, err := p.dial(t, internet("198.51.100.7"))
+	if err != nil || !echoHello(connection, testHello("www.example.com", false, true)) {
+		t.Fatalf("a limited app cannot reach a listed visible domain: %v", err)
 	}
 	if !reach(10053, internet("198.51.100.1")) {
 		t.Error("a Wi-Fi app cannot use Wi-Fi")
@@ -640,37 +643,12 @@ func TestEncryptedDNSFollowsPolicy(t *testing.T) {
 	}
 	p.sport++
 	host.uid.Store(10050)
-	if got := fw.decide(p); got != Drop {
-		t.Errorf("unlisted app destination with no observed name = %v, want drop", got)
+	if got := fw.decide(p); got != Forward {
+		t.Errorf("unlisted app destination must be held for an explicit decision, got %v", got)
 	}
-}
-
-// TestUnaskedAnswer checks that a DNS answer counts only for a question from
-// this device.
-func TestUnaskedAnswer(t *testing.T) {
-	fw, err := New(t.TempDir(), &fakeHost{}, Options{Logf: t.Logf})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fw.Close()
-	resolver, address := netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("2001:db8::7")
-	payload := answer(t, 300)
-	size := uint16(len(payload))
-	raw := append([]byte{0x45, 0}, binary.BigEndian.AppendUint16(nil, 28+size)...)
-	raw = append(raw, 0, 0, 0, 0, 64, protoUDP, 0, 0)
-	raw = append(append(raw, resolver.AsSlice()...), phoneAddr.AsSlice()...)
-	for _, field := range []uint16{53, 40000, 8 + size, 0} {
-		raw = binary.BigEndian.AppendUint16(raw, field)
-	}
-	raw = append(raw, payload...)
-	fw.snoop(raw)
-	if names := fw.names.lookup(address, time.Now()); len(names) != 0 {
-		t.Errorf("an answer nobody asked for taught %v", names)
-	}
-	fw.decide(packet{proto: protoUDP, src: phoneAddr, dst: resolver, sport: 40000, dport: 53})
-	fw.snoop(raw)
-	if names := fw.names.lookup(address, time.Now()); len(names) != 1 {
-		t.Errorf("the answer to a question taught %v", names)
+	site, _, ok := fw.tcpRoute(p.flow())
+	if !ok || site == nil || fw.checkSite(p.flow(), site, "") != nil {
+		t.Error("unlisted app destination with no observed name was allowed")
 	}
 }
 
@@ -819,20 +797,5 @@ func TestRuleChangeDuringDecision(t *testing.T) {
 	}
 	if got := fw.decide(p); got != Drop {
 		t.Errorf("the next packet did not use the new block rule: %v", got)
-	}
-}
-
-func TestUnimplementedSiteModeCannotBeSaved(t *testing.T) {
-	fw, err := New(t.TempDir(), &fakeHost{}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fw.Close()
-	before := string(fw.Rules())
-	if err := fw.SetRules([]byte(`{"apps":[{"app":"test.app","mode":"except","sites":["example.com"]}]}`)); err == nil {
-		t.Fatal("an Android rule with unavailable enforcement was accepted")
-	}
-	if got := string(fw.Rules()); got != before {
-		t.Fatalf("the rejected rule changed the Android policy: %s", got)
 	}
 }

@@ -4,6 +4,7 @@
 package firewall
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -30,6 +31,7 @@ const (
 	forwarderNIC = 1
 	forwarderMTU = 1280
 	dialTimeout  = 10 * time.Second
+	nameTimeout  = 3 * time.Second
 	udpIdle      = 2 * time.Minute
 	dnsIdle      = 20 * time.Second
 	// tcpBuffer is the most a connection holds each way for a side that does
@@ -57,7 +59,9 @@ type forwarder struct {
 	udp    *peers
 	tcp    *peers
 	// uid names the app behind a flow, or -1.
-	uid func(flow) int
+	uid       func(flow) int
+	route     func(flow) (*sitePolicy, context.Context, bool)
+	checkSite func(flow, *sitePolicy, string) dialContext
 }
 
 func directDialer(protect func(int) bool) *net.Dialer {
@@ -78,7 +82,11 @@ func directDialer(protect func(int) bool) *net.Dialer {
 	}
 }
 
-func newForwarder(dial func(context.Context, string, string) (net.Conn, error), uid func(flow) int) (*forwarder, error) {
+func newForwarder(
+	dial dialContext, uid func(flow) int,
+	route func(flow) (*sitePolicy, context.Context, bool),
+	checkSite func(flow, *sitePolicy, string) dialContext,
+) (*forwarder, error) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
@@ -103,14 +111,16 @@ func newForwarder(dial func(context.Context, string, string) (net.Conn, error), 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &forwarder{
-		stack:  s,
-		link:   link,
-		dial:   dial,
-		ctx:    ctx,
-		cancel: cancel,
-		udp:    newPeers(maxUDPPerApp, maxUDP),
-		tcp:    newPeers(maxTCPPerApp, maxTCP),
-		uid:    uid,
+		stack:     s,
+		link:      link,
+		dial:      dial,
+		ctx:       ctx,
+		cancel:    cancel,
+		udp:       newPeers(maxUDPPerApp, maxUDP),
+		tcp:       newPeers(maxTCPPerApp, maxTCP),
+		uid:       uid,
+		route:     route,
+		checkSite: checkSite,
 	}
 	tcpForwarder := tcp.NewForwarder(s, tcpBuffer, 1024, f.acceptTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
@@ -184,27 +194,43 @@ func addrPort(addr tcpip.Address, port uint16) netip.AddrPort {
 func (f *forwarder) acceptTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	dst := addrPort(id.LocalAddress, id.LocalPort)
+	key := flow{protoTCP, addrPort(id.RemoteAddress, id.RemotePort), dst}
+	site, epoch, known := f.route(key)
+	if !known || epoch.Err() != nil {
+		r.Complete(true)
+		return
+	}
 	// A connection over the limit is reset: closing an open one would break a
 	// download or a call that works.
-	place := f.tcp.add(f.uid(flow{protoTCP, addrPort(id.RemoteAddress, id.RemotePort), dst}), false, func() {})
+	place := f.tcp.add(f.uid(key), false, func() {})
 	if place == nil {
 		r.Complete(true)
 		return
 	}
-	ctx, cancel := context.WithTimeout(f.ctx, dialTimeout)
-	defer cancel()
-	server, err := f.dial(ctx, "tcp", dst.String())
-	if err != nil {
-		f.tcp.remove(place)
-		r.Complete(true)
-		return
+
+	var server net.Conn
+	if site == nil {
+		ctx, cancel := context.WithTimeout(epoch, dialTimeout)
+		var err error
+		server, err = f.dial(ctx, "tcp", dst.String())
+		cancel()
+		if err != nil || epoch.Err() != nil {
+			if server != nil {
+				_ = server.Close()
+			}
+			f.tcp.remove(place)
+			r.Complete(true)
+			return
+		}
 	}
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
 	if tcpErr != nil {
 		f.tcp.remove(place)
 		r.Complete(true)
-		_ = server.Close()
+		if server != nil {
+			_ = server.Close()
+		}
 		return
 	}
 	r.Complete(false)
@@ -216,11 +242,44 @@ func (f *forwarder) acceptTCP(r *tcp.ForwarderRequest) {
 	client := gonet.NewTCPConn(&wq, ep)
 	go func() {
 		defer f.tcp.remove(place)
-		relayTCP(f.ctx, client, server)
+		if site == nil {
+			relayTCP(epoch, client, server, nil)
+			return
+		}
+		f.relayNamedTCP(epoch, key, site, client)
 	}()
 }
 
-func relayTCP(ctx context.Context, client *gonet.TCPConn, server net.Conn) {
+// gVisor completes the app-side handshake locally. Nothing is dialed or sent
+// through the raw tunnel until the visible name or unknown rule is evaluated.
+func (f *forwarder) relayNamedTCP(epoch context.Context, key flow, site *sitePolicy, client *gonet.TCPConn) {
+	defer client.Close()
+	stop := context.AfterFunc(epoch, func() { _ = client.Close() })
+	defer stop()
+	if err := client.SetReadDeadline(time.Now().Add(nameTimeout)); err != nil {
+		return
+	}
+	name, prefix := readHello(client)
+	if err := client.SetReadDeadline(time.Time{}); err != nil {
+		return
+	}
+	dial := f.checkSite(key, site, name)
+	if dial == nil || epoch.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(epoch, dialTimeout)
+	server, err := dial(ctx, "tcp", key.dst.String())
+	cancel()
+	if err != nil || epoch.Err() != nil {
+		if server != nil {
+			_ = server.Close()
+		}
+		return
+	}
+	relayTCP(epoch, client, server, prefix)
+}
+
+func relayTCP(ctx context.Context, client *gonet.TCPConn, server net.Conn, prefix []byte) {
 	closeBoth := func() {
 		_ = client.Close()
 		_ = server.Close()
@@ -228,11 +287,14 @@ func relayTCP(ctx context.Context, client *gonet.TCPConn, server net.Conn) {
 	stop := context.AfterFunc(ctx, closeBoth)
 	defer stop()
 	defer closeBoth()
+	if ctx.Err() != nil {
+		return
+	}
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := io.Copy(server, client)
+		_, err := io.Copy(server, io.MultiReader(bytes.NewReader(prefix), client))
 		if half, ok := server.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
 			return
 		}

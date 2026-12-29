@@ -31,7 +31,8 @@ type packet struct {
 	fragged  bool
 	later    bool
 	// tcpFlags of a TCP segment.
-	tcpFlags uint8
+	tcpFlags    uint8
+	tcpSequence uint32
 }
 
 // parse reads an IPv4 or IPv6 packet. It returns false for anything it
@@ -134,6 +135,7 @@ func (p *packet) transport(b []byte) {
 		p.sport = binary.BigEndian.Uint16(b[0:2])
 		p.dport = binary.BigEndian.Uint16(b[2:4])
 		p.tcpFlags = b[13]
+		p.tcpSequence = binary.BigEndian.Uint32(b[4:8])
 		offset := int(b[12]>>4) * 4
 		if offset >= 20 && offset <= len(b) {
 			p.payload = b[offset:]
@@ -148,6 +150,8 @@ func (p *packet) transport(b []byte) {
 	}
 }
 
+func (p packet) startsTCP() bool { return p.proto == protoTCP && p.tcpFlags&0x12 == 0x02 }
+
 // flow identifies a connection from the app's side.
 type flow struct {
 	proto    uint8
@@ -156,11 +160,6 @@ type flow struct {
 
 func (p packet) flow() flow {
 	return flow{proto: p.proto, src: netip.AddrPortFrom(p.src, p.sport), dst: netip.AddrPortFrom(p.dst, p.dport)}
-}
-
-// reply is the flow of a packet going back to the app.
-func (p packet) reply() flow {
-	return flow{proto: p.proto, src: netip.AddrPortFrom(p.dst, p.dport), dst: netip.AddrPortFrom(p.src, p.sport)}
 }
 
 // fragKey identifies a fragmented datagram.

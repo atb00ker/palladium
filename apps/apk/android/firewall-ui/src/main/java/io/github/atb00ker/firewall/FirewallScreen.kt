@@ -49,6 +49,10 @@ fun FirewallScreens(state: FirewallState, actions: FirewallActions, modifier: Mo
             HorizontalDivider()
         }
         state.error?.let { error -> Warning(error) }
+        if (state.privateDnsConfigured && state.rules.any { it.mode.hasSites }) {
+            Text("Private DNS is active. Hidden site names use your address rules.",
+                style = MaterialTheme.typography.bodySmall)
+        }
         val app = editing
         when {
             app != null -> AppRuleScreen(state, app, actions) { editing = null }
@@ -71,7 +75,7 @@ private fun FirewallScreen(
     val shown = listed.filter { app ->
         when (filter) {
             "Blocked" -> state.rule(app.id)?.mode == AccessMode.Block
-            "Limited" -> state.rule(app.id)?.mode == AccessMode.Limit
+            "Limited" -> state.rule(app.id)?.mode?.hasSites == true
             else -> true
         }
     }
