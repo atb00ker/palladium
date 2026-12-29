@@ -23,11 +23,12 @@ export default {
     {
       name: "firewall-service-approved-only",
       severity: "error",
-      comment:
-        "The privileged firewall service may reach Linux and local storage, without desktop, AI, or outbound network libraries",
+      comment: "The privileged firewall service may reach platform adapters and local storage",
       from: "palladium-firewalld",
       only: [
         "palladium-firewall",
+        "palladium-firewall-windows",
+        "palladium-firewall-windows-control",
         "nix",
         "rusqlite",
         "serde",
@@ -36,6 +37,20 @@ export default {
         "tracing",
         "tracing-subscriber",
       ],
+    },
+    {
+      name: "firewall-windows-approved-only",
+      severity: "error",
+      comment: "The WFP adapter uses Windows APIs and the shared firewall model",
+      from: "palladium-firewall-windows",
+      only: ["palladium-firewall", "windows"],
+    },
+    {
+      name: "firewall-windows-control-approved-only",
+      severity: "error",
+      comment: "The Windows control adapter uses the shared contract and Windows APIs",
+      from: "palladium-firewall-windows-control",
+      only: ["palladium-firewall", "serde", "serde_json", "windows-sys"],
     },
     {
       name: "domain-approved-only",

@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use palladium_firewall::contract::{
     Activity as View, ActivityChange, ActivityEntry, ActivityFilter, ActivityKind,
@@ -18,8 +19,6 @@ use palladium_firewall::contract::{
 };
 use palladium_firewall::rules::Reason;
 use rusqlite::{Connection, Error, ErrorCode, params};
-
-use crate::state::unix_now;
 
 const DATABASE: &str = "activity.sqlite";
 const LEGACY_DATABASE: &str = "activity.json";
@@ -199,6 +198,12 @@ pub fn settings_from(directory: &Path) -> ActivitySettings {
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 fn save_settings(directory: &Path, settings: ActivitySettings) -> std::io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(&serde_json::to_vec(&settings)?)?;
@@ -364,6 +369,8 @@ fn corrupt(error: &Error) -> bool {
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
+    // On Windows the service opens the database under its ACL-protected data directory.
+    #[cfg(unix)]
     if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
         return Err(Error::InvalidPath(path.to_owned()));
     }
@@ -733,9 +740,9 @@ mod tests {
             fs::read(directory.path().join("activity.sqlite.damaged")).expect("damaged copy"),
             b"damaged"
         );
-        let database = directory.path().join(DATABASE);
+        #[cfg(unix)]
         assert_eq!(
-            fs::metadata(database)
+            fs::metadata(directory.path().join(DATABASE))
                 .expect("database")
                 .permissions()
                 .mode()

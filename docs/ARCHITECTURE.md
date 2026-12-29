@@ -49,6 +49,8 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/assistant` | The conversation with the provider and the key | Keeps network libraries away from everything else | `tools` |
 | `packages/host` | The typed questions the window may ask, answered here or over D-Bus from the Flatpak | Shared by the window and the host service | `domain`, `native`, `tools` |
 | `packages/enforcement` | Tries each kind of rule against a real kernel | Runs only inside a test virtual machine | `domain`, `native` |
+| `packages/firewall-windows` | Owns WFP filters, observes DNS and reads WFP Activity events | Isolates Windows filtering and event APIs | `firewall`, Windows APIs |
+| `packages/firewall-windows-control` | Runs the service entry point, protects its data directory and authenticates named-pipe callers | Isolates Windows control APIs from the daemon and desktop client | `firewall`, Windows APIs |
 | `packages/firewall-android` | Filters and forwards Android VPN packets using the shared rule vectors | Go engine for Palladium and VPN hosts | gVisor, Go libraries |
 | `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
@@ -87,7 +89,7 @@ AppArmor packages provide the user window and the privileged helper. The firewal
 
 ## Planned Firewall
 
-The [firewall decision record](adr/001-firewall.md) defines one native installation with an opt-in firewall service on Linux or Android. Linux also supports AppArmor. The Windows service and installer are deferred in [#112](https://github.com/atb00ker/palladium/issues/112) and [#113](https://github.com/atb00ker/palladium/issues/113).
+The [firewall decision record](adr/001-firewall.md) defines a native installation with an opt-in firewall on Linux, Android and Windows. Linux also supports AppArmor.
 
 | Part | Planned Design | Issue |
 | --- | --- | --- |
@@ -96,7 +98,7 @@ The [firewall decision record](adr/001-firewall.md) defines one native installat
 | Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, inside Palladium's own `.deb` and `.rpm`. It starts when the firewall is turned on and stops when it is turned off. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Window | Internet part of the app page and an Activity page, reached through `palladium_host::ask` | [#103](https://github.com/atb00ker/palladium/issues/103) |
 | Log | SQLite on the device with the service as its only writer, root readable, kept out of the system log. Kept 7 days unless the person chooses otherwise, within a size limit | [#104](https://github.com/atb00ker/palladium/issues/104) |
-| Windows service | Windows Filtering Platform filters from user space, with Palladium's own provider, sublayer, service and named pipes, over the same rule model | [#112](https://github.com/atb00ker/palladium/issues/112) |
+| Windows service | `palladium-firewalld` runs under SCM and owns its WFP provider, sublayer and protected local named pipe | [#112](https://github.com/atb00ker/palladium/issues/112) |
 | Windows app | The window with the firewall pages and no AppArmor pages, in one installer with the service | [#113](https://github.com/atb00ker/palladium/issues/113) |
 | Site names | Explicit address rules and visible names in each TLS ClientHello, with policy for unknown names | [#105](https://github.com/atb00ker/palladium/issues/105), [#109](https://github.com/atb00ker/palladium/issues/109) |
 | Android engine | One Go module with its own packet interface and a dialer the caller can pass in, free of Tailscale modules | [#106](https://github.com/atb00ker/palladium/issues/106) |

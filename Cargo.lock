@@ -2611,11 +2611,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladium-firewall-windows"
+version = "0.1.0"
+dependencies = [
+ "palladium-firewall",
+ "windows",
+]
+
+[[package]]
+name = "palladium-firewall-windows-control"
+version = "0.1.0"
+dependencies = [
+ "palladium-firewall",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "palladium-firewalld"
 version = "0.1.0"
 dependencies = [
  "nix",
  "palladium-firewall",
+ "palladium-firewall-windows",
+ "palladium-firewall-windows-control",
  "rusqlite",
  "serde",
  "serde_json",

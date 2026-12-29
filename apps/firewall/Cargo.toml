@@ -1,21 +1,27 @@
 [package]
 name = "palladium-firewalld"
-description = "Palladium's Linux application firewall and local command line"
+description = "Palladium's application firewall service and local command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 palladium-firewall = { path = "../../packages/firewall" }
-nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "user", "fs"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "user", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+palladium-firewall-windows = { path = "../../packages/firewall-windows" }
+palladium-firewall-windows-control = { path = "../../packages/firewall-windows-control" }
 
 [lints]
 workspace = true

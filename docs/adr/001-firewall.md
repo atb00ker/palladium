@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted in [#101](https://github.com/atb00ker/palladium/issues/101). Linux and Android are the implementation targets. The Windows [service](https://github.com/atb00ker/palladium/issues/112) and [installer](https://github.com/atb00ker/palladium/issues/113) are deferred.
+Accepted in [#101](https://github.com/atb00ker/palladium/issues/101). Linux and Android are the original implementation targets. The Windows [service](https://github.com/atb00ker/palladium/issues/112) and [installer](https://github.com/atb00ker/palladium/issues/113) land separately.
 
 ## Product Boundary
 
@@ -18,7 +18,12 @@ Use the owner-approved MIT grant for the firewall code moved from [ZTNET at d3b6
 - Keep the bypasses from [ZTNET ADR 003](https://github.com/host39/ztnet/blob/d3b6858888ca/docs/adr/003-firewall-enforcement.md) for loopback, local and private network traffic, DNS, DHCP and IPv6 neighbor discovery, system services and private VPN control traffic where applicable. Firewall Block Everything therefore blocks public internet access. Use AppArmor's No Internet rule set to also block IPv4 and IPv6 sockets on loopback and local networks.
 - On Linux, an explicit enable action starts the privileged service and enables restoration at boot. It owns only its own nftables table. A crash leaves active blocks in the kernel. With restrictive rules in force, defer unknown applications until they can be classified. Keep the last confirmed policy after invalid changes. An explicit disable clears the table, stops the service and keeps saved rules. Uninstall clears Palladium's firewall table. The user window stays unprivileged and communicates through the host bridge. Local control uses peer credentials and limits membership. Remote mutations require confirmation within 60 seconds or roll back.
 - On Android, the user grants consent to the local VPN service. The Android VPN slot is exclusive. Always-on with Block Connections Without VPN is required for protection while the service is down. The UI shows whether filtering is active, whether lockdown is enabled and when the VPN slot was lost.
+- On Windows, the SCM service owns a separate Windows Filtering Platform provider and sublayer. It saves confirmed rules under its private ProgramData directory. Static blocks and address allowances stay in the kernel after the service stops. DNS grants and detected local-route exceptions use a dynamic session and disappear when it closes. Windows uses an executable path or an application package family name. The service rejects Everything Except These Sites, interface-specific rules and Skip Exit Node.
+- The Windows service exposes one local named pipe. It applies changes made from the active console immediately. Other eligible callers have 60 seconds to confirm a staged change from the same logon session. The active console can also confirm the change. The confirmed policy stays active while a change waits and across a service restart. Cleanup after service shutdown removes only Palladium's filters, sublayer and provider.
+- A Windows executable rule targets its exact path on a local volume. The service derives the WFP identity without opening that path as LocalSystem. If an upgrade moves an application to a new executable path, update its rule. A package family rule can cover versions that retain the same family identity.
 
 ## Activity
 
 Allowed connections, blocked attempts and network or rule changes are stored only on the device. Provide filters, Blocked Only, a clear action and adjustable retention with seven days as the default. Keep the rules separate from the log. Storage failure leaves enforcement independent and is visible in Activity. Exclude these records from the system journal, assistant, MCP, rules exports and off-device backups. A ZTNET client can view this activity locally under the same authorization.
+
+On Windows, connection Activity contains events that Windows Filtering Platform attributes to Palladium. Allowed events depend on the Windows event configuration and have partial coverage. Palladium reports availability without changing Windows audit settings.
