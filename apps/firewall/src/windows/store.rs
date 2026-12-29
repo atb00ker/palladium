@@ -4,8 +4,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use palladium_firewall::contract::{Damage, MAX_REQUEST};
-use palladium_firewall::rules::{Mode, Policy, Rules};
+use palladium_firewall::rules::{Policy, Rules};
 use palladium_firewall_windows::WindowsFirewall;
+use palladium_firewall_windows_control::validate_rule_options;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -22,20 +23,7 @@ pub struct Saved {
 impl Saved {
     pub fn policy(&self) -> Result<Policy, String> {
         let policy = self.rules.validate().map_err(|error| error.to_string())?;
-        for rule in &self.rules.apps {
-            if rule.networks.is_some() || rule.skip_exit || rule.mode == Mode::Except {
-                return Err(format!(
-                    "{} uses a firewall option unavailable on Windows.",
-                    rule.app
-                ));
-            }
-            if !program_or_package(&rule.app) {
-                return Err(format!(
-                    "{} needs a full executable path or an application package family name.",
-                    rule.app
-                ));
-            }
-        }
+        validate_rule_options(&self.rules)?;
         WindowsFirewall::validate_policy_size(&policy).map_err(|error| error.to_string())?;
         Ok(if self.on { policy } else { Policy::default() })
     }
@@ -101,18 +89,6 @@ impl Saved {
     }
 }
 
-fn program_or_package(app: &str) -> bool {
-    if app.contains('\\') {
-        return true; // Rules::validate has already checked the absolute executable path.
-    }
-    app.rsplit_once('_').is_some_and(|(package, publisher)| {
-        !package.contains('_')
-            && (3..=50).contains(&package.len())
-            && publisher.len() == 13
-            && publisher.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
-}
-
 fn read(path: &Path) -> Result<Option<Saved>, String> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -141,7 +117,7 @@ fn prepare(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use palladium_firewall::rules::AppRule;
+    use palladium_firewall::rules::{AppRule, Mode};
 
     #[test]
     fn rejects_options_windows_cannot_enforce_even_when_off() {

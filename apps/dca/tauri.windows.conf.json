@@ -1,0 +1,8 @@
+{
+  "build": {
+    "frontendDist": "../web/dist-windows"
+  },
+  "bundle": {
+    "icon": ["icons/icon.ico"]
+  }
+}

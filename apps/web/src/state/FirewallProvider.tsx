@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { failureText } from "@web/api";
-import { useProfiles } from "@web/state/ProfilesProvider";
 import { createContext, type ReactNode, useCallback, useContext, useRef, useState } from "react";
 
 export type FirewallMode = "allow" | "block" | "limit" | "except";
@@ -25,11 +24,19 @@ export type ActivityView = {
   recovered: boolean;
 };
 type ActivityFilter = { kind?: FirewallEntry["kind"]; search?: string };
-type Status =
-  | { kind: "available"; on: boolean; enforcing: boolean; pending?: number; damaged?: string }
+export type FirewallStatusView =
+  | {
+      kind: "available";
+      on: boolean;
+      enforcing: boolean;
+      pending?: number;
+      damaged?: string;
+      activity_allowed_supported?: boolean;
+      activity_connections_available?: boolean;
+    }
   | { kind: "unavailable" | "stopped" | "permission" | "offline" };
-type Snapshot = {
-  status: Status;
+export type FirewallSnapshot = {
+  status: FirewallStatusView;
   rules: FirewallRule[];
   activity: ActivityView | null;
   activity_problem?: string;
@@ -37,20 +44,22 @@ type Snapshot = {
 
 type Operation =
   | { op: "put"; rule: FirewallRule }
+  | { op: "remove"; app: string }
   | { op: "set_activity"; settings: ActivitySettings }
   | { op: "enable" | "disable" | "confirm" | "clear_activity" };
 
 type FirewallContextValue = {
-  snapshot: Snapshot | null;
+  snapshot: FirewallSnapshot | null;
   isBusy: boolean;
   problem: string | null;
   refresh: () => Promise<void>;
   change: (operation: Operation) => Promise<boolean>;
+  update: (request: () => Promise<FirewallSnapshot | null>) => Promise<FirewallSnapshot | null>;
   readActivity: (filter: ActivityFilter) => Promise<ActivityView | null>;
   isPractice: boolean;
 };
 
-const example: Snapshot = {
+const example: FirewallSnapshot = {
   status: { kind: "available", on: true, enforcing: true },
   rules: [{ app: "org.mozilla.firefox", mode: "block" }],
   activity: {
@@ -73,9 +82,14 @@ const example: Snapshot = {
 
 const FirewallContext = createContext<FirewallContextValue | null>(null);
 
-export function FirewallProvider({ children }: { children: ReactNode }) {
-  const { isPractice } = useProfiles();
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+export function FirewallProvider({
+  children,
+  isPractice = false,
+}: {
+  children: ReactNode;
+  isPractice?: boolean;
+}) {
+  const [snapshot, setSnapshot] = useState<FirewallSnapshot | null>(null);
   const [practice, setPractice] = useState(example);
   const [problem, setProblem] = useState<string | null>(null);
   const [isBusy, setBusy] = useState(false);
@@ -86,7 +100,7 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
     if (isPractice || pending.current) return;
     const generation = ++view.current;
     try {
-      const current = await invoke<Snapshot>("firewall_snapshot");
+      const current = await invoke<FirewallSnapshot>("firewall_snapshot");
       if (view.current === generation) {
         setSnapshot(current);
         setProblem(null);
@@ -103,43 +117,30 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
   );
 
   const change = async (operation: Operation) => {
-    if (pending.current) return false;
     if (isPractice) {
-      setPractice((current) => {
-        if (operation.op === "put") {
-          const rules = current.rules.filter(({ app }) => app !== operation.rule.app);
-          return { ...current, rules: [...rules, operation.rule] };
-        }
-        if (operation.op === "set_activity" && current.activity) {
-          return {
-            ...current,
-            activity: {
-              ...current.activity,
-              settings: operation.settings,
-              entries: current.activity.entries.filter(
-                (entry) => operation.settings.allowed || entry.kind !== "allowed"
-              ),
-            },
-          };
-        }
-        if (operation.op === "clear_activity" && current.activity) {
-          return { ...current, activity: { ...current.activity, entries: [] } };
-        }
-        const on = operation.op !== "disable";
-        return { ...current, status: { kind: "available", on, enforcing: on } };
-      });
+      setPractice((current) => updateExample(current, operation));
       return true;
     }
+    return (
+      (await update(() => invoke<FirewallSnapshot>("firewall_change", { operation }))) !== null
+    );
+  };
+
+  const update = async (request: () => Promise<FirewallSnapshot | null>) => {
+    if (pending.current || isPractice) return null;
     pending.current = true;
     setBusy(true);
     ++view.current;
     try {
-      setSnapshot(await invoke<Snapshot>("firewall_change", { operation }));
-      setProblem(null);
-      return true;
+      const current = await request();
+      if (current) {
+        setSnapshot(current);
+        setProblem(null);
+      }
+      return current;
     } catch (error) {
       setProblem(failureText(error));
-      return false;
+      return null;
     } finally {
       pending.current = false;
       setBusy(false);
@@ -154,6 +155,7 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
         isBusy,
         refresh,
         change,
+        update,
         readActivity,
         isPractice,
       }}
@@ -161,6 +163,33 @@ export function FirewallProvider({ children }: { children: ReactNode }) {
       {children}
     </FirewallContext.Provider>
   );
+}
+
+function updateExample(current: FirewallSnapshot, operation: Operation): FirewallSnapshot {
+  switch (operation.op) {
+    case "put": {
+      const rules = current.rules.filter(({ app }) => app !== operation.rule.app);
+      return { ...current, rules: [...rules, operation.rule] };
+    }
+    case "remove":
+      return { ...current, rules: current.rules.filter(({ app }) => app !== operation.app) };
+    case "set_activity": {
+      if (!current.activity) return current;
+      const { settings } = operation;
+      const entries = current.activity.entries.filter(
+        (entry) => settings.allowed || entry.kind !== "allowed"
+      );
+      return { ...current, activity: { ...current.activity, settings, entries } };
+    }
+    case "clear_activity":
+      return current.activity
+        ? { ...current, activity: { ...current.activity, entries: [] } }
+        : current;
+    default: {
+      const on = operation.op !== "disable";
+      return { ...current, status: { kind: "available", on, enforcing: on } };
+    }
+  }
 }
 
 export function useFirewall() {

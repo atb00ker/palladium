@@ -9,6 +9,7 @@ on:
       - packages/firewall-windows*/**
       - scripts/rust-version.sh
       - scripts/test-windows-firewall.ps1
+      - scripts/windows-wfp-smoke.ps1
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -21,6 +22,7 @@ on:
       - packages/firewall-windows*/**
       - scripts/rust-version.sh
       - scripts/test-windows-firewall.ps1
+      - scripts/windows-wfp-smoke.ps1
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -34,8 +36,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Check Windows firewall scope
+    if: vars.ENABLE_EXE != 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      first: ${{ steps.scope.outputs.first }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Keep verification on during the first Windows build
+        id: scope
+        run: |
+          if [[ ! -f .github/workflows/windows-installer.yml ]]; then
+            echo 'first=true' >> "$GITHUB_OUTPUT"
+          fi
+
   firewall:
     name: Build and exercise WFP enforcement
+    needs: scope
+    if: ${{ !cancelled() && (vars.ENABLE_EXE == 'true' || needs.scope.outputs.first == 'true') }}
     runs-on: windows-2025
     timeout-minutes: 20
     env:

@@ -1,5 +1,7 @@
 //! The rules the web forms write (`apps/web/tests/rules/fields.test.ts`), read by the engine.
 
+#![cfg(target_os = "linux")]
+
 use palladium_domain::features::Features;
 use palladium_domain::rule::{Rule, render};
 use serde_json::Value;

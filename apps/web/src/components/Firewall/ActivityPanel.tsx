@@ -6,6 +6,7 @@ import {
   type ActivitySettings,
   type ActivityView,
   type FirewallEntry,
+  type FirewallRule,
   useFirewall,
 } from "@web/state/FirewallProvider";
 import { useEffect, useState } from "react";
@@ -35,78 +36,74 @@ function site(entry: Destination) {
   return entry.domain ?? entry.destination;
 }
 
-export function ActivityPanel({ name }: { name: (app: string) => string }) {
-  const { snapshot, refresh, isBusy, change } = useFirewall();
+export function ActivityPanel({
+  name,
+  isWindows = false,
+}: {
+  name: (app: string) => string;
+  isWindows?: boolean;
+}) {
+  const { snapshot, isBusy, change } = useFirewall();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [clearing, setClearing] = useState(false);
   const [allow, setAllow] = useState<Destination | null>(null);
   const view = snapshot?.activity;
+  const status = snapshot?.status.kind === "available" ? snapshot.status : undefined;
+  const allowedSupported = status?.activity_allowed_supported !== false;
+  const hasPending = isWindows && status?.pending !== undefined;
+  const filters = Object.entries(FILTERS).filter(([id]) => id !== "allowed" || allowedSupported);
+  const activeFilter = filters.some(([id]) => id === filter) ? filter : "all";
   const needle = query.trim();
-  const { needsSearch, selection } = useActivityFilter(view, filter, needle);
+  const { needsSearch, selection } = useActivityFilter(view, activeFilter, needle);
   if (!view) {
     return (
-      <Notice kind="info">
-        {snapshot?.activity_problem ??
-          "Activity is available while the firewall service is running."}
-      </Notice>
+      <ActivityUnavailable
+        problem={snapshot?.activity_problem}
+        canRetry={isWindows && status !== undefined}
+      />
     );
   }
 
   const rows = needsSearch
     ? (selection?.rows ?? [])
-    : view.entries.filter((entry) => {
-        const target = entry.kind === "change" ? "" : `${entry.domain ?? ""} ${entry.destination}`;
-        return (
-          (filter === "all" || entry.kind === filter) &&
-          `${eventLabel(entry, name)} ${target}`.toLowerCase().includes(needle.toLowerCase())
-        );
-      });
-  const rules = new Map(snapshot.rules.map((rule) => [rule.app, rule]));
+    : view.entries.filter(activityMatch(activeFilter, needle, name));
+  const key = (app: string) => (isWindows ? app.toLowerCase() : app);
+  const rules = new Map(snapshot.rules.map((rule) => [key(rule.app), rule]));
   const allowTarget = () => {
     if (!allow) return;
-    const existing = rules.get(allow.app);
-    if (!existing || (existing.mode !== "block" && existing.mode !== "limit")) {
-      setAllow(null);
-      return;
-    }
-    const sites = [...new Set([...(existing.sites ?? []), site(allow)])];
-    void change({ op: "put", rule: { ...existing, mode: "limit", sites } }).then(() =>
-      setAllow(null)
-    );
+    const rule = allowDestination(rules.get(key(allow.app)), allow, hasPending);
+    if (rule) void change({ op: "put", rule }).then(() => setAllow(null));
+    else setAllow(null);
   };
 
   return (
     <section aria-label="Firewall Activity" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-semibold">Activity</h2>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="white" disabled={isBusy} onClick={() => void refresh()}>
-            Refresh
-          </Button>
-          <Button
-            variant="white"
-            disabled={isBusy || !view.entries.length}
-            onClick={() => setClearing(true)}
-          >
-            Clear Activity
-          </Button>
-        </div>
+        <ActivityActions hasEntries={view.entries.length > 0} />
       </div>
       {view.recovered && (
         <Notice kind="warning">
           Palladium started a new log after finding damage in the activity database.
         </Notice>
       )}
-      <ActivityOptions key={JSON.stringify(view.settings)} settings={view.settings} />
+      <ActivityAvailability
+        connectionsAvailable={status?.activity_connections_available !== false}
+        allowedSupported={allowedSupported}
+      />
+      <ActivityOptions
+        key={JSON.stringify(view.settings)}
+        settings={view.settings}
+        allowedSupported={allowedSupported}
+      />
       <div className="flex flex-wrap gap-2">
         <select
           className="field max-w-40"
           aria-label="Filter Events"
-          value={filter}
+          value={activeFilter}
           onChange={(event) => setFilter(event.target.value as Filter)}
         >
-          {Object.entries(FILTERS).map(([id, label]) => (
+          {filters.map(([id, label]) => (
             <option key={id} value={id}>
               {label}
             </option>
@@ -131,8 +128,7 @@ export function ActivityPanel({ name }: { name: (app: string) => string }) {
             entry={entry}
             onAllow={setAllow}
             canAllow={
-              entry.kind === "blocked" &&
-              ["block", "limit"].includes(rules.get(entry.app)?.mode ?? "")
+              entry.kind === "blocked" && canAllowDestination(rules.get(key(entry.app)), hasPending)
             }
           />
         ))}
@@ -142,6 +138,45 @@ export function ActivityPanel({ name }: { name: (app: string) => string }) {
           </li>
         )}
       </ul>
+      {allow && (
+        <ConfirmDialog
+          title={`Allow ${site(allow)}?`}
+          description={`${isWindows ? allow.app : name(allow.app)} can reach this destination and any destinations already allowed by its site rule.`}
+          action="Allow Destination"
+          isLocked={isBusy}
+          onClose={() => setAllow(null)}
+          onConfirm={allowTarget}
+        />
+      )}
+    </section>
+  );
+}
+
+function ActivityUnavailable({ problem, canRetry }: { problem?: string; canRetry: boolean }) {
+  const { refresh, isBusy } = useFirewall();
+  return (
+    <Notice kind={problem ? "warning" : "info"}>
+      {problem ?? "Activity is available while the firewall service is running."}
+      {canRetry && (
+        <Button className="mt-1" variant="white" disabled={isBusy} onClick={() => void refresh()}>
+          Retry Activity
+        </Button>
+      )}
+    </Notice>
+  );
+}
+
+function ActivityActions({ hasEntries }: { hasEntries: boolean }) {
+  const { refresh, isBusy, change } = useFirewall();
+  const [clearing, setClearing] = useState(false);
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Button variant="white" disabled={isBusy} onClick={() => void refresh()}>
+        Refresh
+      </Button>
+      <Button variant="white" disabled={isBusy || !hasEntries} onClick={() => setClearing(true)}>
+        Clear Activity
+      </Button>
       {clearing && (
         <ConfirmDialog
           title="Clear Firewall Activity?"
@@ -154,18 +189,53 @@ export function ActivityPanel({ name }: { name: (app: string) => string }) {
           }}
         />
       )}
-      {allow && (
-        <ConfirmDialog
-          title={`Allow ${site(allow)}?`}
-          description={`${name(allow.app)} can reach this destination and any destinations already allowed by its site rule.`}
-          action="Allow Destination"
-          isLocked={isBusy}
-          onClose={() => setAllow(null)}
-          onConfirm={allowTarget}
-        />
-      )}
-    </section>
+    </div>
   );
+}
+
+function activityMatch(filter: Filter, needle: string, name: (app: string) => string) {
+  const search = needle.toLowerCase();
+  return (entry: FirewallEntry) => {
+    if (filter !== "all" && entry.kind !== filter) return false;
+    const target = entry.kind === "change" ? "" : `${entry.domain ?? ""} ${entry.destination}`;
+    return `${eventLabel(entry, name)} ${target}`.toLowerCase().includes(search);
+  };
+}
+
+function allowDestination(
+  rule: FirewallRule | undefined,
+  target: Destination,
+  hasPending: boolean
+): FirewallRule | null {
+  if (!canAllowDestination(rule, hasPending)) return null;
+  const sites = [...new Set([...(rule.sites ?? []), site(target)])];
+  return { ...rule, mode: "limit", sites };
+}
+
+function canAllowDestination(
+  rule: FirewallRule | undefined,
+  hasPending: boolean
+): rule is FirewallRule {
+  return !hasPending && (rule?.mode === "block" || rule?.mode === "limit");
+}
+
+function ActivityAvailability({
+  connectionsAvailable,
+  allowedSupported,
+}: {
+  connectionsAvailable: boolean;
+  allowedSupported: boolean;
+}) {
+  if (!connectionsAvailable) {
+    return (
+      <Notice kind="info">
+        Windows is not reporting new connection events. Changes still appear here.
+      </Notice>
+    );
+  }
+  if (!allowedSupported)
+    return <Notice kind="info">Windows is reporting blocked connections only.</Notice>;
+  return null;
 }
 
 function useActivityFilter(view: ActivityView | null | undefined, filter: Filter, needle: string) {
@@ -246,10 +316,17 @@ function ActivityRow({
   );
 }
 
-function ActivityOptions({ settings }: { settings: ActivitySettings }) {
+function ActivityOptions({
+  settings,
+  allowedSupported,
+}: {
+  settings: ActivitySettings;
+  allowedSupported: boolean;
+}) {
   const { change, isBusy } = useFirewall();
   const [days, setDays] = useState(String(settings.retention_days));
   const [allowed, setAllowed] = useState(settings.allowed);
+  const recordsAllowed = allowed && allowedSupported;
   const retention = Number(days);
   const valid = days !== "" && Number.isInteger(retention) && retention >= 1 && retention <= 30;
   return (
@@ -260,7 +337,10 @@ function ActivityOptions({ settings }: { settings: ActivitySettings }) {
         onSubmit={(event) => {
           event.preventDefault();
           if (valid)
-            void change({ op: "set_activity", settings: { allowed, retention_days: retention } });
+            void change({
+              op: "set_activity",
+              settings: { allowed: recordsAllowed, retention_days: retention },
+            });
         }}
       >
         <label className="flex flex-col gap-1">
@@ -275,20 +355,22 @@ function ActivityOptions({ settings }: { settings: ActivitySettings }) {
             onChange={(event) => setDays(event.target.value)}
           />
         </label>
-        <label className="flex items-center gap-2 py-2 text-sm">
-          <input
-            type="checkbox"
-            checked={!allowed}
-            onChange={(event) => setAllowed(!event.target.checked)}
-          />
-          Blocked Only
-        </label>
+        {allowedSupported && (
+          <label className="flex items-center gap-2 py-2 text-sm">
+            <input
+              type="checkbox"
+              checked={!allowed}
+              onChange={(event) => setAllowed(!event.target.checked)}
+            />
+            Blocked Only
+          </label>
+        )}
         <Button
           type="submit"
           disabled={
             !valid ||
             isBusy ||
-            (retention === settings.retention_days && allowed === settings.allowed)
+            (retention === settings.retention_days && recordsAllowed === settings.allowed)
           }
         >
           Save

@@ -1,0 +1,11 @@
+[[permission]]
+identifier = "allow-windows-firewall"
+description = "Read and change the firewall and use native executable and backup dialogs."
+commands.allow = [
+  "firewall_snapshot",
+  "firewall_activity",
+  "firewall_change",
+  "firewall_pick_executable",
+  "firewall_export_rules",
+  "firewall_import_rules",
+]

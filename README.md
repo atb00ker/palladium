@@ -47,6 +47,8 @@ The [firewall design](docs/adr/001-firewall.md) adds per-application internet ru
 The [Android app](apps/apk/README.md) uses Android's VPN permission to filter
 application traffic on Android 10 and later.
 
+The [Windows application](docs/windows.md) has per-application firewall rules and Activity.
+
 ## Ask an AI
 
 Choose **Assistant** from the three-dot menu next to **Palladium**. Connect your own AI provider and say what you want, such as "keep my photo viewer off the internet". It can read your rules and propose changes, never apply them. You see each rule in plain language and decide. Read [what the provider sees](docs/assistant.md#what-your-provider-sees) first. Without a provider Palladium makes no network request.

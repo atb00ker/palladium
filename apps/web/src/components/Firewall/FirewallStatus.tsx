@@ -1,67 +1,111 @@
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { useFirewall } from "@web/state/FirewallProvider";
+import { type FirewallStatusView, useFirewall } from "@web/state/FirewallProvider";
 import { useEffect, useState } from "react";
 
-export function FirewallStatus({ controls = false }: { controls?: boolean }) {
+export function FirewallStatus({
+  controls = false,
+  isWindows = false,
+}: {
+  controls?: boolean;
+  isWindows?: boolean;
+}) {
   const { snapshot, refresh, problem, isBusy, change } = useFirewall();
-  const [disabling, setDisabling] = useState(false);
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
+  const pending = snapshot?.status.kind === "available" ? snapshot.status.pending : undefined;
+  useRefreshStatus(isWindows ? pending : undefined);
   if (!snapshot) {
     return problem ? (
-      <Notice kind="error">{problem}</Notice>
+      <Notice kind="error">
+        {problem}
+        {isWindows && <RetryButton refresh={refresh} />}
+      </Notice>
     ) : (
       <p className="hint">Checking firewall…</p>
     );
   }
   const { status } = snapshot;
-  const on = status.kind === "available" && status.on;
   return (
     <div className="flex flex-col gap-3">
       {problem && <Notice kind="error">{problem}</Notice>}
-      <ServiceNotice kind={status.kind} />
+      <ServiceNotice kind={status.kind} isWindows={isWindows} refresh={refresh} />
       {status.kind === "available" && status.damaged && (
         <Notice kind="warning">
           Using the last saved copy of the rules. Check your rules before saving.
         </Notice>
       )}
-      {status.kind === "available" && status.pending !== undefined && (
+      {pending !== undefined && (
         <Notice kind="warning">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>Confirm the remote change before it rolls back.</span>
+            <span>
+              {isWindows
+                ? "Confirm this change before it expires. Your current rules stay active until then."
+                : "Confirm the remote change before it rolls back."}
+            </span>
             <Button disabled={isBusy} onClick={() => void change({ op: "confirm" })}>
               Keep Change
             </Button>
           </div>
         </Notice>
       )}
-      {(status.kind === "stopped" || status.kind === "available") && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="font-medium">
-              {on ? (status.enforcing ? "Firewall On" : "Enforcement Unavailable") : "Firewall Off"}
-            </p>
-            {!on && <p className="hint">Firewall rules are inactive while it is off.</p>}
-          </div>
-          {controls && (
-            <Button
-              variant={on ? "white" : undefined}
-              disabled={isBusy}
-              onClick={() => (on ? setDisabling(true) : void change({ op: "enable" }))}
-            >
-              {on ? "Turn Off" : "Turn On"}
-            </Button>
-          )}
-        </div>
+      <FirewallSwitch status={status} isWindows={isWindows} controls={controls} />
+    </div>
+  );
+}
+
+function useRefreshStatus(pending?: number) {
+  const { refresh, isBusy } = useFirewall();
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+  useEffect(() => {
+    if (pending === undefined || isBusy) return;
+    const timer = window.setTimeout(() => void refresh(), (pending + 1) * 1000);
+    return () => window.clearTimeout(timer);
+  }, [isBusy, pending, refresh]);
+}
+
+function FirewallSwitch({
+  status,
+  isWindows,
+  controls,
+}: {
+  status: FirewallStatusView;
+  isWindows: boolean;
+  controls: boolean;
+}) {
+  const { isBusy, change } = useFirewall();
+  const [disabling, setDisabling] = useState(false);
+  if (status.kind !== "available" && status.kind !== "stopped") return null;
+  const on = status.kind === "available" && status.on;
+  const isPending = isWindows && status.kind === "available" && status.pending !== undefined;
+  const label = on ? "Turn Off" : "Turn On";
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <p className="font-medium">
+          {on ? (status.enforcing ? "Firewall On" : "Enforcement Unavailable") : "Firewall Off"}
+        </p>
+        {!on && <p className="hint">Firewall rules are inactive while it is off.</p>}
+      </div>
+      {controls && (
+        <Button
+          variant={on ? "white" : undefined}
+          disabled={isBusy || isPending}
+          onClick={() => (on ? setDisabling(true) : void change({ op: "enable" }))}
+        >
+          {label}
+        </Button>
       )}
       {disabling && (
         <ConfirmDialog
           action="Turn Off"
           title="Turn Off the Firewall?"
-          description="Applications can connect again. Your saved firewall rules will be used when you turn it back on."
+          description={
+            isWindows
+              ? "Palladium stops applying its internet access rules. Your rules are kept."
+              : "Applications can connect again. Your saved firewall rules will be used when you turn it back on."
+          }
           isLocked={isBusy}
           onClose={() => setDisabling(false)}
           onConfirm={() => {
@@ -81,9 +125,34 @@ const SERVICE_MESSAGES = {
     "Ask an administrator to add your account to the palladium group, then sign in again.",
 };
 
-function ServiceNotice({ kind }: { kind: string }) {
+const WINDOWS_MESSAGES = {
+  unavailable: "Install Palladium to add the firewall service.",
+  offline: "The firewall service is offline. Saved rules may still apply.",
+  permission: "Your Windows account cannot connect to the firewall service.",
+};
+
+function ServiceNotice({
+  kind,
+  isWindows,
+  refresh,
+}: {
+  kind: string;
+  isWindows: boolean;
+  refresh: () => Promise<void>;
+}) {
   if (kind !== "unavailable" && kind !== "offline" && kind !== "permission") return null;
   return (
-    <Notice kind={kind === "unavailable" ? "info" : "warning"}>{SERVICE_MESSAGES[kind]}</Notice>
+    <Notice kind={kind === "unavailable" ? "info" : "warning"}>
+      {isWindows ? WINDOWS_MESSAGES[kind] : SERVICE_MESSAGES[kind]}
+      {isWindows && <RetryButton refresh={refresh} />}
+    </Notice>
+  );
+}
+
+function RetryButton({ refresh }: { refresh: () => Promise<void> }) {
+  return (
+    <Button className="mt-1" variant="white" onClick={() => void refresh()}>
+      Retry
+    </Button>
   );
 }

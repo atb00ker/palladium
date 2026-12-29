@@ -2,8 +2,12 @@ import path from "node:path";
 import { defineConfig } from "@rsbuild/core";
 import { pluginReact } from "@rsbuild/plugin-react";
 
-export default defineConfig({
+export default defineConfig(({ envMode }) => ({
   plugins: [pluginReact()],
+  ...(envMode === "windows" && {
+    source: { entry: { index: "./src/windows.tsx" } },
+    output: { distPath: { root: "dist-windows" } },
+  }),
   html: {
     title: "Palladium",
   },
@@ -15,4 +19,4 @@ export default defineConfig({
       "@web": path.join(import.meta.dirname, "src"),
     },
   },
-});
+}));
