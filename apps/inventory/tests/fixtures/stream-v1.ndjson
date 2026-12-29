@@ -1,0 +1,3 @@
+{"version":1,"sequence":1,"kind":"snapshot","report":{"revision":"95239137b1bef387690092a1d4b27b62a1e71baf9f07f18d54858d791a167e8e","endpoints":{},"workloads":[]}}
+{"version":1,"sequence":2,"kind":"heartbeat","revision":"95239137b1bef387690092a1d4b27b62a1e71baf9f07f18d54858d791a167e8e"}
+{"version":1,"sequence":3,"kind":"snapshot","report":{"revision":"d10c417e2a95032f57c842cc46d70d2151922895c1375804f31f04fb16279b71","endpoints":{"docker-main":"offline"},"workloads":[{"target":{"kind":"container","id":"4d73d50bc5c4986548213ddf7e57e493df871f41416d078f4efd12ea1cc6d5cf"},"instance":"docker-main","runtime":"docker","owner_uid":0,"display_name":"worker","incarnation":null,"coverage":"offline","reason":"runtime_offline"}]}}
