@@ -79,8 +79,11 @@ fi
 /usr/bin/palladium
 /usr/bin/palladiumctl
 /usr/bin/palladium-firewalld
+/usr/bin/palladium-firewall-web
 /usr/lib/systemd/system/palladium-firewalld.service
+/usr/lib/systemd/system/palladium-firewall-web.service
 /usr/lib/sysusers.d/palladium.conf
+/usr/lib/sysusers.d/palladium-web.conf
 /usr/share/doc/palladium-firewall/NOTICE
 /usr/lib/palladium
 /usr/share/applications/palladium.desktop
@@ -93,8 +96,11 @@ fi
 %defattr(-,root,root)
 /usr/bin/palladiumctl
 /usr/bin/palladium-firewalld
+/usr/bin/palladium-firewall-web
 /usr/lib/systemd/system/palladium-firewalld.service
+/usr/lib/systemd/system/palladium-firewall-web.service
 /usr/lib/sysusers.d/palladium.conf
+/usr/lib/sysusers.d/palladium-web.conf
 /usr/share/doc/palladium-firewall/NOTICE
 /usr/lib/palladium
 /usr/share/dbus-1/services/io.github.atb00ker.PalladiumHost.service

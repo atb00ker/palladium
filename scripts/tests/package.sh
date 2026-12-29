@@ -33,7 +33,19 @@ else
   fi
 fi
 
+check_web_disabled() {
+  test -x /usr/bin/palladium-firewall-web
+  test -f /usr/lib/systemd/system/palladium-firewall-web.service
+  getent passwd palladium-web >/dev/null
+  [[ "$(id -u palladium-web)" != 0 ]]
+  [[ " $(id -nG palladium-web) " != *" palladium "* ]]
+  [[ "$(palladium-firewall-web status)" == disabled ]]
+  test ! -e /var/lib/palladium-web/gate/enabled
+  test ! -e /etc/systemd/system/multi-user.target.wants/palladium-firewall-web.service
+}
+
 install_package "$helper"
+check_web_disabled
 test -x /usr/lib/palladium/apply
 test -x /usr/bin/palladium-firewalld
 getent group palladium >/dev/null
@@ -48,8 +60,9 @@ printf '/srv/kept r,\n' >/etc/apparmor.d/local/palladium-test
 install_package "$package"
 [[ "$(basename "$package")" == palladium[-_]"$(installed_version)"[-_]* ]]
 install_package "$package"
+check_web_disabled
 
-for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium /usr/bin/palladium-firewalld; do
+for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium /usr/bin/palladium-firewalld /usr/bin/palladium-firewall-web; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
 done
 test -f /usr/lib/systemd/system/palladium-firewalld.service
@@ -84,6 +97,8 @@ fi
 remove_package
 test ! -e /usr/lib/palladium/apply
 test ! -e /usr/bin/palladium-firewalld
+test ! -e /usr/bin/palladium-firewall-web
+test ! -e /usr/lib/systemd/system/palladium-firewall-web.service
 test ! -e /usr/lib/systemd/system/palladium-firewalld.service
 grep -q /srv/kept /etc/apparmor.d/local/palladium-test
 echo "PACKAGE PASSED: $(basename "$package")"

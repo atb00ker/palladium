@@ -55,7 +55,7 @@ build: build-helper
 	cargo build --release --locked -p palladium-dca --features tauri/custom-protocol
 
 build-helper:
-	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service -p palladium-firewalld
+	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service -p palladium-firewalld -p palladium-firewall-web
 
 test: web-dist
 	cargo test --workspace
@@ -97,6 +97,10 @@ install-helper:
 	install -D -m 755 apps/firewall/packaging/before-remove $(APP)/firewall-before-remove
 	install -D -m 644 apps/firewall/NOTICE $(SHARE)/doc/palladium-firewall/NOTICE
 
+	install -D -m 755 $(RELEASE)/palladium-firewall-web $(DESTDIR)/usr/bin/palladium-firewall-web
+	install -D -m 644 apps/firewall-web/packaging/palladium-firewall-web.service $(DESTDIR)/usr/lib/systemd/system/palladium-firewall-web.service
+	install -D -m 644 apps/firewall-web/packaging/palladium-web.conf $(DESTDIR)/usr/lib/sysusers.d/palladium-web.conf
+
 install: install-helper
 	install -D -m 755 $(DESKTOP) $(DESTDIR)/usr/bin/palladium
 	install -D -m 644 apps/dca/packaging/palladium.desktop $(SHARE)/applications/palladium.desktop
@@ -106,8 +110,9 @@ install: install-helper
 uninstall:
 	if [ -z "$(DESTDIR)" ] && [ -x "$(APP)/firewall-before-remove" ]; then "$(APP)/firewall-before-remove"; fi
 	rm -rf $(APP)
-	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl $(DESTDIR)/usr/bin/palladium-firewalld
+	rm -f $(DESTDIR)/usr/bin/palladium $(DESTDIR)/usr/bin/palladiumctl $(DESTDIR)/usr/bin/palladium-firewalld $(DESTDIR)/usr/bin/palladium-firewall-web
 	rm -f $(DESTDIR)/usr/lib/systemd/system/palladium-firewalld.service $(DESTDIR)/usr/lib/sysusers.d/palladium.conf $(SHARE)/doc/palladium-firewall/NOTICE
+	rm -f $(DESTDIR)/usr/lib/systemd/system/palladium-firewall-web.service $(DESTDIR)/usr/lib/sysusers.d/palladium-web.conf
 	rm -f $(SHARE)/icons/hicolor/scalable/apps/palladium.svg
 	for size in $(SIZES); do rm -f $(SHARE)/icons/hicolor/$$size/apps/palladium.png; done
 	rm -f $(SHARE)/dbus-1/services/io.github.atb00ker.PalladiumHost.service

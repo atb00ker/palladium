@@ -52,6 +52,28 @@ export default {
       ],
     },
     {
+      name: "firewall-web-adapter-only",
+      severity: "error",
+      comment:
+        "The optional web service can reach the typed local firewall contract, never its implementation",
+      from: "palladium-firewall-web",
+      only: [
+        "palladium-firewall",
+        "http-body-util",
+        "hyper",
+        "hyper-util",
+        "nix",
+        "rustix",
+        "serde",
+        "serde_json",
+        "sha2",
+        "subtle",
+        "tempfile",
+        "tokio",
+        "tokio-rustls",
+      ],
+    },
+    {
       name: "firewall-inventory-approved-only",
       severity: "error",
       comment:

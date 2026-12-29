@@ -2,6 +2,9 @@
 set -eu
 
 if [ -d /run/systemd/system ]; then
+    if [ -x /usr/bin/palladium-firewall-web ]; then
+        /usr/bin/palladium-firewall-web disable
+    fi
     systemctl --no-reload disable --now palladium-firewalld.service
     /usr/bin/palladium-firewalld cleanup
 fi

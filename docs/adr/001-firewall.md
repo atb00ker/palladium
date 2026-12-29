@@ -26,6 +26,15 @@ Use the owner-approved MIT grant for the firewall code moved from [ZTNET at d3b6
 - The Windows service exposes one local named pipe. It applies changes made from the active console immediately. Other eligible callers have 60 seconds to confirm a staged change from the same logon session. The active console can also confirm the change. The confirmed policy stays active while a change waits and across a service restart. Cleanup after service shutdown removes only Palladium's filters, sublayer and provider.
 - A Windows executable rule targets its exact path on a local volume. The service derives the WFP identity without opening that path as LocalSystem. If an upgrade moves an application to a new executable path, update its rule. A package family rule can cover versions that retain the same family identity.
 
+## Standalone Web Access
+
+The optional Linux web service is a separate, unprivileged adapter. The
+local service owns firewall policy and native sessions. Web readers receive
+only their daemon-enforced scope. State changes use remote trials even
+over a loopback connection. Web access begins with a local activation
+command and can be disabled persistently without stopping the firewall.
+The local CLI remains the recovery path. See the [headless guide](../firewall-web.md).
+
 ## Activity
 
 Allowed connections, blocked attempts and network or rule changes are stored only on the device. Provide filters, Blocked Only, a clear action and adjustable retention with seven days as the default. Keep the rules separate from the log. Storage failure leaves enforcement independent and is visible in Activity. Exclude these records from the system journal, assistant, MCP, rules exports and off-device backups. Authorized clients can view retained records on demand through opt-in access. Any off-device copy is a volatile view tied to the live session and permissions. Discard it on logout, disconnect or access loss. The managed device owns the only durable Activity store.

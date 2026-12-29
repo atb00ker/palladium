@@ -1,0 +1,30 @@
+[package]
+name = "palladium-firewall-web"
+description = "Standalone Linux web adapter for Palladium's local firewall service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "palladium-firewall-web"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+palladium-firewall.workspace = true
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+nix = { version = "0.32.0", features = ["user"] }
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6.1"
+tempfile.workspace = true
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[lints]
+workspace = true
