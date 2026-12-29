@@ -3,7 +3,7 @@
 # checks what the issue accepts on:
 #
 # - Block Everything cuts an app off the internet while the LAN and the tailnet stay open;
-# - Only These Sites reaches a listed domain and a listed CIDR and nothing else;
+# - Only These Sites and Everything Except These Sites distinguish TLS names at one address;
 # - a rule for a path applies to that program, and one for an AppImage to what runs inside it;
 # - a program outside any app's unit does not decide for the apps started after it;
 # - a DNS answer nobody asked for opens nothing;
@@ -18,7 +18,7 @@
 #   sudo scripts/test-firewall.sh <palladium-firewalld>
 #
 # Needs root, cgroup v2 at /sys/fs/cgroup, kernel 5.13 or later, nft, ip, nsenter, setpriv,
-# python3 and pasta. The helper runs with the capabilities its unit gives it. Uses the namespaces
+# python3, openssl and pasta. The helper runs with the capabilities its unit gives it. Uses the namespaces
 # palladium-dev (the device) and palladium-net (LAN at 10.9.0.1, internet at 203.0.113.0/24, a tailnet peer at
 # 100.64.0.1) and the cgroup /sys/fs/cgroup/palladium-test, whose
 # units stand in for desktop apps; removes them again. `nsenter` keeps /sys/fs/cgroup, which
@@ -47,6 +47,18 @@ install -m 0755 "$ROOT/scripts/tests/firewall-net.py" "$work/net.py"
 install -m 0755 "$helper" "$work/palladium-firewalld"
 NET=$work/net.py
 helper=$work/palladium-firewalld
+certificate=$work/site.pem
+key=$work/site.key
+if [[ -n ${FIREWALL_TEST_TLS_DIR:-} ]]; then
+  install -m 0644 "$FIREWALL_TEST_TLS_DIR/site.pem" "$certificate"
+  install -m 0600 "$FIREWALL_TEST_TLS_DIR/site.key" "$key"
+else
+  openssl req -new -x509 -newkey rsa:2048 -noenc -days 2 -subj '/CN=site.test' \
+    -addext 'subjectAltName=DNS:site.test,DNS:twin.test,DNS:other.test,IP:203.0.113.2' \
+    -keyout "$key" -out "$certificate" >"$work/openssl.log" 2>&1 ||
+    { cat "$work/openssl.log" >&2; exit 1; }
+  chmod 0600 "$key"
+fi
 export PALLADIUM_FIREWALL_SOCKET=$work/firewall.sock
 daemon=''
 server=''
@@ -116,6 +128,20 @@ refused() {
   fi
 }
 
+fetch() {
+  app "$1" fetch "$2" "${4:-8443}" "${3:-0}" "$certificate"
+}
+
+allowed_tls() {
+  fetch "$@" || die "$1 could not complete verified TLS with $2"
+}
+
+refused_tls() {
+  local result=0
+  fetch "$@" || result=$?
+  [[ $result == 42 ]] || die "$1 TLS with $2 returned $result instead of timing out"
+}
+
 modprobe -a nfnetlink_queue nft_queue nfnetlink_log nft_log nft_socket 2>/dev/null || true
 
 ip netns add palladium-dev
@@ -136,7 +162,7 @@ ip -n palladium-dev route add default via 10.9.0.1
 ip -n palladium-dev route add 203.0.113.0/24 dev dev0 scope link
 # An unrelated service can also use table 52 on a standalone machine.
 ip -n palladium-dev route add 203.0.113.1/32 dev dev0 table 52
-nsenter --net=/run/netns/palladium-net python3 -I "$NET" serve &
+nsenter --net=/run/netns/palladium-net python3 -I "$NET" serve "$certificate" "$key" &
 server=$!
 for _ in $(seq 50); do
   dev python3 -I "$NET" connect 203.0.113.1 8080 && break
@@ -150,7 +176,8 @@ cat > "$work/rules.json" <<RULES
     { "app": "test.blocked", "mode": "block" },
     { "app": "$work/tool", "mode": "block" },
     { "app": "$work/Paint.AppImage", "mode": "block" },
-    { "app": "test.limited", "mode": "limit", "sites": ["site.test", "203.0.113.9/32"] }
+    { "app": "test.limited", "mode": "limit", "sites": ["site.test", "203.0.113.9/32"] },
+    { "app": "test.except", "mode": "except", "sites": ["twin.test", "203.0.113.9/32"] }
   ]}
 }
 RULES
@@ -216,17 +243,29 @@ allowed test.blocked connect 10.9.0.1 8080
 wrapper=()
 check "a rootless container reaches the internet, and not from a blocked unit"
 
-allowed test.limited fetch site.test 8080
+allowed_tls test.other twin.test
+allowed_tls test.limited site.test 9
+allowed_tls test.limited site.test 0 853
+refused_tls test.limited twin.test
+refused_tls test.limited 203.0.113.2
 allowed test.limited connect 203.0.113.9 8080
-refused test.limited connect 203.0.113.1 8080
-refused test.limited fetch other.test 8080
+refused test.limited connect 203.0.113.2 8080
+refused_tls test.limited other.test
 allowed test.limited connect 10.9.0.1 8080
-check "Only These Sites reaches a listed domain and CIDR and nothing else"
+allowed_tls test.except site.test
+refused_tls test.except twin.test 9
+allowed_tls test.except 203.0.113.2
+refused test.except connect 203.0.113.9 8080
+check "site-name policies distinguish verified TLS names sharing an address and apply explicit address rules"
 
 "$helper" activity > "$work/activity"
 grep -q "test.blocked  203.0.113.1  app blocked" "$work/activity" || die "no Block Everything entry: $(cat "$work/activity")"
 grep -q "test.limited  203.0.113.1 (other.test)  not in sites" "$work/activity" ||
   die "no Only These Sites entry: $(cat "$work/activity")"
+grep -q "test.limited  203.0.113.2 (twin.test)  not in sites" "$work/activity" ||
+  die "no visible name for the blocked connection on the shared address"
+grep -q "test.limited  203.0.113.2  not in sites" "$work/activity" ||
+  die "the bare address and the visible name were folded together"
 check "blocked attempts reach Activity with app, destination, domain and reason"
 
 # Keep the existing default usable while changing the route snapshot and bringing up a VPN link.
@@ -290,8 +329,7 @@ allowed test.blocked connect 203.0.113.1 8080
 "$helper" on > /dev/null
 "$helper" confirm > /dev/null
 refused test.blocked connect 203.0.113.1 8080
-# The restart forgot what names resolved to; the answer to this fetch teaches it again.
-allowed test.limited fetch site.test 8080
+allowed_tls test.limited site.test
 check "turned off nothing is blocked, also after a restart, and on again the saved rules hold"
 "$helper" activity > "$work/activity"
 for change in "Rules changed" "Firewall turned off" "Firewall turned on"; do
@@ -305,7 +343,8 @@ daemon=''
 refused test.blocked connect 203.0.113.1 8080
 refused test.fresh connect 203.0.113.1 8080
 allowed test.limited resolve other.test
-allowed test.limited fetch site.test 8080
+allowed test.limited connect 203.0.113.9 8080
+refused_tls test.limited site.test
 check "with the helper killed, blocks hold, a new app waits and DNS works"
 
 rm -f "$PALLADIUM_FIREWALL_SOCKET"

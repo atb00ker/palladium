@@ -46,7 +46,8 @@ func TestSharedVectors(t *testing.T) {
 func TestValidationRefusesBadDocuments(t *testing.T) {
 	cases := []struct{ json, message string }{
 		{`{"apps":[{"app":"firefox","mode":"limit"}]}`, "lists no sites"},
-		{`{"apps":[{"app":"firefox","mode":"block","sites":["a.com"]}]}`, "only Only These Sites"},
+		{`{"apps":[{"app":"firefox","mode":"except"}]}`, "lists no sites"},
+		{`{"apps":[{"app":"firefox","mode":"block","sites":["a.com"]}]}`, "without using Only These Sites"},
 		{`{"apps":[{"app":"a","mode":"allow"},{"app":"a","mode":"block"}]}`, "more than one rule"},
 		{`{"apps":[{"app":"x","mode":"limit","sites":["10.0.0.0/33"]}]}`, "neither a domain"},
 		{`{"apps":[{"app":"x","mode":"limit","sites":["*.example.com"]}]}`, "neither a domain"},

@@ -3,7 +3,7 @@ import { failureText } from "@web/api";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { createContext, type ReactNode, useCallback, useContext, useRef, useState } from "react";
 
-export type FirewallMode = "allow" | "block" | "limit";
+export type FirewallMode = "allow" | "block" | "limit" | "except";
 export type FirewallRule = {
   app: string;
   mode: FirewallMode;
@@ -15,7 +15,7 @@ type ConnectionEntry = { app: string; destination: string; domain?: string };
 type ActivityChange = "network" | "vpn_up" | "vpn_down" | "rules" | "firewall_on" | "firewall_off";
 export type FirewallEntry = { count: number; last: number; first: number } & (
   | ({ kind: "allowed" } & ConnectionEntry)
-  | ({ kind: "blocked"; reason: "app" | "network" | "sites" } & ConnectionEntry)
+  | ({ kind: "blocked"; reason: "app" | "network" | "sites" | "except" } & ConnectionEntry)
   | { kind: "change"; change: ActivityChange }
 );
 export type ActivitySettings = { retention_days: number; allowed: boolean };

@@ -19,8 +19,7 @@ pub struct Rules {
 #[cfg(any(windows, test))]
 impl Rules {
     /// The rules named by the program each app runs now, where `current` knows one. Rules that
-    /// turn out to be one app become the strictest of them: two site lists keep what both list,
-    /// and block when that is nothing.
+    /// turn out to be one app become the strictest of them.
     pub fn followed(&self, current: impl Fn(&str) -> Option<String>) -> Self {
         let mut apps: Vec<AppRule> = Vec::new();
         for rule in &self.apps {
@@ -40,6 +39,21 @@ impl Rules {
 #[cfg(any(windows, test))]
 impl AppRule {
     fn tighten(&mut self, other: Self) {
+        match (self.mode, other.mode) {
+            (Mode::Except, Mode::Except) => {
+                self.sites.extend(other.sites);
+                self.sites.sort();
+                self.sites.dedup();
+                return;
+            }
+            (Mode::Limit, Mode::Except) | (Mode::Except, Mode::Limit) => {
+                // One site list cannot express both constraints together.
+                self.mode = Mode::Block;
+                self.sites.clear();
+                return;
+            }
+            _ => (),
+        }
         if other.mode.strictness() > self.mode.strictness() {
             *self = other;
         } else if self.mode == Mode::Limit && other.mode == Mode::Limit {
@@ -56,7 +70,7 @@ impl Mode {
     fn strictness(self) -> u8 {
         match self {
             Self::Allow => 0,
-            Self::Limit => 1,
+            Self::Limit | Self::Except => 1,
             Self::Block => 2,
         }
     }
@@ -69,7 +83,7 @@ pub struct AppRule {
     /// Android, an absolute executable path or a Store app's package family name on Windows.
     pub app: String,
     pub mode: Mode,
-    /// Domain names and CIDRs, only for `limit`.
+    /// Domain names and CIDRs for `limit` and `except`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<String>,
     /// Android only; Linux keeps it in the document and ignores it.
@@ -88,6 +102,8 @@ pub enum Mode {
     Block,
     /// Only These Sites.
     Limit,
+    /// Everything Except These Sites.
+    Except,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,9 +119,9 @@ pub enum RuleError {
     App(String),
     #[error("{0} has more than one rule")]
     Duplicate(String),
-    #[error("{0} is set to Only These Sites but lists no sites")]
+    #[error("{0} defines a site rule but lists no sites")]
     NoSites(String),
-    #[error("{0} lists sites, which only Only These Sites uses")]
+    #[error("{0} lists sites without using Only These Sites or Everything Except These Sites")]
     UnusedSites(String),
     #[error("{site:?} for {app} is neither a domain name nor a CIDR")]
     Site { app: String, site: String },
@@ -212,7 +228,9 @@ impl Rules {
                 return Err(RuleError::Duplicate(rule.app.clone()));
             }
             match (rule.mode, rule.sites.is_empty()) {
-                (Mode::Limit, true) => return Err(RuleError::NoSites(rule.app.clone())),
+                (Mode::Limit | Mode::Except, true) => {
+                    return Err(RuleError::NoSites(rule.app.clone()));
+                }
                 (Mode::Allow | Mode::Block, false) => {
                     return Err(RuleError::UnusedSites(rule.app.clone()));
                 }
@@ -330,6 +348,8 @@ pub enum Reason {
     Network,
     /// Only These Sites, and the destination is not one of them.
     Sites,
+    /// Everything Except These Sites, and the destination is listed.
+    Except,
 }
 
 impl Reason {
@@ -338,6 +358,7 @@ impl Reason {
             Self::App => "app blocked",
             Self::Network => "network blocked",
             Self::Sites => "not in sites",
+            Self::Except => "in blocked sites",
         }
     }
 }
@@ -402,7 +423,11 @@ mod tests {
             ),
             (
                 r#"{"apps":[{"app":"firefox","mode":"block","sites":["a.com"]}]}"#,
-                "only Only These Sites",
+                "without using Only These Sites",
+            ),
+            (
+                r#"{"apps":[{"app":"firefox","mode":"except"}]}"#,
+                "lists no sites",
             ),
             (
                 r#"{"apps":[{"app":"a","mode":"allow"},{"app":"a","mode":"block"}]}"#,

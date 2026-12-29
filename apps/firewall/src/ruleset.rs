@@ -3,20 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::net::IpAddr;
 
 use crate::apps::{Cgroup, level, shared};
-use crate::state::{MIN_TTL, Resolved, Routes, TAILNET};
+use crate::state::{Routes, TAILNET};
+use palladium_firewall::packet::Flow;
 use palladium_firewall::rules::{App, Mode, Network, Policy};
 
 pub const TABLE: &str = "inet palladium";
 /// Packets of user processes whose cgroup the table does not know yet. A restrictive
 /// policy drops them while the helper is down.
 pub const CLASSIFY_QUEUE: u16 = 43100;
-/// DNS answers; with `bypass`, so DNS keeps working while the helper is down.
-pub const DNS_QUEUE: u16 = 43101;
+/// Inbound packets on a TCP connection awaiting a visible name.
+pub const SITE_INPUT_QUEUE: u16 = 43101;
 pub const LOG_GROUP: u16 = 43100;
 pub const ALLOWED_LOG_GROUP: u16 = 43101;
+pub const MAX_INPUT_WATCHES: usize = 8192;
 /// The cgroup levels the table matches on. A deeper cgroup is matched by its ancestor at the
 /// deepest level.
 pub const LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
@@ -29,11 +30,12 @@ pub struct Inputs<'a> {
     pub policy: &'a Policy,
     pub routes: &'a Routes,
     pub cgroups: &'a [Cgroup],
-    pub resolved: &'a [Resolved],
     /// The first user ID of people (`UID_MIN`); lower IDs are system services.
     pub uid_min: u32,
     pub allowed_activity: bool,
     pub activity_apps: &'a BTreeMap<u64, (String, String)>,
+    pub watched: &'a [Flow],
+    pub approved: &'a [(usize, Flow)],
 }
 
 /// The cgroup path the table keys a cgroup on, and its level; `None` when nftables cannot
@@ -82,7 +84,7 @@ pub fn verdict(policy: &Policy, cgroup: &Cgroup) -> (String, bool) {
         Some((_, app)) if app.mode == Mode::Allow => ("accept".into(), app.skip_exit),
         Some((index, app)) => (
             format!("jump app{index}"),
-            app.skip_exit && app.mode == Mode::Limit,
+            app.skip_exit && app.mode != Mode::Block,
         ),
     }
 }
@@ -96,36 +98,6 @@ pub fn add_cgroup(policy: &Policy, cgroup: &Cgroup) -> Option<String> {
         let _ = writeln!(text, "add element {TABLE} skip{level} {{ \"{path}\" }}");
     }
     Some(text)
-}
-
-/// Commands that (re)add resolved addresses of `domain` to every app that lists it. An element
-/// that exists keeps its old timeout on `add`, so it is added, deleted and added again.
-pub fn add_resolved(policy: &Policy, resolved: &[Resolved]) -> String {
-    let mut text = String::new();
-    for (index, app) in policy.apps.iter().enumerate() {
-        if app.mode != Mode::Limit {
-            continue;
-        }
-        for entry in resolved.iter().filter(|entry| app.lists(&entry.domain)) {
-            let set = format!("{TABLE} app{index}_dns{}", family(entry.address));
-            let element = format!("{} timeout {}s", entry.address, entry.seconds.max(MIN_TTL));
-            let _ = writeln!(text, "add element {set} {{ {element} }}");
-            let _ = writeln!(text, "delete element {set} {{ {} }}", entry.address);
-            let _ = writeln!(text, "add element {set} {{ {element} }}");
-        }
-    }
-    text
-}
-
-fn family(address: IpAddr) -> u8 {
-    if address.is_ipv4() { 4 } else { 6 }
-}
-
-fn needs_dns(policy: &Policy) -> bool {
-    policy
-        .apps
-        .iter()
-        .any(|app| app.mode == Mode::Limit && !app.domains.is_empty())
 }
 
 /// An unresolved owner may be one of the applications with a blocking rule.
@@ -296,23 +268,18 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
     }
 
     for (index, app) in policy.apps.iter().enumerate() {
-        app_sets(&mut text, index, app, inputs.resolved);
+        app_sets(&mut text, index, app, inputs.approved);
     }
     for (index, app) in policy.apps.iter().enumerate() {
         app_chain(&mut text, index, app);
     }
     output_chain(&mut text, inputs.uid_min, restrictive(policy));
-    if needs_dns(policy) {
-        text.push_str(concat!(
-            "\tchain dns {\n",
-            "\t\ttype filter hook input priority filter; policy accept;\n",
-            "\t\tct state != { established, untracked } accept\n",
-            // A question of this device only: not an answer on a connection the other side opened.
-            "\t\tct direction original accept\n",
-            "\t\tudp sport 53 queue num 43101 bypass\n",
-            "\t\ttcp sport 53 queue num 43101 bypass\n",
-            "\t}\n",
-        ));
+    if policy
+        .apps
+        .iter()
+        .any(|app| app.mode == Mode::Limit && !app.domains.is_empty())
+    {
+        site_ingress(&mut text, inputs.watched);
     }
     if skipping {
         skip_chains(&mut text);
@@ -321,8 +288,74 @@ pub fn generate(inputs: &Inputs<'_>) -> String {
     text
 }
 
-fn app_sets(text: &mut String, index: usize, app: &App, resolved: &[Resolved]) {
-    if app.mode != Mode::Limit {
+fn inbound_tuple(flow: &Flow) -> String {
+    format!(
+        "{} . {} . {} . {}",
+        flow.destination, flow.destination_port, flow.source, flow.source_port
+    )
+}
+
+fn outbound_tuple(flow: &Flow) -> String {
+    format!(
+        "{} . {} . {} . {}",
+        flow.source, flow.source_port, flow.destination, flow.destination_port
+    )
+}
+
+pub fn input_watch(flow: &Flow, add: bool) -> String {
+    let action = if add { "add" } else { "delete" };
+    let family = if flow.source.is_ipv4() { 4 } else { 6 };
+    format!(
+        "{action} element {TABLE} waiting{family} {{ {} }}\n",
+        inbound_tuple(flow)
+    )
+}
+
+pub fn approved_flow(index: usize, flow: &Flow, add: bool) -> String {
+    let action = if add { "add" } else { "delete" };
+    let family = if flow.source.is_ipv4() { 4 } else { 6 };
+    format!(
+        "{action} element {TABLE} app{index}_approved{family} {{ {} }}\n",
+        outbound_tuple(flow)
+    )
+}
+
+fn tuple_set(text: &mut String, name: &str, kind: &str, elements: &mut [String]) {
+    let _ = writeln!(
+        text,
+        "\tset {name} {{\n\t\ttype {kind} . inet_service . {kind} . inet_service\n\t\tsize {MAX_INPUT_WATCHES}"
+    );
+    elements.sort();
+    if !elements.is_empty() {
+        let _ = writeln!(text, "\t\telements = {{ {} }}", elements.join(", "));
+    }
+    text.push_str("\t}\n");
+}
+
+fn site_ingress(text: &mut String, watched: &[Flow]) {
+    for (family, kind) in [(4, "ipv4_addr"), (6, "ipv6_addr")] {
+        let mut elements: Vec<_> = watched
+            .iter()
+            .filter(|flow| flow.source.is_ipv4() == (family == 4))
+            .map(inbound_tuple)
+            .collect();
+        tuple_set(text, &format!("waiting{family}"), kind, &mut elements);
+    }
+    let _ = writeln!(
+        text,
+        concat!(
+            "\tchain site_input {{\n",
+            "\t\ttype filter hook input priority filter; policy accept;\n",
+            "\t\tct direction reply ip saddr . tcp sport . ip daddr . tcp dport @waiting4 queue num {0}\n",
+            "\t\tct direction reply ip6 saddr . tcp sport . ip6 daddr . tcp dport @waiting6 queue num {0}\n",
+            "\t}}",
+        ),
+        SITE_INPUT_QUEUE
+    );
+}
+
+fn app_sets(text: &mut String, index: usize, app: &App, approved: &[(usize, Flow)]) {
+    if !matches!(app.mode, Mode::Limit | Mode::Except) {
         return;
     }
     set(
@@ -339,47 +372,73 @@ fn app_sets(text: &mut String, index: usize, app: &App, resolved: &[Resolved]) {
         "interval",
         &networks(&app.networks, false),
     );
-    for ipv4 in [true, false] {
-        let elements: Vec<String> = resolved
-            .iter()
-            .filter(|entry| entry.address.is_ipv4() == ipv4 && app.lists(&entry.domain))
-            .map(|entry| format!("{} timeout {}s", entry.address, entry.seconds.max(MIN_TTL)))
-            .collect();
-        let (name, kind) = if ipv4 {
-            ("dns4", "ipv4_addr")
-        } else {
-            ("dns6", "ipv6_addr")
-        };
-        set(
-            text,
-            &format!("app{index}_{name}"),
-            kind,
-            "timeout",
-            &elements,
-        );
+    if !app.domains.is_empty() {
+        for (family, kind) in [(4, "ipv4_addr"), (6, "ipv6_addr")] {
+            let mut elements: Vec<_> = approved
+                .iter()
+                .filter(|(app, flow)| *app == index && flow.source.is_ipv4() == (family == 4))
+                .map(|(_, flow)| outbound_tuple(flow))
+                .collect();
+            tuple_set(
+                text,
+                &format!("app{index}_approved{family}"),
+                kind,
+                &mut elements,
+            );
+        }
     }
 }
 
+fn gate_site(text: &mut String, index: usize) {
+    let _ = writeln!(
+        text,
+        "\t\ttcp flags & (syn | rst) != 0 queue num {CLASSIFY_QUEUE}"
+    );
+    for (family, proto) in [(4, "ip"), (6, "ip6")] {
+        let _ = writeln!(
+            text,
+            "\t\t{proto} saddr . tcp sport . {proto} daddr . tcp dport @app{index}_approved{family} accept"
+        );
+    }
+    let _ = writeln!(text, "\t\tmeta l4proto tcp queue num {CLASSIFY_QUEUE}");
+}
+
 fn app_chain(text: &mut String, index: usize, app: &App) {
-    let reason = match app.mode {
-        Mode::Allow => return,
-        Mode::Block => "app",
-        Mode::Limit => "sites",
-    };
+    if app.mode == Mode::Allow {
+        return;
+    }
     let _ = writeln!(text, "\tchain app{index} {{");
-    if app.mode == Mode::Limit {
-        for name in ["net4", "dns4"] {
-            let _ = writeln!(text, "\t\tip daddr @app{index}_{name} accept");
+    match app.mode {
+        Mode::Allow => (),
+        Mode::Block => log_drop(text, index, "app"),
+        Mode::Limit => {
+            let _ = writeln!(text, "\t\tip daddr @app{index}_net4 accept");
+            let _ = writeln!(text, "\t\tip6 daddr @app{index}_net6 accept");
+            if !app.domains.is_empty() {
+                gate_site(text, index);
+            }
+            log_drop(text, index, "sites");
         }
-        for name in ["net6", "dns6"] {
-            let _ = writeln!(text, "\t\tip6 daddr @app{index}_{name} accept");
+        Mode::Except => {
+            let _ = writeln!(text, "\t\tip daddr @app{index}_net4 jump excluded{index}");
+            let _ = writeln!(text, "\t\tip6 daddr @app{index}_net6 jump excluded{index}");
+            if !app.domains.is_empty() {
+                gate_site(text, index);
+            }
+            text.push_str("\t\taccept\n\t}\n");
+            let _ = writeln!(text, "\tchain excluded{index} {{");
+            log_drop(text, index, "except");
         }
     }
+    text.push_str("\t}\n");
+}
+
+fn log_drop(text: &mut String, index: usize, reason: &str) {
     let _ = writeln!(
         text,
         "\t\tlimit rate 20/second burst 50 packets log prefix \"palladium {index} {reason}\" group {LOG_GROUP}"
     );
-    text.push_str("\t\tdrop\n\t}\n");
+    text.push_str("\t\tdrop\n");
 }
 
 /// The filter: always-open traffic first, then each cgroup level's verdict map, then the queue
@@ -474,10 +533,11 @@ mod tests {
             policy: &Policy::default(),
             routes: &Routes::default(),
             cgroups: &[],
-            resolved: &[],
             uid_min: 1000,
             allowed_activity: false,
             activity_apps: &BTreeMap::new(),
+            watched: &[],
+            approved: &[],
         });
         assert_eq!(
             text,
@@ -514,26 +574,15 @@ mod tests {
                 None,
             ),
         ];
-        let resolved = [
-            Resolved {
-                address: "198.51.100.7".parse().expect("ip"),
-                domain: "www.example.com".into(),
-                seconds: 5,
-            },
-            Resolved {
-                address: "203.0.113.9".parse().expect("ip"),
-                domain: "other.org".into(),
-                seconds: 500,
-            },
-        ];
         let text = generate(&Inputs {
             policy: &policy,
             routes: &routes,
             cgroups: &cgroups,
-            resolved: &resolved,
             uid_min: 1000,
             allowed_activity: false,
             activity_apps: &BTreeMap::new(),
+            watched: &[],
+            approved: &[],
         });
         assert!(
             text.contains("elements = { 100.64.0.0/10, 10.20.0.0/16 }"),
@@ -547,13 +596,14 @@ mod tests {
             )
         );
         assert!(text.contains("set skip5 {\n\t\ttype cgroupsv2\n\t\telements = { \"user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-1.scope\" }"));
-        assert!(text.contains("set app0_dns4 {\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t\telements = { 198.51.100.7 timeout 60s }"));
-        assert!(!text.contains("203.0.113.9"));
+        assert!(!text.contains("app0_dns4"));
         assert!(text.contains("set app0_net4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 192.0.2.0/24 }"));
         assert!(text.contains("log prefix \"palladium 1 app\" group 43100\n\t\tdrop"));
         assert!(text.contains("log prefix \"palladium 0 sites\" group 43100"));
+        assert!(text.contains("tcp flags & (syn | rst) != 0 queue num 43100\n\t\tip saddr . tcp sport . ip daddr . tcp dport @app0_approved4 accept"));
         assert!(!text.contains("chain app2"));
-        assert!(text.contains("ct direction original accept\n\t\tudp sport 53"));
+        assert!(!text.contains("udp sport 53"));
+        assert!(text.contains("@waiting4 queue num 43101"));
         assert!(text.contains("meta skuid >= 1000 queue num 43100\n"));
         assert!(text.contains("chain route {"));
         assert!(text.contains("chain postrouting {"));
@@ -592,24 +642,6 @@ mod tests {
             Some(
                 "add element inet palladium apps3 { \"user.slice/user-1000.slice/session-2.scope\" : jump app0 }\n"
             )
-        );
-    }
-
-    #[test]
-    fn resolved_addresses_reach_listing_apps() {
-        let policy = policy(
-            r#"{"apps":[{"app":"a","mode":"block"},{"app":"b","mode":"limit","sites":["example.com"]}]}"#,
-        );
-        let resolved = [Resolved {
-            address: "2001:db8::1".parse().expect("ip"),
-            domain: "example.com".into(),
-            seconds: 300,
-        }];
-        assert_eq!(
-            add_resolved(&policy, &resolved),
-            "add element inet palladium app1_dns6 { 2001:db8::1 timeout 300s }\n\
-             delete element inet palladium app1_dns6 { 2001:db8::1 }\n\
-             add element inet palladium app1_dns6 { 2001:db8::1 timeout 300s }\n"
         );
     }
 }

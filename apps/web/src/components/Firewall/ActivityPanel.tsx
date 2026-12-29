@@ -66,7 +66,7 @@ export function ActivityPanel({ name }: { name: (app: string) => string }) {
   const allowTarget = () => {
     if (!allow) return;
     const existing = rules.get(allow.app);
-    if (!existing || existing.mode === "allow") {
+    if (!existing || (existing.mode !== "block" && existing.mode !== "limit")) {
       setAllow(null);
       return;
     }
@@ -216,13 +216,22 @@ function ActivityRow({
 }) {
   const { isBusy } = useFirewall();
   const detail = entry.kind === "change" ? "" : (entry.domain ?? entry.destination);
+  const unknown =
+    entry.kind === "blocked" &&
+    (entry.reason === "sites" || entry.reason === "except") &&
+    !entry.domain;
   const time = entry.last ? new Date(entry.last * 1000).toLocaleString() : "";
   return (
     <li className="flex flex-wrap items-center gap-3 px-3 py-2">
       <div className="min-w-0 flex-1">
         <p className="font-medium [overflow-wrap:anywhere]">{eventLabel(entry, name)}</p>
         <p className="hint [overflow-wrap:anywhere]">
-          {[detail, time, `${entry.count} ${entry.count === 1 ? "event" : "events"}`]
+          {[
+            detail,
+            unknown ? "Name unknown" : "",
+            time,
+            `${entry.count} ${entry.count === 1 ? "event" : "events"}`,
+          ]
             .filter(Boolean)
             .join(" · ")}
         </p>

@@ -54,33 +54,43 @@ impl Policy {
                 exit,
             };
         }
-        match app.mode {
-            Mode::Allow => allow(exit),
-            Mode::Block => Verdict {
+        match app.block_reason(connection.destination, connection.domain.as_deref()) {
+            Some(reason) => Verdict {
                 allow: false,
-                reason: Some(Reason::App),
+                reason: Some(reason),
                 exit,
             },
-            Mode::Limit => {
-                let listed = app
-                    .networks
-                    .iter()
-                    .any(|network| network.contains(connection.destination))
-                    || connection
-                        .domain
-                        .as_deref()
-                        .is_some_and(|name| app.lists(name));
-                if listed {
-                    allow(exit)
-                } else {
-                    Verdict {
-                        allow: false,
-                        reason: Some(Reason::Sites),
-                        exit,
-                    }
-                }
-            }
+            None => allow(exit),
         }
+    }
+}
+
+impl App {
+    /// Evaluate the explicit address or a name observed on this connection. A DNS answer
+    /// cached by address cannot identify which name a connection uses.
+    pub fn block_reason(&self, destination: IpAddr, domain: Option<&str>) -> Option<Reason> {
+        let listed = || {
+            self.networks
+                .iter()
+                .any(|network| network.contains(destination))
+                || domain.is_some_and(|name| self.lists(name))
+        };
+        match self.mode {
+            Mode::Allow => None,
+            Mode::Block => Some(Reason::App),
+            Mode::Limit if !listed() => Some(Reason::Sites),
+            Mode::Except if listed() => Some(Reason::Except),
+            _ => None,
+        }
+    }
+
+    pub fn needs_flow_name(&self, destination: IpAddr) -> bool {
+        matches!(self.mode, Mode::Limit | Mode::Except)
+            && !self.domains.is_empty()
+            && !self
+                .networks
+                .iter()
+                .any(|network| network.contains(destination))
     }
 }
 
@@ -92,7 +102,7 @@ pub struct Connection {
     #[serde(default)]
     pub app: Option<String>,
     pub destination: IpAddr,
-    /// The name the destination was resolved from, when DNS showed it.
+    /// A visible name from this connection, when the platform could read one.
     #[serde(default)]
     pub domain: Option<String>,
     pub path: Scope,
@@ -203,6 +213,44 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn site_modes_decide_on_the_flow_name_or_explicit_address() {
+        let policy = rules(
+            r#"{"apps":[
+              {"app":"limited","mode":"limit","sites":["listed.test","192.0.2.9"]},
+              {"app":"except","mode":"except","sites":["listed.test","192.0.2.9"]}
+            ]}"#,
+        )
+        .validate()
+        .expect("site policies");
+        for (address, domain, expected) in [
+            (
+                "192.0.2.10",
+                Some("www.listed.test".into()),
+                [None, Some(Reason::Except)],
+            ),
+            (
+                "192.0.2.10",
+                Some("other.test".into()),
+                [Some(Reason::Sites), None],
+            ),
+            ("192.0.2.10", None, [Some(Reason::Sites), None]),
+            ("192.0.2.9", None, [None, Some(Reason::Except)]),
+        ] {
+            for (app, reason) in ["limited", "except"].into_iter().zip(expected) {
+                let verdict = policy.verdict(&Connection {
+                    app: Some(app.into()),
+                    destination: address.parse().expect("address"),
+                    domain: domain.clone(),
+                    path: Scope::Internet,
+                    network: None,
+                });
+                assert_eq!(verdict.reason, reason);
+                assert_eq!(verdict.allow, reason.is_none());
+            }
         }
     }
 }

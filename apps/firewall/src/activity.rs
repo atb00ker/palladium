@@ -412,10 +412,10 @@ fn store(
                  count = min(count + excluded.count, 2147483647),
                  first = min(first, excluded.first),
                  last = max(last, excluded.last),
-                 domain = coalesce(excluded.domain, domain)",
+                 domain = excluded.domain",
         )?;
         for event in events {
-            let (kind, connection, detail) = match event {
+            let (kind, connection, mut detail) = match event {
                 Event::Allowed(connection) if settings.allowed => {
                     (ActivityKind::Allowed, connection, String::new())
                 }
@@ -442,6 +442,12 @@ fn store(
                 .domain
                 .as_deref()
                 .map(|domain| display_text(domain, MAX_DOMAIN_BYTES));
+            // Different names on the same address are different site decisions. A
+            // missing name still folds with other attempts whose name was unavailable.
+            if let Some(domain) = &domain {
+                detail.push(':');
+                detail.push_str(domain);
+            }
             insert.execute(params![
                 kind_id(kind),
                 app.as_ref(),
@@ -503,7 +509,7 @@ fn list(db: &Connection, filter: &ActivityFilter) -> rusqlite::Result<Vec<Activi
          WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR
             instr(lower(app), lower(?2)) OR instr(destination, ?2) OR
             instr(lower(coalesce(domain, '')), lower(?2)) OR instr(detail, lower(?2)))
-         ORDER BY last DESC, kind DESC, app, destination LIMIT 512",
+         ORDER BY last DESC, kind DESC, app, destination, detail LIMIT 512",
     )?;
     let records = query.query_map(params![filter.kind.map(kind_id), filter.search], |row| {
         let kind: i64 = row.get(0)?;
@@ -535,7 +541,12 @@ fn list(db: &Connection, filter: &ActivityFilter) -> rusqlite::Result<Vec<Activi
         } else {
             Ok(ActivityEntry::Blocked {
                 connection,
-                reason: from_name(detail)?,
+                reason: from_name(
+                    detail
+                        .split_once(':')
+                        .map_or(detail.as_str(), |(reason, _)| reason)
+                        .to_owned(),
+                )?,
             })
         }
     })?;
@@ -575,6 +586,38 @@ mod tests {
     fn display_text_replaces_controls_without_exceeding_the_byte_limit() {
         assert_eq!(display_text("/app/\u{1b}[1m", 256), "/app/�[1m");
         assert_eq!(display_text("a\u{1b}\u{1b}", 4), "a�");
+    }
+
+    #[test]
+    fn keeps_distinct_site_names_and_unknown_attempts_at_one_address() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut db = open(&directory.path().join(DATABASE)).expect("database");
+        let address = "192.0.2.17".parse().expect("address");
+        let first = entry("browser", address, 1);
+        let second = ConnectionEntry {
+            domain: Some("other.test".into()),
+            ..first.clone()
+        };
+        let unknown = ConnectionEntry {
+            domain: None,
+            ..first.clone()
+        };
+        store(
+            &mut db,
+            [first, second, unknown]
+                .into_iter()
+                .map(|entry| Event::Blocked(entry, Reason::Sites))
+                .collect(),
+            ActivitySettings::default(),
+            1,
+            false,
+        )
+        .expect("site decisions");
+        let rows = list(&db, &ActivityFilter::default()).expect("activity");
+        assert_eq!(rows.len(), 3);
+        assert!(
+            matches!(&rows[0], ActivityEntry::Blocked { connection, .. } if connection.domain.is_none())
+        );
     }
 
     #[test]

@@ -1,23 +1,30 @@
 """The stand-in internet and the stand-in apps of scripts/test-firewall.sh.
 
-  serve                  a TCP service on port 8080 that answers "ok", and a DNS server on
-                         10.9.0.1:53 that knows site.test and other.test
+  serve <cert> <key>     TCP on port 8080, TLS on 8443 and DNS on 10.9.0.1:53
   connect <ip> <port>    exits 0 when the service answers within two seconds
-  fetch <name> <port>    resolves the name through 10.9.0.1, then connects; exits 2 when the
-                         name does not resolve
+  fetch <name-or-ip> <port> <first-part> <cert>
+                         validates TLS and reads the name seen by the server; exits 42 on
+                         timeout, 2 on DNS failure, and 3 on certificate or protocol failure
   resolve <name>         exits 0 when the name resolves
   forge <name> <ip> <to>  sends <to> a DNS answer it never asked for, from <ip>, that the name
                          is at <ip>
 """
 
+import ipaddress
 import socket
 import socketserver
+import ssl
 import struct
 import sys
 import threading
+import time
 
 RESOLVER = "10.9.0.1"
-NAMES = {"site.test": "203.0.113.2", "other.test": "203.0.113.1"}
+NAMES = {
+    "site.test": "203.0.113.2",
+    "twin.test": "203.0.113.2",
+    "other.test": "203.0.113.1",
+}
 
 
 class Service(socketserver.ThreadingTCPServer):
@@ -27,6 +34,28 @@ class Service(socketserver.ThreadingTCPServer):
 class Answer(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.sendall(b"ok\n")
+
+class TlsAnswer(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        try:
+            with self.server.context.wrap_socket(self.request, server_side=True) as channel:
+                channel.sendall((channel.fixture_name + "\n").encode())
+        except OSError:
+            pass
+
+
+def serve_tls(cert, key, port):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+
+    def server_name(channel, name, _context):
+        channel.fixture_name = name or "address"
+
+    context.set_servername_callback(server_name)
+    with Service(("0.0.0.0", port), TlsAnswer) as server:
+        server.context = context
+        server.serve_forever()
 
 
 def name_of(question):
@@ -87,25 +116,78 @@ def connect(address, port):
         return False
 
 
+def fetch(host, port, first_part, cert):
+    try:
+        address = str(ipaddress.ip_address(host))
+        expected = "address"
+    except ValueError:
+        try:
+            address = resolve(host)
+        except OSError:
+            return 2
+        if not address:
+            return 2
+        expected = host
+
+    context = ssl.create_default_context(cafile=cert)
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    channel = context.wrap_bio(incoming, outgoing, server_hostname=host)
+    try:
+        with socket.create_connection((address, port), timeout=2) as transport:
+            transport.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            while True:
+                try:
+                    channel.do_handshake()
+                    transport.sendall(outgoing.read())
+                    return 0 if read_tls(channel, incoming, transport) == expected.encode() + b"\n" else 3
+                except ssl.SSLWantReadError:
+                    data = outgoing.read()
+                    if data and first_part:
+                        transport.sendall(data[:first_part])
+                        time.sleep(0.1)
+                        data, first_part = data[first_part:], 0
+                    transport.sendall(data)
+                    incoming.write(read_tcp(transport))
+    except TimeoutError:
+        return 42
+    except OSError:
+        return 3
+
+
+def read_tcp(transport):
+    data = transport.recv(8192)
+    if not data:
+        raise OSError("unexpected end of TLS transport")
+    return data
+
+
+def read_tls(channel, incoming, transport):
+    while True:
+        try:
+            return channel.read(256)
+        except ssl.SSLWantReadError:
+            incoming.write(read_tcp(transport))
+
+
 def main(arguments):
     command = arguments[0]
     if command == "serve":
         threading.Thread(target=dns_server, daemon=True).start()
+        for port in (8443, 853):
+            threading.Thread(target=serve_tls, args=[*arguments[1:], port], daemon=True).start()
         Service(("0.0.0.0", 8080), Answer).serve_forever()
     if command == "connect":
         return 0 if connect(arguments[1], int(arguments[2])) else 1
     if command == "forge":
         forge(*arguments[1:])
         return 0
+    if command == "fetch":
+        return fetch(arguments[1], int(arguments[2]), int(arguments[3]), arguments[4])
     try:
         address = resolve(arguments[1])
     except OSError:
         address = None
-    if command == "resolve":
-        return 0 if address else 2
-    if address is None:
-        return 2
-    return 0 if connect(address, int(arguments[2])) else 1
+    return 0 if address else 2
 
 
 if __name__ == "__main__":

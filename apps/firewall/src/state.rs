@@ -1,8 +1,7 @@
 //! The firewall's state, the same on every system: the rules and whether they are on, a remote
-//! change waiting for confirmation, what DNS answers showed, and Activity. An `Enforcer` makes the
+//! change waiting for confirmation, and Activity. An `Enforcer` makes the
 //! system hold the rules.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
@@ -13,13 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::activity::Activity;
 use crate::control::{Changed, Damage, Request, Response, Status};
 use palladium_firewall::contract::ActivityChange;
-use palladium_firewall::packet::Answer;
 use palladium_firewall::rules::{Network, Policy, Reason, Rules, same_app};
 
-/// How many resolved addresses the helper remembers.
-const MAX_RESOLVED: usize = 8192;
-/// Domain entries live at least this long, whatever the record's TTL.
-pub const MIN_TTL: u64 = 60;
 /// The tailnet's own addresses.
 pub const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
 
@@ -43,20 +37,10 @@ pub fn local_size(network: &Network) -> bool {
     network.prefix >= widest
 }
 
-/// An address a listed domain resolved to, with the seconds it stays valid.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resolved {
-    pub address: IpAddr,
-    pub domain: String,
-    pub seconds: u64,
-}
-
 /// What makes the system hold the rules.
 pub trait Enforcer {
     /// Replaces everything enforced. After an error the previous rules still hold.
-    fn load(&mut self, policy: &Policy, resolved: &[Resolved]) -> Result<(), String>;
-    /// Opens newly resolved addresses for the apps that list their names.
-    fn open(&mut self, policy: &Policy, resolved: &[Resolved]) -> Result<(), String>;
+    fn load(&mut self, policy: &Policy) -> Result<(), String>;
     /// Whether the system holds the rules of this policy right now.
     fn enforcing(&self, policy: &Policy) -> bool;
     /// How many programs it has told apart.
@@ -87,7 +71,6 @@ pub struct State<E> {
     dropped: bool,
     /// The rule document could not be read at the start; a saved change repairs it.
     damaged: Option<Damage>,
-    resolved: HashMap<(IpAddr, String), Instant>,
     pub enforcer: E,
     pub activity: Activity,
 }
@@ -208,7 +191,6 @@ impl<E: Enforcer> State<E> {
             pending: None,
             dropped: false,
             damaged,
-            resolved: HashMap::new(),
             enforcer,
             activity,
         };
@@ -241,22 +223,9 @@ impl<E: Enforcer> State<E> {
         Ok(())
     }
 
-    fn resolved(&self, now: Instant) -> Vec<Resolved> {
-        self.resolved
-            .iter()
-            .filter(|(_, expires)| **expires > now)
-            .map(|((address, domain), expires)| Resolved {
-                address: *address,
-                domain: domain.clone(),
-                seconds: expires.duration_since(now).as_secs(),
-            })
-            .collect()
-    }
-
-    /// Enforces the current policy with what the helper learned.
+    /// Enforces the current policy.
     pub fn load(&mut self) -> Result<(), String> {
-        let resolved = self.resolved(Instant::now());
-        self.enforcer.load(&self.policy, &resolved)
+        self.enforcer.load(&self.policy)
     }
 
     fn apply(&mut self, rules: Rules, on: bool) -> Result<(), String> {
@@ -442,55 +411,18 @@ impl<E: Enforcer> State<E> {
         }
     }
 
-    /// Remembers a DNS answer and opens its addresses for the apps that list the name.
-    pub fn learn(&mut self, answer: Answer) {
-        let now = Instant::now();
-        if self.resolved.len() + answer.addresses.len() > MAX_RESOLVED {
-            self.resolved.retain(|_, expires| *expires > now);
-            if self.resolved.len() + answer.addresses.len() > MAX_RESOLVED {
-                self.resolved.clear();
-            }
-        }
-        let mut entries = Vec::new();
-        for (address, ttl) in answer.addresses {
-            let seconds = u64::from(ttl).max(MIN_TTL);
-            self.resolved.insert(
-                (address, answer.name.clone()),
-                now + Duration::from_secs(seconds),
-            );
-            entries.push(Resolved {
-                address,
-                domain: answer.name.clone(),
-                seconds,
-            });
-        }
-        if self.enforcer.open(&self.policy, &entries).is_err() {
-            tracing::warn!("firewall.dns.add_failed");
-        }
-    }
-
-    /// The name an address was last known by.
-    pub fn domain(&self, address: IpAddr) -> Option<String> {
-        self.resolved
-            .iter()
-            .filter(|((known, _), expires)| *known == address && **expires > Instant::now())
-            .max_by_key(|(_, expires)| **expires)
-            .map(|((_, domain), _)| domain.clone())
-    }
-
     /// Notes a blocked attempt of the app at `index` in the policy.
-    pub fn blocked(&mut self, index: usize, destination: IpAddr, reason: Reason) {
-        let Some(app) = self.policy.apps.get(index).map(|app| app.app.clone()) else {
-            return;
-        };
-        let domain = self.domain(destination);
-        self.activity
-            .connection(&app, destination, domain, Some(reason));
-    }
-
-    pub fn forget_expired(&mut self) {
-        let now = Instant::now();
-        self.resolved.retain(|_, expires| *expires > now);
+    pub fn blocked(
+        &self,
+        index: usize,
+        destination: IpAddr,
+        domain: Option<String>,
+        reason: Reason,
+    ) {
+        if let Some(app) = self.policy.apps.get(index) {
+            self.activity
+                .connection(&app.app, destination, domain, Some(reason));
+        }
     }
 }
 
@@ -506,11 +438,8 @@ mod tests {
     }
 
     impl Enforcer for Kernel {
-        fn load(&mut self, policy: &Policy, _: &[Resolved]) -> Result<(), String> {
+        fn load(&mut self, policy: &Policy) -> Result<(), String> {
             self.loaded = Some(policy.apps.len());
-            Ok(())
-        }
-        fn open(&mut self, _: &Policy, _: &[Resolved]) -> Result<(), String> {
             Ok(())
         }
         fn enforcing(&self, policy: &Policy) -> bool {

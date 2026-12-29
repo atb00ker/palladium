@@ -26,6 +26,8 @@ const (
 	Block Mode = "block"
 	// Limit is Only These Sites.
 	Limit Mode = "limit"
+	// Except is Everything Except These Sites.
+	Except Mode = "except"
 )
 
 // Rules is the rule document as stored.
@@ -90,6 +92,20 @@ func (a *App) Lists(name string) bool {
 	return false
 }
 
+// NeedsFlowName reports whether a visible name can change the address-only decision.
+func (a *App) NeedsFlowName(destination netip.Addr) bool {
+	return (a.Mode == Limit || a.Mode == Except) && len(a.Domains) != 0 && !a.listsAddress(destination)
+}
+
+func (a *App) listsAddress(destination netip.Addr) bool {
+	for _, prefix := range a.Prefixes {
+		if prefix.Contains(destination) {
+			return true
+		}
+	}
+	return false
+}
+
 func covers(domain, name string) bool {
 	if name == domain {
 		return true
@@ -106,7 +122,7 @@ type Policy struct {
 }
 
 // Validate checks the document the way the Linux helper does: a valid app
-// name, one rule per app, sites only and always for Only These Sites, and
+// name, one rule per app, sites only and always for site modes, and
 // every site a domain name or a CIDR.
 func (r Rules) Validate() (*Policy, error) {
 	seen := make(map[string]bool, len(r.Apps))
@@ -122,11 +138,11 @@ func (r Rules) Validate() (*Policy, error) {
 		switch rule.Mode {
 		case Allow, Block:
 			if len(rule.Sites) > 0 {
-				return nil, fmt.Errorf("%s lists sites, which only Only These Sites uses", rule.App)
+				return nil, fmt.Errorf("%s lists sites without using Only These Sites or Everything Except These Sites", rule.App)
 			}
-		case Limit:
+		case Limit, Except:
 			if len(rule.Sites) == 0 {
-				return nil, fmt.Errorf("%s is set to Only These Sites but lists no sites", rule.App)
+				return nil, fmt.Errorf("%s defines a site rule but lists no sites", rule.App)
 			}
 		default:
 			return nil, fmt.Errorf("%s has the unknown mode %q", rule.App, rule.Mode)
@@ -298,6 +314,8 @@ const (
 	ReasonNetwork Reason = "network"
 	// ReasonSites is Only These Sites with a destination that is not listed.
 	ReasonSites Reason = "sites"
+	// ReasonExcept is Everything Except These Sites with a listed destination.
+	ReasonExcept Reason = "except"
 )
 
 // Exit says whether internet traffic uses the exit node: none off the
@@ -315,7 +333,7 @@ const (
 type Connection struct {
 	App         string     `json:"app,omitempty"`
 	Destination netip.Addr `json:"destination"`
-	Domain      string     `json:"domain,omitempty"`
+	Domain      string     `json:"domain,omitempty"` // A visible name observed on this flow.
 	Path        Path       `json:"path"`
 	Network     Medium     `json:"network,omitempty"`
 }
@@ -355,16 +373,14 @@ func (p *Policy) verdictFor(app *App, c Connection) Verdict {
 	switch app.Mode {
 	case Block:
 		return deny(ReasonApp)
-	case Limit:
-		for _, prefix := range app.Prefixes {
-			if prefix.Contains(c.Destination) {
-				return Verdict{Allow: true, Exit: exit}
-			}
+	case Limit, Except:
+		listed := app.listsAddress(c.Destination) || (c.Domain != "" && app.Lists(c.Domain))
+		if app.Mode == Limit && !listed {
+			return deny(ReasonSites)
 		}
-		if c.Domain != "" && app.Lists(c.Domain) {
-			return Verdict{Allow: true, Exit: exit}
+		if app.Mode == Except && listed {
+			return deny(ReasonExcept)
 		}
-		return deny(ReasonSites)
 	}
 	return Verdict{Allow: true, Exit: exit}
 }

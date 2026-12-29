@@ -816,3 +816,18 @@ func TestRuleChangeDuringDecision(t *testing.T) {
 		t.Errorf("the next packet did not use the new block rule: %v", got)
 	}
 }
+
+func TestUnimplementedSiteModeCannotBeSaved(t *testing.T) {
+	fw, err := New(t.TempDir(), &fakeHost{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+	before := string(fw.Rules())
+	if err := fw.SetRules([]byte(`{"apps":[{"app":"test.app","mode":"except","sites":["example.com"]}]}`)); err == nil {
+		t.Fatal("an Android rule with unavailable enforcement was accepted")
+	}
+	if got := string(fw.Rules()); got != before {
+		t.Fatalf("the rejected rule changed the Android policy: %s", got)
+	}
+}

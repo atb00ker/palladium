@@ -4,12 +4,14 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, send,
-    socket,
+    setsockopt, socket, sockopt::ReceiveTimeout,
 };
+use nix::sys::time::{TimeVal, TimeValLike};
 
 const QUEUE: u8 = 3;
 const LOG: u8 = 4;
@@ -28,8 +30,6 @@ const QUEUE_PACKET_HEADER: u16 = 1;
 const QUEUE_VERDICT_HEADER: u16 = 2;
 const QUEUE_PAYLOAD: u16 = 10;
 const QUEUE_UID: u16 = 16;
-/// Accept packets instead of dropping them when the queue is full.
-pub const FAIL_OPEN: u32 = 0x1;
 /// Report the socket owner's user and group.
 pub const OWNER: u32 = 0x8;
 
@@ -229,6 +229,16 @@ impl Queue {
 
     pub fn receive(&mut self) -> io::Result<Vec<Queued>> {
         packets(self.socket.receive()?)
+    }
+
+    pub fn timeout(&self, duration: Duration) -> io::Result<()> {
+        let micros = duration
+            .as_micros()
+            .try_into()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let value = TimeVal::microseconds(micros);
+        setsockopt(&self.socket.descriptor, ReceiveTimeout, &value)?;
+        Ok(())
     }
 
     pub fn verdict(&mut self, id: u32, accept: bool) -> io::Result<()> {

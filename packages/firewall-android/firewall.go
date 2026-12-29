@@ -234,7 +234,17 @@ func readRules(path string) (Rules, *Policy, error) {
 	if err != nil {
 		return Rules{}, nil, err
 	}
-	return ParseRules(data)
+	return androidRules(data)
+}
+
+// androidRules keeps the shared format available for validation without
+// installing a mode until the Android transport can enforce it.
+func androidRules(data []byte) (Rules, *Policy, error) {
+	rules, policy, err := ParseRules(data)
+	if err == nil && slices.ContainsFunc(rules.Apps, func(rule AppRule) bool { return rule.Mode == Except }) {
+		return Rules{}, nil, errors.New("Everything Except These Sites requires Android site filtering support")
+	}
+	return rules, policy, err
 }
 
 // StopForwarding releases protected sockets and cached decisions after the
@@ -334,7 +344,7 @@ func (f *Firewall) Rules() []byte {
 // SetRules validates a rule document, saves it, and applies it to new and
 // open flows. On an error the rules in force stay.
 func (f *Firewall) SetRules(data []byte) error {
-	rules, policy, err := ParseRules(data)
+	rules, policy, err := androidRules(data)
 	if err != nil {
 		return err
 	}

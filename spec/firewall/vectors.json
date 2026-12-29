@@ -18,6 +18,11 @@
         "mode": "limit",
         "sites": ["video.example.net"],
         "skip_exit": true
+      },
+      {
+        "app": "com.example.except",
+        "mode": "except",
+        "sites": ["example.com", "203.0.113.7", "100.64.0.1", "192.168.1.10"]
       }
     ]
   },
@@ -127,6 +132,82 @@
         "network": "wifi"
       },
       "expect": { "allow": true, "reason": null, "exit": "skip" }
+    },
+    {
+      "name": "Only These Sites denies a different name on the listed site's address",
+      "connection": {
+        "app": "org.mozilla.firefox",
+        "destination": "198.51.100.7",
+        "domain": "another.test",
+        "path": "internet"
+      },
+      "expect": { "allow": false, "reason": "sites", "exit": "use" }
+    },
+    {
+      "name": "Only These Sites denies an unknown name at the listed site's address",
+      "connection": {
+        "app": "org.mozilla.firefox",
+        "destination": "198.51.100.7",
+        "path": "internet"
+      },
+      "expect": { "allow": false, "reason": "sites", "exit": "use" }
+    },
+    {
+      "name": "Only These Sites allows an unknown name at an explicitly listed address",
+      "connection": {
+        "app": "org.mozilla.firefox",
+        "destination": "192.0.2.7",
+        "path": "internet"
+      },
+      "expect": { "allow": true, "reason": null, "exit": "use" }
+    },
+    {
+      "name": "Everything Except These Sites denies a listed name",
+      "connection": {
+        "app": "com.example.except",
+        "destination": "198.51.100.7",
+        "domain": "example.com",
+        "path": "internet"
+      },
+      "expect": { "allow": false, "reason": "except", "exit": "use" }
+    },
+    {
+      "name": "Everything Except These Sites allows a different name on the same address",
+      "connection": {
+        "app": "com.example.except",
+        "destination": "198.51.100.7",
+        "domain": "another.test",
+        "path": "internet"
+      },
+      "expect": { "allow": true, "reason": null, "exit": "use" }
+    },
+    {
+      "name": "Everything Except These Sites allows an unknown name at an unlisted address",
+      "connection": {
+        "app": "com.example.except",
+        "destination": "198.51.100.7",
+        "path": "internet"
+      },
+      "expect": { "allow": true, "reason": null, "exit": "use" }
+    },
+    {
+      "name": "Everything Except These Sites denies a listed address with an unknown name",
+      "connection": {
+        "app": "com.example.except",
+        "destination": "203.0.113.7",
+        "path": "internet"
+      },
+      "expect": { "allow": false, "reason": "except", "exit": "use" }
+    },
+    {
+      "name": "Everything Except These Sites keeps the LAN even when its address is listed",
+      "connection": { "app": "com.example.except", "destination": "192.168.1.10", "path": "lan" },
+      "expect": { "allow": true, "reason": null, "exit": "none" }
+    },
+    {
+      "name": "Everything Except These Sites keeps the tailnet even when its address is listed",
+      "connection": { "app": "com.example.except", "destination": "100.64.0.1", "path": "tailnet" },
+      "expect": { "allow": true, "reason": null, "exit": "none" }
     },
     {
       "name": "a network the app may not use (Android)",
