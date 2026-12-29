@@ -173,7 +173,7 @@ jobs:
       - name: Install native tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends apparmor dbus-daemon desktop-file-utils flatpak librsvg2-common libwebkit2gtk-4.1-dev musl-tools nftables openssl passt qemu-system-x86 rpm
+          sudo apt-get install -y --no-install-recommends acl apparmor dbus-daemon desktop-file-utils flatpak librsvg2-common libwebkit2gtk-4.1-dev musl-tools nftables openssl passt qemu-system-x86 rpm
 
       # Node builds the window and runs the boundaries script.
       - name: Setup pnpm

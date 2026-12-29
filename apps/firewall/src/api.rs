@@ -1,3 +1,5 @@
+pub mod history;
+
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -222,6 +224,9 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     let mut operations = vec!["capabilities", "open_session", "close_session"];
     if caller.scopes.contains(&Grant::StatusRead) {
         operations.push("status");
+    }
+    if caller.scopes.contains(&Grant::ActivityRead) {
+        operations.push("activity");
     }
     if caller.scopes.contains(&Grant::PolicyRead) {
         operations.extend(["workloads", "rules"]);

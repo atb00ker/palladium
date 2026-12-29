@@ -297,6 +297,15 @@ fn repeats(count: u64) -> String {
 
 /// Unix seconds as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn timestamp(seconds: u64) -> String {
+    utc_timestamp(seconds, ' ', " UTC")
+}
+
+#[cfg(target_os = "linux")]
+pub fn rfc3339_timestamp(seconds: u64) -> String {
+    utc_timestamp(seconds, 'T', "Z")
+}
+
+fn utc_timestamp(seconds: u64, separator: char, suffix: &str) -> String {
     let days = i64::try_from(seconds / 86_400).unwrap_or(0);
     let time = seconds % 86_400;
     // Howard Hinnant's civil-from-days.
@@ -315,7 +324,7 @@ pub fn timestamp(seconds: u64) -> String {
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        "{year:04}-{month:02}-{day:02}{separator}{:02}:{:02}:{:02}{suffix}",
         time / 3600,
         time % 3600 / 60,
         time % 60
@@ -329,6 +338,9 @@ mod tests {
     #[test]
     fn formats_timestamps() {
         assert_eq!(timestamp(0), "1970-01-01 00:00:00 UTC");
+        #[cfg(target_os = "linux")]
+        assert_eq!(rfc3339_timestamp(0), "1970-01-01T00:00:00Z");
+
         assert_eq!(timestamp(1_798_675_200 + 3_661), "2026-12-31 01:01:01 UTC");
         assert_eq!(timestamp(951_782_400), "2000-02-29 00:00:00 UTC");
     }

@@ -47,11 +47,53 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS events_recent ON events(kind, last DESC);
 ";
 
+#[cfg(target_os = "linux")]
+const EVENT_IDENTITIES: &str = "
+    CREATE TABLE IF NOT EXISTS event_id_sequence (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        last_id INTEGER NOT NULL,
+        deletions INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO event_id_sequence VALUES (1, 0, 0);
+    CREATE TABLE IF NOT EXISTS event_ids (
+        kind INTEGER NOT NULL,
+        app TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        id INTEGER NOT NULL,
+        PRIMARY KEY (kind, app, destination, detail)
+    ) WITHOUT ROWID;
+    INSERT INTO event_ids
+        SELECT e.kind, e.app, e.destination, e.detail,
+               (SELECT last_id FROM event_id_sequence) +
+                   row_number() OVER (ORDER BY e.kind, e.app, e.destination, e.detail)
+        FROM events AS e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM event_ids AS ids WHERE
+                (ids.kind, ids.app, ids.destination, ids.detail) =
+                (e.kind, e.app, e.destination, e.detail)
+        );
+    UPDATE event_id_sequence
+        SET last_id = max(last_id, coalesce((SELECT max(id) FROM event_ids), 0));
+    CREATE TRIGGER IF NOT EXISTS assign_event_id AFTER INSERT ON events BEGIN
+        UPDATE event_id_sequence SET last_id = last_id + 1;
+        INSERT INTO event_ids VALUES (
+            new.kind, new.app, new.destination, new.detail,
+            (SELECT last_id FROM event_id_sequence)
+        );
+    END;
+    CREATE TRIGGER IF NOT EXISTS remove_event_id AFTER DELETE ON events BEGIN
+        UPDATE event_id_sequence SET deletions = deletions + 1;
+        DELETE FROM event_ids WHERE (kind, app, destination, detail) =
+            (old.kind, old.app, old.destination, old.detail);
+    END;
+";
+
 #[derive(Clone, Debug)]
 pub struct Activity {
     important: SyncSender<Stamped>,
     allowed: SyncSender<Stamped>,
-    commands: SyncSender<(Command, SyncSender<Result<View, String>>)>,
+    commands: SyncSender<Command>,
     generation: Arc<AtomicU64>,
     settings: Arc<Mutex<ActivitySettings>>,
     directory: PathBuf,
@@ -77,9 +119,34 @@ enum Event {
     Change(ActivityChange, u64),
 }
 
+type Reply<T> = SyncSender<Result<T, String>>;
+
 enum Command {
-    List(ActivityFilter),
-    Clear,
+    List(ActivityFilter, Reply<View>),
+    Clear(Reply<View>),
+    #[cfg(target_os = "linux")]
+    History(ActivityFilter, bool, Reply<HistorySnapshot>),
+    #[cfg(target_os = "linux")]
+    HistoryMark(Reply<HistoryMark>),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryMark {
+    pub generation: u64,
+    pub deletions: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub struct HistoricalEntry {
+    pub id: u64,
+    pub entry: ActivityEntry,
+}
+
+#[cfg(target_os = "linux")]
+pub struct HistorySnapshot {
+    pub mark: HistoryMark,
+    pub rows: Vec<HistoricalEntry>,
 }
 
 impl Activity {
@@ -150,14 +217,23 @@ impl Activity {
     }
 
     pub fn list(&self, filter: ActivityFilter) -> Result<View, String> {
-        if filter
-            .search
-            .as_ref()
-            .is_some_and(|search| search.len() > 256)
-        {
-            return Err("Use fewer than 257 bytes to filter firewall activity.".into());
-        }
-        self.request(Command::List(filter))
+        validate_filter(&filter)?;
+        self.request(|reply| Command::List(filter, reply))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn history(
+        &self,
+        filter: ActivityFilter,
+        destinations: bool,
+    ) -> Result<HistorySnapshot, String> {
+        validate_filter(&filter)?;
+        self.request(|reply| Command::History(filter, destinations, reply))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn history_mark(&self) -> Result<HistoryMark, String> {
+        self.request(Command::HistoryMark)
     }
 
     pub fn set_settings(&self, settings: ActivitySettings) -> Result<(), String> {
@@ -173,15 +249,26 @@ impl Activity {
         self.request(Command::Clear)
     }
 
-    fn request(&self, command: Command) -> Result<View, String> {
+    fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, String> {
         let (reply, result) = mpsc::sync_channel(1);
         self.commands
-            .try_send((command, reply))
+            .try_send(command(reply))
             .map_err(|_| UNAVAILABLE.to_owned())?;
         result
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| UNAVAILABLE.to_owned())?
     }
+}
+
+fn validate_filter(filter: &ActivityFilter) -> Result<(), String> {
+    if filter
+        .search
+        .as_ref()
+        .is_some_and(|search| search.len() > 256)
+    {
+        return Err("Use fewer than 257 bytes to filter firewall activity.".into());
+    }
+    Ok(())
 }
 
 pub fn settings_from(directory: &Path) -> ActivitySettings {
@@ -246,7 +333,7 @@ impl Worker {
         mut self,
         important: &Receiver<Stamped>,
         allowed: &Receiver<Stamped>,
-        commands: &Receiver<(Command, SyncSender<Result<View, String>>)>,
+        commands: &Receiver<Command>,
     ) {
         let mut last_trim = std::time::Instant::now();
         loop {
@@ -264,37 +351,87 @@ impl Worker {
                 last_trim = std::time::Instant::now();
             }
             match commands.recv_timeout(POLL) {
-                Ok((command, reply)) => {
-                    let _ = reply.send(self.command(command));
-                }
+                Ok(command) => self.command(command),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
         }
     }
 
-    fn command(&mut self, command: Command) -> Result<View, String> {
-        let filter = match command {
-            Command::List(filter) => filter,
-            Command::Clear => {
-                self.use_db(|db| {
-                    db.execute_batch("DELETE FROM events;")?;
-                    Ok(())
-                })?;
-                self.generation.fetch_add(1, Ordering::AcqRel);
-                ActivityFilter::default()
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::List(filter, reply) => {
+                let _ = reply.send(self.recent(&filter));
             }
-        };
+            Command::Clear(reply) => {
+                let result = self
+                    .use_db(|db| {
+                        db.execute_batch("DELETE FROM events;")?;
+                        Ok(())
+                    })
+                    .and_then(|()| {
+                        self.generation.fetch_add(1, Ordering::AcqRel);
+                        self.recent(&ActivityFilter::default())
+                    });
+                let _ = reply.send(result);
+            }
+            #[cfg(target_os = "linux")]
+            Command::History(filter, destinations, reply) => {
+                let _ = reply.send(self.history(&filter, destinations));
+            }
+            #[cfg(target_os = "linux")]
+            Command::HistoryMark(reply) => {
+                let _ = reply.send(self.history_mark());
+            }
+        }
+    }
 
+    fn recent(&mut self, filter: &ActivityFilter) -> Result<View, String> {
         let settings = self.settings();
         let entries = self.use_db(|db| {
             trim(db, settings, unix_now())?;
-            list(db, &filter)
+            list(db, filter)
         })?;
         Ok(View {
             entries,
             settings,
             recovered: self.recovered,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn history(
+        &mut self,
+        filter: &ActivityFilter,
+        destinations: bool,
+    ) -> Result<HistorySnapshot, String> {
+        let settings = self.settings();
+        let (rows, deletions) = self.use_db(|db| {
+            trim(db, settings, unix_now())?;
+            Ok((
+                history_rows(db, filter, destinations)?,
+                history_deletions(db)?,
+            ))
+        })?;
+        Ok(HistorySnapshot {
+            mark: HistoryMark {
+                generation: self.generation.load(Ordering::Acquire),
+                deletions,
+            },
+            rows,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn history_mark(&mut self) -> Result<HistoryMark, String> {
+        let settings = self.settings();
+        let deletions = self.use_db(|db| {
+            trim(db, settings, unix_now())?;
+            history_deletions(db)
+        })?;
+        Ok(HistoryMark {
+            generation: self.generation.load(Ordering::Acquire),
+            deletions,
         })
     }
 
@@ -317,6 +454,7 @@ impl Worker {
                         Err(_) => return Err(UNAVAILABLE.to_owned()),
                     }
                     self.recovered = true;
+                    self.generation.fetch_add(1, Ordering::AcqRel);
                     self.database = self.open_database(&path).ok();
                 }
                 Err(_) => return Err(UNAVAILABLE.into()),
@@ -386,6 +524,12 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
         ));
     }
     db.execute_batch(SCHEMA)?;
+    #[cfg(target_os = "linux")]
+    {
+        let migration = db.unchecked_transaction()?;
+        migration.execute_batch(EVENT_IDENTITIES)?;
+        migration.commit()?;
+    }
     Ok(db)
 }
 
@@ -518,46 +662,85 @@ fn list(db: &Connection, filter: &ActivityFilter) -> rusqlite::Result<Vec<Activi
             instr(lower(coalesce(domain, '')), lower(?2)) OR instr(detail, lower(?2)))
          ORDER BY last DESC, kind DESC, app, destination, detail LIMIT 512",
     )?;
-    let records = query.query_map(params![filter.kind.map(kind_id), filter.search], |row| {
-        let kind: i64 = row.get(0)?;
-        let detail: String = row.get(3)?;
-        let count = number(row, 5)?;
-        let first = number(row, 6)?;
-        let last = number(row, 7)?;
-        if kind == kind_id(ActivityKind::Change) {
-            return Ok(ActivityEntry::Change {
-                change: from_name(detail)?,
-                count,
-                first,
-                last,
-            });
-        }
-        let connection = ConnectionEntry {
-            app: row.get(1)?,
-            destination: row
-                .get::<_, String>(2)?
-                .parse()
-                .map_err(|_| Error::InvalidQuery)?,
-            domain: row.get(4)?,
+    let records = query.query_map(params![filter.kind.map(kind_id), filter.search], read_entry)?;
+    records.collect()
+}
+
+#[cfg(target_os = "linux")]
+fn history_deletions(db: &Connection) -> rusqlite::Result<u64> {
+    db.query_row("SELECT deletions FROM event_id_sequence", [], |row| {
+        number(row, 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn history_rows(
+    db: &Connection,
+    filter: &ActivityFilter,
+    destinations: bool,
+) -> rusqlite::Result<Vec<HistoricalEntry>> {
+    let mut query = db.prepare_cached(
+        "SELECT e.kind, e.app, e.destination, e.detail, e.domain, e.count, e.first, e.last, ids.id
+         FROM events AS e INNER JOIN event_ids AS ids ON
+            (ids.kind, ids.app, ids.destination, ids.detail) =
+            (e.kind, e.app, e.destination, e.detail)
+         WHERE (?1 IS NULL OR e.kind = ?1) AND (?2 IS NULL OR
+            instr(lower(e.app), lower(?2)) OR
+            (e.kind = 2 AND instr(e.detail, lower(?2))) OR
+            (?3 AND (instr(e.destination, ?2) OR
+                instr(lower(coalesce(e.domain, '')), lower(?2)) OR instr(e.detail, lower(?2)))))
+         ORDER BY e.last DESC, e.kind DESC, e.app, e.destination, e.detail",
+    )?;
+    let records = query.query_map(
+        params![filter.kind.map(kind_id), filter.search, destinations],
+        |row| {
+            Ok(HistoricalEntry {
+                id: number(row, 8)?,
+                entry: read_entry(row)?,
+            })
+        },
+    )?;
+    records.collect()
+}
+
+fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityEntry> {
+    let kind: i64 = row.get(0)?;
+    let detail: String = row.get(3)?;
+    let count = number(row, 5)?;
+    let first = number(row, 6)?;
+    let last = number(row, 7)?;
+    if kind == kind_id(ActivityKind::Change) {
+        return Ok(ActivityEntry::Change {
+            change: from_name(detail)?,
             count,
             first,
             last,
-        };
-        if kind == kind_id(ActivityKind::Allowed) {
-            Ok(ActivityEntry::Allowed { connection })
-        } else {
-            Ok(ActivityEntry::Blocked {
-                connection,
-                reason: from_name(
-                    detail
-                        .split_once(':')
-                        .map_or(detail.as_str(), |(reason, _)| reason)
-                        .to_owned(),
-                )?,
-            })
-        }
-    })?;
-    records.collect()
+        });
+    }
+    let connection = ConnectionEntry {
+        app: row.get(1)?,
+        destination: row
+            .get::<_, String>(2)?
+            .parse()
+            .map_err(|_| Error::InvalidQuery)?,
+        domain: row.get(4)?,
+        count,
+        first,
+        last,
+    };
+    if kind == kind_id(ActivityKind::Allowed) {
+        Ok(ActivityEntry::Allowed { connection })
+    } else {
+        Ok(ActivityEntry::Blocked {
+            connection,
+            reason: from_name(
+                detail
+                    .split_once(':')
+                    .map_or(detail.as_str(), |(reason, _)| reason)
+                    .to_owned(),
+            )?,
+        })
+    }
 }
 
 fn from_name<T: serde::de::DeserializeOwned>(name: String) -> rusqlite::Result<T> {
@@ -593,6 +776,88 @@ mod tests {
     fn display_text_replaces_controls_without_exceeding_the_byte_limit() {
         assert_eq!(display_text("/app/\u{1b}[1m", 256), "/app/�[1m");
         assert_eq!(display_text("a\u{1b}\u{1b}", 4), "a�");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_event_ids_survive_folding_and_never_repeat_after_deletion() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(DATABASE);
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy.execute_batch(SCHEMA).unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO events VALUES (0, 'test.one', '192.0.2.1', ':example.test', 'example.test', 1, 100, 100)",
+                    [],
+                )
+                .unwrap();
+        }
+        let mut db = open(&path).unwrap();
+        let id = |db: &Connection| {
+            db.query_row("SELECT id FROM event_ids", [], |row| number(row, 0))
+                .unwrap()
+        };
+        let original = id(&db);
+        let event = || Event::Allowed(entry("test.one", "192.0.2.1".parse().unwrap(), 101));
+        store(
+            &mut db,
+            vec![event()],
+            ActivitySettings::default(),
+            101,
+            false,
+        )
+        .unwrap();
+        assert_eq!(id(&db), original);
+        let repeats: u32 = db
+            .query_row("SELECT count FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(repeats, 2);
+        db.execute_batch("DELETE FROM events;").unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM event_ids", [], |row| row
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        store(
+            &mut db,
+            vec![event()],
+            ActivitySettings::default(),
+            102,
+            false,
+        )
+        .unwrap();
+        assert!(id(&db) > original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_reads_all_retained_activity_without_searching_redacted_addresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = open(&directory.path().join(DATABASE)).unwrap();
+        let events = (0..600)
+            .map(|index| {
+                Event::Allowed(entry(
+                    &format!("test.application{index}"),
+                    "192.0.2.1".parse().unwrap(),
+                    100,
+                ))
+            })
+            .collect();
+        store(&mut db, events, ActivitySettings::default(), 4000, false).unwrap();
+        let all = ActivityFilter::default();
+        assert_eq!(list(&db, &all).unwrap().len(), 512);
+        assert_eq!(history_rows(&db, &all, false).unwrap().len(), 600);
+        let hidden = ActivityFilter {
+            search: Some("192.0.2.1".into()),
+            ..ActivityFilter::default()
+        };
+        assert!(history_rows(&db, &hidden, false).unwrap().is_empty());
+        assert_eq!(history_rows(&db, &hidden, true).unwrap().len(), 600);
+        trim(&db, ActivitySettings::default(), 700_000).unwrap();
+        assert!(history_rows(&db, &all, false).unwrap().is_empty());
+        assert_eq!(history_deletions(&db).unwrap(), 600);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::{Gid, Group, Uid, User, getgrouplist};
+use serde_json::Value;
 
 use crate::apps::{self, Cgroup, Processes};
 use crate::control::{self, Incoming, Response};
@@ -30,7 +31,7 @@ use crate::site::{self, SiteFlow};
 use crate::state::{self, Enforcer, Routes, State, lock};
 use crate::system;
 use crate::{activity, api};
-use palladium_firewall::contract::v2::{self, ErrorCode, Grant};
+use palladium_firewall::contract::v2::{self, ErrorCode, Grant, Operation};
 use palladium_firewall::contract::{ActivityChange, ActivityFilter, Request};
 use palladium_firewall::packet::{self, Flow, Tcp};
 use palladium_firewall::rules::{Mode, Policy, Reason};
@@ -419,6 +420,7 @@ pub fn run(options: Options) -> Result<(), String> {
     grants.refresh(|uid| authorized(uid, group));
     let grants = Arc::new(Mutex::new(grants));
     let sessions = Arc::new(Mutex::new(Sessions::default()));
+    let history = Arc::new(Mutex::new(api::history::History::default()));
     let state = State::open(options.firewall, nftables)?;
     let shared: Shared = Arc::new(Mutex::new(state));
 
@@ -469,6 +471,7 @@ pub fn run(options: Options) -> Result<(), String> {
         let activity_controls = Arc::clone(&activity_controls);
         let grants = Arc::clone(&grants);
         let sessions = Arc::clone(&sessions);
+        let history = Arc::clone(&history);
         if thread::Builder::new()
             .spawn(move || {
                 serve(
@@ -477,6 +480,7 @@ pub fn run(options: Options) -> Result<(), String> {
                     group,
                     &grants,
                     &sessions,
+                    &history,
                     &activity_controls,
                 );
                 in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -971,6 +975,7 @@ fn serve(
     group: Option<Gid>,
     grants: &Mutex<Store>,
     sessions: &Mutex<Sessions>,
+    history: &Mutex<api::history::History>,
     activity_controls: &Mutex<()>,
 ) {
     let timeout = Duration::from_secs(10);
@@ -989,17 +994,65 @@ fn serve(
     } else {
         store.grants_for(uid).cloned().unwrap_or_default()
     };
+    let owner = Principal {
+        uid,
+        grant_generation: (!administrator).then_some(generation),
+    };
     match request {
+        Ok(Incoming::Versioned(Ok(v2::Request {
+            operation:
+                Operation::Activity {
+                    filter,
+                    before,
+                    limit,
+                },
+            session,
+            ..
+        }))) => {
+            drop(store);
+            let session_live = |token: &str| {
+                sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .valid_for(token, owner, Instant::now())
+            };
+            let response = match session.as_deref() {
+                Some(token) if scopes.contains(&Grant::ActivityRead) && session_live(token) => {
+                    let access = api::history::Access {
+                        owner,
+                        session: token,
+                        filter,
+                        destinations: scopes.contains(&Grant::DestinationsRead),
+                    };
+                    let response = serve_history(shared, history, access, before.as_deref(), limit);
+                    let current = refresh_grants(grants, group);
+                    let authorized_now = if administrator {
+                        authorized(uid, group)
+                    } else {
+                        current.generation() == generation && current.current_on_disk()
+                    };
+                    if authorized_now && session_live(token) {
+                        response
+                    } else {
+                        v2::Reply::failure(
+                            ErrorCode::PermissionDenied,
+                            "Activity permissions changed. Open a new authorized session.",
+                        )
+                    }
+                }
+                _ => v2::Reply::failure(
+                    ErrorCode::PermissionDenied,
+                    "Activity read access and an authorized session are required.",
+                ),
+            };
+            let _ = control::write_versioned_response(stream, &response);
+        }
         Ok(Incoming::Versioned(request)) => {
             let response = match request {
                 Ok(request) if !scopes.is_empty() => {
                     let mut sessions = sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let owner = Principal {
-                        uid,
-                        grant_generation: (!administrator).then_some(generation),
-                    };
                     let caller = api::Caller {
                         scopes: &scopes,
                         generation,
@@ -1060,6 +1113,26 @@ fn serve(
             };
             let _ = control::write_response(stream, &response);
         }
+    }
+}
+
+fn serve_history(
+    shared: &Shared,
+    history: &Mutex<api::history::History>,
+    access: api::history::Access<'_>,
+    before: Option<&str>,
+    limit: Option<u16>,
+) -> v2::Reply<Value> {
+    let (activity, epoch) = {
+        let state = lock(shared);
+        (state.activity.clone(), state.api_epoch().to_owned())
+    };
+    let mut history = history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match history.read(&activity, &epoch, access, before, limit) {
+        Ok(result) => v2::Reply::success(result),
+        Err(error) => v2::Reply::failure(error.code, error.message),
     }
 }
 
