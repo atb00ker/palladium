@@ -128,6 +128,7 @@ public final class VpnProbe {
             BySelector rollback = By.text("Review restore").pkg(PACKAGE);
             scrollTo(rollback);
             click(rollback);
+            assertNotNull("The restore preview should be visible", find("Restore previous rules"));
             screenshot("rollback");
             click("Restore previous rules");
             assertEquals("Restore should apply the original policy", 1, savedPolicyVersion());
@@ -214,7 +215,7 @@ public final class VpnProbe {
         click("Firewall");
         openFixtureRuleEditor();
         assertEquals("The fixture app must start with its saved site rule", "limit", savedFixtureMode());
-        clickVisibleRuleControl("Block Everything");
+        clickVisibleRuleControl(By.text("Block Everything").pkg(PACKAGE), "Block Everything");
         clickRuleSave();
         assertTrue("Saving the rule should return to Palladium's Firewall screen", awaitFirewallScreen());
         assertEquals("The fixture app must have its saved block rule", "block", savedFixtureMode());
@@ -408,7 +409,7 @@ public final class VpnProbe {
     private void removeFixtureRule() throws IOException, JSONException {
         assertEquals("The fixture app must still have its saved block rule", "block", savedFixtureMode());
         dismissKeyboard();
-        clickVisibleRuleControl("Remove Rule");
+        clickVisibleRuleControl(By.res("app-rule-remove").pkg(PACKAGE).clickable(true).enabled(true), "Remove Rule");
         assertTrue("Removing the rule should return to Palladium's Firewall screen", awaitFirewallScreen());
         assertNull("The saved rules must no longer contain the fixture app", savedFixtureMode());
     }
@@ -433,13 +434,12 @@ public final class VpnProbe {
             device.wait(Until.findObject(appBlock), 15_000));
     }
 
-    private void clickVisibleRuleControl(String label) {
-        BySelector selector = By.text(label).pkg(PACKAGE);
+    private void clickVisibleRuleControl(BySelector selector, String label) {
         int inset = Math.round(24 * InstrumentationRegistry.getInstrumentation()
             .getTargetContext().getResources().getDisplayMetrics().density);
         for (int attempt = 0; attempt < 5; attempt++) {
             try {
-                UiObject2 button = device.findObject(selector);
+                UiObject2 button = device.wait(Until.findObject(selector), 1_000);
                 if (button != null && !button.isClickable()) button = button.getParent();
                 if (button != null && button.isClickable() && button.isEnabled()
                         && fullyVisible(button, inset)) {
