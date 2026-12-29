@@ -1,0 +1,365 @@
+{
+  "rules": {
+    "version": 2,
+    "apps": [
+      {"app": "all", "mode": "allow", "skip_exit": true},
+      {"app": "blocked", "mode": "block", "networks": {"wifi": true, "mobile": false}},
+      {"app": "both", "mode": "limit", "sites": ["10.40.0.0/16", "fd00:40::5", "169.254.10.8", "100.72.0.0/16", "1.1.1.1", "2606:4700:4710::/48", "peer.example"], "skip_exit": true},
+      {"app": "private", "mode": "limit", "sites": ["172.18.1.20", "fd00:18::/0064"]},
+      {"app": "public", "mode": "limit", "sites": ["9.9.9.9", "2620:fe::fe"]},
+      {"app": "except", "mode": "except", "sites": ["192.168.10.0/24", "fd00:10::/64", "fe80::5", "fd7a:115c:a1e0::/48", "9.9.9.9", "2606:4700:4700::1111", "denied.example"], "networks": {"wifi": false, "mobile": true}},
+      {"app": "wifi", "mode": "allow", "networks": {"wifi": true, "mobile": false}},
+      {"app": "mobile", "mode": "limit", "sites": ["100.72.1.10"], "networks": {"wifi": false, "mobile": true}}
+    ]
+  },
+  "cases": [
+    {
+      "name": "Allow Everything permits private IPv4",
+      "connection": {"destination": "10.40.0.1", "path": "lan", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "none"}
+    },
+    {
+      "name": "Allow Everything permits IPv6 link-local",
+      "connection": {"destination": "fe80::1", "path": "link_local", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "none"}
+    },
+    {
+      "name": "Allow Everything permits a VPN peer",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "none"}
+    },
+    {
+      "name": "Allow Everything permits application DNS",
+      "connection": {"destination": "1.1.1.1", "path": "dns", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "none"}
+    },
+    {
+      "name": "Allow Everything permits public IPv4",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "skip"}
+    },
+    {
+      "name": "Allow Everything permits public IPv6",
+      "connection": {"destination": "2606:4700:4700::1111", "path": "internet", "app": "all"},
+      "expect": {"allow": true, "reason": null, "exit": "skip"}
+    },
+    {
+      "name": "Block Everything denies private IPv6",
+      "connection": {"destination": "fd00:40::5", "path": "lan", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "none"}
+    },
+    {
+      "name": "Block Everything denies IPv4 link-local",
+      "connection": {"destination": "169.254.10.8", "path": "link_local", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "none"}
+    },
+    {
+      "name": "Block Everything denies a VPN peer",
+      "connection": {"destination": "fd7a:115c:a1e0::5", "path": "tailnet", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "none"}
+    },
+    {
+      "name": "Block Everything denies application DNS",
+      "connection": {"destination": "1.1.1.1", "path": "dns", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "none"}
+    },
+    {
+      "name": "Block Everything denies public IPv4",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "use"}
+    },
+    {
+      "name": "Block Everything denies public IPv6",
+      "connection": {"destination": "2606:4700:4700::1111", "path": "internet", "app": "blocked"},
+      "expect": {"allow": false, "reason": "app", "exit": "use"}
+    },
+    {
+      "name": "Only These Sites grants a private IPv4 range",
+      "connection": {"destination": "10.40.2.3", "path": "lan", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites grants a private IPv6 address",
+      "connection": {"destination": "fd00:40::5", "path": "lan", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites grants an explicit IPv4 link-local peer",
+      "connection": {"destination": "169.254.10.8", "path": "link_local", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites grants a visible subdomain on IPv6 link-local",
+      "connection": {"destination": "fe80::8", "path": "link_local", "app": "both", "domain": "Device.Peer.Example."},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites grants a VPN peer by CIDR",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "The same allowed peer via another route keeps the site decision and skips exit",
+      "connection": {"destination": "100.72.1.10", "path": "internet", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "skip", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites denies an unlisted VPN address",
+      "connection": {"destination": "100.73.1.10", "path": "tailnet", "app": "both"},
+      "expect": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"}
+    },
+    {
+      "name": "The same denied peer via another route keeps the site decision and skips exit",
+      "connection": {"destination": "100.73.1.10", "path": "internet", "app": "both"},
+      "expect": {"allow": false, "reason": "sites", "exit": "skip", "destination_match": "unresolved"}
+    },
+    {
+      "name": "Only These Sites grants an explicit application DNS resolver",
+      "connection": {"destination": "1.1.1.1", "path": "dns", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites denies an unlisted application DNS resolver",
+      "connection": {"destination": "9.9.9.9", "path": "dns", "app": "both"},
+      "expect": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"}
+    },
+    {
+      "name": "Only These Sites grants a public IPv6 range",
+      "connection": {"destination": "2606:4700:4710:1::1", "path": "internet", "app": "both"},
+      "expect": {"allow": true, "reason": null, "exit": "skip", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites grants a public IPv4 peer by its visible name",
+      "connection": {"destination": "93.184.215.14", "path": "internet", "app": "both", "domain": "peer.example"},
+      "expect": {"allow": true, "reason": null, "exit": "skip", "destination_match": "listed"}
+    },
+    {
+      "name": "Only These Sites denies a different visible name on the same address",
+      "connection": {"destination": "93.184.215.14", "path": "internet", "app": "both", "domain": "badpeer.example"},
+      "expect": {"allow": false, "reason": "sites", "exit": "skip", "destination_match": "unmatched"}
+    },
+    {
+      "name": "Only These Sites denies an unknown name on the same address",
+      "connection": {"destination": "93.184.215.14", "path": "internet", "app": "both"},
+      "expect": {"allow": false, "reason": "sites", "exit": "skip", "destination_match": "unresolved"}
+    },
+    {
+      "name": "An unusable observed peer name is unresolved",
+      "connection": {"destination": "93.184.215.14", "path": "internet", "app": "both", "domain": "*.peer.example"},
+      "expect": {"allow": false, "reason": "sites", "exit": "skip", "destination_match": "unresolved"}
+    },
+    {
+      "name": "An explicit address wins even when the flow name is unlisted",
+      "connection": {"destination": "10.40.2.3", "path": "lan", "app": "both", "domain": "other.example"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "A private-only rule permits listed private IPv6",
+      "connection": {"destination": "fd00:18::10", "path": "lan", "app": "private"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "A private-only rule denies unlisted public IPv4",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "private"},
+      "expect": {"allow": false, "reason": "sites", "exit": "use", "destination_match": "unmatched"}
+    },
+    {
+      "name": "A public-only rule permits listed public IPv4",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "public"},
+      "expect": {"allow": true, "reason": null, "exit": "use", "destination_match": "listed"}
+    },
+    {
+      "name": "A public-only rule denies unlisted private IPv4",
+      "connection": {"destination": "172.18.1.20", "path": "lan", "app": "public"},
+      "expect": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unmatched"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed private IPv4 range",
+      "connection": {"destination": "192.168.10.7", "path": "lan", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed private IPv6 range",
+      "connection": {"destination": "fd00:10::7", "path": "lan", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed IPv6 link-local peer",
+      "connection": {"destination": "fe80::5", "path": "link_local", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed VPN range",
+      "connection": {"destination": "fd7a:115c:a1e0::7", "path": "tailnet", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed application DNS resolver",
+      "connection": {"destination": "9.9.9.9", "path": "dns", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed public IPv4 address",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "use", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a listed public IPv6 address",
+      "connection": {"destination": "2606:4700:4700::1111", "path": "internet", "app": "except"},
+      "expect": {"allow": false, "reason": "except", "exit": "use", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites denies a visible VPN subdomain",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "except", "domain": "sub.denied.example"},
+      "expect": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "Everything Except These Sites permits another visible name on the same VPN peer",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "except", "domain": "other.example"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "unmatched"}
+    },
+    {
+      "name": "Everything Except These Sites permits an unlisted VPN address with no visible name",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "except"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "unresolved"}
+    },
+    {
+      "name": "Medium restriction wins over Allow Everything on LAN",
+      "connection": {"destination": "10.40.2.3", "path": "lan", "app": "wifi", "network": "mobile"},
+      "expect": {"allow": false, "reason": "network", "exit": "none"}
+    },
+    {
+      "name": "Medium restriction wins over Block Everything for DNS",
+      "connection": {"destination": "1.1.1.1", "path": "dns", "app": "blocked", "network": "mobile"},
+      "expect": {"allow": false, "reason": "network", "exit": "none"}
+    },
+    {
+      "name": "Medium restriction wins over a listed peer in Only These Sites",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "mobile", "network": "wifi"},
+      "expect": {"allow": false, "reason": "network", "exit": "none"}
+    },
+    {
+      "name": "Medium restriction wins over a listed peer in Everything Except These Sites",
+      "connection": {"destination": "fe80::5", "path": "link_local", "app": "except", "network": "wifi"},
+      "expect": {"allow": false, "reason": "network", "exit": "none"}
+    },
+    {
+      "name": "An allowed medium still evaluates Only These Sites",
+      "connection": {"destination": "100.72.1.10", "path": "tailnet", "app": "mobile", "network": "mobile"},
+      "expect": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+    },
+    {
+      "name": "An unmatched workload can use LAN",
+      "connection": {"destination": "10.40.2.3", "path": "lan", "app": "another.workload"},
+      "expect": {"allow": true, "reason": null, "exit": "none"}
+    },
+    {
+      "name": "An unmatched workload can use the default public route",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "another.workload"},
+      "expect": {"allow": true, "reason": null, "exit": "use"}
+    },
+    {
+      "name": "A disabled firewall ignores an existing private block",
+      "connection": {"destination": "10.40.2.3", "path": "lan", "app": "blocked"},
+      "expect": {"allow": true, "reason": null, "exit": "none"},
+      "disabled": true
+    },
+    {
+      "name": "A disabled firewall ignores an existing public block",
+      "connection": {"destination": "9.9.9.9", "path": "internet", "app": "blocked"},
+      "expect": {"allow": true, "reason": null, "exit": "use"},
+      "disabled": true
+    }
+  ],
+  "migration": {
+    "legacy": {
+      "apps": [
+        {"app": "work", "mode": "limit", "sites": ["CORP.Example.", "203.0.113.9"], "networks": {"wifi": true, "mobile": false}, "skip_exit": true},
+        {"app": "sealed", "mode": "block"},
+        {"app": "isolated", "mode": "except", "sites": ["10.20.30.40"]}
+      ]
+    },
+    "retained": {
+      "version": 2,
+      "apps": [
+        {"app": "work", "mode": "limit", "sites": ["CORP.Example.", "203.0.113.9", "10.20.30.40", "fd00:53::1"], "networks": {"wifi": true, "mobile": false}, "skip_exit": true},
+        {"app": "sealed", "mode": "block"},
+        {"app": "isolated", "mode": "except", "sites": ["10.20.30.40"]}
+      ]
+    },
+    "cases": [
+      {
+        "name": "A private service needs an explicit grant after upgrade",
+        "connection": {"destination": "10.20.30.40", "path": "lan", "app": "work"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"},
+        "retained": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+      },
+      {
+        "name": "A local resolver needs an explicit grant after upgrade",
+        "connection": {"destination": "fd00:53::1", "path": "dns", "app": "work"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"},
+        "retained": {"allow": true, "reason": null, "exit": "none", "destination_match": "listed"}
+      },
+      {
+        "name": "An added host grant does not open its subnet",
+        "connection": {"destination": "10.20.30.41", "path": "lan", "app": "work"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"},
+        "retained": {"allow": false, "reason": "sites", "exit": "none", "destination_match": "unresolved"}
+      },
+      {
+        "name": "An existing public matching address survives upgrade",
+        "connection": {"destination": "203.0.113.9", "path": "internet", "app": "work"},
+        "legacy": {"allow": true, "reason": null, "exit": "skip"},
+        "candidate": {"allow": true, "reason": null, "exit": "skip", "destination_match": "listed"},
+        "retained": {"allow": true, "reason": null, "exit": "skip", "destination_match": "listed"}
+      },
+      {
+        "name": "Network restrictions also apply to private endpoints",
+        "connection": {"destination": "10.20.30.40", "path": "lan", "app": "work", "network": "mobile"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "network", "exit": "none"},
+        "retained": {"allow": false, "reason": "network", "exit": "none"}
+      },
+      {
+        "name": "A blocked workload loses its private VPN bypass",
+        "connection": {"destination": "fd7a:115c:a1e0::5", "path": "tailnet", "app": "sealed"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "app", "exit": "none"},
+        "retained": {"allow": false, "reason": "app", "exit": "none"}
+      },
+      {
+        "name": "A private address on the denial list becomes blocked",
+        "connection": {"destination": "10.20.30.40", "path": "lan", "app": "isolated"},
+        "legacy": {"allow": true, "reason": null, "exit": "none"},
+        "candidate": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"},
+        "retained": {"allow": false, "reason": "except", "exit": "none", "destination_match": "listed"}
+      }
+    ]
+  },
+  "invalid_documents": [
+    "{\"version\":0,\"apps\":[]}",
+    "{\"version\":3,\"apps\":[]}",
+    "{\"version\":null,\"apps\":[]}",
+    "{\"version\":\"2\",\"apps\":[]}",
+    "{\"version\":2.0,\"apps\":[]}",
+    "{\"version\":2,\"version\":1,\"apps\":[]}",
+    "{\"version\":2,\"apps\":[],\"apps\":[]}",
+    "{\"version\":2,\"apps\":null}",
+    "{\"version\":2,\"apps\":[],\"extra\":false}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"limit\"}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"limit\",\"sites\":[\"K.example\"]}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"block\",\"mode\":\"allow\"}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"Mode\":\"allow\"}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"allow\",\"skip_exit\":null}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"allow\",\"sites\":null}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"allow\",\"networks\":{\"wifi\":false,\"wifi\":true,\"mobile\":true}}]}",
+    "{\"version\":2,\"apps\":[{\"app\":\"invalid\",\"mode\":\"allow\",\"networks\":[false,true]}]}",
+    "{\"version\":2,\"apps\":[[\"invalid\",\"allow\",[],null,false]]}",
+    "[2,[]]",
+    "{\"version\":2,\"apps\":[]} {}",
+    "null"
+  ]
+}

@@ -94,7 +94,7 @@ The [firewall decision record](adr/001-firewall.md) defines a native installatio
 | Part | Planned Design | Issue |
 | --- | --- | --- |
 | Decision record | [ADR 001](adr/001-firewall.md) | [#101](https://github.com/atb00ker/palladium/issues/101) |
-| Rule model | A package without IO for rules, verdicts and DNS reading, with shared test vectors | [#102](https://github.com/atb00ker/palladium/issues/102) |
+| Rule model | Pure rules and verdicts with shared Rust and Go [fixtures](../spec/firewall/README.md). Version 2 uses one decision for private, link-local, VPN and public workload destinations. Version 1 remains the default for unversioned rules | [#102](https://github.com/atb00ker/palladium/issues/102), [#130](https://github.com/atb00ker/palladium/issues/130) |
 | Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, inside Palladium's own `.deb` and `.rpm`. It starts when the firewall is turned on and stops when it is turned off. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Window | Internet part of the app page and an Activity page, reached through `palladium_host::ask` | [#103](https://github.com/atb00ker/palladium/issues/103) |
 | Log | SQLite on the device with the service as its only writer, root readable, kept out of the system log. Kept 7 days unless the person chooses otherwise, within a size limit | [#104](https://github.com/atb00ker/palladium/issues/104) |
@@ -106,7 +106,9 @@ The [firewall decision record](adr/001-firewall.md) defines a native installatio
 
 ZTNET's side is [ztnet #129 to #138](https://github.com/host39/ztnet/issues/129). Its full Android build takes the engine and screens from a pinned commit of Palladium. Android holds its own implementation of the rule model that Linux and Windows share, and the test vectors hold the two together.
 
-AppArmor's No Internet rule set can block IPv4 and IPv6 sockets, including loopback and LAN traffic. The firewall preserves local and private network access.
+Each adapter identifies the workload and captures its traffic before applying shared policy. An unresolved identity requires the adapter's restrictive-policy handling. Adapters establish essential maintenance and service control at the platform boundary. Each platform documents its reach over loopback and host-local paths and gates version 2 activation on verified coverage. AppArmor's No Internet rule set can block IPv4 and IPv6 sockets, including loopback and LAN traffic.
+
+The shared preview compares decisions for example flows before and after a policy change. The service owns activation, confirmation, the saved original and recovery. Platform adoption is tracked on [Linux #134](https://github.com/atb00ker/palladium/issues/134), [Android #132](https://github.com/atb00ker/palladium/issues/132) and [Windows #133](https://github.com/atb00ker/palladium/issues/133).
 
 ## Decisions
 

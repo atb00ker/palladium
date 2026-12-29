@@ -125,6 +125,10 @@ type Policy struct {
 // name, one rule per app, sites only and always for site modes, and
 // every site a domain name or a CIDR.
 func (r Rules) Validate() (*Policy, error) {
+	return r.validate(PolicyV1)
+}
+
+func (r Rules) validate(version PolicyVersion) (*Policy, error) {
 	seen := make(map[string]bool, len(r.Apps))
 	policy := &Policy{Apps: make([]App, 0, len(r.Apps))}
 	for _, rule := range r.Apps {
@@ -155,9 +159,9 @@ func (r Rules) Validate() (*Policy, error) {
 			app.WiFi, app.Mobile = *rule.Networks.WiFi, *rule.Networks.Mobile
 		}
 		for _, site := range rule.Sites {
-			if prefix, ok := parsePrefix(site); ok {
+			if prefix, ok := parsePrefix(site, version); ok {
 				app.Prefixes = append(app.Prefixes, prefix)
-			} else if domain, ok := parseDomain(site); ok {
+			} else if domain, ok := policyDomain(site, version); ok {
 				app.Domains = append(app.Domains, domain)
 			} else {
 				return nil, fmt.Errorf("%q for %s is neither a domain name nor a CIDR", site, rule.App)
@@ -218,7 +222,7 @@ func isAlnum(c byte) bool {
 
 // parsePrefix reads a CIDR or a bare address (a host prefix) and clears the
 // host bits.
-func parsePrefix(text string) (netip.Prefix, bool) {
+func parsePrefix(text string, version PolicyVersion) (netip.Prefix, bool) {
 	addrText, bitsText, hasBits := strings.Cut(text, "/")
 	addr, err := netip.ParseAddr(addrText)
 	if err != nil || addr.Zone() != "" {
@@ -226,6 +230,12 @@ func parsePrefix(text string) (netip.Prefix, bool) {
 	}
 	bits := addr.BitLen()
 	if hasBits {
+		if version == PolicyV2 && bitsText != "" {
+			bitsText = strings.TrimLeft(bitsText, "0")
+			if bitsText == "" {
+				bitsText = "0"
+			}
+		}
 		if bitsText == "" || len(bitsText) > 3 {
 			return netip.Prefix{}, false
 		}
@@ -285,15 +295,16 @@ func (p *Policy) Find(app string) *App {
 	return nil
 }
 
-// Path says where a destination lies. Everything but the internet is always
-// open.
+// Path describes the route to a peer. Under legacy semantics only internet
+// routes are filtered.
 type Path string
 
 const (
-	Internet Path = "internet"
-	Tailnet  Path = "tailnet"
-	LAN      Path = "lan"
-	DNS      Path = "dns"
+	Internet  Path = "internet"
+	Tailnet   Path = "tailnet"
+	LAN       Path = "lan"
+	DNS       Path = "dns"
+	LinkLocal Path = "link_local"
 )
 
 // Medium is the underlying network type.
@@ -329,7 +340,7 @@ const (
 )
 
 // Connection is one connection attempt, as the shared test vectors describe
-// it. App is empty for anything that is not an app.
+// it. App is empty when there is no applicable workload identity.
 type Connection struct {
 	App         string     `json:"app,omitempty"`
 	Destination netip.Addr `json:"destination"`
@@ -366,8 +377,7 @@ func (p *Policy) verdictFor(app *App, c Connection) Verdict {
 		exit = ExitSkip
 	}
 	deny := func(reason Reason) Verdict { return Verdict{Reason: &reason, Exit: exit} }
-	switch {
-	case c.Network == WiFi && !app.WiFi, c.Network == Mobile && !app.Mobile:
+	if !app.allowsMedium(c.Network) {
 		return deny(ReasonNetwork)
 	}
 	switch app.Mode {
@@ -383,4 +393,15 @@ func (p *Policy) verdictFor(app *App, c Connection) Verdict {
 		}
 	}
 	return Verdict{Allow: true, Exit: exit}
+}
+
+func (a *App) allowsMedium(medium Medium) bool {
+	switch medium {
+	case WiFi:
+		return a.WiFi
+	case Mobile:
+		return a.Mobile
+	default:
+		return true
+	}
 }

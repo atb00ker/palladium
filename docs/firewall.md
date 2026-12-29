@@ -29,9 +29,10 @@ including their subdomains. A rule uses a
 desktop application ID or the full path of a program. Terminal programs can
 use their own scope with `palladium-firewalld run <app> -- <command>`.
 
-Loopback, DNS, DHCP, local LAN, private-network routes and system services have
-exceptions. AppArmor's **No Internet** permission covers connections without
-those firewall exceptions. With a Tailscale exit node active, **Skip Exit
+The current Linux service uses version 1. Loopback, DNS, DHCP, local LAN,
+private-network routes and system services have exemptions under these rules.
+AppArmor's **No Internet** permission also covers IPv4 and IPv6 loopback and
+LAN sockets. With a Tailscale exit node active, **Skip Exit
 Node** sends the application's internet connections over the ordinary
 gateway once its application scope is identified. Private-network routes
 stay available. Physical exit-node verification is tracked in
@@ -42,6 +43,34 @@ status, `palladium-firewalld export > firewall.json` for a rules-only backup,
 and `palladium-firewalld import firewall.json` to replace the current rules.
 Changes from outside a local session roll back after 60 seconds unless an
 authorized user runs `palladium-firewalld confirm`.
+
+## Version 2 Destination Rules
+
+Version 2 applies the four modes to private, link-local, VPN and public
+destinations on IPv4 and IPv6. Allow Everything permits all destinations.
+Block Everything denies all destinations. Only These Sites permits listed
+destinations, and Everything Except These Sites denies listed destinations.
+An explicit address, CIDR or visible peer name can cover a local service as
+well as a public one. DNS uses the same rules as other application traffic.
+An app without a rule is allowed. Turning off the firewall keeps saved rules
+and lets applications connect.
+
+Before upgrading, keep a backup and review the preview for each restrictive
+rule. For example, an app limited to a public site may use a private DNS
+resolver today. Add that resolver's address to the app's Only These Sites
+list if the app still needs it. Add individual addresses, narrow ranges or
+names of other needed peers, then confirm the edited policy. Use the original
+backup to restore version 1. Keep a local recovery session available during
+remote changes, which remain subject to timed confirmation.
+
+Loopback and other host-local paths depend on each platform's ability to see
+and identify the connection. Android's VPN sees traffic routed into its
+tunnel, so a connection that stays on the device may be outside its reach.
+Inspect platform support before activating a version 2 policy. The shared
+policy is available for adapter integration. Activation is tracked for
+[Linux #134](https://github.com/atb00ker/palladium/issues/134),
+[Android #132](https://github.com/atb00ker/palladium/issues/132) and
+[Windows #133](https://github.com/atb00ker/palladium/issues/133).
 
 ## Site Rules and Activity
 
