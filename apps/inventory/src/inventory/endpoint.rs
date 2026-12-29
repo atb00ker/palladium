@@ -1,0 +1,84 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::Request;
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use rustix::fs::OFlags;
+use tokio::net::UnixStream;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::inventory::config::{Instance, open};
+
+const REQUEST_LIMIT: Duration = Duration::from_secs(6);
+const HEADER_BYTES: usize = 32 * 1024;
+
+pub(crate) struct Endpoint<'a> {
+    instance: &'a Instance,
+    socket: File,
+}
+
+impl<'a> Endpoint<'a> {
+    pub fn pin(instance: &'a Instance) -> io::Result<Self> {
+        let socket = open(&instance.socket, OFlags::PATH)?;
+        let metadata = socket.metadata()?;
+        if !metadata.file_type().is_socket()
+            || metadata.nlink() != 1
+            || metadata.uid() != instance.owner_uid
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self { instance, socket })
+    }
+
+    pub fn identity(&self) -> io::Result<(u64, u64, i64, i64)> {
+        let meta = self.socket.metadata()?;
+        Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+
+    pub async fn get(&self, path: &str, limit: usize) -> io::Result<Bytes> {
+        timeout(REQUEST_LIMIT, self.request(path, limit))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    async fn request(&self, path: &str, limit: usize) -> io::Result<Bytes> {
+        // Connect through the pinned socket so a rename cannot redirect this snapshot.
+        let stream =
+            UnixStream::connect(format!("/proc/self/fd/{}", self.socket.as_raw_fd())).await?;
+        if stream.peer_cred()?.uid() != self.instance.owner_uid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (mut client, connection) = http1::Builder::new()
+            .max_buf_size(HEADER_BYTES)
+            .max_headers(64)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
+        let mut driver = JoinSet::new();
+        driver.spawn(connection);
+        let request = Request::get(path)
+            .header("Host", "localhost")
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(io::Error::other)?;
+        let reply = client
+            .send_request(request)
+            .await
+            .map_err(io::Error::other)?;
+        if reply.status() != 200 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let body = Limited::new(reply.into_body(), limit)
+            .collect()
+            .await
+            .map_err(io::Error::other)?;
+        Ok(body.to_bytes())
+    }
+}

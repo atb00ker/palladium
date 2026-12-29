@@ -54,6 +54,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/firewall-android` | Filters and forwards Android VPN packets using the shared rule vectors | Go engine for Palladium and VPN hosts | gVisor, Go libraries |
 | `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
+| `apps/inventory` | Local Docker and Podman inventory on Linux | Keeps runtime socket access and HTTP parsing outside the firewall service | Approved local transport and serialization libraries only |
 | `apps/ctl` | `palladiumctl`, the engine without a window | Separate program | `domain`, `native`, `tools` |
 | `apps/dca` | The Tauri window, its commands and the packages | Desktop shell | `assistant`, `domain`, `host`, `native` |
 | `apps/web` | Screens in React, including Practice Mode | Runs in the web view | Tauri commands only |
@@ -95,6 +96,7 @@ The [firewall decision record](adr/001-firewall.md) defines a native installatio
 | --- | --- | --- |
 | Decision record | [ADR 001](adr/001-firewall.md) | [#101](https://github.com/atb00ker/palladium/issues/101) |
 | Rule model | Pure rules and verdicts with shared Rust and Go [fixtures](../spec/firewall/README.md). Version 2 uses one decision for private, link-local, VPN and public workload destinations. Version 1 remains the default for unversioned rules | [#102](https://github.com/atb00ker/palladium/issues/102), [#130](https://github.com/atb00ker/palladium/issues/130) |
+| [Linux container inventory](container-inventory.md) | The standalone `palladium-inventory` diagnostic in `apps/inventory` reads explicitly configured Docker and Podman Unix sockets and reports verified bindings separately from enforcement | [#136](https://github.com/atb00ker/palladium/issues/136) |
 | Linux adapter and service | nftables, netlink and `/proc` in an adapter. `palladium-firewalld` runs as root with its own table `inet palladium`, socket, rules file, systemd unit and `palladium` group, inside Palladium's own `.deb` and `.rpm`. It starts when the firewall is turned on and stops when it is turned off. No window, AI or outbound network code reaches it | [#102](https://github.com/atb00ker/palladium/issues/102) |
 | Window | Internet part of the app page and an Activity page, reached through `palladium_host::ask` | [#103](https://github.com/atb00ker/palladium/issues/103) |
 | Log | SQLite on the device with the service as its only writer, root readable, kept out of the system log. Kept 7 days unless the person chooses otherwise, within a size limit | [#104](https://github.com/atb00ker/palladium/issues/104) |

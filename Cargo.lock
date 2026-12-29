@@ -2680,6 +2680,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladium-inventory"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "palladium-native"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,352 @@
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
+use std::thread;
+
+use super::*;
+use serde_json::{Value, json};
+
+fn entry() -> Value {
+    json!({
+        "id":"a","runtime":"docker","owner_uid":1001,"socket":"/run/user/1001/docker.sock",
+        "bindings":[{"deployment":"worker","container_id":"a".repeat(64)}]
+    })
+}
+
+fn config(instance: Value) -> Config {
+    Config::parse(&serde_json::to_vec(&json!({"version":1,"instances":[instance]})).unwrap())
+        .unwrap()
+}
+
+fn inspect(id: &str) -> Value {
+    json!({
+        "Id": id, "Name":"/worker", "Image":"sha256:example",
+        "Config":{"Env":["NEVER_REPORT"],"Labels":{
+            "com.docker.compose.project":"office","com.docker.compose.service":"sync",
+            "com.docker.compose.container-number":"1","com.docker.compose.oneoff":"False",
+            "private":"NEVER_REPORT"
+        }},
+        "State":{"Status":"running","StartedAt":"2026-01-01T00:00:00Z","Pid":42},
+        "HostConfig":{"NetworkMode":"bridge"},
+        "NetworkSettings":{"SandboxID":"ns1","Networks":{"bridge":{"IPAddress":"10.1.1.1"}}}
+    })
+}
+
+fn row(value: Value) -> Observation {
+    let id = value["Id"].as_str().unwrap().to_owned();
+    runtime::decode(&serde_json::to_vec(&value).unwrap(), &id).unwrap()
+}
+
+#[test]
+fn config_rejects_remote_duplicate_and_cross_user_endpoints() {
+    for socket in [
+        "tcp://localhost:2375",
+        "/run/user/1002/docker.sock",
+        "/run/user/1001/../docker.sock",
+        "/run/docker.sock",
+    ] {
+        let mut candidate = entry();
+        candidate["socket"] = socket.into();
+        let data = json!({"version":1,"instances":[candidate]}).to_string();
+        assert!(Config::parse(data.as_bytes()).is_err());
+    }
+    let valid = entry();
+    let mut second = valid.clone();
+    second["id"] = "b".into();
+    let data = json!({"version":1,"instances":[valid,second]}).to_string();
+    assert!(Config::parse(data.as_bytes()).is_err());
+}
+
+#[test]
+fn scope_separates_same_name_users_engines_and_instances() {
+    let records = [row(inspect(&"a".repeat(64)))];
+    let mut ids = BTreeSet::new();
+    for (instance, engine, uid) in [
+        ("a", "docker", 1001),
+        ("b", "docker", 1001),
+        ("a", "docker", 1002),
+        ("a", "podman", 1001),
+    ] {
+        let mut entry = entry();
+        entry["id"] = instance.into();
+        entry["runtime"] = engine.into();
+        entry["owner_uid"] = uid.into();
+        entry["socket"] = format!("/run/user/{uid}/engine.sock").into();
+        let workloads = config(entry).instances[0]
+            .reconcile(Some(&records), 0)
+            .unwrap();
+        assert!(ids.insert(workloads[0].target.id.clone()));
+    }
+}
+
+#[test]
+fn standalone_tracks_rename_and_rejects_reuse() {
+    let instance = &config(entry()).instances[0];
+    let original = inspect(&"a".repeat(64));
+    let before = instance
+        .reconcile(Some(&[row(original.clone())]), 0)
+        .unwrap();
+    let mut renamed = original.clone();
+    renamed["Name"] = "/new".into();
+    let rows = instance.reconcile(Some(&[row(renamed)]), 0).unwrap();
+    assert_eq!(before[0].target.id, rows[0].target.id);
+    assert_eq!(before[0].incarnation, rows[0].incarnation);
+    assert_eq!(rows[0].display_name, "new");
+    for (pointer, value) in [
+        ("/State/StartedAt", "later"),
+        ("/NetworkSettings/SandboxID", "ns2"),
+        ("/NetworkSettings/Networks/bridge/IPAddress", "10.1.1.2"),
+        ("/Image", "sha256:new"),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = value.into();
+        let rows = instance.reconcile(Some(&[row(changed)]), 0).unwrap();
+        assert_eq!(before[0].target.id, rows[0].target.id);
+        assert_ne!(before[0].incarnation, rows[0].incarnation);
+    }
+    let other = inspect(&"b".repeat(64));
+    let rows = instance.reconcile(Some(&[row(other)]), 0).unwrap();
+    assert_eq!(rows[0].reason, "missing_container");
+    assert_eq!(rows[1].reason, "unbound");
+    assert_ne!(rows[0].target.id, rows[1].target.id);
+}
+
+#[test]
+fn compose_replacement_requires_a_new_pin_and_unique_slot() {
+    let mut config_entry = entry();
+    config_entry["bindings"][0]["compose"] =
+        json!({"project":"office","service":"sync","replica":1});
+    let instance = &config(config_entry.clone()).instances[0];
+    let records = [row(inspect(&"a".repeat(64))), row(inspect(&"b".repeat(64)))];
+    let before = instance.reconcile(Some(&records[..1]), 0).unwrap();
+    for set in [&records[..], &records[1..]] {
+        let rows = instance.reconcile(Some(set), 0).unwrap();
+        assert_eq!(rows[0].reason, "repair_binding");
+        assert!(rows[0].incarnation.is_none());
+        assert!(rows[1..].iter().all(|row| row.reason == "unbound"));
+    }
+    config_entry["bindings"][0]["container_id"] = "b".repeat(64).into();
+    let after = config(config_entry).instances[0]
+        .reconcile(Some(&records[1..]), 0)
+        .unwrap();
+    assert_eq!(before[0].target.id, after[0].target.id);
+    assert_ne!(before[0].incarnation, after[0].incarnation);
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn mock_config(socket: &Path, kind: Runtime) -> Config {
+    let mut config = config(entry());
+    let instance = &mut config.instances[0];
+    instance.socket = socket.to_owned();
+    instance.owner_uid = rustix::process::geteuid().as_raw();
+    instance.runtime = kind;
+    config
+}
+
+fn serve(socket: &Path, replies: Vec<(String, String)>) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        for (prefix, body) in replies {
+            let start = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(start.elapsed() < Duration::from_secs(3), "missing {prefix}");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("unexpected socket error {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(&format!("GET {prefix}")), "{line}");
+            assert!(line.ends_with(" HTTP/1.1\r\n"));
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    })
+}
+
+fn responses(kind: Runtime, id: &str) -> Vec<(String, String)> {
+    let (version, engine) = match kind {
+        Runtime::Docker => ("v1.44", "Engine"),
+        Runtime::Podman => ("v1.41", "Podman Engine"),
+    };
+    vec![
+        (
+            "/version".into(),
+            json!({"Components":[{"Name":engine}]}).to_string(),
+        ),
+        (
+            format!("/{version}/containers/json?all=1"),
+            json!([{"Id":id,"Command":"NEVER_REPORT"}]).to_string(),
+        ),
+        (
+            format!("/{version}/containers/{id}/json"),
+            inspect(id).to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn hints_trigger_authoritative_snapshots_and_disconnect_removes_incarnations() {
+    for kind in [Runtime::Podman, Runtime::Docker] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("runtime");
+        let id = "a".repeat(64);
+        let mut replies = responses(kind, &id);
+        let events = if kind == Runtime::Podman {
+            "/v1.41/events?"
+        } else {
+            "/v1.44/events?"
+        };
+        replies.push((
+            events.into(),
+            json!({"status":"destroy","id":id}).to_string(),
+        ));
+        replies.extend(responses(kind, &id));
+        let handle = serve(&path, replies);
+        let config = mock_config(&path, kind);
+        let mut inventory = Inventory::default();
+        let runtime = runtime();
+        runtime.block_on(inventory.refresh(config.clone())).unwrap();
+        let before = inventory.report().unwrap();
+        let wire = serde_json::to_string(&before).unwrap();
+        for secret in ["NEVER_REPORT", "10.1.1.1", "sha256:example", "office", &id] {
+            assert!(!wire.contains(secret));
+        }
+        assert_eq!(before.workloads[0].reason, "first_packet_unverified");
+        inventory.sources.get_mut("a").unwrap().since = 1;
+        runtime.block_on(inventory.refresh(config.clone())).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            wire,
+            serde_json::to_string(&inventory.report().unwrap()).unwrap()
+        );
+        runtime.block_on(inventory.refresh(config)).unwrap();
+        let offline = inventory.report().unwrap();
+        assert_eq!(offline.endpoints["a"], "offline");
+        assert_eq!(offline.workloads[0].reason, "runtime_offline");
+        assert!(offline.workloads[0].incarnation.is_none());
+    }
+}
+
+#[test]
+fn unexpected_owner_and_symlink_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("runtime");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let mut config = mock_config(&socket, Runtime::Docker);
+    let entry = &mut config.instances[0];
+    assert!(endpoint::Endpoint::pin(entry).is_ok());
+    entry.owner_uid ^= 1;
+    assert!(endpoint::Endpoint::pin(entry).is_err());
+    entry.owner_uid ^= 1;
+    entry.socket = temp.path().join("link");
+    symlink(socket, &entry.socket).unwrap();
+    assert!(endpoint::Endpoint::pin(entry).is_err());
+}
+
+#[test]
+fn invalid_summary_and_untrusted_inspection_are_not_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("runtime");
+    let mut replies = responses(Runtime::Docker, "../bad");
+    replies.pop();
+    let server = serve(&socket, replies);
+    let config = mock_config(&socket, Runtime::Docker);
+    assert!(
+        runtime()
+            .block_on(runtime::snapshot(&config.instances[0]))
+            .is_err()
+    );
+    server.join().unwrap();
+    let id = "e".repeat(64);
+    let mut forged = inspect(&id);
+    forged["Name"] = "worker\nother".into();
+    assert!(runtime::decode(&serde_json::to_vec(&forged).unwrap(), &id).is_err());
+    assert!(runtime::decode(&serde_json::to_vec(&inspect(&id)).unwrap(), &"f".repeat(64)).is_err());
+}
+
+#[test]
+fn periodic_snapshot_without_events_reconciles_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let id = "a".repeat(64);
+    let mut replies = responses(Runtime::Docker, &id);
+    replies.extend(responses(Runtime::Docker, &id));
+    let mut stopped = inspect(&id);
+    stopped["State"]["Status"] = "exited".into();
+    stopped["State"]["Pid"] = 0.into();
+    replies.last_mut().unwrap().1 = stopped.to_string();
+    let handle = serve(&socket, replies);
+    let config = mock_config(&socket, Runtime::Docker);
+    let mut inventory = Inventory::default();
+    let runtime = runtime();
+    runtime.block_on(inventory.refresh(config.clone())).unwrap();
+    let current = inventory.report().unwrap();
+    inventory.sources.get_mut("a").unwrap().last_snapshot = Some(Instant::now() - PERIOD);
+    runtime.block_on(inventory.refresh(config)).unwrap();
+    let next = inventory.report().unwrap();
+    assert_eq!(next.workloads[0].reason, "container_stopped");
+    assert_ne!(current.revision, next.revision);
+    assert_eq!(current.workloads[0].target.id, next.workloads[0].target.id);
+    handle.join().unwrap();
+}
+
+#[test]
+fn replacing_a_socket_with_an_empty_runtime_clears_the_old_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let id = "a".repeat(64);
+    let handle = serve(&socket, responses(Runtime::Podman, &id));
+    let config = mock_config(&socket, Runtime::Podman);
+    let runtime = runtime();
+    let mut inventory = Inventory::default();
+    runtime.block_on(inventory.refresh(config.clone())).unwrap();
+    handle.join().unwrap();
+    std::fs::rename(&socket, dir.path().join("old")).unwrap();
+    let mut empty = responses(Runtime::Podman, &id);
+    empty.pop();
+    empty[1].1 = "[]".into();
+    let handle = serve(&socket, empty);
+    runtime.block_on(inventory.refresh(config)).unwrap();
+    assert_eq!(
+        inventory.report().unwrap().workloads[0].reason,
+        "missing_container"
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn oversized_chunked_reply_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("socket");
+    let handle = serve(&socket, vec![("/version".into(), "X".repeat(600))]);
+    let config = mock_config(&socket, Runtime::Docker);
+    let endpoint = endpoint::Endpoint::pin(&config.instances[0]).unwrap();
+    assert!(runtime().block_on(endpoint.get("/version", 512)).is_err());
+    handle.join().unwrap();
+}
