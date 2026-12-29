@@ -344,6 +344,7 @@ impl State<Nftables> {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    let mut cache = api::cache::from_env()?;
     system::requirements(&options.cgroup_root)?;
     let group = Group::from_name(&options.group)
         .ok()
@@ -421,7 +422,9 @@ pub fn run(options: Options) -> Result<(), String> {
     let grants = Arc::new(Mutex::new(grants));
     let sessions = Arc::new(Mutex::new(Sessions::default()));
     let history = Arc::new(Mutex::new(api::history::History::default()));
-    let state = State::open(options.firewall, nftables)?;
+    let mut state = State::open(options.firewall, nftables)?;
+    cache.generation = state.api_epoch().to_owned();
+    state.cache = cache;
     let shared: Shared = Arc::new(Mutex::new(state));
     spawn("container-inventory", {
         let inventory = lock(&shared).inventory.clone();
@@ -1011,12 +1014,7 @@ fn serve(
     };
     match request {
         Ok(Incoming::Versioned(Ok(v2::Request {
-            operation:
-                Operation::Activity {
-                    filter,
-                    before,
-                    limit,
-                },
+            operation: operation @ (Operation::Activity { .. } | Operation::ActivityChanges { .. }),
             session,
             ..
         }))) => {
@@ -1032,11 +1030,13 @@ fn serve(
                     let access = api::history::Access {
                         owner,
                         session: token,
-                        filter,
+                        filter: match &operation {
+                            Operation::Activity { filter, .. } => filter.clone(),
+                            _ => ActivityFilter::default(),
+                        },
                         destinations: scopes.contains(&Grant::DestinationsRead),
                     };
-                    let (activity, page) =
-                        serve_history(shared, history, access, before.as_deref(), limit);
+                    let (activity, page) = serve_history(shared, history, access, operation);
                     let token = token.to_owned();
                     let grants = Arc::clone(grants);
                     let sessions = Arc::clone(sessions);
@@ -1329,8 +1329,7 @@ fn serve_history(
     shared: &Shared,
     history: &Mutex<api::history::History>,
     access: api::history::Access<'_>,
-    before: Option<&str>,
-    limit: Option<u16>,
+    operation: Operation,
 ) -> (
     activity::Activity,
     Result<api::history::RenderedPage, v2::Error>,
@@ -1342,7 +1341,15 @@ fn serve_history(
     let mut history = history
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let page = history.read(&activity, &epoch, access, before, limit);
+    let page = match operation {
+        Operation::Activity { before, limit, .. } => {
+            history.read(&activity, &epoch, access, before.as_deref(), limit)
+        }
+        Operation::ActivityChanges { cursor, limit } => {
+            history.read_changes(&activity, &epoch, &access, &cursor, limit)
+        }
+        _ => unreachable!("only Activity reads reach this handler"),
+    };
     (activity, page)
 }
 

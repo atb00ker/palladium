@@ -1,3 +1,5 @@
+mod changes;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,7 @@ pub struct RenderedPage {
 pub struct History {
     pages: BTreeMap<String, Page>,
     rows: usize,
+    changes: changes::Changes,
 }
 
 impl History {
@@ -51,14 +54,7 @@ impl History {
         before: Option<&str>,
         limit: Option<u16>,
     ) -> Result<RenderedPage, v2::Error> {
-        let limit = limit.unwrap_or(PAGE_DEFAULT);
-        if !(1..=MAX_PAGE).contains(&limit) {
-            return Err(v2::Error {
-                code: ErrorCode::InvalidRequest,
-                message: format!("Choose an Activity page size from 1 to {MAX_PAGE}."),
-            });
-        }
-        let limit = usize::from(limit);
+        let limit = usize::from(page_limit(limit)?);
         let now = Instant::now();
         if let Some(cursor) = before {
             let mark = activity.history_mark().map_err(unavailable)?;
@@ -79,14 +75,15 @@ impl History {
         }
 
         let snapshot = activity
-            .history(access.filter.clone(), access.destinations)
+            .journal_snapshot(access.filter.clone(), access.destinations)
             .map_err(unavailable)?;
-        let HistorySnapshot { mark, rows } = snapshot;
+        self.prune(Some(snapshot.history.mark), now, |_, _| true);
+        let cursor = self.changes.open(&snapshot, &access, now)?;
+        let HistorySnapshot { mark, rows } = snapshot.history;
         let rows: Vec<_> = rows
             .iter()
             .map(|row| project(row, access.destinations))
             .collect();
-        self.prune(Some(mark), now, |_, _| true);
         let mut id = String::new();
         if rows.len() > limit {
             id = new_token().map_err(|error| unavailable(error.to_string()))?;
@@ -94,7 +91,8 @@ impl History {
                 return Err(unavailable("Cannot allocate an Activity page.".into()));
             }
         }
-        let response = render(epoch, mark, &rows, &id, 0, limit);
+        let mut response = render(epoch, mark, &rows, &id, 0, limit);
+        response.result["changes_cursor"] = json!(cursor);
         if !id.is_empty() {
             while self.rows + rows.len() > MAX_SNAPSHOT_ROWS {
                 let Some(oldest) = self
@@ -126,16 +124,30 @@ impl History {
         Ok(response)
     }
 
+    pub fn read_changes(
+        &mut self,
+        activity: &Activity,
+        epoch: &str,
+        access: &Access<'_>,
+        cursor: &str,
+        limit: Option<u16>,
+    ) -> Result<RenderedPage, v2::Error> {
+        self.changes
+            .read(activity, epoch, access, cursor, page_limit(limit)?)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
+        self.pages.is_empty() && self.changes.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.pages.clear();
         self.rows = 0;
+        self.changes = changes::Changes::default();
     }
 
     pub fn end_session(&mut self, token: &str) {
+        self.changes.end_session(token);
         self.pages.retain(|_, page| {
             let keep = page.session != token;
             if !keep {
@@ -151,6 +163,8 @@ impl History {
         now: Instant,
         authorized: impl Fn(&str, Principal) -> bool,
     ) {
+        self.changes
+            .prune(now, mark.map(|mark| mark.generation), &authorized);
         self.pages.retain(|_, page| {
             let keep = page.expires > now
                 && Some(page.mark) == mark
@@ -160,6 +174,18 @@ impl History {
             }
             keep
         });
+    }
+}
+
+fn page_limit(limit: Option<u16>) -> Result<u16, v2::Error> {
+    let limit = limit.unwrap_or(PAGE_DEFAULT);
+    if (1..=MAX_PAGE).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(v2::Error {
+            code: ErrorCode::InvalidRequest,
+            message: format!("Choose an Activity page size from 1 to {MAX_PAGE}."),
+        })
     }
 }
 
@@ -278,6 +304,81 @@ mod tests {
     use palladium_firewall::contract::ActivityKind;
 
     use super::*;
+
+    #[test]
+    fn change_feed_folds_by_id_without_sharing_projection_or_session() {
+        use palladium_firewall::rules::Reason;
+
+        let directory = tempfile::tempdir().unwrap();
+        let activity = Activity::open(directory.path());
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let access = |session, destinations| Access {
+            owner,
+            session,
+            filter: ActivityFilter {
+                kind: Some(ActivityKind::Blocked),
+                search: Some("example".into()),
+            },
+            destinations,
+        };
+        let block = || {
+            activity.connection(
+                "example-browser",
+                "192.0.2.1".parse().unwrap(),
+                Some("site.test".into()),
+                Some(Reason::App),
+            );
+            for _ in 0..2 {
+                activity.list(ActivityFilter::default()).unwrap();
+            }
+        };
+        block();
+        let mut history = History::default();
+        let first = history
+            .read(&activity, "epoch", access("one", false), None, Some(1))
+            .unwrap();
+        let cursor = first.result["changes_cursor"].as_str().unwrap();
+        let id = first.result["entries"][0]["id"].clone();
+        assert_eq!(first.result["entries"][0]["count"], 1);
+
+        for denied in [access("two", false), access("one", true)] {
+            assert_eq!(
+                history
+                    .read_changes(&activity, "epoch", &denied, cursor, None)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::CursorReset
+            );
+        }
+        let changes = |history: &mut History, cursor| {
+            history
+                .read_changes(&activity, "epoch", &access("one", false), cursor, None)
+                .unwrap()
+        };
+        let unchanged = changes(&mut history, cursor).result;
+        assert_eq!(unchanged["upserts"], json!([]));
+        assert_eq!(unchanged["changes_cursor"], cursor);
+
+        block();
+        let folded = still_retained(&activity, changes(&mut history, cursor), || true).unwrap();
+        assert_eq!(folded["upserts"][0]["id"], id);
+        assert_eq!(folded["upserts"][0]["count"], 2);
+        assert!(folded["upserts"][0].get("destination").is_none());
+        assert!(folded["upserts"][0].get("domain").is_none());
+        assert_eq!(changes(&mut history, cursor).result, folded);
+        let cursor = folded["changes_cursor"].as_str().unwrap();
+        activity.clear().unwrap();
+        assert_eq!(
+            history
+                .read_changes(&activity, "epoch", &access("one", false), cursor, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::CursorReset
+        );
+    }
 
     #[test]
     fn older_pages_are_session_scoped_and_reset_when_retention_changes() {

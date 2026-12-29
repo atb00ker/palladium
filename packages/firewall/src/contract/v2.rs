@@ -30,6 +30,30 @@ impl From<Version> for u8 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachePolicy {
+    pub enabled: bool,
+    pub status_ttl_seconds: u64,
+    pub rules_ttl_seconds: u64,
+    pub activity_ttl_seconds: u64,
+    pub max_memory_mb: u64,
+    pub generation: String,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            status_ttl_seconds: 3600,
+            rules_ttl_seconds: 3600,
+            activity_ttl_seconds: 3600,
+            max_memory_mb: 64,
+            generation: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Grant {
     #[serde(rename = "status.read")]

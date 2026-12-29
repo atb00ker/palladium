@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod history;
 pub mod inventory;
 
@@ -100,7 +101,17 @@ fn dispatch<E: Enforcer>(
                 .map_err(|message| error(ErrorCode::Unavailable, message))?;
             Ok(json!({"closed": true}))
         }
-        Operation::Status {} => Ok(state.api_status()),
+        Operation::Status {} => {
+            let mut status = state.api_status();
+            if caller.scopes.contains(&Grant::ActivityRead) {
+                status["activity_generation"] = json!(history::generation(
+                    state.api_epoch(),
+                    state.activity.generation()
+                ));
+                status["activity_sequence"] = json!(state.activity.journal_revision().to_string());
+            }
+            Ok(status)
+        }
         Operation::Workloads {} => {
             let mut workloads = state.api_workloads();
             if let Some(inventory) = state.inventory.snapshot()
@@ -306,7 +317,8 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         operations.push("status");
     }
     if caller.scopes.contains(&Grant::ActivityRead) {
-        operations.push("activity");
+        operations.extend(["activity", "activity_changes"]);
+        revisions["activity_sequence"] = json!(state.activity.journal_revision().to_string());
     }
     if caller.scopes.contains(&Grant::ActivityManage) {
         operations.extend(["activity_settings", "set_activity", "clear_activity"]);
@@ -342,13 +354,6 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         "policy_versions": [1],
         "operations": operations,
         "revisions": revisions,
-        "cache": {
-            "enabled": false,
-            "status_ttl_seconds": 0,
-            "rules_ttl_seconds": 0,
-            "activity_ttl_seconds": 0,
-            "max_memory_mb": 0,
-            "generation": state.api_epoch(),
-        }
+        "cache": state.cache,
     })
 }

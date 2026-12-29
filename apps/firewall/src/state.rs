@@ -113,6 +113,7 @@ pub struct State<E> {
     pub enforcer: E,
     pub activity: Activity,
     pub inventory: Inventory,
+    pub cache: v2::CachePolicy,
 }
 
 pub type Shared<E> = Arc<Mutex<State<E>>>;
@@ -255,6 +256,10 @@ impl<E: Enforcer> State<E> {
             .to_owned();
         let api_device = device_id(&options.state, &api_epoch);
         let activity = Activity::open(&options.state);
+        let cache = v2::CachePolicy {
+            generation: api_epoch.clone(),
+            ..v2::CachePolicy::default()
+        };
         let mut state = Self {
             options,
             rules,
@@ -271,6 +276,7 @@ impl<E: Enforcer> State<E> {
             enforcer,
             activity,
             inventory: Inventory::default(),
+            cache,
         };
         state.load()?;
         tracing::info!(apps = state.policy.apps.len(), "firewall.rules.loaded");
