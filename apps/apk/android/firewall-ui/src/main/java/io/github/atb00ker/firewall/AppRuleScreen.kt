@@ -54,12 +54,12 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
                 Text(option.label)
             }
         }
-        if (mode == AccessMode.Limit) {
+        if (mode.hasSites) {
             OutlinedTextField(
                 value = sites,
                 onValueChange = { sites = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Allowed destinations") },
+                label = { Text(if (mode == AccessMode.Except) "Blocked Destinations" else "Allowed Destinations") },
                 supportingText = { Text("Enter one domain, IP address or CIDR range per line.") },
                 minLines = 4,
             )
@@ -69,10 +69,10 @@ internal fun AppRuleScreen(state: FirewallState, app: String, actions: FirewallA
         if (state.supportsExit) RuleSwitch("Skip Exit Node", skipExit) { skipExit = it }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                enabled = mode != AccessMode.Limit || destinations.isNotEmpty(),
+                enabled = !mode.hasSites || destinations.isNotEmpty(),
                 onClick = {
-                    val allowed = if (mode == AccessMode.Limit) destinations else emptyList()
-                    if (actions.saveRule(AppRule(app, mode, allowed, wifi, mobile, skipExit))) back()
+                    val sitesToSave = if (mode.hasSites) destinations else emptyList()
+                    if (actions.saveRule(AppRule(app, mode, sitesToSave, wifi, mobile, skipExit))) back()
                 },
             ) { Text("Save Rule") }
             if (state.rule(app) != null) {

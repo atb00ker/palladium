@@ -148,12 +148,7 @@ private fun ActivitySettingsDialog(
 
 internal fun ActivityEntry.description(): String = when (kind) {
     ActivityKind.Allowed -> "Connection allowed"
-    ActivityKind.Blocked -> when (reason) {
-        "app" -> "App blocked"
-        "network" -> "Network blocked"
-        "sites" -> "Destination outside the rule"
-        else -> "Blocked"
-    }
+    ActivityKind.Blocked -> blockedReason(reason)
     ActivityKind.Change -> when (change) {
         "network" -> "Network changed"
         "vpn_up" -> "VPN connected"

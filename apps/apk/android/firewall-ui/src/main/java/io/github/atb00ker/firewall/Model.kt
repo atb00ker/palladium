@@ -6,9 +6,10 @@ import java.util.Locale
 
 data class InstalledApp(val id: String, val name: String, val system: Boolean = false)
 
-enum class AccessMode(val label: String) {
+enum class AccessMode(val label: String, val hasSites: Boolean = false) {
     Allow("Allow Everything"),
-    Limit("Only These Sites"),
+    Limit("Only These Sites", true),
+    Except("Everything Except These Sites", true),
     Block("Block Everything"),
 }
 
@@ -30,12 +31,16 @@ data class BlockedAttempt(
     val last: Long,
 ) {
     val target: String get() = domain.ifEmpty { destination }
-    val explanation: String get() = when (reason) {
+    val explanation: String get() = blockedReason(reason)
+}
+
+internal fun blockedReason(reason: String): String = when (reason) {
         "app" -> "App blocked"
         "network" -> "Network blocked"
         "sites" -> "Destination outside the rule"
+        "except" -> "Destination excluded by the rule"
+        "exit_unavailable" -> "Exit node cannot carry this site rule"
         else -> "Blocked"
-    }
 }
 
 enum class VpnState { Off, Starting, Active, Revoked, Failed }
@@ -76,6 +81,7 @@ data class FirewallState(
     val error: String? = null,
     val damaged: Boolean = false,
     val supportsExit: Boolean = false,
+    val privateDnsConfigured: Boolean = false,
     val activity: ActivityData? = null,
 ) {
     fun rule(id: String): AppRule? = rules.find { it.app == id }

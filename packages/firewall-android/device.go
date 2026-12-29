@@ -24,12 +24,17 @@ type PacketDevice interface {
 // device sends outgoing packets to the selected path and writes replies to
 // the app. A VPN that carries a secondary route reads and writes those packets
 // through this wrapper.
+type exitPacket struct {
+	bytes      []byte
+	generation uint64
+}
+
 type device struct {
 	fw  *Firewall
 	dev PacketDevice
 	fwd *forwarder
 
-	toTailscale chan []byte
+	toTailscale chan exitPacket
 	closed      chan struct{}
 	closeOnce   sync.Once
 	closeErr    error
@@ -41,7 +46,7 @@ func newDevice(fw *Firewall, dev PacketDevice) *device {
 		fw:          fw,
 		dev:         dev,
 		fwd:         fw.forwarder(),
-		toTailscale: make(chan []byte, 256),
+		toTailscale: make(chan exitPacket, 256),
 		closed:      make(chan struct{}),
 	}
 	if d.fwd != nil {
@@ -75,11 +80,12 @@ func (d *device) handle(b []byte) {
 	if !ok {
 		return
 	}
-	switch d.fw.decide(p) {
+	action, generation := d.fw.decidePacket(p)
+	switch action {
 	case ToTailscale:
 		packet := append([]byte(nil), b...)
 		select {
-		case d.toTailscale <- packet:
+		case d.toTailscale <- exitPacket{bytes: packet, generation: generation}:
 		case <-d.closed:
 		}
 	case Forward:
@@ -95,14 +101,19 @@ func (d *device) ReadPacket(buf []byte) (int, error) {
 		return 0, os.ErrClosed
 	default:
 	}
-	select {
-	case b := <-d.toTailscale:
-		if len(buf) < len(b) {
-			return 0, io.ErrShortBuffer
+	for {
+		select {
+		case packet := <-d.toTailscale:
+			if !d.fw.currentGeneration(packet.generation) {
+				continue
+			}
+			if len(buf) < len(packet.bytes) {
+				return 0, io.ErrShortBuffer
+			}
+			return copy(buf, packet.bytes), nil
+		case <-d.closed:
+			return 0, os.ErrClosed
 		}
-		return copy(buf, b), nil
-	case <-d.closed:
-		return 0, os.ErrClosed
 	}
 }
 
@@ -114,7 +125,6 @@ func (d *device) WritePacket(b []byte) error {
 		return os.ErrClosed
 	default:
 	}
-	d.fw.snoop(b)
 	return d.dev.WritePacket(b)
 }
 

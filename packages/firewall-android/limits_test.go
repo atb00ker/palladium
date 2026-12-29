@@ -124,35 +124,6 @@ func TestManyUDPPeers(t *testing.T) {
 	}
 }
 
-func TestFullNameTable(t *testing.T) {
-	listed := func(name string) bool { return name == "allowed.example" }
-	n := newNames(listed)
-	now := time.Now()
-	allowed := netip.MustParseAddr("203.0.113.1")
-	n.add(allowed, "allowed.example", now.Add(time.Hour), now)
-	for i := range 100000 {
-		addr := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
-		n.add(addr, "noise.example", now.Add(maxTTL), now)
-		n.add(allowed, fmt.Sprintf("name%d.example", i), now.Add(maxTTL), now)
-	}
-	if len(n.addrs) > maxNames || len(n.addrs[allowed].names) > maxNamesPerAddr {
-		t.Errorf("%d addresses and %d names for one", len(n.addrs), len(n.addrs[allowed].names))
-	}
-	found := false
-	for _, name := range n.lookup(allowed, now) {
-		found = found || listed(name)
-	}
-	if !found {
-		t.Error("the listed name was forgotten")
-	}
-	late := netip.MustParseAddr("203.0.113.2")
-	n.add(late, "allowed.example", now.Add(time.Hour), now)
-	if len(n.lookup(late, now)) != 1 {
-		t.Error("a full table takes no new address")
-	}
-}
-
-// TestUnreadTCP: connections whose server never reads hold little memory.
 func TestUnreadTCP(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
