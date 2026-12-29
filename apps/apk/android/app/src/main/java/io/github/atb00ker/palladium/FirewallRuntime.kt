@@ -86,6 +86,7 @@ internal object FirewallRuntime {
                 when (obj.getString("mode")) {
                     "block" -> AccessMode.Block
                     "limit" -> AccessMode.Limit
+                    "except" -> AccessMode.Except
                     else -> AccessMode.Allow
                 },
                 obj.optJSONArray("sites")?.let { sites -> List(sites.length(), sites::getString) }.orEmpty(),
@@ -114,7 +115,10 @@ internal object FirewallRuntime {
             activityRevision = snapshot.getLong("revision")
         }
         val damaged = JSONObject(engine.status()).optBoolean("damaged")
-        state.update { it.copy(rules = rules, damaged = damaged) }
+        val privateDnsConfigured = service?.underlying?.privateDnsConfigured
+            ?: context.getSystemService(ConnectivityManager::class.java)
+                .physicalNetwork()?.privateDnsConfigured ?: false
+        state.update { it.copy(rules = rules, damaged = damaged, privateDnsConfigured = privateDnsConfigured) }
     }
 
     @Suppress("DEPRECATION")
@@ -192,7 +196,12 @@ internal object FirewallRuntime {
     }
 }
 
-internal data class UnderlyingNetwork(val network: Network, val medium: String, val routes: String)
+internal data class UnderlyingNetwork(
+    val network: Network,
+    val medium: String,
+    val routes: String,
+    val privateDnsConfigured: Boolean,
+)
 
 @Suppress("DEPRECATION")
 internal fun ConnectivityManager.physicalNetwork(): UnderlyingNetwork? {
@@ -211,8 +220,9 @@ internal fun ConnectivityManager.physicalNetwork(): UnderlyingNetwork? {
         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
         else -> ""
     }
-    val routes = getLinkProperties(network)?.linkAddresses.orEmpty().joinToString(" ") { address ->
+    val properties = getLinkProperties(network)
+    val routes = properties?.linkAddresses.orEmpty().joinToString(" ") { address ->
         "${address.address.hostAddress?.substringBefore('%')}/${address.prefixLength}"
     }
-    return UnderlyingNetwork(network, medium, routes)
+    return UnderlyingNetwork(network, medium, routes, properties?.privateDnsServerName != null)
 }

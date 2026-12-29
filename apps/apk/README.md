@@ -10,9 +10,7 @@ Android force stop, reopen Palladium and turn protection on again.
 Rules and Activity live on the device. **Export Rules** saves a
 versioned JSON document containing the rules. **Import Rules** replaces the
 current rules after validation. Android Private DNS and app-managed encrypted
-DNS stay under their existing configuration. Domain rules use DNS answers
-visible to the firewall engine. IP addresses and CIDR ranges can be matched
-directly.
+DNS stay under their existing configuration. Site rules use visible names in the initial TLS connection or explicit IP addresses and CIDR ranges. For a hidden name, an address rule takes precedence. Otherwise, Only These Sites denies the connection and Everything Except These Sites allows it.
 
 The firewall needs broad package visibility to attribute traffic to installed
 apps, including apps without launcher activities. Google Play publication

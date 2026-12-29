@@ -12,7 +12,6 @@ require (
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/mobile v0.0.0-20240806205939-81131f6468ab // indirect
 	golang.org/x/mod v0.41.0 // indirect
-	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.51.0 // indirect
