@@ -32,6 +32,7 @@ pub enum Call {
     /// What happens now, which changes without any change to the rules.
     Activity,
     FirewallSnapshot,
+    FirewallActivity(crate::ActivityFilter),
     FirewallChange(crate::FirewallOperation),
     Review(Vec<Rule>),
     Abstraction(String),
@@ -128,6 +129,7 @@ impl Call {
             Self::Overview => value(&Overview::read(&system)),
             Self::Activity => value(&system.activity()),
             Self::FirewallSnapshot => crate::firewall::snapshot(),
+            Self::FirewallActivity(filter) => value(&crate::firewall::activity(filter)?),
             Self::FirewallChange(operation) => crate::firewall::change(operation),
             Self::Fragment(target) => value(&system.fragment(&target)?),
             Self::PreviewFragment(edit) => value(&system.preview_fragment(&edit)?),

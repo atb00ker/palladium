@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use serde_json::Value;
 
 use crate::control::{Activity, Changed, Damage, Request, Status};
-use palladium_firewall::contract::{ActivityEntry as Entry, MAX_REQUEST, RuleBackup};
+use palladium_firewall::contract::{
+    ActivityEntry as Entry, ActivityFilter, ActivityKind, ActivitySettings, MAX_REQUEST, RuleBackup,
+};
 use palladium_firewall::rules::{AppRule, Mode};
 
 #[cfg(not(windows))]
@@ -28,7 +30,9 @@ Per-app firewall rules on this machine. Apps without a rule are allowed.
   set <file|->                   Replace all rules with a rule document
   confirm                        Keep a change made from a remote session (SSH); without it the
                                  previous rules come back after 60 seconds
-  activity                       Blocked attempts, most recent first
+  activity [--json|--blocked]     Connection and network activity, most recent first
+  activity-clear                 Clear the activity history
+  activity-settings <days> <on|off>  Set retention and allowed-connection recording
   run <app> -- <command>...      Start a command as <app>, so the app's rule applies to it
 
 <app> is a desktop application ID (the .desktop file name without the suffix, such as
@@ -56,7 +60,9 @@ Per-app firewall rules on this computer. Apps without a rule are allowed.
   set <file|->                   Replace all rules with a rule document
   confirm                        Keep a change made from a remote session (Remote Desktop, SSH);
                                  without it the previous rules come back after 60 seconds
-  activity                       Blocked attempts, most recent first
+  activity [--json|--blocked]     Connection and network activity, most recent first
+  activity-clear                 Clear the activity history
+  activity-settings <days> <on|off>  Set retention and allowed-connection recording
 
 <app> is the full path of a program (C:\\...\\name.exe) or the package family name of a Store
 app, such as SpotifyAB.SpotifyMusic_zpdnekdrzrea0.";
@@ -97,7 +103,24 @@ pub fn firewall(
         ["on"] => Request::Switch { on: true },
         ["off"] => Request::Switch { on: false },
         ["list" | "export"] => Request::Rules,
-        ["activity"] => Request::Activity,
+        ["activity" | "activity-json"] | ["activity", "--json"] => Request::Activity {
+            filter: ActivityFilter::default(),
+        },
+        ["activity", "--blocked"] => Request::Activity {
+            filter: ActivityFilter {
+                kind: Some(ActivityKind::Blocked),
+                search: None,
+            },
+        },
+        ["activity-clear"] => Request::ClearActivity,
+        ["activity-settings", days, "on" | "off"] => Request::SetActivity {
+            settings: ActivitySettings {
+                retention_days: days
+                    .parse()
+                    .map_err(|_| "Enter a retention period in days.")?,
+                allowed: plain[2] == "on",
+            },
+        },
         ["confirm"] => Request::Confirm,
         ["allow", app] => Request::Put {
             rule: rule(app, Mode::Allow, &[]),
@@ -136,11 +159,19 @@ pub fn firewall(
             };
             say(&result.map_err(|error| error.to_string())?);
         }
-        Request::Activity => {
-            let entries: Activity =
-                serde_json::from_value(result).map_err(|error| error.to_string())?;
-            show_activity(&entries);
+        Request::Activity { .. } => {
+            if plain == ["activity", "--json"] || plain == ["activity-json"] {
+                say(&serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?);
+            } else {
+                let activity: Activity =
+                    serde_json::from_value(result).map_err(|error| error.to_string())?;
+                show_activity(&activity.entries);
+                if activity.recovered {
+                    say("A damaged activity file was set aside.");
+                }
+            }
         }
+        Request::ClearActivity | Request::SetActivity { .. } => say("Applied."),
         _ => {
             let changed: Changed =
                 serde_json::from_value(result).map_err(|error| error.to_string())?;
@@ -193,24 +224,56 @@ fn show_status(status: Status) {
 
 fn show_activity(entries: &[Entry]) {
     if entries.is_empty() {
-        say("No blocked attempts in the last 7 days.");
+        say("No firewall activity matches.");
     }
     for entry in entries {
-        let destination = match &entry.domain {
-            Some(domain) => format!("{} ({domain})", entry.destination),
-            None => entry.destination.to_string(),
+        let (connection, outcome) = match entry {
+            Entry::Allowed { connection } => (connection, "allowed by Palladium"),
+            Entry::Blocked { connection, reason } => (connection, reason.describe()),
+            Entry::Change {
+                change,
+                last,
+                count,
+                ..
+            } => {
+                let change = match change {
+                    palladium_firewall::contract::ActivityChange::Network => "Network changed",
+                    palladium_firewall::contract::ActivityChange::VpnUp => "VPN connected",
+                    palladium_firewall::contract::ActivityChange::VpnDown => "VPN disconnected",
+                    palladium_firewall::contract::ActivityChange::Rules => "Rules changed",
+                    palladium_firewall::contract::ActivityChange::FirewallOn => {
+                        "Firewall turned on"
+                    }
+                    palladium_firewall::contract::ActivityChange::FirewallOff => {
+                        "Firewall turned off"
+                    }
+                };
+                say(&format!(
+                    "{}  {change}{}",
+                    timestamp(*last),
+                    repeats(*count)
+                ));
+                continue;
+            }
         };
-        let repeats = if entry.count > 1 {
-            format!("  x{}", entry.count)
-        } else {
-            String::new()
+        let destination = match &connection.domain {
+            Some(domain) => format!("{} ({domain})", connection.destination),
+            None => connection.destination.to_string(),
         };
         say(&format!(
-            "{}  {}  {destination}  {}{repeats}",
-            timestamp(entry.last),
-            entry.app,
-            entry.reason.describe()
+            "{}  {}  {destination}  {outcome}{}",
+            timestamp(connection.last),
+            connection.app,
+            repeats(connection.count)
         ));
+    }
+}
+
+fn repeats(count: u64) -> String {
+    if count > 1 {
+        format!("  x{count}")
+    } else {
+        String::new()
     }
 }
 

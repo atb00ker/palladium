@@ -20,6 +20,7 @@ fn main() {
             commands::overview,
             commands::activity,
             commands::firewall_snapshot,
+            commands::firewall_activity,
             commands::firewall_change,
             commands::review,
             commands::abstraction,

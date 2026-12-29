@@ -5,7 +5,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use palladium_firewall::contract::{MAX_REQUEST, Request, Response, Status};
+use palladium_firewall::contract::{
+    Activity, ActivityFilter, ActivitySettings, MAX_REQUEST, Request, Response, Status,
+};
 use palladium_firewall::rules::{AppRule, Rules};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +25,8 @@ pub enum Operation {
     Enable,
     Disable,
     Confirm,
+    SetActivity { settings: ActivitySettings },
+    ClearActivity,
 }
 
 pub(crate) fn snapshot() -> Result<Value, Failure> {
@@ -31,10 +35,19 @@ pub(crate) fn snapshot() -> Result<Value, Failure> {
         Err(error) => return unavailable(error),
     };
     let rules = call::<Rules>(&Request::Rules)?;
-    let activity = call::<palladium_firewall::contract::Activity>(&Request::Activity)?;
+    let (activity, activity_problem) = match activity(ActivityFilter::default()) {
+        Ok(activity) => (Some(activity), None),
+        Err(error) => (None, Some(error.message)),
+    };
     let mut status = serde_json::to_value(status).map_err(|_| Failure::stopped())?;
     status["kind"] = json!("available");
-    Ok(json!({ "status": status, "rules": rules.apps, "activity": activity }))
+    Ok(
+        json!({ "status": status, "rules": rules.apps, "activity": activity, "activity_problem": activity_problem }),
+    )
+}
+
+pub(crate) fn activity(filter: ActivityFilter) -> Result<Activity, Failure> {
+    call(&Request::Activity { filter })
 }
 
 pub(crate) fn change(operation: Operation) -> Result<Value, Failure> {
@@ -43,6 +56,8 @@ pub(crate) fn change(operation: Operation) -> Result<Value, Failure> {
         Operation::Disable => return lifecycle("disable"),
         Operation::Put { rule } => Request::Put { rule },
         Operation::Confirm => Request::Confirm,
+        Operation::SetActivity { settings } => Request::SetActivity { settings },
+        Operation::ClearActivity => Request::ClearActivity,
     };
     call::<Value>(&request)?;
     snapshot()
@@ -96,7 +111,7 @@ fn unavailable(error: std::io::Error) -> Result<Value, Failure> {
         }
         _ => return Err(unreachable_service()),
     };
-    Ok(json!({ "status": { "kind": kind }, "rules": [], "activity": [] }))
+    Ok(json!({ "status": { "kind": kind }, "rules": [], "activity": null }))
 }
 
 fn call<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, Failure> {

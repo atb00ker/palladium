@@ -161,6 +161,24 @@ allowed test.other connect 203.0.113.1 8080
 dev python3 -I "$NET" connect 203.0.113.1 8080 || die "a system service lost the internet"
 check "an app without a rule and system services reach the internet"
 
+allowed test.other connect 203.0.113.1 8080
+for _ in $(seq 50); do
+  "$helper" activity > "$work/activity"
+  grep -Eq 'test.other  203.0.113.1  allowed by Palladium.*x2' "$work/activity" && break
+  sleep 0.1
+done
+grep -Eq 'test.other  203.0.113.1  allowed by Palladium.*x2' "$work/activity" ||
+  die "the allowed connections were not folded by app: $(cat "$work/activity")"
+dev nft list chain inet palladium capture0 > "$work/activity-chain" ||
+  die "the known app has no Activity log chain"
+grep -q 'group 43101' "$work/activity-chain" || die "the app chain does not use NFLOG"
+if grep -Eq 'test\.other|203\.0\.113\.1' "$work/daemon.log"; then
+  die "a connection was written to daemon output"
+fi
+[[ $(stat -c %a "$work/state") == 700 && $(stat -c %a "$work/state/activity.sqlite") == 600 ]] ||
+  die "Activity is not private to root"
+check "Activity names an allowed app with no rule and keeps its connections private"
+
 refused test.blocked connect 203.0.113.1 8080
 allowed test.blocked connect 10.9.0.1 8080
 allowed test.blocked connect 100.64.0.1 8080
@@ -211,6 +229,27 @@ grep -q "test.limited  203.0.113.1 (other.test)  not in sites" "$work/activity" 
   die "no Only These Sites entry: $(cat "$work/activity")"
 check "blocked attempts reach Activity with app, destination, domain and reason"
 
+# Keep the existing default usable while changing the route snapshot and bringing up a VPN link.
+dev ip -4 route add default via 10.9.0.1 metric 40
+dev ip tuntap add dev fixture-vpn mode tun
+dev ip link set fixture-vpn up
+for _ in $(seq 50); do
+  "$helper" activity > "$work/activity"
+  grep -q 'Network changed' "$work/activity" && grep -q 'VPN connected' "$work/activity" && break
+  sleep 0.5
+done
+grep -q 'Network changed' "$work/activity" || die "the network change was not recorded"
+grep -q 'VPN connected' "$work/activity" || die "the VPN connection was not recorded"
+dev ip link del fixture-vpn
+dev ip -4 route del default via 10.9.0.1 metric 40
+for _ in $(seq 50); do
+  "$helper" activity > "$work/activity"
+  grep -q 'VPN disconnected' "$work/activity" && break
+  sleep 0.5
+done
+grep -q 'VPN disconnected' "$work/activity" || die "the VPN disconnection was not recorded"
+check "Activity records network and VPN changes"
+
 nsenter --net=/run/netns/palladium-net python3 -I "$NET" forge site.test 203.0.113.1 10.9.0.2
 sleep 1
 refused test.limited connect 203.0.113.1 8080
@@ -242,6 +281,8 @@ check "a confirmed remote change stays and is saved"
 allowed test.blocked connect 203.0.113.1 8080
 kill -9 "$daemon"
 wait "$daemon" 2>/dev/null || true
+allowed test.capture-down connect 203.0.113.1 8080
+check "an unknown app still connects with Activity loaded and the service killed"
 rm -f "$PALLADIUM_FIREWALL_SOCKET"
 start_helper
 grep -q "Firewall: off" <<< "$("$helper" status)" || die "the restarted helper turned the firewall on"
@@ -252,6 +293,11 @@ refused test.blocked connect 203.0.113.1 8080
 # The restart forgot what names resolved to; the answer to this fetch teaches it again.
 allowed test.limited fetch site.test 8080
 check "turned off nothing is blocked, also after a restart, and on again the saved rules hold"
+"$helper" activity > "$work/activity"
+for change in "Rules changed" "Firewall turned off" "Firewall turned on"; do
+  grep -q "$change" "$work/activity" || die "Activity missed $change"
+done
+check "Activity records rules and firewall switch changes"
 
 kill -9 "$daemon"
 wait "$daemon" 2>/dev/null || true
@@ -268,6 +314,39 @@ allowed test.fresh connect 203.0.113.1 8080
 refused test.other connect 203.0.113.1 8080
 refused test.blocked connect 203.0.113.1 8080
 check "a restarted helper loads the saved rules and lets new apps through"
+
+kill -9 "$daemon"
+wait "$daemon" 2>/dev/null || true
+daemon=''
+cp "$work/rules.json" "$work/remembered-rules.json"
+printf 'damaged activity data' > "$work/state/activity.sqlite"
+start_helper
+"$helper" activity > "$work/activity" || die "Activity did not recover"
+grep -q 'damaged activity file was set aside' "$work/activity" || die "recovery was not reported"
+cmp "$work/rules.json" "$work/remembered-rules.json" || die "Activity recovery touched saved rules"
+refused test.blocked connect 203.0.113.1 8080
+allowed test.other-fresh connect 203.0.113.1 8080
+check "a damaged Activity file is set aside and rules still hold"
+
+"$helper" activity-settings 1 off >/dev/null
+allowed test.capture-off connect 203.0.113.1 8080
+"$helper" activity --json > "$work/activity"
+python3 - "$work/activity" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as source:
+    view = json.load(source)
+assert view["settings"] == {"retention_days": 1, "allowed": False}
+assert all(entry.get("app") != "test.capture-off" for entry in view["entries"])
+PYTHON
+"$helper" activity --blocked > "$work/activity"
+grep -q 'test.blocked  203.0.113.1  app blocked' "$work/activity" || die "blocked-only Activity lost a block"
+grep -q 'allowed by Palladium' "$work/activity" && die "the blocked filter included allowed activity"
+"$helper" activity-clear >/dev/null
+"$helper" activity > "$work/activity"
+grep -q 'No firewall activity matches' "$work/activity" || die "Activity did not clear"
+check "Blocked Only, one-day retention and Clear use the live Activity store"
 
 # A backup contains only a version and rules, and can be imported.
 "$helper" export > "$work/backup.json"

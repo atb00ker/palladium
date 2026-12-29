@@ -50,6 +50,15 @@ HTTPS or TLS can hide these answers, in which case explicit CIDRs remain
 available. Hostname enforcement is tracked in
 [#105](https://github.com/atb00ker/palladium/issues/105).
 
-The firewall folds blocked attempts into recent local activity. Network
-destinations and domain names stay on the device and out of the system
-journal, the Assistant and MCP.
+Activity shows allowed connections, blocked attempts and recent network,
+VPN and firewall changes. The service folds repeats and keeps seven days
+of history by default. Allowed connections have a separate entry limit
+from blocked attempts. Activity stays on the device in a root-only SQLite
+database, outside rules backups, the system journal, the Assistant and MCP.
+The service reports when it sets aside a damaged Activity database and
+starts a new one.
+
+Use `palladium-firewalld activity --blocked` to show blocked attempts,
+`palladium-firewalld activity-settings 7 off` to stop recording allowed
+connections, and `palladium-firewalld activity-clear` to clear the history.
+Retention accepts 1 to 30 days.

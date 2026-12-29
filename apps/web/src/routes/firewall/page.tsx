@@ -1,6 +1,5 @@
 import type { Overview } from "@web/api";
-import Button from "@web/components/Button/Button";
-import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
+import { ActivityPanel } from "@web/components/Firewall/ActivityPanel";
 import { FirewallStatus } from "@web/components/Firewall/FirewallStatus";
 import RuleEditor, { MODES } from "@web/components/Firewall/RuleEditor";
 import { PageTitle } from "@web/components/Layout/PageTitle";
@@ -9,31 +8,17 @@ import { useProfiles } from "@web/state/ProfilesProvider";
 import { useState } from "react";
 
 export default function FirewallPage() {
-  const { snapshot, change, isBusy, refresh } = useFirewall();
+  const { snapshot } = useFirewall();
   const { overview } = useProfiles();
   const [tab, setTab] = useState<"Applications" | "Activity">("Applications");
   const [selected, setSelected] = useState("");
   const [search, setSearch] = useState("");
-  const [allow, setAllow] = useState<{ app: string; site: string } | null>(null);
   const rules = snapshot?.rules ?? [];
   const names = applicationNames(overview, rules);
   const modes = new Map(rules.map(({ app, mode }) => [app, mode]));
   const selectedRule = snapshot?.rules.find(({ app }) => app === selected);
   const name = (app: string) => names.get(app) ?? app;
   const available = snapshot?.status.kind === "available";
-
-  const allowSite = () => {
-    if (!allow || !snapshot) return;
-    const existing = snapshot.rules.find(({ app }) => app === allow.app);
-    if (!existing || existing.mode === "allow") {
-      setAllow(null);
-      return;
-    }
-    const sites = [...new Set([...(existing.sites ?? []), allow.site])];
-    void change({ op: "put", rule: { ...existing, app: allow.app, mode: "limit", sites } }).then(
-      () => setAllow(null)
-    );
-  };
 
   return (
     <div className="page-body">
@@ -99,57 +84,7 @@ export default function FirewallPage() {
           </ul>
         </>
       )}
-      {tab === "Activity" && (
-        <section aria-label="Firewall Activity" className="flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-semibold">Blocked Connections</h2>
-            <Button variant="white" disabled={isBusy || !available} onClick={() => void refresh()}>
-              Refresh
-            </Button>
-          </div>
-          {!snapshot?.activity.length && <p className="hint">No blocked connections to show.</p>}
-          <ul className="row-list">
-            {snapshot?.activity.map((entry) => (
-              <li
-                key={JSON.stringify([entry.app, entry.destination, entry.reason])}
-                className="flex flex-wrap items-center gap-3 px-3 py-2"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium [overflow-wrap:anywhere]">{name(entry.app)}</p>
-                  <p className="hint [overflow-wrap:anywhere]">
-                    {entry.domain ?? entry.destination} · {entry.count}{" "}
-                    {entry.count === 1 ? "attempt" : "attempts"}
-                  </p>
-                </div>
-                <Button
-                  variant="white"
-                  disabled={
-                    isBusy ||
-                    !available ||
-                    !modes.has(entry.app) ||
-                    modes.get(entry.app) === "allow"
-                  }
-                  onClick={() =>
-                    setAllow({ app: entry.app, site: entry.domain ?? entry.destination })
-                  }
-                >
-                  Allow
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      {allow && (
-        <ConfirmDialog
-          title={`Allow ${allow.site}?`}
-          description={`${name(allow.app)} can reach this destination and any destinations already allowed by its site rule.`}
-          action="Allow Destination"
-          isLocked={isBusy}
-          onClose={() => setAllow(null)}
-          onConfirm={allowSite}
-        />
-      )}
+      {tab === "Activity" && <ActivityPanel name={name} />}
     </div>
   );
 }

@@ -38,6 +38,7 @@ const LOG_CONFIG_COMMAND: u16 = 1;
 const LOG_CONFIG_MODE: u16 = 2;
 const LOG_PAYLOAD: u16 = 9;
 const LOG_PREFIX: u16 = 10;
+const LOG_UID: u16 = 11;
 
 const BIND: u8 = 1;
 const COPY_PACKET: u8 = 2;
@@ -278,6 +279,7 @@ pub fn queued(message: &Message<'_>) -> Option<Queued> {
 /// A logged packet.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Logged {
+    pub uid: Option<u32>,
     pub prefix: String,
     pub payload: Vec<u8>,
 }
@@ -311,6 +313,10 @@ pub fn logged(message: &Message<'_>) -> Option<Logged> {
     let prefix = message.attribute(LOG_PREFIX)?;
     let prefix = prefix.split(|byte| *byte == 0).next().unwrap_or_default();
     Some(Logged {
+        uid: message
+            .attribute(LOG_UID)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes),
         prefix: String::from_utf8_lossy(prefix).into_owned(),
         payload: message.attribute(LOG_PAYLOAD).unwrap_or_default().to_vec(),
     })
@@ -393,6 +399,7 @@ mod tests {
         assert_eq!(
             found,
             [Logged {
+                uid: None,
                 prefix: "palladium 3 sites".into(),
                 payload: b"\x45".to_vec()
             }]
