@@ -89,8 +89,8 @@ fn create(
         .map_err(|error| error.resource("pre-create validation"))?;
     let guard = plan.guard()?;
     let permit = guard.admit()?;
-    ticket.check(&assignment)?;
     peer.check()?;
+    ticket.check(&assignment)?;
     channel.send(&Reply::Create)?;
     let Frame::Created { state } = channel
         .receive()
@@ -113,8 +113,8 @@ fn create(
     );
     drop(permit);
     guard.verify()?;
-    ticket.check(&assignment)?;
     peer.check()?;
+    ticket.check(&assignment)?;
     assignment
         .save("created", &ticket)
         .map_err(|error| error.resource("created permit"))?;
@@ -135,7 +135,7 @@ fn start(
         return Err(Error::Placement);
     }
     plan.guard()?.verify()?;
-    ticket.check(&assignment)?;
     peer.check()?;
+    ticket.check(&assignment)?;
     channel.send(&Reply::Go)
 }

@@ -179,13 +179,13 @@ impl Ticket {
         {
             return Err(Error::Approval);
         }
-        Ok(())
+        assignment.recheck()
     }
 }
 
 pub(crate) struct Assignment {
     path: String,
-    _lock: File,
+    lock: File,
     digest: [u8; 32],
     pub(crate) plan: Plan,
 }
@@ -195,11 +195,7 @@ impl Assignment {
         if !owner(uid) || !full_id(id) {
             return Err(Error::Approval);
         }
-        let storage = format!("{ROOT}/assignments");
-        let meta = open(&storage, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
-        if meta.uid() != 0 || meta.mode() & 0o777 != 0o700 {
-            return Err(Error::Approval);
-        }
+        let storage = Self::directory()?;
         let path = format!("{storage}/{uid}-{id}");
         let lock = private(&format!("{path}.json"))?;
         lock.try_lock().map_err(|_| Error::Approval)?;
@@ -208,10 +204,25 @@ impl Assignment {
         plan.validate(uid, id)?;
         Ok(Self {
             path,
-            _lock: lock,
+            lock,
             digest: Sha256::digest(bytes).into(),
             plan,
         })
+    }
+
+    fn directory() -> Result<String, Error> {
+        let storage = format!("{ROOT}/assignments");
+        let meta = open(&storage, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
+        if meta.uid() != 0 || meta.mode() & 0o777 != 0o700 {
+            return Err(Error::Approval);
+        }
+        Ok(storage)
+    }
+
+    fn recheck(&self) -> Result<(), Error> {
+        Self::directory()?;
+        let current = private(&self.phase("json"))?;
+        verify_assignment(&current, &self.lock, self.digest)
     }
 
     pub(crate) fn arm(&self) -> Result<(), Error> {
@@ -273,5 +284,61 @@ impl Assignment {
             serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
         ticket.check(self)?;
         Ok(ticket)
+    }
+}
+
+fn verify_assignment(current: &File, lock: &File, digest: [u8; 32]) -> Result<(), Error> {
+    if identity(&current.metadata()?) != identity(&lock.metadata()?) {
+        return Err(Error::Approval);
+    }
+    let actual: [u8; 32] = Sha256::digest(read(current, MAX_ASSIGNMENT)?).into();
+    if actual != digest {
+        return Err(Error::Approval);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_assignment_replaced_while_a_launch_holds_the_old_lock() {
+        let directory = std::env::temp_dir().join(format!(
+            "palladium-assignment-recheck-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("assignment.json");
+        let replacement = directory.join("replacement.json");
+        let original = br#"{"generation":1}"#;
+        let digest = Sha256::digest(original).into();
+        fs::write(&path, original).unwrap();
+        let locked = File::open(&path).unwrap();
+        locked.try_lock().unwrap();
+        verify_assignment(&File::open(&path).unwrap(), &locked, digest).unwrap();
+
+        fs::write(&path, br#"{"generation":2}"#).unwrap();
+        assert!(matches!(
+            verify_assignment(&File::open(&path).unwrap(), &locked, digest),
+            Err(Error::Approval)
+        ));
+        fs::write(&path, original).unwrap();
+        verify_assignment(&File::open(&path).unwrap(), &locked, digest).unwrap();
+
+        fs::write(&replacement, original).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(matches!(
+            verify_assignment(&File::open(&path).unwrap(), &locked, digest),
+            Err(Error::Approval)
+        ));
+        assert_eq!(read(&locked, MAX_ASSIGNMENT).unwrap(), original);
     }
 }

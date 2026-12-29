@@ -13,10 +13,11 @@ dedicated managed runtime configuration. The owner controls the
 RootlessKit or Podman runtime, its network helpers, and its mount view.
 Keep alternate start paths, automatic restarts, exec and descriptor transfer
 outside the managed lifecycle. The root verifier checks the installed wrapper
-executable and kernel peer UID and PID. Each packet must supply matching
-kernel credentials. Descriptor passing, extra protocol frames and truncated
-requests fail admission. Root runs neither the unprivileged OCI runtime nor
-the workload's command.
+executable and kernel peer UID and PID. Each receive checks the credentials
+and accepts only the expected message types. Descriptor passing and truncated
+packets fail admission. The verifier closes the connection after its terminal
+reply and discards unread packets. The delegated owner runs the OCI runtime
+and workload.
 
 The operator reserves a fresh nonce and creates the dedicated slice named
 `palladium<32-lowercase-hex-digits>.slice` in the selected owner's user systemd
@@ -32,6 +33,13 @@ root ownership and mode `0600`. The record includes `engine`, `owner_uid`,
 verified inventory target of kind `container`, a 16-byte nonce encoded as a
 JSON byte array, and the confirmed nonzero policy generation. The parent,
 owner, engine, target, ID, policy and nonce are bound by the shared guard.
+
+The supervisor serializes assignment changes and admission for each container.
+Quiesce starts and disarm the old assignment before editing or replacing its
+file. The verifier locks the assignment it reads and securely reopens the
+root-only path before authorizing create, publishing the start permit, or
+authorizing start. The current file must match both the locked file identity
+and its content digest.
 
 1. `install <owner-uid> <full-container-id>` installs that guard on the empty
    parent. Installation and admission verify the actual attachment and policy
@@ -114,7 +122,9 @@ against both guard and receiver counters. It also checks missing and stale
 permits, a restart without approval before explicitly rearming, and a
 same-name replacement without its own assignment. The addresses are routed
 to the guest's isolated receiver. A same-owner host application probes all
-endpoints outside the guarded slices. The fixture removes
-its containers, slices, assignments, pins and receiver state. Stop the test
-verifier and remove its installation after the run. Restore the original
-rootless daemon configuration if the fixture added a runtime entry.
+endpoints outside the guarded slices. The fixture removes its containers,
+slices, assignments, pins and receiver state. Stop the test verifier and wait
+for it to exit before unlinking its socket at
+`/run/palladium-rootless/1000.sock` and removing its installation. Clear a
+stale socket the same way before restarting the verifier. Restore the
+original rootless daemon configuration if the fixture added a runtime entry.
