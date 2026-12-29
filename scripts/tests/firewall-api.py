@@ -11,6 +11,7 @@ from pathlib import Path
 MANAGER = 60601
 VIEWER = 60602
 READER = 60603
+OPERATOR = 60604
 TARGET = {"kind": "application", "id": "test.api-trial"}
 
 
@@ -60,6 +61,7 @@ def run(path, grants_path, rules_path):
     }
     viewer = {"uid": VIEWER, "grants": ["policy.read"]}
     reader = {"uid": READER, "grants": ["activity.read"]}
+    operator = {"uid": OPERATOR, "grants": ["activity.manage"]}
 
     def write_grants(*principals):
         pending = grants_path.with_suffix(".new")
@@ -106,7 +108,7 @@ def run(path, grants_path, rules_path):
                 raise
             return True
 
-    write_grants(manager, viewer, reader)
+    write_grants(manager, viewer, reader, operator)
     wait_until(admitted)
     assert api(VIEWER, "status")["error"]["code"] == "permission_denied"
     assert api(VIEWER, "activity")["error"]["code"] == "permission_denied"
@@ -131,6 +133,41 @@ def run(path, grants_path, rules_path):
         "result"
     ]
     assert page["entries"][0]["id"] != next_page["entries"][0]["id"]
+    activity_session = api(OPERATOR, "open_session")["result"]["session"]
+    revisions = api(OPERATOR, "capabilities")["result"]["revisions"]
+    generation = revisions["activity_generation"]
+    assert (
+        api(OPERATOR, "activity", session=activity_session)["error"]["code"]
+        == "permission_denied"
+    )
+    updated = api(
+        OPERATOR,
+        "set_activity",
+        session=activity_session,
+        settings={"retention_days": 7, "allowed": True},
+    )["result"]
+    assert "entries" not in updated
+    assert (
+        api(
+            OPERATOR,
+            "clear_activity",
+            session=activity_session,
+            expected_generation=generation,
+            confirm=False,
+        )["error"]["code"]
+        == "invalid_request"
+    )
+    assert (
+        api(
+            OPERATOR,
+            "clear_activity",
+            session=activity_session,
+            expected_generation="stale",
+            confirm=True,
+        )["error"]["code"]
+        == "stale_revision"
+    )
+
     assert (
         exchange(path, {"version": None, "op": "status"})["error"]["code"]
         == "invalid_request"

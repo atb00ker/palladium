@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use nix::fcntl::{Flock, FlockArg};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::{Gid, Group, Uid, User, getgrouplist};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::apps::{self, Cgroup, Processes};
 use crate::control::{self, Incoming, Response};
@@ -973,8 +973,8 @@ fn serve(
     stream: &UnixStream,
     shared: &Shared,
     group: Option<Gid>,
-    grants: &Mutex<Store>,
-    sessions: &Mutex<Sessions>,
+    grants: &Arc<Mutex<Store>>,
+    sessions: &Arc<Mutex<Sessions>>,
     history: &Mutex<api::history::History>,
     activity_controls: &Mutex<()>,
 ) {
@@ -1043,6 +1043,35 @@ fn serve(
                 _ => v2::Reply::failure(
                     ErrorCode::PermissionDenied,
                     "Activity read access and an authorized session are required.",
+                ),
+            };
+            let _ = control::write_versioned_response(stream, &response);
+        }
+        Ok(Incoming::Versioned(Ok(v2::Request {
+            operation: operation @ (Operation::SetActivity { .. } | Operation::ClearActivity { .. }),
+            session,
+            ..
+        }))) => {
+            drop(store);
+            let response = match session {
+                Some(token) if scopes.contains(&Grant::ActivityManage) => {
+                    let grants = Arc::clone(grants);
+                    let sessions = Arc::clone(sessions);
+                    let permitted = move || {
+                        activity_granted(
+                            &grants,
+                            &sessions,
+                            group,
+                            owner,
+                            &token,
+                            Grant::ActivityManage,
+                        )
+                    };
+                    manage_activity(shared, activity_controls, operation, permitted)
+                }
+                _ => v2::Reply::failure(
+                    ErrorCode::PermissionDenied,
+                    "Activity management and an authorized session are required.",
                 ),
             };
             let _ = control::write_versioned_response(stream, &response);
@@ -1116,6 +1145,94 @@ fn serve(
     }
 }
 
+fn activity_granted(
+    grants: &Mutex<Store>,
+    sessions: &Mutex<Sessions>,
+    group: Option<Gid>,
+    owner: Principal,
+    token: &str,
+    required: Grant,
+) -> bool {
+    let store = refresh_grants(grants, group);
+    let allowed = match owner.grant_generation {
+        None => authorized(owner.uid, group),
+        Some(generation) => {
+            generation == store.generation()
+                && store
+                    .grants_for(owner.uid)
+                    .is_some_and(|grants| grants.contains(&required))
+                && store.current_on_disk()
+        }
+    };
+    allowed
+        && sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .valid_for(token, owner, Instant::now())
+}
+
+fn manage_activity(
+    shared: &Shared,
+    controls: &Mutex<()>,
+    operation: Operation,
+    permitted: impl Fn() -> bool + Send + 'static,
+) -> v2::Reply<Value> {
+    let _control = controls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let denied = || {
+        v2::Reply::failure(
+            ErrorCode::PermissionDenied,
+            "Activity management and an authorized session are required.",
+        )
+    };
+    if !permitted() {
+        return denied();
+    }
+    match operation {
+        Operation::SetActivity { settings } => match set_activity(shared, settings, &permitted) {
+            _ if !permitted() => denied(),
+            Ok(view) => v2::Reply::success(json!({"settings": view.settings})),
+            Err(error) => v2::Reply::failure(ErrorCode::Unavailable, error),
+        },
+        Operation::ClearActivity {
+            expected_generation,
+            confirm,
+        } => {
+            if !confirm {
+                return v2::Reply::failure(
+                    ErrorCode::InvalidRequest,
+                    "Explicitly confirm before clearing Activity.",
+                );
+            }
+            let (activity, epoch) = {
+                let state = lock(shared);
+                (state.activity.clone(), state.api_epoch().to_owned())
+            };
+            let stale = || {
+                v2::Reply::failure(
+                    ErrorCode::StaleRevision,
+                    "The Activity generation changed. Refresh before clearing records.",
+                )
+            };
+            let Some(expected) = api::history::expected_generation(&epoch, &expected_generation)
+            else {
+                return stale();
+            };
+            match activity.clear_checked(expected, permitted) {
+                Ok(activity::ClearResult::Cleared(generation)) => v2::Reply::success(json!({
+                    "cleared": true,
+                    "generation": api::history::generation(&epoch, generation),
+                })),
+                Ok(activity::ClearResult::Stale) => stale(),
+                Ok(activity::ClearResult::Denied) => denied(),
+                Err(error) => v2::Reply::failure(ErrorCode::Unavailable, error),
+            }
+        }
+        _ => unreachable!("only Activity management operations reach this handler"),
+    }
+}
+
 fn serve_history(
     shared: &Shared,
     history: &Mutex<api::history::History>,
@@ -1156,7 +1273,7 @@ fn serve_legacy(
             let _control = activity_controls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            activity_response(shared, set_activity(shared, settings))
+            activity_response(shared, set_activity(shared, settings, || true))
         }
         request => {
             let local = system::local_caller(pid, uid);
@@ -1181,8 +1298,12 @@ fn activity_response(
 fn set_activity(
     shared: &Shared,
     settings: palladium_firewall::contract::ActivitySettings,
+    permitted: impl Fn() -> bool,
 ) -> Result<palladium_firewall::contract::Activity, String> {
     let settings = settings.validate()?;
+    if !permitted() {
+        return Err("The caller cannot manage firewall Activity.".into());
+    }
     let (activity, previous) = {
         let mut state = lock(shared);
         if settings.allowed && !state.enforcer.capture_available {
@@ -1201,7 +1322,12 @@ fn set_activity(
         }
         (state.activity.clone(), previous)
     };
-    match activity.set_settings(settings) {
+    let saved = if permitted() {
+        activity.set_settings(settings)
+    } else {
+        Err("Activity permissions changed before saving.".into())
+    };
+    match saved {
         Ok(()) => activity.list(ActivityFilter::default()),
         Err(error) => {
             let mut state = lock(shared);

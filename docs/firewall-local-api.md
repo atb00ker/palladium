@@ -57,6 +57,8 @@ Lifecycle operations that must work while the daemon is stopped use a narrowly s
 
 Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page snapshot remains on the managed device in memory for up to 60 seconds. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The service advertises incremental reads only after they are available.
 
+Use an activity-management session to update recording and retention with `set_activity`. The response contains the effective settings. To clear records, obtain `activity_generation` through capability negotiation, then send it as `expected_generation` with `clear_activity`, `confirm: true`, and the session token. The service rechecks the grant and generation at the storage worker before deletion. A stale generation requires a fresh review.
+
 The managed device owns the durable Activity store, retention and event folding. Authorize every live read irrespective of its age. A cursor is opaque and can only be used on the same live device session, with the same authorization, projection and filter. Older pages are tied to the initial snapshot so events folded while paging cannot move between pages. Incremental reads return new and changed records by stable ID, plus deletions. Finish paging a snapshot before applying its buffered deltas, or overlay the newer changes and tombstones on later pages. An expired cursor, a missed range or an Activity reset requires a fresh authorized read.
 
 The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Use the sequence for incremental refresh within a generation. Revisions and cursors have meaning only to the issuing service.
@@ -74,6 +76,12 @@ The cache policy is administered on the device. Consumer caches are volatile. Ch
 A false value disables caching and a zero lifetime disables its category. Evict least recently used entries across categories within the device budget and any smaller consumer limit. Reject invalid or overflowing settings without discarding confirmed firewall policy. Cache lifetime does not change local history retention or the range an authorized client can request.
 
 ## CLI Parity
+
+On Linux, `palladium-firewalld api` reads one typed version 2 request from standard input and writes the service's JSON reply to standard output. It authenticates the local service and uses the same grants as a connected client.
+
+```sh
+printf '%s\n' '{"version":2,"op":"status"}' | palladium-firewalld api
+```
 
 | CLI operation | Version 2 operation or boundary |
 | --- | --- |

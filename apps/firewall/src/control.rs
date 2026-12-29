@@ -79,11 +79,7 @@ pub fn write_versioned_response(
     stream.write_all(&line)
 }
 
-/// Sends one request to the helper and returns its result.
-pub fn call(mut stream: impl Read + Write, request: &impl Serialize) -> Result<Value, String> {
-    let mut line = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-    line.push(b'\n');
-    stream.write_all(&line).map_err(|error| error.to_string())?;
+fn read_answer(stream: impl Read) -> Result<String, String> {
     let mut answer = String::new();
     BufReader::new(stream.take(MAX_REQUEST + 1))
         .read_line(&mut answer)
@@ -91,6 +87,13 @@ pub fn call(mut stream: impl Read + Write, request: &impl Serialize) -> Result<V
     if answer.len() as u64 > MAX_REQUEST || !answer.ends_with('\n') {
         return Err("The firewall service returned an incomplete or oversized response.".into());
     }
+    Ok(answer)
+}
+
+/// Sends one request to the helper and returns its result.
+pub fn call(mut stream: impl Read + Write, request: &impl Serialize) -> Result<Value, String> {
+    write_response(&mut stream, request).map_err(|error| error.to_string())?;
+    let answer = read_answer(stream)?;
     let response: Response = serde_json::from_str(&answer)
         .map_err(|_| "Palladium's service closed the connection".to_string())?;
     if response.ok {
@@ -102,10 +105,56 @@ pub fn call(mut stream: impl Read + Write, request: &impl Serialize) -> Result<V
     }
 }
 
+pub fn cli_request(input: impl Read) -> Result<v2::Request, String> {
+    let mut message = Vec::new();
+    input
+        .take(MAX_REQUEST + 1)
+        .read_to_end(&mut message)
+        .map_err(|error| error.to_string())?;
+    if message.len() as u64 > MAX_REQUEST {
+        return Err("A local firewall request must be at most 1 MiB.".into());
+    }
+    serde_json::from_slice(&message)
+        .map_err(|error| format!("Invalid version 2 firewall request: {error}"))
+}
+
+pub fn call_versioned(
+    mut stream: impl Read + Write,
+    request: &v2::Request,
+    mut output: impl Write,
+) -> Result<(), String> {
+    write_response(&mut stream, request).map_err(|error| error.to_string())?;
+    let answer = read_answer(stream)?;
+    let response: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+    let ok = response["ok"]
+        .as_bool()
+        .ok_or("The firewall service did not return a versioned response.")?;
+    output
+        .write_all(answer.as_bytes())
+        .map_err(|error| error.to_string())?;
+    if ok {
+        Ok(())
+    } else {
+        Err(response["error"]["message"]
+            .as_str()
+            .unwrap_or("The firewall service refused the request.")
+            .to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use palladium_firewall::rules::{AppRule, Mode};
+
+    #[test]
+    fn cli_accepts_only_typed_versioned_requests() {
+        assert!(cli_request(br#"{"version":2,"op":"status"}"#.as_slice()).is_ok());
+        assert!(cli_request(br#"{"op":"status"}"#.as_slice()).is_err());
+        assert!(
+            cli_request(br#"{"version":2,"op":"run","command":"example"}"#.as_slice()).is_err()
+        );
+    }
 
     #[test]
     fn versioned_envelopes_never_fall_back_to_legacy() {

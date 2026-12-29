@@ -228,6 +228,17 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
     if caller.scopes.contains(&Grant::ActivityRead) {
         operations.push("activity");
     }
+    if caller.scopes.contains(&Grant::ActivityManage) {
+        operations.extend(["set_activity", "clear_activity"]);
+    }
+    if caller.scopes.contains(&Grant::ActivityRead)
+        || caller.scopes.contains(&Grant::ActivityManage)
+    {
+        revisions["activity_generation"] = json!(history::generation(
+            state.api_epoch(),
+            state.activity.generation()
+        ));
+    }
     if caller.scopes.contains(&Grant::PolicyRead) {
         operations.extend(["workloads", "rules"]);
         if caller.scopes.contains(&Grant::DestinationsRead) {

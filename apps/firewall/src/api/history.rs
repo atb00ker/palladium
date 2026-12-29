@@ -145,6 +145,18 @@ fn reset() -> v2::Error {
     }
 }
 
+pub fn generation(epoch: &str, generation: u64) -> String {
+    format!("{epoch}:activity:{generation}")
+}
+
+pub fn expected_generation(epoch: &str, request: &str) -> Option<u64> {
+    let (prefix, generation) = request.rsplit_once(":activity:")?;
+    if epoch != prefix {
+        return None;
+    }
+    generation.parse().ok()
+}
+
 fn render(
     epoch: &str,
     snapshot: &HistorySnapshot,
@@ -160,7 +172,7 @@ fn render(
         .collect();
     let older = (end < snapshot.rows.len()).then(|| format!("{id}:{end}"));
     json!({
-        "generation": format!("{epoch}:activity:{}", snapshot.mark.generation),
+        "generation": generation(epoch, snapshot.mark.generation),
         "entries": entries,
         "older_cursor": older,
         "changes_cursor": null,

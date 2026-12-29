@@ -184,6 +184,9 @@ cat > "$work/rules.json" <<RULES
 RULES
 start_helper
 grep -q "Firewall: enforcing" <<< "$("$helper" status)" || die "the table is not loaded"
+printf '%s\n' '{"version":2,"op":"status"}' |
+  "$helper" api |
+  python3 -c 'import json, sys; response = json.load(sys.stdin); assert response["ok"] and response["result"]["enforcing"]'
 
 allowed test.other connect 203.0.113.1 8080
 dev python3 -I "$NET" connect 203.0.113.1 8080 || die "a system service lost the internet"

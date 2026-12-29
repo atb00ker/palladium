@@ -125,6 +125,12 @@ enum Command {
     List(ActivityFilter, Reply<View>),
     Clear(Reply<View>),
     #[cfg(target_os = "linux")]
+    ClearChecked {
+        expected: u64,
+        permitted: Box<dyn FnOnce() -> bool + Send>,
+        reply: Reply<ClearResult>,
+    },
+    #[cfg(target_os = "linux")]
     History(ActivityFilter, bool, Reply<HistorySnapshot>),
     #[cfg(target_os = "linux")]
     HistoryMark(Reply<HistoryMark>),
@@ -135,6 +141,13 @@ enum Command {
 pub struct HistoryMark {
     pub generation: u64,
     pub deletions: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub enum ClearResult {
+    Cleared(u64),
+    Stale,
+    Denied,
 }
 
 #[cfg(target_os = "linux")]
@@ -247,6 +260,24 @@ impl Activity {
 
     pub fn clear(&self) -> Result<View, String> {
         self.request(Command::Clear)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clear_checked(
+        &self,
+        expected: u64,
+        permitted: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<ClearResult, String> {
+        self.request(|reply| Command::ClearChecked {
+            expected,
+            permitted: Box::new(permitted),
+            reply,
+        })
     }
 
     fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, String> {
@@ -365,14 +396,25 @@ impl Worker {
             }
             Command::Clear(reply) => {
                 let result = self
-                    .use_db(|db| {
-                        db.execute_batch("DELETE FROM events;")?;
-                        Ok(())
-                    })
-                    .and_then(|()| {
-                        self.generation.fetch_add(1, Ordering::AcqRel);
-                        self.recent(&ActivityFilter::default())
-                    });
+                    .clear_records()
+                    .and_then(|_| self.recent(&ActivityFilter::default()));
+                let _ = reply.send(result);
+            }
+            #[cfg(target_os = "linux")]
+            Command::ClearChecked {
+                expected,
+                permitted,
+                reply,
+            } => {
+                let result = self.use_db(|_| Ok(())).and_then(|()| {
+                    if self.generation.load(Ordering::Acquire) != expected {
+                        return Ok(ClearResult::Stale);
+                    }
+                    if !permitted() {
+                        return Ok(ClearResult::Denied);
+                    }
+                    self.clear_records().map(ClearResult::Cleared)
+                });
                 let _ = reply.send(result);
             }
             #[cfg(target_os = "linux")]
@@ -384,6 +426,14 @@ impl Worker {
                 let _ = reply.send(self.history_mark());
             }
         }
+    }
+
+    fn clear_records(&mut self) -> Result<u64, String> {
+        self.use_db(|db| {
+            db.execute_batch("DELETE FROM events;")?;
+            Ok(())
+        })?;
+        Ok(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     fn recent(&mut self, filter: &ActivityFilter) -> Result<View, String> {
@@ -776,6 +826,31 @@ mod tests {
     fn display_text_replaces_controls_without_exceeding_the_byte_limit() {
         assert_eq!(display_text("/app/\u{1b}[1m", 256), "/app/�[1m");
         assert_eq!(display_text("a\u{1b}\u{1b}", 4), "a�");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clearing_activity_checks_the_live_generation_and_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let activity = Activity::open(directory.path());
+        let before = activity.history_mark().unwrap();
+        assert!(matches!(
+            activity.clear_checked(before.generation, || false).unwrap(),
+            ClearResult::Denied
+        ));
+        assert_eq!(activity.history_mark().unwrap(), before);
+        assert!(matches!(
+            activity.clear_checked(before.generation, || true).unwrap(),
+            ClearResult::Cleared(generation) if generation != before.generation
+        ));
+        assert!(matches!(
+            activity
+                .clear_checked(before.generation, || panic!(
+                    "stale clear reached authorization"
+                ))
+                .unwrap(),
+            ClearResult::Stale
+        ));
     }
 
     #[cfg(target_os = "linux")]
