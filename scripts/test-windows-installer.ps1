@@ -66,6 +66,13 @@ function Invoke-Setup([string] $Path, [int] $Expected = 0, [string] $InstallDire
       Write-Host "Native PowerShell preflight returned exit code $LASTEXITCODE. $($output -join ' ')"
     }
   }
+  $programs = [IO.Path]::GetDirectoryName($shortcut)
+  if ($details -match [regex]::Escape($programs)) {
+    for ($directory = [IO.DirectoryInfo]::new($programs); $directory; $directory = $directory.Parent) {
+      $acl = Get-Acl -LiteralPath $directory.FullName
+      Write-Host "Start menu preflight examined $($directory.FullName) ($($directory.Attributes)): $($acl.Sddl)"
+    }
+  }
   Assert-Check "$(Split-Path -Leaf $program) exited with $Expected (got $($setup.ExitCode))" ($setup.ExitCode -eq $Expected)
   if ($Diagnostic) {
     Assert-Check 'the installer reported the expected failure' (@($details).Count -eq 1 -and $details -match $Diagnostic)
