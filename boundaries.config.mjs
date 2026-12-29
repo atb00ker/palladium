@@ -28,6 +28,14 @@ export default {
       only: ["palladium-firewall", "rustix", "serde_json", "sha2", "thiserror"],
     },
     {
+      name: "firewall-oci-approved-only",
+      severity: "error",
+      comment:
+        "The OCI verifier reads process state without runtime, network or launch dependencies",
+      from: "palladium-firewall-oci",
+      only: ["rustix", "serde_json", "thiserror"],
+    },
+    {
       name: "firewall-inventory-approved-only",
       severity: "error",
       comment:
