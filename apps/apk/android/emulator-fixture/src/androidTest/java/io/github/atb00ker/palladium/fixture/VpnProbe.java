@@ -3,10 +3,12 @@ package io.github.atb00ker.palladium.fixture;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -15,6 +17,7 @@ import android.net.VpnService;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -35,6 +38,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONException;
+import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestWatcher;
@@ -141,10 +146,7 @@ public final class VpnProbe {
         click("Cancel");
         click("Firewall");
         openFixtureRuleEditor();
-        scrollTo(By.text("Remove Rule"));
-        click("Remove Rule");
-        assertTrue("Rule removal should finish",
-            Boolean.TRUE.equals(device.wait(Until.gone(By.text("Remove Rule")), 15_000)));
+        removeFixtureRule();
         assertTrue("After rule removal the app should reach the echo server through Palladium",
             connects(PERMITTED));
         assertFalse("The app without a rule should still have no direct path", connects(DIRECT));
@@ -277,6 +279,60 @@ public final class VpnProbe {
             device.hasObject(back) && device.hasObject(editorApp));
     }
 
+    private void removeFixtureRule() throws IOException, JSONException {
+        assertEquals("The fixture app must still have its saved block rule", "block", savedFixtureMode());
+        dismissKeyboard();
+        BySelector remove = By.text("Remove Rule").pkg(PACKAGE);
+        int inset = Math.round(24 * InstrumentationRegistry.getInstrumentation()
+            .getTargetContext().getResources().getDisplayMetrics().density);
+        boolean clicked = false;
+        for (int attempt = 0; attempt < 5 && !clicked; attempt++) {
+            try {
+                UiObject2 button = device.findObject(remove);
+                if (button != null && !button.isClickable()) button = button.getParent();
+                if (button != null && button.isClickable() && button.isEnabled()
+                        && fullyVisible(button, inset)) {
+                    // Use the button action so the system navigation bar cannot receive the tap.
+                    clicked = button.getAccessibilityNodeInfo().performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    if (clicked) break;
+                }
+                UiObject2 page = device.findObject(By.scrollable(true).pkg(PACKAGE));
+                if (page == null) break;
+                if (!page.getAccessibilityNodeInfo().performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                    page.setGestureMargin(inset);
+                    page.scroll(Direction.DOWN, 0.5f);
+                }
+                device.waitForIdle(1_000);
+            } catch (StaleObjectException changed) {
+                // Reacquire the action after the editor moves.
+            }
+        }
+        assertTrue("The fully visible Remove Rule button should accept its click", clicked);
+        assertTrue("Removing the rule should return to Palladium's Firewall screen",
+            Boolean.TRUE.equals(device.wait(current -> PACKAGE.equals(current.getCurrentPackageName())
+                && current.hasObject(By.text("Add Rule").pkg(PACKAGE))
+                && !current.hasObject(By.text("Back").pkg(PACKAGE)), 15_000)));
+        assertNull("The saved rules must no longer contain the fixture app", savedFixtureMode());
+    }
+
+    private boolean fullyVisible(UiObject2 control, int inset) {
+        var bounds = new Rect();
+        control.getAccessibilityNodeInfo().getBoundsInScreen(bounds);
+        return !bounds.isEmpty() && bounds.equals(control.getVisibleBounds())
+            && bounds.centerY() >= inset && bounds.centerY() <= device.getDisplayHeight() - inset;
+    }
+
+    private static String savedFixtureMode() throws IOException, JSONException {
+        // This instrumentation runs against a debuggable build in a disposable emulator.
+        String json = shellOutput("run-as " + PACKAGE + " cat no_backup/firewall/firewall.json 2>&1");
+        var apps = new JSONObject(json).getJSONArray("apps");
+        for (int i = 0; i < apps.length(); i++) {
+            var rule = apps.getJSONObject(i);
+            if (FIXTURE_PACKAGE.equals(rule.getString("app"))) return rule.getString("mode");
+        }
+        return null;
+    }
+
     private void scrollTo(BySelector selector) {
         for (int attempt = 0; attempt < 4 && !device.hasObject(selector); attempt++) {
             UiObject2 content = device.findObject(By.scrollable(true).pkg(PACKAGE));
@@ -309,12 +365,19 @@ public final class VpnProbe {
     }
 
     private static void shell(String command) throws IOException {
+        shellOutput(command);
+    }
+
+    private static String shellOutput(String command) throws IOException {
         var automation = InstrumentationRegistry.getInstrumentation().getUiAutomation();
         try (InputStream output = new ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))) {
             byte[] buffer = new byte[1024];
-            while (output.read(buffer) != -1) {
-                // Wait for the command to exit before interacting with its result.
+            var result = new ByteArrayOutputStream();
+            for (int length; (length = output.read(buffer)) != -1;) {
+                if (result.size() + length > 32_768) throw new IOException("Fixture shell response is too large");
+                result.write(buffer, 0, length);
             }
+            return new String(result.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 
