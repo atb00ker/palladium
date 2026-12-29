@@ -1,0 +1,27 @@
+# Measure TCP relay identity before reaching a destination
+
+This isolated experiment informs [#139](https://github.com/atb00ker/palladium/issues/139). It checks whether a host-owned listener can recover the verified workload and original destination after a local TCP redirect. It installs no relay in Palladium.
+
+## Reproduce
+
+Use the disposable [ADR 002 Debian guest](../README.md#guest) with `/run/pd131` from its preparation step. This test makes two new network namespaces and one private link. It leaves engine and host firewall rules outside the test namespaces alone. It requires x86-64, a kernel supporting cgroup socket address hooks, bpffs, bpftool, nftables, iproute2 and Python 3.
+
+From this directory, compile the object on a Linux system with Clang and the Linux UAPI and libbpf headers.
+
+```sh
+clang-19 -O2 -Wall -Werror -g -target bpf -I/usr/include/x86_64-linux-gnu -c connect.c -o connect.o
+```
+
+Copy `connect.o`, `proof.py` and `run.sh` to an empty root-owned `/run/pd139` directory in the isolated guest, then run `sudo bash /run/pd139/run.sh`. The test refuses to start if its namespaces, cgroup or bpffs paths already exist. It removes its namespace, cgroup and pin state after the run. Discard the isolated guest when finished.
+
+## Kernel observations
+
+Two disposable workload cgroups share one source namespace. Clients drop to UID 65534 before opening a socket. The host-installed IPv4 and IPv6 connect hooks record the original address, port, cgroup, namespace cookie and timestamp under the client socket cookie. They then redirect the socket to a local listener. A direct connect to that listener from the guarded cgroup and a failed map insertion are refused.
+
+The listener queries the kernel for the exact reverse of the accepted TCP tuple. The reply returns the client socket's cookie and cgroup. The listener checks those values against the connect hook's record and verifies the network namespace. It consumes the record and checks the live client socket again before connecting to the recorded destination. The fixture serializes all reads and admissions.
+
+## Results
+
+Debian 13 with Linux 6.12.122 passed four independent receiver controls and four authorized relays across both address families. Both workloads used different destination ports under opposite policies. Four wrong-policy attempts, two unmapped listener connections and two direct listener attempts produced no additional receiver SYNs. Each allowed receiver counter ended at two SYNs, one control and one relayed connection. Authorized connections delivered the original payload and received an echo. The map was empty at the end and cleanup removed the test namespaces, cgroups and pins.
+
+The proof covers ordinary TCP in an isolated namespace. Concurrent tuple reuse, atomic one-shot admission, listener loss, existing egress guard integration, runtime forwarding and lifecycle changes remain unverified. #139 also needs the same-address TLS name matrix, fragmented handshakes, ECH, QUIC, explicit IP and CIDR precedence and policy revision tests. The per-read bpftool invocation belongs to this measurement. Do not use it to estimate production latency.

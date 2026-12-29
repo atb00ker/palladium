@@ -54,6 +54,13 @@ All 20 trials passed in the final run (five paths, two policies and two starts).
 
 The instrumented probe counts a known name in the first 256 bytes of an allowed packet. The client split the record before the name. The first SYN necessarily precedes it. This establishes visibility for that fixture only. A cgroup verdict cannot defer a packet for an arbitrary fragmented handshake. Keep name-based activation unavailable until [#139](https://github.com/atb00ker/palladium/issues/139) proves a bounded decision path that retains identity, handles unknown names and never treats DNS as authorization.
 
+A separate [dual-stack relay measurement](../../scripts/research/container-firewall/relay-identity/README.md)
+matched an intercepted TCP socket to its original endpoint and verified workload
+using two kernel observations. Rejected trials reached no receiver. The
+measurement used a private test namespace and serial admissions. It establishes
+a candidate identity mechanism for #139. Container routing, concurrency,
+fail-closed behavior and TLS decisions still require proof.
+
 ## Controls and failures
 
 - Starting Docker first left the guest's IPv4 FORWARD policy at DROP. Netavark's independent nftables table could not make the Podman IPv4 positive control pass. A clean boot with Docker inactive restored both families. Starting Docker after Netavark left forwarding at ACCEPT in this guest, and the Podman pair passed again. Never change another engine's rules to make a test pass.
