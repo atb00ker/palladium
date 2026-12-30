@@ -17,6 +17,42 @@ enum Outcome {
     Exited,
 }
 
+enum Observation<T> {
+    Running { handle: T, record: Value },
+    Exited,
+}
+
+impl<T> Observation<T> {
+    fn finish(
+        self,
+        read: impl FnOnce() -> Result<Value, Error>,
+        placement: impl Fn(&T) -> Result<(), Error>,
+        guard: impl FnOnce() -> Result<(), Error>,
+        receipt: impl FnOnce() -> Result<(), Error>,
+        release: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Outcome, Error> {
+        let outcome = match &self {
+            Self::Running { handle, record } => {
+                if read()? != *record {
+                    return Err(Error::Runtime);
+                }
+                placement(handle)?;
+                guard()?;
+                receipt()?;
+                placement(handle)?;
+                Outcome::Running
+            }
+            Self::Exited => {
+                receipt()?;
+                Outcome::Exited
+            }
+        };
+        // Keep the original process handle until the durable barrier is removed.
+        release()?;
+        Ok(outcome)
+    }
+}
+
 fn started(state: &Value) -> Result<&str, Error> {
     state["StartedAt"]
         .as_str()
@@ -60,11 +96,11 @@ fn observe<T>(
     pin: impl FnOnce() -> Result<T, Error>,
     placement: impl Fn(&T) -> Result<(), Error>,
     guard: impl FnOnce() -> Result<(), Error>,
-) -> Result<Outcome, Error> {
+) -> Result<Observation<T>, Error> {
     let record = read()?;
     let state = &record["State"];
     if outcome(state, before, pid)? == Outcome::Exited {
-        return Ok(Outcome::Exited);
+        return Ok(Observation::Exited);
     }
     // A short-lived init may disappear before we can pin it or open /proc.
     // Only this initial absence permits a clean exit observation.
@@ -76,7 +112,7 @@ fn observe<T>(
         {
             return Err(Error::Placement);
         }
-        Ok(Outcome::Exited)
+        Ok(Observation::Exited)
     };
     let handle = match pin() {
         Err(Error::Io(source))
@@ -95,7 +131,7 @@ fn observe<T>(
         return Err(Error::Runtime);
     }
     placement(&handle)?;
-    Ok(Outcome::Running)
+    Ok(Observation::Running { handle, record })
 }
 
 impl Plan {
@@ -166,16 +202,19 @@ impl Assignment {
             current.require_idle()?;
             let process = receipt.process.ok_or(Error::Placement)?;
             let plan = current.release();
-            let result = observe(
-                || plan.record(&socket),
+            let inspect = || plan.record(&socket);
+            let placement = |handle: &rustix::fd::OwnedFd| {
+                plan.running_identity(process)?;
+                pidfd::alive(handle)
+            };
+            let effective_guard = || Ok(guard.verify_docker_init(process[2])?);
+            let observation = observe(
+                inspect,
                 before,
                 process[0],
                 || pidfd::pin(u32::try_from(process[0]).map_err(|_| Error::Placement)?),
-                |handle| {
-                    plan.running_identity(process)?;
-                    pidfd::alive(handle)
-                },
-                || Ok(guard.verify_docker_init(process[2])?),
+                placement,
+                effective_guard,
             )?;
             guard.verify()?;
             socket.recheck()?;
@@ -188,9 +227,13 @@ impl Assignment {
             seal.recheck(&store)?;
             let current = Self::open(&id)?;
             current.require_idle()?;
-            receipt.check(&current)?;
-            attempt.finish(&store.directory, &id)?;
-            Ok(result)
+            observation.finish(
+                inspect,
+                placement,
+                effective_guard,
+                || receipt.check(&current),
+                || attempt.finish(&store.directory, &id),
+            )
         })();
         let outcome = result.map_err(|_: Error| Error::Pending)?;
         let _ = writeln!(
@@ -208,6 +251,9 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::{Cell, RefCell};
+
     use serde_json::json;
 
     const BEFORE: &str = "2026-01-01T00:00:00Z";
@@ -217,9 +263,19 @@ mod tests {
             "Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"Error":""})
     }
 
+    fn finished() -> Value {
+        let mut state = running();
+        state["Status"] = json!("exited");
+        state["Running"] = json!(false);
+        state["Pid"] = json!(0);
+        state["ExitCode"] = json!(0);
+        state["FinishedAt"] = json!("2026-01-02T00:00:01Z");
+        state
+    }
+
     #[test]
     fn running_brackets_child_guard_with_same_record_and_live_placement() {
-        let events = std::cell::RefCell::new(Vec::new());
+        let events = RefCell::new(Vec::new());
         let result = observe(
             || {
                 events.borrow_mut().push("inspect");
@@ -241,7 +297,10 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(result.unwrap(), Outcome::Running);
+        assert!(matches!(
+            result.unwrap(),
+            Observation::Running { handle: 55, .. }
+        ));
         assert_eq!(
             *events.borrow(),
             ["inspect", "pin", "live", "guard", "inspect", "live"]
@@ -253,7 +312,7 @@ mod tests {
         let missing = || Error::Io(io::Error::from(io::ErrorKind::NotFound));
         for fail_guard in [true, false] {
             let mut reads = 0;
-            let checked = std::cell::Cell::new(false);
+            let checked = Cell::new(false);
             let result = observe(
                 || {
                     reads += 1;
@@ -293,12 +352,7 @@ mod tests {
     #[test]
     fn clean_exit_after_live_guard_observation_remains_unresolved() {
         let live = running();
-        let mut finished = live.clone();
-        finished["Status"] = json!("exited");
-        finished["Running"] = json!(false);
-        finished["Pid"] = json!(0);
-        finished["ExitCode"] = json!(0);
-        finished["FinishedAt"] = json!("2026-01-02T00:00:01Z");
+        let finished = finished();
         assert_eq!(outcome(&finished, BEFORE, 33).unwrap(), Outcome::Exited);
 
         let mut records = [live, finished].into_iter();
@@ -312,6 +366,89 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Runtime)));
         assert!(records.next().is_none());
+    }
+
+    #[test]
+    fn a_clean_exit_between_live_observation_and_finish_keeps_the_attempt() {
+        let observed = observe(
+            || Ok(json!({"State":running()})),
+            BEFORE,
+            33,
+            || Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome(&finished(), BEFORE, 33).unwrap(), Outcome::Exited);
+        assert!(matches!(
+            observed.finish(
+                || Ok(json!({"State":finished()})),
+                |_| panic!("a changed record cannot reach placement"),
+                || panic!("a changed record cannot reach the guard"),
+                || panic!("a changed record cannot reach receipt checks"),
+                || panic!("the unresolved attempt must stay in place"),
+            ),
+            Err(Error::Runtime)
+        ));
+    }
+
+    #[test]
+    fn final_checks_hold_the_original_process_handle_and_stop_on_temporary_errors() {
+        struct Handle<'a>(&'a Cell<bool>);
+
+        impl Drop for Handle<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        let expected = [
+            "inspect",
+            "placement",
+            "guard",
+            "receipt",
+            "placement",
+            "release",
+        ];
+        for fail_at in 0..expected.len() {
+            let alive = Cell::new(true);
+            let observed = observe(
+                || Ok(json!({"State":running()})),
+                BEFORE,
+                33,
+                || Ok(Handle(&alive)),
+                |_| Ok(()),
+                || Ok(()),
+            )
+            .unwrap();
+            let calls = RefCell::new(Vec::new());
+            let step = |kind| {
+                assert!(alive.get(), "the original handle must still be held");
+                let mut calls = calls.borrow_mut();
+                calls.push(kind);
+                if calls.len() == fail_at {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+                }
+                Ok(())
+            };
+            let result = observed.finish(
+                || step("inspect").map(|()| json!({"State":running()})),
+                |_| step("placement"),
+                || step("guard"),
+                || step("receipt"),
+                || step("release"),
+            );
+            if fail_at == 0 {
+                assert_eq!(result.unwrap(), Outcome::Running);
+                assert_eq!(*calls.borrow(), expected);
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Io(source)) if source.kind() == io::ErrorKind::WouldBlock)
+                );
+                assert_eq!(*calls.borrow(), expected[..fail_at]);
+            }
+            assert!(!alive.get());
+        }
     }
 
     #[test]
@@ -339,6 +476,13 @@ mod tests {
                 || Err(Error::Io(rustix::io::Errno::SRCH.into())),
                 |_: &()| panic!("no pinned init"),
                 || panic!("no live init"),
+            );
+            let result = result.unwrap().finish(
+                || panic!("clean exit needs no extra live read"),
+                |_| panic!("clean exit needs no live placement"),
+                || panic!("clean exit needs no child guard"),
+                || Ok(()),
+                || Ok(()),
             );
             assert_eq!(result.unwrap(), Outcome::Exited);
             assert_eq!(records.len(), 2 - expected_reads);
