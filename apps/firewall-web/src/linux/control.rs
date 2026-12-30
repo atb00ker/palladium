@@ -8,14 +8,17 @@ use std::process::{Command, Stdio};
 use nix::unistd::{Group, User};
 use palladium_firewall::contract::v2::Grant;
 use rustix::fd::AsFd;
-use rustix::fs::{CWD, FlockOperation, Mode, OFlags, ResolveFlags, flock, mkdirat, openat2};
+use rustix::fs::{
+    AtFlags, CWD, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, flock, mkdirat, openat2,
+    renameat_with, unlinkat,
+};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::linux::config::{CREDENTIALS, Config, GATE, root_file};
-use crate::linux::credentials::{Credentials, Role};
+use crate::linux::credentials::{Credentials, Role, random_secret};
 
 const SERVICE: &str = "palladium-firewall-web.service";
 const ACCOUNT: &str = "palladium-web";
@@ -216,25 +219,75 @@ fn protect_parent(directory: &fs::File, owner: Uid) -> io::Result<()> {
     Ok(())
 }
 
-fn create_directory(base: &fs::File, name: &Path) -> io::Result<(fs::File, bool)> {
-    let created = match mkdirat(base, name, Mode::RWXU) {
-        Ok(()) => true,
-        Err(Errno::EXIST) => false,
-        Err(error) => return Err(error.into()),
+fn same_directory(base: &fs::File, name: &Path, directory: &fs::File) -> io::Result<bool> {
+    let current = open_directory(base, name)?.metadata()?;
+    let pinned = directory.metadata()?;
+    Ok((current.dev(), current.ino()) == (pinned.dev(), pinned.ino()))
+}
+
+fn publish_parent(
+    parent: &fs::File,
+    name: &Path,
+    owner: Uid,
+    prepare: impl FnOnce(&fs::File) -> io::Result<()>,
+) -> io::Result<fs::File> {
+    let staging = format!(".palladium-web-parent-{}.pending", random_secret()?);
+    let staging = Path::new(&staging);
+    mkdirat(parent, staging, Mode::RWXU)?;
+    let directory = open_directory(parent, staging)?;
+    let discard = || {
+        if same_directory(parent, staging, &directory).is_ok_and(|same| same) {
+            let _ = unlinkat(parent, staging, AtFlags::REMOVEDIR);
+        }
     };
-    Ok((open_directory(base, name)?, created))
+    let prepared = (|| {
+        protect_parent(&directory, owner)?;
+        prepare(&directory)?;
+        directory.sync_all()?;
+        if !same_directory(parent, staging, &directory)? {
+            return Err(io::Error::other(
+                "The staged Web directory changed before publication.",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        discard();
+        return Err(error);
+    }
+    match renameat_with(parent, staging, parent, name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            if !same_directory(parent, name, &directory)? {
+                return Err(io::Error::other("The published Web directory changed."));
+            }
+            parent.sync_all()?;
+            Ok(directory)
+        }
+        Err(Errno::EXIST) => {
+            discard();
+            open_directory(parent, name)
+        }
+        Err(error) => {
+            discard();
+            Err(error.into())
+        }
+    }
 }
 
 fn ensure_parent(path: &Path, owner: Uid, gid: Gid, mode: u32) -> io::Result<fs::File> {
     let parent = open_directory(CWD, path.parent().expect("directory has a parent"))?;
     protect_parent(&parent, owner)?;
     let name = Path::new(path.file_name().expect("directory has a name"));
-    let (directory, created) = create_directory(&parent, name)?;
+    let directory = match open_directory(&parent, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            publish_parent(&parent, name, owner, |directory| {
+                rustix::fs::fchown(directory, None, Some(gid))?;
+                directory.set_permissions(fs::Permissions::from_mode(mode))
+            })?
+        }
+        existing => existing?,
+    };
     protect_parent(&directory, owner)?;
-    if created {
-        rustix::fs::fchown(&directory, None, Some(gid))?;
-        directory.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
     Ok(directory)
 }
 
@@ -261,7 +314,11 @@ fn require_traversal(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
 
 fn prepare_gate(state: &fs::File, path: &Path, gid: u32) -> io::Result<()> {
     let name = Path::new(path.file_name().expect("fixed gate name"));
-    let (gate, _) = create_directory(state, name)?;
+    match mkdirat(state, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let gate = open_directory(state, name)?;
     if gate.metadata()?.uid() != 0 {
         return Err(io::Error::other(
             "The web activation directory must belong to root.",
@@ -357,12 +414,17 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
 
     use palladium_firewall::contract::v2::Grant;
+    use rustix::fs::CWD;
     use rustix::process::{getegid, geteuid};
 
-    use crate::linux::control::{FileGrants, Principal, encode_grants, ensure_parent};
+    use crate::linux::control::{
+        FileGrants, Principal, encode_grants, ensure_parent, open_directory, publish_parent,
+    };
 
     #[test]
     fn new_web_parents_supply_only_the_requested_traversal() {
@@ -393,6 +455,53 @@ mod tests {
         let after = directory.metadata().unwrap();
         assert_eq!((after.ino(), after.gid()), (before.ino(), before.gid()));
         assert_eq!(after.permissions().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn failed_first_preparation_leaves_the_final_name_free_for_retry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = open_directory(CWD, temporary.path()).unwrap();
+        let name = Path::new("state");
+        let path = temporary.path().join(name);
+        let error = publish_parent(&parent, name, geteuid(), |directory| {
+            assert!(!path.exists());
+            directory.set_permissions(fs::Permissions::from_mode(0o710))?;
+            Err(io::Error::other("injected preparation failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected preparation failure");
+        assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+        let directory = ensure_parent(&path, geteuid(), getegid(), 0o710).unwrap();
+        assert_eq!(
+            directory.metadata().unwrap().permissions().mode() & 0o7777,
+            0o710
+        );
+    }
+
+    #[test]
+    fn losing_publication_keeps_the_concurrent_winners_inode_and_permissions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = open_directory(CWD, temporary.path()).unwrap();
+        let name = Path::new("configuration");
+        let path = temporary.path().join(name);
+        let mut winner_inode = None;
+        let directory = publish_parent(&parent, name, geteuid(), |staged| {
+            assert!(!path.exists());
+            staged.set_permissions(fs::Permissions::from_mode(0o711))?;
+            let winner = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| ensure_parent(&path, geteuid(), getegid(), 0o700))
+                    .join()
+                    .unwrap()
+            })?;
+            winner_inode = Some(winner.metadata()?.ino());
+            Ok(())
+        })
+        .unwrap();
+        let metadata = directory.metadata().unwrap();
+        assert_eq!(Some(metadata.ino()), winner_inode);
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 1);
     }
 
     #[test]
