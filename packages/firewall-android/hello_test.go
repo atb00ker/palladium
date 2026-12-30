@@ -237,22 +237,55 @@ func TestNewSiteRuleClosesEstablishedDirectFlow(t *testing.T) {
 }
 
 func TestDialReturningAcrossRuleChangeSendsNoPrefix(t *testing.T) {
+	for _, route := range []struct {
+		name string
+		exit bool
+	}{
+		{name: "direct"},
+		{name: "exit", exit: true},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			testDialReturningAcrossRuleChange(t, route.exit)
+		})
+	}
+}
+
+func testDialReturningAcrossRuleChange(t *testing.T, throughExit bool) {
+	t.Helper()
 	host := &fakeHost{packages: map[int][]string{10050: {"test.browser"}}}
 	host.uid.Store(10050)
 	host.network.Store(WiFi)
 	started, proceed := make(chan struct{}), make(chan struct{})
 	remote := make(chan net.Conn, 1)
-	fw, err := New(t.TempDir(), host, Options{DialContext: func(context.Context, string, string) (net.Conn, error) {
+	delayedDial := func(context.Context, string, string) (net.Conn, error) {
 		close(started)
 		<-proceed
 		local, peer := net.Pipe()
 		remote <- peer
 		return local, nil
-	}})
+	}
+	var otherDials atomic.Int32
+	unexpectedDial := func(context.Context, string, string) (net.Conn, error) {
+		otherDials.Add(1)
+		return nil, net.ErrClosed
+	}
+	options := Options{DialContext: delayedDial, ExitDialContext: unexpectedDial}
+	if throughExit {
+		options.DialContext, options.ExitDialContext = unexpectedDial, delayedDial
+	}
+	fw, err := New(t.TempDir(), host, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fw.Close()
+	defer func() {
+		select {
+		case <-proceed:
+		default:
+			close(proceed)
+		}
+	}()
+	fw.SetRoutes(Routes{Connected: throughExit, Exit: throughExit})
 	if err := fw.SetRules([]byte(`{"apps":[{"app":"test.browser","mode":"limit","sites":["site.example"]}]}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +319,12 @@ func TestDialReturningAcrossRuleChangeSendsNoPrefix(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the test dialer did not return")
+	}
+	if got := otherDials.Load(); got != 0 {
+		t.Errorf("the flow tried another transport %d times", got)
+	}
+	if len(dev.(*device).toTailscale) != 0 {
+		t.Error("the stale flow queued packets for the raw VPN route")
 	}
 }
 
