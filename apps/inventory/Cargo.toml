@@ -9,6 +9,7 @@ license.workspace = true
 
 [features]
 fixture-watcher-pause = []
+fixture-watcher-exchange = ["fixture-watcher-pause", "rustix/net"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 http-body-util = "0.1.5"

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::inventory::fixture_exchange::{
-    BASELINE, CHALLENGE_BYTES, Challenge, Producer, selected,
+    BASELINE, CHALLENGE_BYTES, Challenge, Producer, same_config, selected,
 };
 use crate::inventory::fixture_pause::Pause;
 use crate::inventory::{Config, Inventory};
@@ -19,29 +19,30 @@ struct Lab {
     config: Config,
 }
 
+fn fixture_config(separator: &str) -> Config {
+    let entries: Vec<_> = ["two", "one"]
+        .into_iter()
+        .map(|instance| {
+            json!({
+                "id":instance,"runtime":"podman","owner_uid":OWNER,
+                "socket":format!("/run/user/{OWNER}{separator}{instance}.sock"),
+                "bindings":[{"deployment":"worker","container_id":"a".repeat(64)}]
+            })
+        })
+        .collect();
+    Config::parse(&serde_json::to_vec(&json!({"version":1,"instances":entries})).unwrap()).unwrap()
+}
+
 impl Lab {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         private(directory.path().join("1201.lock").as_path(), b"");
         private(directory.path().join("1201.generation").as_path(), b"1\n");
-        let entries: Vec<_> = ["two", "one"]
-            .into_iter()
-            .map(|instance| {
-                json!({
-                    "id":instance,"runtime":"podman","owner_uid":OWNER,
-                    "socket":format!("/run/user/{OWNER}/{instance}.sock"),
-                    "bindings":[{"deployment":"worker","container_id":"a".repeat(64)}]
-                })
-            })
-            .collect();
-        let config =
-            Config::parse(&serde_json::to_vec(&json!({"version":1,"instances":entries})).unwrap())
-                .unwrap();
         Self {
             directory,
             controller: rustix::process::geteuid().as_raw(),
-            config,
+            config: fixture_config("/"),
         }
     }
 
@@ -61,6 +62,7 @@ impl Lab {
             watcher: "a2879a36-3c21-4da3-8901-f2ac8d5bb5ed".into(),
             owner: OWNER,
             config: self.config.clone(),
+            config_path: None,
             inventory: Inventory {
                 pause: Some(self.pause()),
                 ..Inventory::default()
@@ -111,6 +113,27 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
+}
+
+#[test]
+fn config_recheck_refuses_socket_spelling_changes() {
+    let expected = fixture_config("/");
+    let observed = fixture_config("//");
+    assert!(
+        expected == observed,
+        "Path equality normalizes the socket spelling"
+    );
+    assert_ne!(
+        selected(&expected, OWNER).unwrap(),
+        selected(&observed, OWNER).unwrap()
+    );
+    assert!(!same_config(&expected, &observed));
+    assert!(same_config(&expected, &expected));
+    let mut reordered = expected.clone();
+    reordered.instances.reverse();
+    assert!(!same_config(&expected, &reordered));
+    reordered.instances.pop();
+    assert!(!same_config(&expected, &reordered));
 }
 
 #[test]

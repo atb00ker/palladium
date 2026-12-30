@@ -1,11 +1,15 @@
-//! One exchange over mock I/O. The caller retains the exclusive fixture FD.
+//! One fixture exchange. The caller retains the exclusive fixture FD.
 use std::io::{self, BufRead, Cursor, Write};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::fixture_pause::Held;
 use crate::inventory::stream::{FRAME_BYTES, Frame};
 use crate::inventory::{Config, Inventory, Report, Runtime};
+
+#[cfg(feature = "fixture-watcher-exchange")]
+pub(super) mod socket;
 
 const CHALLENGE_BYTES: usize = 64 * 1024;
 const BASELINE: u64 = 1;
@@ -130,7 +134,17 @@ struct Producer {
     watcher: String,
     owner: u32,
     config: Config,
+    config_path: Option<&'static Path>,
     inventory: Inventory,
+}
+
+fn same_config(expected: &Config, observed: &Config) -> bool {
+    expected.instances.len() == observed.instances.len()
+        && expected
+            .instances
+            .iter()
+            .zip(&observed.instances)
+            .all(|(previous, current)| previous.same_configuration(current))
 }
 
 impl Producer {
@@ -142,12 +156,23 @@ impl Producer {
             .held(self.owner)
     }
 
+    fn check_config(&self) -> io::Result<()> {
+        if let Some(path) = self.config_path
+            && !same_config(&self.config, &Config::read(path)?)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     async fn snapshot(&mut self, scope: &Challenge) -> io::Result<Report> {
+        self.check_config()?;
         if self.held()? != scope.held {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.inventory.refresh(self.config.clone()).await?;
         let report = self.inventory.report()?;
+        self.check_config()?;
         if !offline(&report, self.owner, &scope.sources) || self.held()? != scope.held {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -193,4 +218,5 @@ impl Producer {
     }
 }
 
+#[cfg(test)]
 mod tests;

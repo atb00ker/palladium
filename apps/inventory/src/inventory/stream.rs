@@ -20,7 +20,13 @@ pub(super) struct Frame<'a> {
     payload: Payload<'a>,
 }
 
-#[cfg(all(test, feature = "fixture-watcher-pause", debug_assertions))]
+#[cfg(all(
+    debug_assertions,
+    any(
+        feature = "fixture-watcher-exchange",
+        all(test, feature = "fixture-watcher-pause")
+    )
+))]
 impl<'a> Frame<'a> {
     pub(super) fn snapshot(sequence: u64, report: &'a Report) -> Self {
         Self {

@@ -2,7 +2,13 @@
 
 mod config;
 mod endpoint;
-#[cfg(all(test, feature = "fixture-watcher-pause", debug_assertions))]
+#[cfg(all(
+    debug_assertions,
+    any(
+        feature = "fixture-watcher-exchange",
+        all(test, feature = "fixture-watcher-pause")
+    )
+))]
 mod fixture_exchange;
 #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
 mod fixture_pause;
@@ -375,6 +381,8 @@ pub(crate) enum Mode<'a> {
     Stream,
     #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
     PauseStream(u32),
+    #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
+    PauseExchange(u32),
     VerifyStopped(StoppedBinding<'a>),
     DiagnosePodmanStopped(PodmanStopped<'a>),
 }
@@ -395,6 +403,8 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
                 ..Inventory::default()
             }))
         }),
+        #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
+        Mode::PauseExchange(uid) => runtime.block_on(fixture_exchange::socket::run(uid)),
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };
