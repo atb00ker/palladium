@@ -17,5 +17,12 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["mount", "thread"] }
+
+[[test]]
+name = "netns-presenter"
+harness = false
+
 [lints]
 workspace = true
