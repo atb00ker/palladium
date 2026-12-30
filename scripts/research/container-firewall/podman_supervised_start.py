@@ -140,6 +140,20 @@ def verify_records(subject, boot, owner, attempt, result):
     return receipt
 
 
+def identity(path):
+    entry = path.stat()
+    return [entry.st_dev, entry.st_ino]
+
+
+def verify_monitor(unit, receipt):
+    monitor = receipt["monitor"]
+    pid = monitor["pid"]
+    proc = Path(f"/proc/{pid}")
+    members = (CGROUP / "system.slice" / unit / "cgroup.procs").read_text().splitlines()
+    check(pid > 1 and members == [str(pid)] and identity(proc) == monitor["directory"]
+          and (proc / "exe").samefile("/usr/bin/conmon"), "Unexpected surviving conmon")
+
+
 def verify_child(subject, parent, receipt, program):
     child = CGROUP / parent / f"libpod-{subject}.scope/container"
     record, = json.loads(podman("inspect", "--type=container", subject))
@@ -150,7 +164,8 @@ def verify_child(subject, parent, receipt, program):
           and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
           "Unexpected running init")
     expected = f"0::/{child.relative_to(CGROUP)}\n"
-    check((proc / "cgroup").read_text() == expected, "Incorrect init cgroup")
+    check((proc / "cgroup").read_text() == expected and identity(proc / "ns/net") == receipt["network"],
+          "Incorrect init cgroup or network namespace")
     effective = json.loads(run("bpftool", "-j", "cgroup", "show", str(child), "effective"))
     check([entry["id"] for entry in effective if entry["attach_type"] == EGRESS] == [program],
           "Unexpected effective egress on the live init")
@@ -186,6 +201,8 @@ def main():
     owner = wait_result(unit, result)
     receipt = verify_records(subject, boot, owner, attempt, result)
     original = (digest(attempt), digest(result))
+    verify_monitor(unit, receipt)
+    verify_child(subject, parent, receipt, program)
     observed = run(ADAPTER, "podman-observe-init", subject)
     check(observed.startswith("init_guard_observed "), "Expected a positive live init snapshot")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")

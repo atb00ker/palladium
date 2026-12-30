@@ -210,13 +210,27 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
         let client = dispatch(staged, &journal, &attempt, &file)?;
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
-        receipt.running(&source.plan, &local(&source.plan)?)?;
-        receipt.running(&source.plan, &source.plan.record(&socket)?)?;
+        status::running(&source.plan, &receipt, &socket)?;
+        let active = || {
+            attempt.verify(&current)?;
+            attempt.controller.active_monitor(id, receipt.monitor)
+        };
         store.directory.publish(&result, &encode(&receipt)?, || {
-            socket.recheck()?;
-            source.guard.verify()?;
-            store.recheck_lock()?;
-            attempt.verify(&current)
+            status::verify_live(
+                &source.plan,
+                &receipt,
+                &socket,
+                &source.guard,
+                active,
+                || {
+                    if journal.outcome(client)? != receipt {
+                        return Err(Error::Approval);
+                    }
+                    socket.recheck()?;
+                    store.recheck_lock()?;
+                    active()
+                },
+            )
         })
     };
     supervise().map_err(|_| Error::Pending)

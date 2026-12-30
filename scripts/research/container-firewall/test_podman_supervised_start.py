@@ -51,12 +51,24 @@ class SupervisedFixture(unittest.TestCase):
             run.return_value = status.replace("ExecMainStatus=0", "ExecMainStatus=1")
             self.assertRaises(RuntimeError, proof.wait_result, "unit", Path("result"))
 
+    def test_receipt_requires_only_the_recorded_conmon_after_exit(self):
+        receipt = {"monitor": {"pid": 53, "directory": [4, 44]}}
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=4, st_ino=44)), patch.object(
+            Path, "read_text", return_value="53\n"
+        ) as members, patch.object(Path, "samefile", return_value=True) as matches:
+            proof.verify_monitor("unit", receipt)
+            members.return_value = "53\n55\n"
+            self.assertRaises(RuntimeError, proof.verify_monitor, "unit", receipt)
+            members.return_value = "53\n"
+            matches.return_value = False
+            self.assertRaises(RuntimeError, proof.verify_monitor, "unit", receipt)
+
     def test_live_child_needs_exact_effective_egress(self):
         record = [{"Id": "id", "State": {"Pid": 55, "Running": True}}]
         child = "/sys/fs/cgroup/parent/libpod-id.scope/container"
-        args = ("id", "parent", {"process": [55, 42, 42]}, 91)
+        args = ("id", "parent", {"process": [55, 42, 42], "network": [3, 42]}, 91)
         with patch.object(proof, "podman", return_value=json.dumps(record)), patch.object(
-            Path, "stat", return_value=SimpleNamespace(st_ino=42)
+            Path, "stat", return_value=SimpleNamespace(st_dev=3, st_ino=42)
         ), patch.object(Path, "read_text", return_value="0::/parent/libpod-id.scope/container\n"), patch.object(
             proof, "run"
         ) as run:
@@ -67,3 +79,5 @@ class SupervisedFixture(unittest.TestCase):
                     run.assert_called_with("bpftool", "-j", "cgroup", "show", child, "effective")
                 else:
                     self.assertRaises(RuntimeError, proof.verify_child, *args)
+            args[2]["network"] = [3, 41]
+            self.assertRaisesRegex(RuntimeError, "namespace", proof.verify_child, *args)
