@@ -121,7 +121,10 @@ def verify(output, service, counts, allowed=True, *, family=4):
     return times, cookies, tuples
 
 
-def observer_path(family, tcp):
+def observer_path(family, tcp, provenance):
+    if provenance:
+        require(tcp and family == 4, "Request tracing requires the IPv4 TCP fixture")
+        return "/usr/lib/palladium/pd138-observe-provenance"
     if tcp:
         require(family == 4, "The TCP fixture requires IPv4")
         return "/usr/lib/palladium/pd138-observe-tcp"
@@ -129,7 +132,7 @@ def observer_path(family, tcp):
 
 
 @contextmanager
-def observe(fields, check=None, *, family=4, tcp=False):
+def observe(fields, check=None, *, family=4, tcp=False, provenance=False):
     container, nonce = fields["CONTAINER"], fields["NONCE"]
     pid = int(host("podman", "inspect", "--format", "{{.State.Pid}}", container))
     pidfd = os.pidfd_open(pid)
@@ -138,7 +141,7 @@ def observe(fields, check=None, *, family=4, tcp=False):
         parent, group, veth, service = checked
         guard = host("bpftool", "-j", "cgroup", "show", parent)
         observer = subprocess.Popen(
-            ["sudo", "-n", observer_path(family, tcp), str(veth), group],
+            ["sudo", "-n", observer_path(family, tcp, provenance), str(veth), group],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
@@ -167,14 +170,18 @@ def observe(fields, check=None, *, family=4, tcp=False):
         os.close(pidfd)
 
 
-def guest_fixture(family=4, *, tcp=False):
+def guest_fixture(family=4, *, tcp=False, provenance=False):
     fixture_path = Path(__file__).resolve().parents[3] / "tests/rootful-published.py"
     fixture = runpy.run_path(str(fixture_path))
     fixture["measure"].check_guest()
     for version in ("-4", "-6"):
         require(not json.loads(command("ip", "-j", version, "route", "show", "table", "all", "default")),
                 "Disconnect external networking in the disposable guest")
-    loader = observer_path(family, tcp)
+    if provenance:
+        links = [link.resolve(strict=True) for link in Path("/sys/class/net").iterdir()]
+        require(links and all(link.parent == Path("/sys/devices/virtual/net") for link in links),
+                "Use the isolated guest without a network adapter for request tracing")
+    loader = observer_path(family, tcp, provenance)
     for path in (loader, loader + ".bpf.o"):
         info = Path(path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,

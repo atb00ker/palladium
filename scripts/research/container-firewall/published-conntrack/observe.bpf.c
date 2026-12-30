@@ -194,6 +194,9 @@ static __always_inline void observe_conntrack(struct __sk_buff *skb,
 
 #ifdef PD138_TCP
 #include "tcp.bpf.h"
+#ifdef PD138_PROVENANCE
+#include "provenance.bpf.h"
+#endif
 #else
 SEC("tcx/egress")
 int observe_veth(struct __sk_buff *skb)

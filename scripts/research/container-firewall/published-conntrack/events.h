@@ -17,6 +17,23 @@ typedef __be32 packet_address;
 enum stage { HOST_VETH, SOCKET_RECV, SOCKET_SEND, STAGES };
 enum { MAX_SEGMENTS = 16 };
 
+#ifdef PD138_PROVENANCE
+struct request_sample {
+    __u64 time_ns;
+    __u64 listener;
+    __u64 child;
+    __u32 client_isn;
+    __u32 server_isn;
+    __u32 handoff;
+    __u32 kind;
+};
+
+struct request_log {
+    __u64 count;
+    struct request_sample samples[MAX_SEGMENTS];
+};
+#endif
+
 struct segment {
     __u64 time_ns;
     __u64 cookie;

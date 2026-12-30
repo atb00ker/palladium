@@ -59,7 +59,39 @@ def check_accept(accepts, listener, syn, synack, forwarded, sends):
     print(f"PASS third ACK and accept on listener {listener}, echo on child {cookie}", flush=True)
 
 
-def verify_handshake(output, service, counts, logs, allowed):
+def check_requests(rows, delivered, sends, forwarded, accepts, listener, allowed):
+    attempts = []
+    handoffs = []
+    for line in rows:
+        label, handoff, kind, when, parent, child, client, server = line.split()
+        require(label == "request" and handoff in ("0", "1") and kind == "0"
+                and int(parent) == listener and int(client) == delivered[0].sequence,
+                "Unexpected request, listener or SYN-ACK type")
+        if handoff == "1":
+            handoffs.append((int(when), int(child), int(server)))
+        else:
+            require(child == "0", "Unexpected child at SYN-ACK construction")
+            attempts.append((int(when), int(server)))
+    replies = [packet for packet in sends if packet.flags == SYN | ACK]
+    previous = delivered[0].time
+    for (when, server), packet in zip(attempts, replies, strict=True):
+        require(previous < when < packet.time and server == packet.sequence,
+                "The kernel request did not precede the matching SYN-ACK")
+        previous = packet.time
+    if allowed:
+        require(len(handoffs) == 1, "Missing or duplicate owned TCP request handoff")
+        [(when, child, server)] = handoffs
+        [receipt] = accepts
+        require(forwarded[1].time < when < int(receipt[1]) and child == int(receipt[3])
+                and server == replies[0].sequence,
+                "The owned request handoff did not match the acknowledged request and accepted child")
+    else:
+        require(not handoffs, "Unexpected owned request handoff under exclusion")
+    print(f"PASS kernel listener {listener}, {len(attempts)} SYN-ACK constructions, "
+          f"{len(handoffs)} owned request handoffs", flush=True)
+
+
+def verify_handshake(output, service, counts, logs, allowed, *, provenance=False):
     rows, separator, last = output.rpartition("\nct ")
     require(separator, "Missing the initial SYN conntrack record")
     forwarded, delivered, sends = read_segments(rows)
@@ -69,7 +101,9 @@ def verify_handshake(output, service, counts, logs, allowed):
     reply = (service, SERVICE, CLIENT, peer)
     require(0 < peer <= 65535 and all(packet.path == request for packet in forwarded + delivered)
             and all(packet.path == reply for packet in sends), "Unexpected TCP path or tuple reuse")
-    verify_conntrack(last, service, peer, 4, socket.IPPROTO_TCP)
+    record, *requests = last.splitlines()
+    require(bool(requests) == provenance, "Missing or unexpected request observations")
+    verify_conntrack(record, service, peer, 4, socket.IPPROTO_TCP)
     require(len(counts) == 14 and counts[0] > 0 and (counts[1] > 0) == allowed,
             "Independent TCP forwarding counters do not match the policy")
     [marker] = [line.split() for line in logs if line.startswith("listener ")]
@@ -104,27 +138,31 @@ def verify_handshake(output, service, counts, logs, allowed):
                     and packet.state == LISTEN and matched,
                     "No preceding listener SYN for the excluded response attempt")
         print(f"PASS {len(sends)} SYN-ACK attempts on listener {listener}, no third ACK or accept", flush=True)
+    if provenance:
+        check_requests(requests, delivered, sends, forwarded, accepts, listener, allowed)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
-    parser.parse_args()
-    fixture = guest_fixture(tcp=True)
+    parser.add_argument("--kernel-provenance", action="store_true")
+    args = parser.parse_args()
+    fixture = guest_fixture(tcp=True, provenance=args.kernel_provenance)
     failures = []
 
     def observer(fields):
         def finish(output, service, counts):
             logs = host("podman", "logs", fields["CONTAINER"]).splitlines()
             try:
-                verify_handshake(output, service, counts, logs, fields["SIDE"] == 0)
+                verify_handshake(output, service, counts, logs, fields["SIDE"] == 0,
+                                 provenance=args.kernel_provenance)
             except (RuntimeError, ValueError) as error:
                 # Keep the existing guard and receiver checks even when attribution fails.
                 failures.append(fields["SIDE"])
                 markers = [line for line in logs if line.startswith(("listener ", "accept "))]
                 print(f"TCP observation failed for side {fields['SIDE']} ({error})\n{markers}\n{output}", flush=True)
 
-        return observe(fields, check=finish, tcp=True)
+        return observe(fields, check=finish, tcp=True, provenance=args.kernel_provenance)
 
     for side in (0, 1):
         fixture["trial"]("podman", side, phases=("first",), observer=observer, mark_tcp=True)
