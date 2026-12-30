@@ -22,6 +22,7 @@ ANCHOR = Path("/var/lib/containers/storage/.palladium")
 SOCKET = Path("/run/podman/podman.sock")
 FIREWALL_SOCKET = Path("/run/palladium/firewall.sock")
 FIREWALL_DAEMON = Path("/usr/bin/palladium-firewalld")
+INVENTORY_UNIT = "palladium-inventory.socket"
 CGROUP = Path("/sys/fs/cgroup")
 INSTANCE = "proof-supervised-podman"
 EGRESS = "cgroup_inet_egress"
@@ -102,7 +103,7 @@ def prepare(nonce, parent):
     return subject
 
 
-def staged_target(subject):
+def staged_assignment(subject):
     path = STAGED / f"{subject}.json"
     private(path)
     record = json.loads(path.read_bytes())
@@ -110,13 +111,18 @@ def staged_target(subject):
     check(record["engine"] == "podman" and record["instance"] == INSTANCE and record["container_id"] == subject
           and target["kind"] == "container" and re.fullmatch("[0-9a-f]{64}", target["id"]),
           "Staged assignment does not match the enrolled Podman subject")
-    return target
+    return record
 
 
-def pinned(parent, nonce):
-    hook, = json.loads(run("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
+def staged_target(subject):
+    return staged_assignment(subject)["target"]
+
+
+def pinned(parent, nonce, *, execute=None):
+    execute = run if execute is None else execute
+    hook, = json.loads(execute("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
     pin, = [item for item in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
-    program = json.loads(run("bpftool", "-j", "prog", "show", "pinned", str(pin)))
+    program = json.loads(execute("bpftool", "-j", "prog", "show", "pinned", str(pin)))
     check(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi"
           and hook["id"] == program["id"] and program["name"] == "pd_egress",
           "Unexpected parent attachment or pinned program")
@@ -194,7 +200,7 @@ def verify_child(subject, parent, receipt, program):
 
 def daemon_pid():
     run("systemctl", "is-active", "--quiet", "palladium-firewalld.service")
-    run("systemctl", "is-active", "--quiet", "palladium-inventory.socket")
+    run("systemctl", "is-active", "--quiet", INVENTORY_UNIT)
     pid = int(run("systemctl", "show", "palladium-firewalld.service", "--value", "--property=MainPID"))
     daemon = FIREWALL_DAEMON.lstat()
     endpoint = FIREWALL_SOCKET.lstat()
@@ -205,34 +211,44 @@ def daemon_pid():
     return pid
 
 
-def public_read(pid, operation):
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    check(seconds > 0, "Inventory restart trial exceeded its deadline")
+    return seconds
+
+
+def public_request(pid, operation, deadline=None, **fields):
     with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(3)
+        stream.settimeout(min(3, remaining(deadline)) if deadline is not None else 3)
         stream.connect(str(FIREWALL_SOCKET))
         peer, uid, _ = PEER.unpack(stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER.size))
         check(peer == pid and uid == 0, "Installed firewall daemon peer changed")
-        stream.sendall(json.dumps({"version": 2, "op": operation}).encode() + b"\n")
+        stream.sendall(json.dumps({"version": 2, "op": operation, **fields}).encode() + b"\n")
         with stream.makefile("rb") as response:
             line = response.readline(MAX_REPLY + 1)
     check(len(line) <= MAX_REPLY and line.endswith(b"\n"), "Invalid firewall reply framing")
-    reply = json.loads(line)
+    return json.loads(line)
+
+
+def public_read(pid, operation, deadline=None):
+    reply = public_request(pid, operation, deadline)
     check(reply.get("ok") is True and isinstance(reply.get("result"), dict), "Firewall read failed")
     return reply["result"]
 
 
-def public_sample(pid, target):
+def public_sample(pid, target, deadline=None):
     def revisions(result):
         return tuple(result.get(key) for key in REVISIONS)
 
-    capabilities = public_read(pid, "capabilities")
+    capabilities = public_read(pid, "capabilities", deadline)
     stamps = revisions(capabilities["revisions"])
     if "container" not in capabilities["workload_kinds"] or not all(
         isinstance(item, str) and item for item in stamps
     ):
         return None
-    workloads = public_read(pid, "workloads")
-    rules = public_read(pid, "rules")
-    later = public_read(pid, "capabilities")
+    workloads = public_read(pid, "workloads", deadline)
+    rules = public_read(pid, "rules", deadline)
+    later = public_read(pid, "capabilities", deadline)
     if not (stamps == revisions(workloads) == revisions(rules) == revisions(later["revisions"])):
         return None
     selected = [row for row in workloads["workloads"] if row["target"] == target]
@@ -265,11 +281,84 @@ def wait_public_sample(pid, target):
     raise RuntimeError("Installed daemon did not report the exact live workload with coherent revisions")
 
 
+def inventory_absent(pid, target, policy, deadline):
+    caps = public_read(pid, "capabilities", deadline)
+    if "inventory_revision" in caps["revisions"]:
+        return False
+    workloads = public_read(pid, "workloads", deadline)
+    rules = public_read(pid, "rules", deadline)
+    later = public_read(pid, "capabilities", deadline)
+    for snapshot in (caps["revisions"], workloads, rules, later["revisions"]):
+        check(tuple(snapshot[key] for key in REVISIONS[1:]) == policy,
+              "Policy or status revision changed during inventory outage")
+    return (caps["workload_kinds"] == later["workload_kinds"] == ["application"]
+            and "inventory_revision" not in later["revisions"] and "inventory_revision" not in workloads
+            and "inventory_revision" in rules and rules["inventory_revision"] is None
+            and not any(row["target"]["kind"] == "container" for row in workloads["workloads"])
+            and not any(row["target"] == target for row in rules["rules"]))
+
+
+def validate_block(pid, target, rule, revision, incarnation, deadline, error=None):
+    reply = public_request(pid, "validate", deadline, target=target, rule=rule,
+                           expected_revision=revision, expected_incarnation=incarnation)
+    if error is None:
+        check(reply == {"ok": True, "result": {"can_activate": False, "reason": "first_packet_unverified"}},
+              "Expected the bound restrictive rule to remain unsupported")
+    else:
+        check(reply.get("ok") is False and "result" not in reply and reply["error"]["code"] == error,
+              f"Expected Validate to report {error}")
+
+
+def wait_inventory(probe, deadline):
+    while True:
+        remaining(deadline)
+        sample = probe()
+        if sample:
+            return sample
+        time.sleep(min(0.5, remaining(deadline)))
+
+
+def inventory_cycle(pid, subject, target, baseline, deadline, observe):
+    assignment = staged_assignment(subject)
+    rule = assignment["rule"]
+    check(assignment["target"] == target and rule == {"mode": "block", "sites": []},
+          "Inventory restart requires the exact staged restrictive rule")
+    initial = public_sample(pid, target, deadline)
+    check(initial is not None and initial == baseline, "Public view changed before the inventory restart")
+    stamps, old = initial
+    policy = stamps[1:]
+    revision = policy[0]
+    saved = public_read(pid, "export", deadline)
+    validate_block(pid, target, rule, revision, old, deadline)
+    try:
+        run("systemctl", "stop", INVENTORY_UNIT, timeout=remaining(deadline))
+        wait_inventory(lambda: inventory_absent(pid, target, policy, deadline), deadline)
+        validate_block(pid, target, rule, revision, old, deadline, error="unavailable")
+        observe(deadline)
+        check(inventory_absent(pid, target, policy, deadline) and public_read(pid, "export", deadline) == saved,
+              "Public inventory or saved policy changed during the outage observation")
+    finally:
+        run("systemctl", "start", INVENTORY_UNIT, timeout=10)
+
+    restored, fresh = wait_inventory(lambda: public_sample(pid, target, deadline), deadline)
+    check(restored[1:] == policy and restored[0].partition(":")[0] != stamps[0].partition(":")[0] and fresh != old,
+          "Inventory reconnect did not issue a new watcher and incarnation with stable policy and status")
+    validate_block(pid, target, rule, revision, old, deadline, error="stale_target")
+    validate_block(pid, target, rule, revision, fresh, deadline)
+    observe(deadline)
+    check(public_sample(pid, target, deadline) == (restored, fresh) and public_read(pid, "export", deadline) == saved,
+          "Public view or saved policy changed after inventory recovery")
+    remaining(deadline)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
     parser.add_argument("--installed-status", action="store_true", help="compare installed public reads")
+    parser.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     args = parser.parse_args()
+    if args.inventory_restart and not args.installed_status:
+        parser.error("--inventory-restart requires --installed-status")
     require_guest()
     pid = daemon_pid() if args.installed_status else None
     os.umask(0o077)
@@ -290,6 +379,7 @@ def main():
           and "populated 0" in (CGROUP / parent / "cgroup.events").read_text().splitlines(),
           "Direct request changed the stopped fixture")
     unit = f"palladium-podman-{subject}.service"
+    inventory_deadline = time.monotonic() + 120
     run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
         "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
     owner = wait_result(unit, result)
@@ -336,6 +426,18 @@ def main():
     if pid is not None:
         check(public_sample(pid, target) == public, "Public view changed after private evidence was restored")
         print("PASS installed workload stayed unsupported with coherent revisions across private guard observations")
+    if args.inventory_restart:
+        def observe(deadline):
+            def execute(*command):
+                return run(*command, timeout=min(10, remaining(deadline)))
+
+            check(execute(ADAPTER, "podman-observe-init", subject).startswith("init_guard_observed ")
+                  and pinned(parent, nonce, execute=execute) == program
+                  and original == (digest(attempt), digest(result)),
+                  "Inventory restart changed the private init or guard observation")
+
+        inventory_cycle(pid, subject, target, public, inventory_deadline, observe)
+        print("PASS installed inventory reconnect invalidated the old reference with the same private init and guard")
     print("PASS supervised Podman first start, live init observation, missing pin refusal and effective guard")
 
 

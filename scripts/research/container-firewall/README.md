@@ -474,6 +474,24 @@ observation after restoration. Results are compared in memory. This measures
 status correlation while the existing guard remains attached. Discard the
 guest afterward.
 
+### Check a live inventory reconnect
+
+Use the same fresh, offline guest recipe and append `--inventory-restart` to
+the command with `--installed-status`. After restoring the pin, the fixture
+validates the staged Block rule with the current public incarnation. It then
+stops only `palladium-inventory.socket` and restarts it even if the outage
+check fails. The installed firewall daemon and original sleeping container
+stay running throughout the bounded trial.
+
+Require the exact target and unsupported coverage before and after the
+reconnect, with a new watcher and incarnation afterward. During the outage,
+Capabilities and Workloads omit the inventory revision and Rules returns it
+as null. Validate reports `unavailable` during the outage and `stale_target`
+for the old incarnation after reconnect. The new incarnation gives the
+ordinary `first_packet_unverified` refusal. Compare the confirmed policy
+export, policy and status revisions, and the original private init and guard
+evidence across the trial. Discard the guest after either outcome.
+
 ## Check Podman Guard-Only Recovery Across Two Boots
 
 This is a test specification for a separate offline harness. The regular

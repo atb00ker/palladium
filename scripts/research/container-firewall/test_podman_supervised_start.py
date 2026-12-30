@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import podman_supervised_start as proof
 
@@ -132,3 +132,70 @@ class SupervisedFixture(unittest.TestCase):
         row["incarnation"] = "watcher:" + "b" * 64
         row["coverage"] = "active"
         self.assertRaisesRegex(RuntimeError, "unsupported", sample)
+
+    def test_inventory_absence_requires_distinct_wire_forms(self):
+        policy = ("rule", "status")
+        revisions = dict(zip(proof.REVISIONS[1:], policy))
+        caps = {"workload_kinds": ["application"], "revisions": revisions}
+        workloads = {**revisions, "workloads": []}
+        rules = {**revisions, "rules": [], "inventory_revision": None}
+        target = {"kind": "container", "id": "a" * 64}
+
+        def absent():
+            with patch.object(proof, "public_read", side_effect=[caps, workloads, rules, caps]):
+                return proof.inventory_absent(42, target, policy, 50)
+
+        self.assertTrue(absent())
+        workloads["inventory_revision"] = None
+        self.assertFalse(absent())
+        del workloads["inventory_revision"]
+        del rules["inventory_revision"]
+        self.assertFalse(absent())
+        rules["status_revision"] = "changed"
+        self.assertRaisesRegex(RuntimeError, "revision changed", absent)
+
+    def test_validate_uses_exact_read_only_request(self):
+        target = {"kind": "container", "id": "a" * 64}
+        rule = {"mode": "block", "sites": []}
+        with patch.object(proof, "public_request", return_value={"ok": False, "error": {"code": "stale_target"}}) as ask:
+            proof.validate_block(42, target, rule, "rules", "incarnation", 50, error="stale_target")
+            ask.assert_called_once_with(42, "validate", 50, target=target, rule=rule,
+                                        expected_revision="rules", expected_incarnation="incarnation")
+            self.assertRaisesRegex(RuntimeError, "unavailable", proof.validate_block,
+                                   42, target, rule, "rules", "incarnation", 50, error="unavailable")
+
+    def test_inventory_cycle_restores_socket_and_rejects_old_identity(self):
+        target = {"kind": "container", "id": "a" * 64}
+        rule = {"mode": "block", "sites": []}
+        initial = (("old:report", "rules", "status"), "old:incarnation")
+        restored = (("new:report", "rules", "status"), "new:incarnation")
+        for fail in (True, False):
+            with (
+                self.subTest(fail=fail),
+                patch.object(proof, "staged_assignment", return_value={"target": target, "rule": rule}),
+                patch.object(proof, "public_sample", side_effect=[initial, restored, restored]),
+                patch.object(proof, "inventory_absent", return_value=True),
+                patch.object(proof, "public_read", return_value={"confirmed": "policy"}),
+                patch.object(proof, "remaining", return_value=7),
+                patch.object(proof, "validate_block") as validate,
+                patch.object(proof, "run") as run,
+            ):
+                observer = Mock()
+                args = (42, "subject", target, initial, 50, observer)
+                if fail:
+                    validate.side_effect = [None, RuntimeError("unexpected outage reply")]
+                    self.assertRaisesRegex(RuntimeError, "unexpected outage reply", proof.inventory_cycle, *args)
+                    observer.assert_not_called()
+                else:
+                    proof.inventory_cycle(*args)
+                    validate.assert_has_calls([
+                        call(42, target, rule, "rules", "old:incarnation", 50),
+                        call(42, target, rule, "rules", "old:incarnation", 50, error="unavailable"),
+                        call(42, target, rule, "rules", "old:incarnation", 50, error="stale_target"),
+                        call(42, target, rule, "rules", "new:incarnation", 50),
+                    ])
+                    self.assertEqual(observer.call_args_list, [call(50), call(50)])
+                self.assertEqual(run.call_args_list, [
+                    call("systemctl", "stop", proof.INVENTORY_UNIT, timeout=7),
+                    call("systemctl", "start", proof.INVENTORY_UNIT, timeout=10),
+                ])
