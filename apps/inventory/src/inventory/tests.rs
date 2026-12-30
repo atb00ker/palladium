@@ -647,12 +647,77 @@ fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
         "--verify-rootless-stopped-binding custom 1001 a target id",
         "--verify-rootless-stopped-binding podman 1001 a target id extra",
         "--verify-stopped-binding docker a target id",
+        "--verify-rootful-podman-running-binding extra",
     ] {
         let args = args
             .split_ascii_whitespace()
             .map(std::ffi::OsString::from)
             .collect::<Vec<_>>();
         assert!(crate::mode(&args).is_err());
+    }
+}
+
+#[test]
+fn running_preflight_checks_the_pinned_socket_and_exact_binding() {
+    let mode = ["--verify-rootful-podman-running-binding"].map(std::ffi::OsString::from);
+    assert!(matches!(crate::mode(&mode), Ok(Mode::VerifyRunningPodman)));
+    let id = "a".repeat(64);
+    let image = "b".repeat(64);
+    for changed in [
+        None,
+        Some(("/Id", json!("c".repeat(64)))),
+        Some(("/Image", json!("c".repeat(64)))),
+        Some(("/State/Pid", json!(44))),
+        Some(("/State/StartedAt", json!("2026-01-02T00:00:00Z"))),
+        Some(("/State/Status", json!("exited"))),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("socket");
+        let config = mock_config(&socket, Runtime::Podman);
+        let instance = &config.instances[0];
+        let target = instance
+            .target_id(instance.bindings[0].target_key())
+            .unwrap();
+        let mut record = inspect(&id);
+        record["Image"] = json!(format!("sha256:{image}"));
+        let accepted = changed.is_none();
+        if let Some((pointer, replacement)) = changed {
+            *record.pointer_mut(pointer).unwrap() = replacement;
+        }
+        let mut replies = responses(Runtime::Podman, &id);
+        replies[2].1 = record.to_string();
+        let server = serve(&socket, replies);
+        let pinned = endpoint::Endpoint::pin(instance).unwrap();
+        let (device, inode, _, _) = pinned.identity().unwrap();
+        let mut request = json!({
+            "instance": "a", "target": target, "container": id, "image": image,
+            "pid": 42, "started_at": "2026-01-01T00:00:00Z", "socket": [device, inode],
+        });
+        let parse = |value: &Value| RunningBinding::read(value.to_string().as_bytes()).unwrap();
+
+        let mut wrong_socket = parse(&request);
+        wrong_socket.socket[1] = inode ^ 1;
+        assert_eq!(
+            runtime()
+                .block_on(runtime::snapshot_running(instance, &wrong_socket))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+
+        let binding = parse(&request);
+        let snapshot = runtime().block_on(runtime::snapshot_running(instance, &binding));
+        server.join().unwrap();
+        assert_eq!(snapshot.is_ok(), accepted);
+        if let Ok(snapshot) = snapshot {
+            assert!(binding.matches(instance, &snapshot).unwrap());
+            let mut unbound = instance.clone();
+            unbound.bindings.clear();
+            assert!(!binding.matches(&unbound, &snapshot).unwrap());
+            request["target"] = json!("d".repeat(64));
+            assert!(!parse(&request).matches(instance, &snapshot).unwrap());
+        }
     }
 }
 

@@ -219,8 +219,8 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
             status::verify_live(
                 &source.plan,
                 &receipt,
-                &socket,
                 &source.guard,
+                || status::running(&source.plan, &receipt, &socket),
                 active,
                 || {
                     if journal.outcome(client)? != receipt {

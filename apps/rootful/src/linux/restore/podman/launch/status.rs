@@ -1,5 +1,6 @@
 //! Live init checks shared with the supervisor. The status command reads
 //! completed records only and never acquires the launch lease.
+use std::cell::OnceCell;
 use std::io::{self, Write};
 
 use palladium_firewall_guard::Guard;
@@ -27,15 +28,41 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
 }
 
 pub(super) fn running(plan: &Plan, receipt: &Receipt, socket: &Endpoint) -> Result<Value, Error> {
+    let (_, remote) = running_records(plan, receipt, socket)?;
+    Ok(remote)
+}
+
+fn running_records(
+    plan: &Plan,
+    receipt: &Receipt,
+    socket: &Endpoint,
+) -> Result<(Value, Value), Error> {
     let remote = plan.record(socket)?;
-    for record in [&local(plan)?, &remote] {
+    let local = local(plan)?;
+    for record in [&local, &remote] {
         if !matches_image_network(plan, record) {
             return Err(Error::Engine);
         }
         receipt.running(plan, record)?;
     }
     socket.recheck()?;
-    Ok(remote)
+    Ok((local, remote))
+}
+
+fn observe_start<'a>(
+    original: &OnceCell<String>,
+    local: &Value,
+    remote: &'a Value,
+) -> Result<&'a str, Error> {
+    let started_at = remote["State"]["StartedAt"].as_str().ok_or(INIT)?;
+    if local["State"]["StartedAt"] != started_at
+        || !(1..=64).contains(&started_at.len())
+        || started_at.starts_with("0001-")
+        || original.get_or_init(|| started_at.to_owned()) != started_at
+    {
+        return Err(INIT);
+    }
+    Ok(started_at)
 }
 
 fn check_process(plan: &Plan, receipt: &Receipt, pid: u32) -> Result<(), Error> {
@@ -77,13 +104,23 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     };
     let controller = records()?;
     let socket = plan.engine.endpoint().map_err(|_| INIT)?;
+    let start = OnceCell::new();
     verify_live(
         plan,
         &receipt,
-        &socket,
         &plan.guard()?,
+        || {
+            let (local, remote) = running_records(plan, &receipt, &socket)?;
+            let started_at = observe_start(&start, &local, &remote)?;
+            plan.verify_podman_running(receipt.process[0], started_at, socket.identity())?;
+            socket.recheck()?;
+            Ok(remote)
+        },
         || controller.completed(id, receipt.monitor),
-        || records().map(|_| ()),
+        || {
+            records()?;
+            socket.recheck().map_err(|_| INIT)
+        },
     )
 }
 
@@ -105,8 +142,8 @@ fn stable(
 pub(super) fn verify_live(
     plan: &Plan,
     receipt: &Receipt,
-    socket: &Endpoint,
     guard: &Guard,
+    inspect: impl Fn() -> Result<Value, Error>,
     controller: impl Fn() -> Result<(), Error>,
     records: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -118,7 +155,7 @@ pub(super) fn verify_live(
     let monitor = pidfd::pin(receipt.monitor.pid).map_err(|_| INIT)?;
     let last = stable(
         || {
-            let record = running(plan, receipt, socket)?;
+            let record = inspect()?;
             controller()?;
             check_process(plan, receipt, pid)?;
             pidfd::alive(&init)?;
@@ -146,7 +183,7 @@ pub(crate) fn report(id: &str) -> Result<(), Error> {
     })?;
     writeln!(
         io::stdout().lock(),
-        "init_guard_observed Current init and effective egress matched during inspection. No launch authorized."
+        "init_guard_observed Current binding, init and effective egress matched during inspection. No launch authorized."
     )?;
     Ok(())
 }
@@ -233,5 +270,24 @@ mod tests {
         record["NetworkSettings"]["Networks"] = json!({&plan.network:{}});
         record["Image"] = json!("d".repeat(64));
         assert!(!matches_image_network(&plan, &record));
+    }
+
+    #[test]
+    fn start_stamp_must_match_local_remote_and_both_samples() {
+        let read = |stamp| json!({"State":{"StartedAt":stamp}});
+        let zero = read("0001-01-01T00:00:00Z");
+        let first = read("2026-01-01T00:00:00Z");
+        let later = read("2026-01-01T00:00:01Z");
+        let seen = OnceCell::new();
+        assert!(observe_start(&seen, &zero, &zero).is_err());
+        assert!(observe_start(&seen, &Value::Null, &first).is_err());
+        assert!(observe_start(&seen, &first, &later).is_err());
+        assert!(seen.get().is_none());
+        assert_eq!(
+            observe_start(&seen, &first, &first).unwrap(),
+            "2026-01-01T00:00:00Z"
+        );
+        assert!(observe_start(&seen, &later, &later).is_err());
+        assert!(observe_start(&seen, &first, &first).is_ok());
     }
 }

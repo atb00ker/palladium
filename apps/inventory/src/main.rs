@@ -5,6 +5,9 @@ mod inventory;
 const DIAGNOSE_PODMAN_STOPPED: &str = "--diagnose-rootless-podman-stopped";
 
 #[cfg(target_os = "linux")]
+const VERIFY_PODMAN_RUNNING: &str = "--verify-rootful-podman-running-binding";
+
+#[cfg(target_os = "linux")]
 fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
     use crate::inventory::{Mode, PodmanStopped, Runtime, Scope, StoppedBinding};
 
@@ -18,6 +21,7 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [] => Mode::Once,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
+        [arg] if arg == VERIFY_PODMAN_RUNNING => Mode::VerifyRunningPodman,
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         [arg, uid] if arg == "--stream-pause-fixture" => {
             let uid = uid
@@ -106,6 +110,11 @@ fn main() -> Result<(), String> {
         .is_some_and(|arg| arg == DIAGNOSE_PODMAN_STOPPED)
     {
         let accepted = mode(&args).is_ok_and(|mode| inventory::run(mode).is_ok());
+        std::process::exit(i32::from(!accepted));
+    }
+    if args.first().is_some_and(|arg| arg == VERIFY_PODMAN_RUNNING) {
+        let accepted = rustix::process::geteuid().is_root()
+            && mode(&args).is_ok_and(|mode| inventory::run(mode).is_ok());
         std::process::exit(i32::from(!accepted));
     }
     if !rustix::process::geteuid().is_root() {
