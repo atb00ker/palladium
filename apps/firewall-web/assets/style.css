@@ -32,6 +32,24 @@ h2 {
   margin: 0.25rem 0 1rem;
   font-size: 1.2rem;
 }
+#activity-actions:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin-top: 0.75rem;
+}
+#activity-action-message {
+  margin-bottom: 0;
+}
+#activity-action-message:empty {
+  display: none;
+}
+#activity-settings-form {
+  max-width: none;
+}
+#activity-settings-form .toolbar {
+  margin-top: 0.5rem;
+}
 section,
 dialog,
 #activity {
