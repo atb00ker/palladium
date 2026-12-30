@@ -1514,6 +1514,91 @@ mod tests {
     }
 
     #[test]
+    fn pending_stopped_removal_cannot_survive_same_stream_outage() {
+        let directory = directory("versioned-stopped-outage");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let inventory = state.inventory.clone();
+        let publish = inventory.test_stream("watcher");
+        let target = Target {
+            kind: WorkloadKind::Container,
+            id: id.clone(),
+        };
+        let frame = |sequence, endpoint, reason, revision: &str| {
+            json!({
+                "version": 1, "sequence": sequence, "kind": "snapshot",
+                "report": {
+                    "revision": revision.repeat(64), "endpoints": {"engine": endpoint},
+                    "workloads": [{
+                        "target": target, "instance": "engine", "runtime": "podman", "owner_uid": 1201,
+                        "display_name": "Worker", "incarnation": null, "coverage": "offline", "reason": reason
+                    }]
+                }
+            })
+        };
+        let mut initial = frame(1, "online", "first_packet_unverified", "d");
+        let row = &mut initial["report"]["workloads"][0];
+        row["incarnation"] = json!("e".repeat(64));
+        row["coverage"] = json!("unsupported");
+        publish(initial);
+        let view = inventory.snapshot().unwrap();
+        let row = view.workloads().next().unwrap();
+        let live = view.bind(&target, row["incarnation"].as_str()).unwrap();
+        let allowed = v2::Rule {
+            mode: palladium_firewall::rules::Mode::Allow,
+            sites: vec![],
+        };
+        let candidate = state
+            .container_candidate(id.clone(), Some(allowed))
+            .unwrap();
+        state
+            .api_container_change(candidate, vec![live], "owner", owner, true, || true)
+            .unwrap();
+
+        publish(frame(2, "online", "container_stopped", "a"));
+        let binding = inventory.snapshot().unwrap().bind(&target, None).unwrap();
+        let candidate = state.container_candidate(id.clone(), None).unwrap();
+        let trial = state
+            .api_container_change(candidate, vec![binding], "owner", owner, false, || true)
+            .unwrap();
+        let revision = trial["pending"]["revision"].as_str().unwrap();
+        assert_eq!(state.api_status()["pending"]["confirmable"], true);
+
+        // A separate inventory reader can publish both frames while the
+        // confirmation holds the state lock during reauthorization.
+        state.expire();
+        let error = state
+            .api_finish(revision, "owner", owner, true, false, || {
+                publish(frame(3, "offline", "runtime_offline", "b"));
+                publish(frame(4, "online", "container_stopped", "a"));
+                true
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::StaleTarget);
+        assert_eq!(state.api_status()["pending"]["confirmable"], false);
+        state.expire();
+        assert!(state.pending.is_none());
+        assert_eq!(state.api_export().containers.len(), 1);
+        assert_eq!(state.containers.len(), 1);
+
+        let fresh = inventory.snapshot().unwrap().bind(&target, None).unwrap();
+        let removal = state.container_candidate(id, None).unwrap();
+        let trial = state
+            .api_container_change(removal, vec![fresh], "owner", owner, false, || true)
+            .unwrap();
+        let revision = trial["pending"]["revision"].as_str().unwrap();
+        state
+            .api_finish(revision, "owner", owner, true, false, || true)
+            .unwrap();
+        assert!(state.api_export().containers.is_empty());
+        remove_directory(state, directory);
+    }
+
+    #[test]
     fn offline_removal_rechecks_inventory_after_authorization() {
         let directory = directory("versioned-offline-container");
         let mut state = open(&directory);
