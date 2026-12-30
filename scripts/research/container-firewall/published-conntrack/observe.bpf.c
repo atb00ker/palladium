@@ -3,6 +3,7 @@
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/udp.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
@@ -13,7 +14,31 @@
 
 #include "events.h"
 
-#define EXTERNAL bpf_htonl(0x0ad30002) /* 10.211.0.2 in the published fixture */
+#ifdef PD138_IPV6
+typedef struct ipv6hdr packet_header;
+#define ETHER_TYPE ETH_P_IPV6
+#define CT_ADDRESS in6
+#define SOCK_TUPLE ipv6
+
+static __always_inline int is_peer(packet_address address)
+{
+    /* fdab::2 on the private fixture link */
+    return address.s6_addr32[0] == bpf_htonl(0xfdab0000) &&
+           !address.s6_addr32[1] && !address.s6_addr32[2] &&
+           address.s6_addr32[3] == bpf_htonl(2);
+}
+#else
+typedef struct iphdr packet_header;
+#define ETHER_TYPE ETH_P_IP
+#define CT_ADDRESS ip
+#define SOCK_TUPLE ipv4
+
+static __always_inline int is_peer(packet_address address)
+{
+    return address == bpf_htonl(0x0ad30002); /* 10.211.0.2 */
+}
+#endif
+
 #define SERVICE 28152
 #define EXTRA 28151
 
@@ -24,16 +49,25 @@ struct {
     __type(value, struct event);
 } observations SEC(".maps");
 
-static __always_inline int udp4(struct __sk_buff *skb, __u32 offset,
-                               struct iphdr *ip, struct udphdr *udp)
+static __always_inline int read_udp(struct __sk_buff *skb, __u32 offset,
+                                   packet_header *ip, struct udphdr *udp)
 {
-    return !bpf_skb_load_bytes(skb, offset, ip, sizeof(*ip)) &&
-           ip->version == 4 && ip->ihl == 5 && ip->protocol == IPPROTO_UDP &&
+    if (bpf_skb_load_bytes(skb, offset, ip, sizeof(*ip)))
+        return 0;
+#ifdef PD138_IPV6
+    /* Fixed IPv6 header and the fixture's two-byte UDP payload only. */
+    return ip->version == 6 && ip->nexthdr == IPPROTO_UDP &&
+           ip->payload_len == bpf_htons(sizeof(*udp) + 2) &&
+           !bpf_skb_load_bytes(skb, offset + sizeof(*ip), udp, sizeof(*udp)) &&
+           udp->len == ip->payload_len;
+#else
+    return ip->version == 4 && ip->ihl == 5 && ip->protocol == IPPROTO_UDP &&
            !(ip->frag_off & bpf_htons(0x3fff)) &&
            !bpf_skb_load_bytes(skb, offset + sizeof(*ip), udp, sizeof(*udp));
+#endif
 }
 
-static __always_inline void record(__u32 stage, const struct iphdr *ip,
+static __always_inline void record(__u32 stage, const packet_header *ip,
                                    const struct udphdr *udp, __u64 cookie)
 {
     struct event *event = bpf_map_lookup_elem(&observations, &stage);
@@ -61,7 +95,7 @@ struct bpf_ct_opts {
 _Static_assert(sizeof(struct bpf_ct_opts) == 16, "Debian zone-aware options required");
 
 /* Field names relocate against the kernel BTF. No kernel offsets are built in. */
-union nf_inet_addr___pd138 { __be32 ip; };
+union nf_inet_addr___pd138 { packet_address CT_ADDRESS; };
 union nf_conntrack_man_proto___pd138 { __be16 all; };
 
 struct nf_conntrack_man___pd138 {
@@ -109,8 +143,8 @@ struct {
 } conntrack_obs SEC(".maps");
 
 #define READ_TUPLE(out, ct, index) (                                          \
-    BPF_CORE_READ_INTO(&(out)->source, ct, tuplehash[index].tuple.src.u3.ip) || \
-    BPF_CORE_READ_INTO(&(out)->dest, ct, tuplehash[index].tuple.dst.u3.ip) ||   \
+    BPF_CORE_READ_INTO(&(out)->source, ct, tuplehash[index].tuple.src.u3.CT_ADDRESS) || \
+    BPF_CORE_READ_INTO(&(out)->dest, ct, tuplehash[index].tuple.dst.u3.CT_ADDRESS) || \
     BPF_CORE_READ_INTO(&(out)->source_port, ct, tuplehash[index].tuple.src.u.all) || \
     BPF_CORE_READ_INTO(&(out)->dest_port, ct, tuplehash[index].tuple.dst.u.all) ||   \
     BPF_CORE_READ_INTO(&(out)->family, ct, tuplehash[index].tuple.src.l3num) || \
@@ -118,19 +152,20 @@ struct {
     BPF_CORE_READ_INTO(&(out)->direction, ct, tuplehash[index].tuple.dst.dir))
 
 static __always_inline void observe_conntrack(struct __sk_buff *skb,
-    const struct iphdr *ip, const struct udphdr *udp)
+    const packet_header *ip, const struct udphdr *udp)
 {
     /* The translated request's reverse tuple is the actual conntrack reply key. */
-    struct bpf_sock_tuple reverse = { .ipv4 = {
-        .saddr = ip->daddr, .daddr = ip->saddr,
-        .sport = udp->dest, .dport = udp->source,
-    } };
+    struct bpf_sock_tuple reverse = {};
+    __builtin_memcpy(&reverse.SOCK_TUPLE.saddr, &ip->daddr, sizeof(ip->daddr));
+    __builtin_memcpy(&reverse.SOCK_TUPLE.daddr, &ip->saddr, sizeof(ip->saddr));
+    reverse.SOCK_TUPLE.sport = udp->dest;
+    reverse.SOCK_TUPLE.dport = udp->source;
     struct bpf_ct_opts opts = {
         .netns_id = -1, .l4proto = IPPROTO_UDP, .ct_zone_id = 0,
         .ct_zone_dir = (1 << IP_CT_DIR_ORIGINAL) | (1 << IP_CT_DIR_REPLY),
     };
     struct ct_observation record = {};
-    struct nf_conn___pd138 *ct = bpf_skb_ct_lookup(skb, &reverse, sizeof(reverse.ipv4),
+    struct nf_conn___pd138 *ct = bpf_skb_ct_lookup(skb, &reverse, sizeof(reverse.SOCK_TUPLE),
                                                    &opts, sizeof(opts));
     record.lookup_error = opts.error;
     record.lookup_direction = opts.dir;
@@ -146,7 +181,7 @@ static __always_inline void observe_conntrack(struct __sk_buff *skb,
     opts.ct_zone_id = 1;
     opts.error = 0;
     opts.dir = 0;
-    ct = bpf_skb_ct_lookup(skb, &reverse, sizeof(reverse.ipv4), &opts, sizeof(opts));
+    ct = bpf_skb_ct_lookup(skb, &reverse, sizeof(reverse.SOCK_TUPLE), &opts, sizeof(opts));
     if (ct)
         bpf_ct_release(ct);
     record.other_zone_error = opts.error;
@@ -159,11 +194,11 @@ SEC("tcx/egress")
 int observe_veth(struct __sk_buff *skb)
 {
     struct ethhdr eth;
-    struct iphdr ip;
+    packet_header ip;
     struct udphdr udp;
     if (!bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) &&
-        eth.h_proto == bpf_htons(ETH_P_IP) && udp4(skb, sizeof(eth), &ip, &udp) &&
-        ip.saddr == EXTERNAL && udp.dest == bpf_htons(SERVICE)) {
+        eth.h_proto == bpf_htons(ETHER_TYPE) && read_udp(skb, sizeof(eth), &ip, &udp) &&
+        is_peer(ip.saddr) && udp.dest == bpf_htons(SERVICE)) {
         record(HOST_VETH, &ip, &udp, 0);
         observe_conntrack(skb, &ip, &udp);
     }
@@ -173,10 +208,10 @@ int observe_veth(struct __sk_buff *skb)
 SEC("cgroup_skb/ingress")
 int observe_recv(struct __sk_buff *skb)
 {
-    struct iphdr ip;
+    packet_header ip;
     struct udphdr udp;
-    if (skb->protocol == bpf_htons(ETH_P_IP) && udp4(skb, 0, &ip, &udp) &&
-        ip.saddr == EXTERNAL && udp.dest == bpf_htons(SERVICE))
+    if (skb->protocol == bpf_htons(ETHER_TYPE) && read_udp(skb, 0, &ip, &udp) &&
+        is_peer(ip.saddr) && udp.dest == bpf_htons(SERVICE))
         record(SOCKET_RECV, &ip, &udp, bpf_get_socket_cookie(skb));
     return 1;
 }
@@ -184,10 +219,10 @@ int observe_recv(struct __sk_buff *skb)
 SEC("cgroup_skb/egress")
 int observe_send(struct __sk_buff *skb)
 {
-    struct iphdr ip;
+    packet_header ip;
     struct udphdr udp;
-    if (skb->protocol == bpf_htons(ETH_P_IP) && udp4(skb, 0, &ip, &udp) &&
-        ip.daddr == EXTERNAL && udp.source == bpf_htons(SERVICE)) {
+    if (skb->protocol == bpf_htons(ETHER_TYPE) && read_udp(skb, 0, &ip, &udp) &&
+        is_peer(ip.daddr) && udp.source == bpf_htons(SERVICE)) {
         __u32 stage = udp.dest == bpf_htons(EXTRA) ? EXTRA_SEND : ECHO_SEND;
         record(stage, &ip, &udp, bpf_get_socket_cookie(skb));
     }

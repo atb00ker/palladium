@@ -3,21 +3,28 @@
 
 #include <linux/types.h>
 
+#ifdef PD138_IPV6
+#include <linux/in6.h>
+typedef struct in6_addr packet_address;
+#else
+typedef __be32 packet_address;
+#endif
+
 enum stage { HOST_VETH, SOCKET_RECV, ECHO_SEND, EXTRA_SEND, STAGES };
 
 struct event {
     __u64 count;
     __u64 time_ns;
     __u64 cookie;
-    __be32 source;
-    __be32 dest;
+    packet_address source;
+    packet_address dest;
     __u16 source_port;
     __u16 dest_port;
 };
 
 struct ct_tuple {
-    __be32 source;
-    __be32 dest;
+    packet_address source;
+    packet_address dest;
     __be16 source_port;
     __be16 dest_port;
     __u16 family;

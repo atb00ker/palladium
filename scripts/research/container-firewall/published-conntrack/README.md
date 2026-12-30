@@ -48,7 +48,38 @@ and reply tuples. The same lookup in zone 1 must miss. The existing fixture
 also checks that both sends reached the peer under the permitted policy.
 This measurement creates no reply exception.
 
-## Observe excluded UDP sends
+## Observe IPv6 UDP DNAT
+
+The default probe observes IPv4. For a separate IPv6 trial, build both
+artifacts with the same IPv6 option from the directory above and install
+them in a fresh guest under their own names.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -DPD138_IPV6 -target bpf -I/usr/include/x86_64-linux-gnu \
+  -c observe.bpf.c -o pd138-observe-ct6.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DPD138_IPV6 observe.c -lbpf -o pd138-observe-ct6
+sudo install -o root -g root -m755 pd138-observe-ct6 /usr/lib/palladium/pd138-observe-ct6
+sudo install -o root -g root -m644 pd138-observe-ct6.bpf.o /usr/lib/palladium/pd138-observe-ct6.bpf.o
+```
+
+From the copied repository root, run the same permitted first-start trial.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/probe.py --disposable-offline-guest --family 6
+```
+
+The observer accepts only a fixed IPv6 header followed directly by UDP
+with the fixture's two-byte payload length. It skips extension headers and
+fragments. The original tuple must run from `fdab::2` to `[fdab::1]:28150`.
+The reply must run from port 28152 of the workload's sole global-scope
+IPv6 address to the same client and source port. Both use the full
+128-bit addresses. The zone 0 lookup must return the confirmed DNAT
+entry in the reply direction. The same key in zone 1 must return
+`ENOENT`. The driver checks IPv6 forwarding counters independently of
+the IPv4 traffic in the same trial.
+
+## Observe Excluded IPv4 UDP Sends
 
 Use the same artifacts and guest to run both first-start policies with a
 userspace receipt marker enabled in the fixture. The marker records the
