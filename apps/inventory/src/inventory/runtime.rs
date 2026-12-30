@@ -9,8 +9,7 @@ use crate::inventory::config::{Instance, Runtime, Slot, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
 use crate::inventory::{Observation, Scope, digest};
 
-#[cfg(test)]
-mod podman_stopped;
+pub(super) mod podman_stopped;
 
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(12);
 const MAX_CONTAINERS: usize = 512;

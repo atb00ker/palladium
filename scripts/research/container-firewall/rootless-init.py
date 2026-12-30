@@ -27,7 +27,7 @@ owners, check, run, identity = base.owners, pause.check, pause.command, base.ide
 ASSIGNMENTS = pause.ROOT / "assignments"
 TEST = "linux::netns_probe::present::init::"
 INVENTORY_TEST = "linux::netns_probe::present::stopped::observe_stopped_podman_inventory"
-INVENTORY_CASES = ("inventory-native", "inventory-compat")
+INVENTORY_CASES = ("inventory-native", "inventory-compat", "inventory-diagnostic")
 NATIVE_BINDING_PROBE = Path("/usr/lib/palladium/native-stopped-binding-test")
 NATIVE_BINDING_TEST = "inventory::runtime::podman_stopped::stock_native_list_matches_protected_binding"
 
@@ -303,6 +303,28 @@ def verify_native_binding(owner, fd, cid, data):
     print("PASS native bytes matched the protected binding and mismatched ID was refused", flush=True)
 
 
+def diagnose_native_binding(selected, cid):
+    values = ("palladium.inventory.v1", "podman", pause.INSTANCE, selected.uid,
+              str(selected.address), ("bound", "reservation-proof", None))
+    target = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+    wrong_target = "b" * 64 if target == "a" * 64 else "a" * 64
+    wrong_id = "b" * 64 if cid == "a" * 64 else "a" * 64
+    with ExitStack() as stack:
+        pause.inventory(stack, pwd.getpwuid(selected.uid), cid)
+        for expected, gid, pid, binding_target, container in (
+            (0, selected.gid, selected.pid, target, cid),
+            (1, selected.gid + 1, selected.pid, target, cid),
+            (1, selected.gid, os.getpid(), target, cid),
+            (1, selected.gid, selected.pid, wrong_target, cid),
+            (1, selected.gid, selected.pid, target, wrong_id),
+        ):
+            result = owners.result(pause.INVENTORY, "--diagnose-rootless-podman-stopped", str(selected.uid),
+                                   str(gid), str(pid), pause.INSTANCE, binding_target, container, timeout=15)
+            check(result.returncode == expected and not result.stdout and not result.stderr,
+                  "Native diagnostic returned an unexpected status or output")
+    print("PASS status-only diagnostic accepted the stopped binding and refused wrong credentials and binding", flush=True)
+
+
 def observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case, verify_binding):
     check(not podman("ps", "--all", "--quiet", "--no-trunc"), "Requires empty owner inventory")
     token = path.parent.name
@@ -348,7 +370,11 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
         check(len(data) <= limit, "Inventory response exceeded the fixture limit")
         return json.loads(data), parked, data
 
-    if case == "inventory-native":
+    if case == "inventory-diagnostic":
+        check(not sample("before_diagnostic"), "The selected listener was already in the reserved namespace")
+        diagnose_native_binding(selected, cid)
+        check(not sample("after_diagnostic"), "The diagnostic left the listener in the reserved namespace")
+    elif case == "inventory-native":
         rows, parked, data = get("/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true",
                                  "sync_list", first=True)
         row, = rows

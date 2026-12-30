@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 pub(crate) use crate::inventory::config::Runtime;
 use crate::inventory::config::{Binding, Config, Instance, Slot};
+pub(crate) use crate::inventory::runtime::podman_stopped::PodmanStopped;
 pub(crate) use crate::inventory::verify::{Scope, StoppedBinding};
 
 const CONFIG: &str = "/etc/palladium/firewall-inventory.json";
@@ -349,6 +350,7 @@ pub(crate) enum Mode<'a> {
     Watch,
     Stream,
     VerifyStopped(StoppedBinding<'a>),
+    DiagnosePodmanStopped(PodmanStopped<'a>),
 }
 
 pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
@@ -361,6 +363,7 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run()),
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
+        Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };
     result.map_err(|error| {
         format!(

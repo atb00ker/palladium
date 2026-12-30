@@ -10,7 +10,7 @@ use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustix::fs::OFlags;
-use tokio::net::UnixStream;
+use tokio::net::{UnixStream, unix::UCred};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -19,6 +19,12 @@ use crate::inventory::config::{Instance, open};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(6);
 const HEADER_BYTES: usize = 32 * 1024;
+
+pub(super) type SocketIdentity = (u64, u64, i64, i64);
+
+pub(super) fn socket_identity(meta: &std::fs::Metadata) -> SocketIdentity {
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
 
 pub(crate) struct Endpoint<'a> {
     instance: &'a Instance,
@@ -38,31 +44,47 @@ impl<'a> Endpoint<'a> {
         Ok(Self { instance, socket })
     }
 
-    pub fn identity(&self) -> io::Result<(u64, u64, i64, i64)> {
+    pub fn identity(&self) -> io::Result<SocketIdentity> {
         self.identity_for(Scope::Configured)
     }
 
-    pub(super) fn identity_for(&self, scope: Scope) -> io::Result<(u64, u64, i64, i64)> {
+    pub(super) fn identity_for(&self, scope: Scope) -> io::Result<SocketIdentity> {
         let meta = self.socket.metadata()?;
         if scope != Scope::Configured && meta.mode() & 0o002 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        Ok(socket_identity(&meta))
     }
 
     pub async fn get(&self, path: &str, limit: usize) -> io::Result<Bytes> {
-        timeout(REQUEST_LIMIT, self.request(path, limit))
+        self.get_with_peer(path, limit, |_| Ok(())).await
+    }
+
+    pub(super) async fn get_with_peer(
+        &self,
+        path: &str,
+        limit: usize,
+        check_peer: impl FnOnce(UCred) -> io::Result<()>,
+    ) -> io::Result<Bytes> {
+        timeout(REQUEST_LIMIT, self.request(path, limit, check_peer))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    async fn request(&self, path: &str, limit: usize) -> io::Result<Bytes> {
+    async fn request(
+        &self,
+        path: &str,
+        limit: usize,
+        check_peer: impl FnOnce(UCred) -> io::Result<()>,
+    ) -> io::Result<Bytes> {
         // Connect through the pinned socket so a rename cannot redirect this snapshot.
         let stream =
             UnixStream::connect(format!("/proc/self/fd/{}", self.socket.as_raw_fd())).await?;
-        if stream.peer_cred()?.uid() != self.instance.owner_uid {
+        let peer = stream.peer_cred()?;
+        if peer.uid() != self.instance.owner_uid {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        check_peer(peer)?;
         let (mut client, connection) = http1::Builder::new()
             .max_buf_size(HEADER_BYTES)
             .max_headers(64)
