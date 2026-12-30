@@ -47,7 +47,7 @@ def offline_guest():
     check(all(link["ifname"] == "lo" for link in links), "Disconnect all active non-loopback guest links")
 
 
-def preflight(owner, other):
+def fresh_guest(owner, other):
     check(owner.pw_uid != other.pw_uid and all(
         account.pw_uid not in (0, 65534) and Path(account.pw_dir).parent == Path("/home")
         for account in (owner, other)
@@ -58,6 +58,10 @@ def preflight(owner, other):
         protected(path, True)
     for path in (PROBE, PRESENTER, INVENTORY):
         check(protected(Path(path), False).st_mode & 0o100, f"Expected an executable: {path}")
+
+
+def preflight(owner, other):
+    fresh_guest(owner, other)
     socket = helpers["runtime_socket"](owner)
     check(helpers["owned_socket"](socket, owner.pw_uid), f"Prepare the owner's Podman socket: {socket}")
 
@@ -164,6 +168,30 @@ def observed_target(name, uid):
     return row["target"]["id"]
 
 
+def keeper(stack, owner):
+    keeper = child(stack, *user(owner, "/usr/bin/podman", "unshare", "/usr/bin/sh", "-c",
+                                'printf "%s\\n" "$$"; exec /usr/bin/cat'))
+    return int(announcement(keeper, b""))
+
+
+def reserve(stack, witness_stack, owner, pid, test):
+    private_json(stack, OPT_IN, {"uid": owner.pw_uid, "gid": owner.pw_gid, "keeper": pid})
+    witness = child(witness_stack, PROBE, "--ignored", "--nocapture", "--exact", test)
+    evidence = json.loads(announcement(witness, b"PALLADIUM_RESERVED "))
+    path = Path(evidence["path"])
+    check(path.name == "net" and path.parent.parent == ROOT / "netns" / str(owner.pw_uid)
+          and re.fullmatch(r"[a-f0-9]{32}", path.parent.name), "Unexpected reserved namespace path")
+    return witness, evidence, path
+
+
+def inventory(stack, owner, container):
+    private_json(stack, INVENTORY_FILE, {"version": 1, "instances": [{
+        "id": INSTANCE, "runtime": "podman", "owner_uid": owner.pw_uid,
+        "socket": str(helpers["runtime_socket"](owner)),
+        "bindings": [{"deployment": "reservation-proof", "container_id": container}],
+    }]})
+
+
 def probe(owner, other):
     def podman(*args):
         return command(*user(owner, "/usr/bin/podman", *args))
@@ -176,15 +204,8 @@ def probe(owner, other):
     list_ids = ("ps", "--all", "--quiet", "--no-trunc")
     baseline = sorted(unrelated(*list_ids).splitlines())
     with ExitStack() as stack, ExitStack() as witness_stack:
-        keeper = child(stack, *user(owner, "/usr/bin/podman", "unshare", "/usr/bin/sh", "-c",
-                                    'printf "%s\\n" "$$"; exec /usr/bin/cat'))
-        pid = int(announcement(keeper, b""))
-        private_json(stack, OPT_IN, {"uid": owner.pw_uid, "gid": owner.pw_gid, "keeper": pid})
-        witness = child(witness_stack, PROBE, "--ignored", "--nocapture", "--exact", TEST)
-        evidence = json.loads(announcement(witness, b"PALLADIUM_RESERVED "))
-        path = Path(evidence["path"])
-        check(path.name == "net" and path.parent.parent == ROOT / "netns" / str(owner.pw_uid)
-              and re.fullmatch(r"[a-f0-9]{32}", path.parent.name), "Unexpected reserved namespace path")
+        pid = keeper(stack, owner)
+        witness, evidence, path = reserve(stack, witness_stack, owner, pid, TEST)
         same_views(podman, unrelated, path, evidence)
 
         name = f"pd137-pause-{path.parent.name}"
@@ -194,11 +215,7 @@ def probe(owner, other):
         check(re.fullmatch(r"[a-f0-9]{64}", container), "Podman did not return a full container ID")
         stack.callback(podman, "rm", container)
         verify_stopped(podman, container, path)
-        private_json(stack, INVENTORY_FILE, {"version": 1, "instances": [{
-            "id": INSTANCE, "runtime": "podman", "owner_uid": owner.pw_uid,
-            "socket": str(helpers["runtime_socket"](owner)),
-            "bindings": [{"deployment": "reservation-proof", "container_id": container}],
-        }]})
+        inventory(stack, owner, container)
         reply = json.dumps({"home": owner.pw_dir, "instance": INSTANCE,
                             "target": observed_target(name, owner.pw_uid), "container": container}).encode()
         output, _ = witness.communicate(input=reply, timeout=40)

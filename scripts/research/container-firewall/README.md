@@ -135,6 +135,43 @@ bind mount and its token after the fixture's keeper exits. Discard the guest
 after success or failure. Keep the token and pause view out of subsequent
 tests or any launch decision.
 
+### Verify installed rootless Podman init
+
+Use the [stopped reservation setup](#verify-a-stopped-rootless-podman-reservation)
+in a fresh offline QEMU guest for each case. Keep the selected owner's
+`podman.socket` and `podman.service` user units inactive throughout. Require
+an absent `/run/user/<uid>/podman` directory and no broker socket, lock,
+assignments or guard pins. Copy the research scripts and
+[container-guard.py](../../tests/container-guard.py) preserving their paths.
+Build the ordinary wrapper with `cargo build --locked -p palladium-rootless`
+and the [shared egress object](../../../docs/container-guard.md#reproduce-the-isolated-test).
+After installing the matching probe, presenter and inventory as above,
+install the additional guest inputs as root.
+
+```sh
+install -m755 palladium-rootless /usr/lib/palladium/palladium-rootless
+install -m644 egress.o /usr/lib/palladium/egress.o
+install -d -m755 /run/pd131
+install -d -m700 /run/palladium-rootless/assignments /sys/fs/bpf/palladium
+timeout -k 10s 240s python3 -B scripts/research/container-firewall/rootless-init.py \
+  --disposable-offline-guest --owner verifier --other-owner pd137pauseother --case init
+```
+
+In another fresh guest repeat with `--case foreign`. Both runs use the
+installed wrapper and an ignored one-request test broker. The broker binds
+the reservation to the stopped inventory target, locked assignment, direct
+API peer and empty guarded slice. In the first case it verifies the stopped
+init's effective egress program and parent against the pinned conmon. In
+the second case the driver stops the selected listener through its pidfd
+after preflight. It checks every thread is stopped before a second live
+same-owner listener receives the same container ID. Both the foreign
+callback and the delayed request must fail before OCI create.
+
+The user manager owns the actual Podman scopes. Their identities corroborate
+the caller under the trusted-owner model. Neither case sends an OCI start,
+publishes ordinary permits or grants the installed broker a new network
+mode. Discard each guest after the trial, including on failure.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
