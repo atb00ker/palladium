@@ -295,6 +295,77 @@ listener, socket and parent through the check.
 ```sh
 cargo test --locked --offline -p palladium-inventory stopped_profile_mode
 cargo test --locked --offline -p palladium-inventory --features research-podman-stopped-profile podman_stopped
+cargo test --locked --offline -p palladium-firewall-inventory --features research-podman-stopped-profile podman::profile
+```
+
+### Test the inhibited Podman metadata controller
+
+Only a Linux debug build of `palladium-rootless` with the explicit
+`research-podman-create` feature recognizes
+`research-create-inhibited-podman UID INSTANCE`. The operator must trust
+the delegated owner and keep all other clients quiescent. Use a disposable
+offline guest and a fresh owner. The controller starts no service, launches
+no workload and grants no admission.
+
+A root supervisor starts the direct Podman 5.4.2 service from a clean
+environment and retains its pidfd, endpoint, empty parent and runtime
+configuration descriptors. It must remain the controller's parent.
+The service has no PAM session or delegation. Its arguments select
+`--runtime=/usr/lib/palladium/palladium-rootless-managed`, `system service`,
+`--time=0` and the owner's conventional Unix socket. Pass no module or
+override. Set `CONTAINERS_CONF` to
+`/run/palladium-rootless/UID.podman.conf`. The root-owned file has mode
+`0644` and these exact bytes with a final newline.
+
+```toml
+[engine]
+runtime = "/usr/lib/palladium/palladium-rootless-managed"
+[engine.platform_to_oci_runtime]
+"linux/amd64" = "/usr/lib/palladium/palladium-rootless-managed"
+```
+
+[Podman selects a runtime by image platform](https://github.com/containers/podman/blob/v5.4.2/pkg/specgen/generate/container_create.go#L167-L174).
+The standalone launch-profile probe verified both settings, matching
+configuration and wrapper inodes in the listener mount view, and the
+managed runtime in two stopped inspections. The probe used a private
+socket under `/run/pd131`. This was a fixture test of the configuration.
+
+The supervisor supplies the preflight file above on standard input and
+a single-link `root:root` plan with mode `0600` at
+`/etc/palladium/rootless-managed/UID.json`. Its version is 1 and the
+operation is `trusted-system-podman-create-only`. Include `owner_uid`,
+`instance`, `deployment`, a positive `generation`, current `boot_id`,
+and `issued_uptime` and `expires_uptime` in whole seconds at most 120
+seconds apart. Use 32-byte JSON arrays for `approval_sha256`,
+`inventory_sha256` and `managed_sha256` over the exact preflight file,
+protected inventory and managed executable. The `launcher` object records
+the transient `unit` (`pd137api`, 16 lowercase hex digits, `.service`),
+its 32-digit lowercase hex `invocation` ID, `parent_pid`, `listener_pidfd`,
+`socket_fd`, `group_fd` and `config_fd`. All descriptor numbers refer
+to the supervising process.
+
+The controller reserves the owner and locks the plan and inventory.
+It checks the protected unbound inventory and empty native store, then
+syncs `/var/lib/palladium/rootless/UID.inhibited` before the single
+metadata request. The controller checks both the plan expiry and the
+75-second local deadline at dispatch to the HTTP client. Podman may
+finish processing after that window closes. The controller checks the
+same limits again after syncing the pending receipt, immediately before
+publishing it. The request names the local image and the fixture
+command `/bin/true`. Only an exact 201 with a full ID and empty warnings
+followed by two consistent never-started observations can produce
+`UID.inhibited.podman-created` in that directory. The receipt binds the
+intent digest, observed ID and time, and expected inventory target.
+It authorizes no action. The controller never writes inventory. A separate
+administrator must provision the exact protected binding before using the
+stopped verifier. Preserve interrupted files and the intent on any failure.
+Do not retry or infer successful creation from an intent alone.
+
+Run these tests without an engine or a VM.
+
+```sh
+cargo test --locked --offline -p palladium-rootless --features research-podman-create --bin palladium-rootless managed::
+cargo test --locked --offline -p palladium-firewall-inventory --features research-podman-create podman::profile
 ```
 
 ### Test watcher reads during a fixture pause

@@ -9,8 +9,8 @@ use rustix::fs::{Mode, OFlags, ResolveFlags, openat, openat2};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use tokio::net::unix::UCred;
 
-use crate::inventory::config::open;
-use crate::inventory::endpoint::{SocketIdentity, socket_identity};
+use crate::config::open;
+use crate::endpoint::{SocketIdentity, socket_identity};
 
 const PODMAN: &str = "/usr/bin/podman";
 

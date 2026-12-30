@@ -129,6 +129,18 @@ impl Barrier {
         absent(&self.dir, &self.name)
     }
 
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn receipt(&self) -> Result<Self, Error> {
+        let name = format!("{}.podman-created", self.name);
+        let pending = format!(".{name}.pending");
+        absent(&self.dir, &pending)?;
+        Ok(Self {
+            dir: self.dir.try_clone()?,
+            name,
+            pending,
+        })
+    }
+
     pub(super) fn previous(&self) -> Result<(File, Vec<u8>), Error> {
         // The serialized plan is bounded to 64 KiB before adding the fixed
         // evidence, metadata and digest fields of the inhibited record.
@@ -139,7 +151,16 @@ impl Barrier {
     }
 
     pub(super) fn persist(&self, bytes: &[u8]) -> Result<File, Error> {
+        self.persist_checked(bytes, || Ok(()))
+    }
+
+    pub(super) fn persist_checked(
+        &self,
+        bytes: &[u8],
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<File, Error> {
         let file = exclusive(&self.dir, &self.pending, bytes)?;
+        before_publish()?;
         renameat_with(
             &self.dir,
             self.pending.as_str(),
@@ -254,6 +275,41 @@ mod tests {
         fs::remove_file(dir.join(&barrier.name)).unwrap();
         fs::write(dir.join(&barrier.name), b"original").unwrap();
         assert!(matches(&barrier.dir, &barrier.name, &held, b"original").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    #[test]
+    fn interrupted_creation_cannot_reissue_or_replace_evidence() {
+        let dir = std::env::temp_dir().join(format!("podman-inhibited-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let open = || Barrier::at(File::open(&dir).unwrap(), 1141);
+        let once = || {
+            let anchor = open()?;
+            anchor.fresh()?;
+            anchor.receipt()?.fresh()?;
+            anchor.persist(b"intent")
+        };
+        drop(once().unwrap());
+        // Loss before send, during send and after a lost response all look identical.
+        assert!(once().is_err());
+        let anchor = open().unwrap();
+        let sidecar = anchor.receipt().unwrap();
+        // The last check can expire while the receipt is syncing. No receipt is published.
+        assert!(
+            sidecar
+                .persist_checked(b"partial", || {
+                    assert!(dir.join(&sidecar.pending).is_file());
+                    Err(Error::Approval)
+                })
+                .is_err()
+        );
+        assert!(!dir.join(&sidecar.name).exists());
+        assert!(anchor.receipt().is_err());
+        assert!(sidecar.persist(b"replacement").is_err());
+        assert!(once().is_err());
+        assert_eq!(fs::read(dir.join(&anchor.name)).unwrap(), b"intent");
+        assert_eq!(fs::read(dir.join(&sidecar.pending)).unwrap(), b"partial");
         fs::remove_dir_all(dir).unwrap();
     }
 }

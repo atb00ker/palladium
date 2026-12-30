@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, fstatfs, openat};
 
-use crate::inventory::CONFIG;
-use crate::inventory::config::open;
-use crate::inventory::endpoint::{SocketIdentity, socket_identity};
-use crate::inventory::runtime::podman_stopped::listener::Listener;
-use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Setup, require};
+use crate::CONFIG;
+use crate::config::open;
+use crate::endpoint::{SocketIdentity, socket_identity};
+use crate::podman::listener::Listener;
+use crate::podman::profile::{MANAGED, Setup, require};
 
 struct Pin {
     path: PathBuf,

@@ -74,11 +74,11 @@ export default {
       ],
     },
     {
-      name: "firewall-inventory-approved-only",
+      name: "firewall-inventory-adapter-approved-only",
       severity: "error",
       comment:
         "Inventory reads local runtime metadata through Unix sockets outside the firewall service",
-      from: "palladium-inventory",
+      from: "palladium-firewall-inventory",
       only: [
         "http-body-util",
         "hyper",
@@ -91,11 +91,23 @@ export default {
       ],
     },
     {
+      name: "firewall-inventory-approved-only",
+      severity: "error",
+      comment: "Inventory reports local observations without any launch dependencies",
+      from: "palladium-inventory",
+      only: ["palladium-firewall-inventory", "rustix", "serde", "serde_json", "tokio"],
+    },
+    {
       name: "firewall-rootless-approved-only",
       severity: "error",
       comment: "Rootless OCI admission is outside the firewall service and inventory",
       from: "palladium-rootless",
       only: [
+        "palladium-firewall-inventory",
+        "http-body-util",
+        "hyper",
+        "hyper-util",
+        "tokio",
         "palladium-firewall",
         "palladium-firewall-guard",
         "palladium-firewall-oci",

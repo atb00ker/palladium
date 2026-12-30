@@ -9,11 +9,11 @@ use rustix::fs::{OFlags, fcntl_getfl};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::inventory::config::full_id;
-use crate::inventory::digest;
-use crate::inventory::endpoint::{SocketIdentity, socket_identity};
-use crate::inventory::runtime::podman_stopped::Named;
-use crate::inventory::runtime::podman_stopped::profile::{MAX_REQUEST, Setup, require};
+use crate::config::full_id;
+use crate::digest;
+use crate::endpoint::{SocketIdentity, socket_identity};
+use crate::podman::Named;
+use crate::podman::profile::{MAX_REQUEST, Setup, require};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +81,7 @@ pub(super) fn empty(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) struct Approval {
+pub struct Approval {
     file: File,
     original: SocketIdentity,
     bytes: Vec<u8>,
@@ -89,7 +89,7 @@ pub(super) struct Approval {
 }
 
 impl Approval {
-    pub(super) fn read(input: impl AsFd) -> io::Result<Self> {
+    pub fn read(input: impl AsFd) -> io::Result<Self> {
         let file = File::from(input.as_fd().try_clone_to_owned()?);
         let meta = file.metadata()?;
         require(
@@ -115,7 +115,13 @@ impl Approval {
         Ok(approval)
     }
 
-    pub(super) fn setup(&self) -> &Setup {
+    #[cfg(feature = "research-podman-create")]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&self.bytes).into()
+    }
+
+    pub fn setup(&self) -> &Setup {
         &self.request.setup.0
     }
 
@@ -123,7 +129,7 @@ impl Approval {
         self.request.image(bytes)
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<()> {
         let mut current = vec![0; self.bytes.len()];
         self.file.read_exact_at(&mut current, 0)?;
         let meta = self.file.metadata()?;

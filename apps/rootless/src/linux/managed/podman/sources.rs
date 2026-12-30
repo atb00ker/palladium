@@ -1,0 +1,294 @@
+use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
+use std::time::Instant;
+
+use palladium_firewall_inventory::{PodmanApproval, config::identifier};
+use rustix::fs::OFlags;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::linux::managed::podman::launcher::{self, Launcher};
+use crate::linux::managed::{
+    INVENTORY, MANAGED, PLANS, account, executable, require, require_manual_wrapper, roots,
+};
+use crate::linux::peer::{identity, open};
+use crate::linux::store::{boot, private, read};
+use crate::linux::{Error, WRAPPER, incarnation};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    version: u8,
+    operation: String,
+    owner_uid: u32,
+    instance: String,
+    pub(super) deployment: String,
+    pub(super) generation: u64,
+    pub(super) boot_id: String,
+    issued_uptime: u64,
+    expires_uptime: u64,
+    pub(super) launcher: Launcher,
+    approval_sha256: [u8; 32],
+    inventory_sha256: [u8; 32],
+    managed_sha256: [u8; 32],
+}
+
+impl Plan {
+    pub(super) fn parse(bytes: &[u8], uid: u32, instance: &str) -> Result<Self, Error> {
+        let shape: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+        require(shape.is_object() && shape["launcher"].is_object())?;
+        let plan: Self = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+        require(
+            plan.version == 1
+                && plan.operation == "trusted-system-podman-create-only"
+                && plan.owner_uid == uid
+                && plan.instance == instance
+                && identifier(instance)
+                && identifier(&plan.deployment)
+                && plan.generation != 0
+                && plan
+                    .expires_uptime
+                    .checked_sub(plan.issued_uptime)
+                    .is_some_and(|s| (1..=120).contains(&s)),
+        )?;
+        plan.launcher.validate()?;
+        Ok(plan)
+    }
+
+    fn current(&self, deadline: Instant) -> Result<(), Error> {
+        require(self.boot_id == boot()?)?;
+        let uptime = fs::read_to_string("/proc/uptime")?
+            .split_once('.')
+            .and_then(|(s, _)| s.parse::<u64>().ok())
+            .ok_or(Error::Approval)?;
+        self.authorized_at(uptime, Instant::now(), deadline)
+    }
+
+    fn authorized_at(&self, uptime: u64, now: Instant, deadline: Instant) -> Result<(), Error> {
+        require((self.issued_uptime..self.expires_uptime).contains(&uptime) && now < deadline)
+    }
+}
+
+struct Held {
+    file: File,
+    changed: (i64, i64),
+    bytes: Vec<u8>,
+    path: String,
+}
+
+impl Held {
+    fn pin(path: String, limit: u64) -> Result<Self, Error> {
+        let file = private(&path)?;
+        file.try_lock().map_err(|_| Error::Approval)?;
+        let meta = file.metadata()?;
+        let bytes = read(&file, limit)?;
+        let held = Self {
+            file,
+            bytes,
+            path,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        };
+        held.check()?;
+        Ok(held)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let visible = private(&self.path)?;
+        let meta = visible.metadata()?;
+        require(
+            meta.gid() == 0
+                && meta.mode() & 0o7777 == 0o600
+                && identity(&meta) == identity(&self.file.metadata()?)
+                && (meta.ctime(), meta.ctime_nsec()) == self.changed
+                && read(&visible, self.bytes.len() as u64)? == self.bytes,
+        )
+    }
+}
+
+// Hash both approved copies once. Keep their inodes and reject any later
+// change, including replacement with a byte-identical executable.
+struct Wrapper {
+    path: &'static str,
+    held: File,
+    changed: (i64, i64),
+}
+
+impl Wrapper {
+    fn pin(path: &'static str, digest: [u8; 32]) -> Result<Self, Error> {
+        let held = open(path, OFlags::PATH)?;
+        let meta = held.metadata()?;
+        require(executable(path)? == (identity(&meta), digest))?;
+        let pin = Self {
+            path,
+            held,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        };
+        pin.check()?;
+        Ok(pin)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let current = open(self.path, OFlags::PATH)?.metadata()?;
+        require(
+            current.uid() == 0
+                && current.gid() == 0
+                && current.nlink() == 1
+                && current.mode() & 0o7777 == 0o755
+                && current.is_file()
+                && identity(&current) == identity(&self.held.metadata()?)
+                && self.changed == (current.ctime(), current.ctime_nsec()),
+        )
+    }
+}
+
+pub(super) struct Sources {
+    owner: File,
+    plan_file: Held,
+    inventory: Held,
+    wrappers: [Wrapper; 2],
+    pub(super) config: File,
+    config_time: (i64, i64),
+    pub(super) plan: Plan,
+    pub(super) profile: PodmanApproval,
+    deadline: Instant,
+}
+
+impl Sources {
+    pub(super) fn pin(
+        owner: File,
+        uid: u32,
+        instance: &str,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let plan_file = Held::pin(format!("{PLANS}/{uid}.json"), 16 * 1024)?;
+        let plan = Plan::parse(&plan_file.bytes, uid, instance)?;
+        let inventory = Held::pin(INVENTORY.into(), 256 * 1024)?;
+        plan.current(deadline)?;
+        let config = launcher::config(uid)?;
+        let meta = config.metadata()?;
+        let profile = PodmanApproval::read(std::io::stdin())?;
+        let setup = profile.setup();
+        require(
+            setup.uid == uid
+                && setup.instance == instance
+                && setup.slice != "palladium00000000000000000000000000000000.slice"
+                && profile.fingerprint() == plan.approval_sha256
+                && <[u8; 32]>::from(Sha256::digest(&inventory.bytes)) == plan.inventory_sha256,
+        )?;
+        let sources = Self {
+            owner,
+            plan_file,
+            inventory,
+            wrappers: [
+                Wrapper::pin(MANAGED, plan.managed_sha256)?,
+                Wrapper::pin(WRAPPER, plan.managed_sha256)?,
+            ],
+            config,
+            plan,
+            profile,
+            deadline,
+            config_time: (meta.ctime(), meta.ctime_nsec()),
+        };
+        sources.authorize()?;
+        Ok(sources)
+    }
+    pub(super) fn inventory(&self) -> &[u8] {
+        &self.inventory.bytes
+    }
+    pub(super) fn plan_digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.plan_file.bytes).into()
+    }
+
+    pub(super) fn check(&self) -> Result<(), Error> {
+        let setup = self.profile.setup();
+        let uid = setup.uid;
+        roots()?;
+        require(crate::linux::peer::trusted(crate::linux::ROOT)?.is_dir())?;
+        incarnation::check_reserved(uid, &self.owner)?;
+        self.plan_file.check()?;
+        self.inventory.check()?;
+        self.profile.check()?;
+        for wrapper in &self.wrappers {
+            wrapper.check()?;
+        }
+        let visible = launcher::config(uid)?.metadata()?;
+        require(
+            identity(&visible) == identity(&self.config.metadata()?)
+                && self.config_time == (visible.ctime(), visible.ctime_nsec()),
+        )?;
+        self.plan.launcher.custody(setup, &self.config)?;
+        launcher::verify(setup)?;
+        self.current()
+    }
+
+    pub(super) fn current(&self) -> Result<(), Error> {
+        self.plan.current(self.deadline)
+    }
+
+    pub(super) fn authorize(&self) -> Result<(), Error> {
+        let setup = self.profile.setup();
+        self.plan.launcher.service(setup.pid)?;
+        require_manual_wrapper()?;
+        let home = open(&setup.home, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
+        require(
+            home.uid() == setup.uid
+                && home.mode() & 0o022 == 0
+                && account(setup.uid, &setup.home, &fs::read_to_string("/etc/passwd")?)?
+                    == setup.gid,
+        )?;
+        self.check()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn exact_single_boot_launch_approval() {
+        let digest = vec![42u8; 32];
+        let value = json!({
+           "version":1,"operation":"trusted-system-podman-create-only","owner_uid":1141,
+           "instance":"owner","deployment":"reservation-proof","generation":1,
+           "boot_id":"previous","issued_uptime":100,"expires_uptime":220,
+           "launcher":{"unit":"pd137api1111111111111111.service","invocation":"a".repeat(32),
+                       "parent_pid":56,"listener_pidfd":3,"group_fd":4,"socket_fd":5,"config_fd":6},
+           "approval_sha256":digest,"inventory_sha256":digest,"managed_sha256":digest
+        });
+        let parse = |s: &str| Plan::parse(s.as_bytes(), 1141, "owner");
+        let text = value.to_string();
+        let plan = parse(&text).unwrap();
+        let now = Instant::now();
+        let deadline = now + std::time::Duration::from_secs(1);
+        assert!(plan.current(deadline).is_err());
+        plan.authorized_at(219, now, deadline).unwrap();
+        // Either clock can expire during the final synchronous readback.
+        assert!(plan.authorized_at(220, now, deadline).is_err());
+        assert!(plan.authorized_at(219, deadline, deadline).is_err());
+        assert!(plan.authorized_at(99, now, deadline).is_err());
+        assert!(parse(&text.replacen('{', r#"{"version":1,"#, 1)).is_err());
+        for (path, replacement) in [
+            ("/version", json!(2)),
+            ("/operation", json!("approve")),
+            ("/owner_uid", json!(1142)),
+            ("/generation", json!(0)),
+            ("/instance", json!("other")),
+            ("/deployment", json!("")),
+            ("/expires_uptime", json!(221)),
+            ("/expires_uptime", json!(99)),
+            ("/launcher", json!([])),
+            ("/launcher/unit", json!("podman.service")),
+            ("/launcher/invocation", json!("")),
+            ("/launcher/parent_pid", json!(1)),
+            ("/managed_sha256", json!([1, 2])),
+        ] {
+            let mut denied = value.clone();
+            *denied.pointer_mut(path).unwrap() = replacement;
+            assert!(parse(&denied.to_string()).is_err(), "{path}");
+        }
+        let mut extra = value;
+        extra["body"] = json!({});
+        assert!(parse(&extra.to_string()).is_err());
+    }
+}

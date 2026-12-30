@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::time::Duration;
 
+use palladium_firewall_inventory::{
+    MAX_INSPECT_BYTES, MAX_LIST_BYTES, MAX_VERSION_BYTES, SNAPSHOT_LIMIT,
+};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -13,11 +15,7 @@ use crate::inventory::{Observation, Scope, digest};
 pub(super) mod inhibited_docker;
 pub(super) mod podman_stopped;
 
-const SNAPSHOT_LIMIT: Duration = Duration::from_secs(12);
 const MAX_CONTAINERS: usize = 512;
-const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_INSPECT_BYTES: usize = 512 * 1024;
-const MAX_VERSION_BYTES: usize = 64 * 1024;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 
 #[derive(Deserialize)]

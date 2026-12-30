@@ -83,6 +83,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         .map(|arg| arg.to_str().ok_or(Error::Operation))
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
+        #[cfg(all(feature = "research-podman-create", debug_assertions))]
+        ["research-create-inhibited-podman", uid, instance] => {
+            managed::podman::run(uid.parse().map_err(|_| Error::Operation)?, instance)
+                .map_err(|_| Error::Approval)
+        }
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
         ["enroll-inhibited", uid, id, instance] => managed::Action::Enroll.install(
             uid.parse().map_err(|_| Error::Operation)?,

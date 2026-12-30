@@ -1,0 +1,28 @@
+[package]
+name = "palladium-firewall-inventory"
+description = "Linux runtime inventory and local Podman observations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+research-podman-stopped-profile = []
+research-podman-create = ["research-podman-stopped-profile"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rustix = { workspace = true, features = ["event"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1.55.0", features = ["rt", "net", "time"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -22,12 +22,10 @@ fn config() -> Value {
 
 fn subject() -> Value {
     let config = Config::parse(config().to_string().as_bytes()).unwrap();
-    let target = config.instances[0]
-        .reconcile(None, 0)
-        .unwrap()
-        .remove(0)
-        .target
-        .id;
+    let instance = &config.instances[0];
+    let target = instance
+        .target_id(instance.bindings[0].target_key())
+        .unwrap();
     json!({"uid":1141,"gid":1141,"pid":42,"socket":[3,4,5,6],"parent":[7,8],
         "instance":"owner","target":target,"container":"a".repeat(64),"image_id":"b".repeat(64),
         "name":"demo","home":"/home/owner","slice":format!("palladium{}.slice","d".repeat(32)),
