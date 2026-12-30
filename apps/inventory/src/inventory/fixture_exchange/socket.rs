@@ -1,0 +1,202 @@
+//! Opt-in worker for a disposable installed Accept=yes socket.
+use std::fs;
+use std::io::{self, BufReader, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rustix::fs::{FileType, OFlags, fstat};
+use rustix::net::sockopt::{
+    Timeout, set_socket_passcred, set_socket_timeout, socket_peercred, socket_type,
+};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags, SocketType,
+    UCred, recvmsg, send,
+};
+use rustix::process::{geteuid, getuid};
+
+use crate::inventory::config::{Config, open};
+use crate::inventory::fixture_exchange::Producer;
+use crate::inventory::fixture_pause::Pause;
+use crate::inventory::{CONFIG, Inventory, Runtime};
+
+const OPT_IN: &str = "/run/palladium-watch-pause/exchange";
+const DEADLINE: Duration = Duration::from_secs(30);
+
+struct Channel<'fd> {
+    fd: BorrowedFd<'fd>,
+    peer: UCred,
+    deadline: Instant,
+}
+
+impl<'fd> Channel<'fd> {
+    fn accepted(
+        fd: BorrowedFd<'fd>,
+        stdout: BorrowedFd<'_>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        let input = fstat(fd)?;
+        let output = fstat(stdout)?;
+        if FileType::from_raw_mode(input.st_mode) != FileType::Socket
+            || (input.st_dev, input.st_ino) != (output.st_dev, output.st_ino)
+            || socket_type(fd)? != SocketType::STREAM
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let peer = socket_peercred(fd)?;
+        if !peer.uid.is_root() || peer.pid.as_raw_nonzero().get() <= 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        set_socket_passcred(fd, true)?;
+        Ok(Self { fd, peer, deadline })
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for &Channel<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        set_socket_timeout(self.fd, Timeout::Recv, Some(self.remaining()?))?;
+        let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut buffer);
+        let received = recvmsg(
+            self.fd,
+            &mut [IoSliceMut::new(bytes)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        )?;
+        if received
+            .flags
+            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut messages = control.drain();
+        let credential = messages.next();
+        if received.bytes == 0 && credential.is_none() {
+            return Ok(0);
+        }
+        if received.bytes == 0
+            || !matches!(credential, Some(RecvAncillaryMessage::ScmCredentials(found)) if found == self.peer)
+            || messages.next().is_some()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.remaining()?;
+        Ok(received.bytes)
+    }
+}
+
+impl Write for &Channel<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        set_socket_timeout(self.fd, Timeout::Send, Some(self.remaining()?))?;
+        Ok(send(self.fd, bytes, SendFlags::NOSIGNAL)?)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.remaining().map(|_| ())
+    }
+}
+
+fn identifiers(path: &Path) -> io::Result<String> {
+    let mut buffer = String::new();
+    open(path, OFlags::RDONLY | OFlags::NONBLOCK)?
+        .take(38)
+        .read_to_string(&mut buffer)?;
+    let identity = buffer
+        .strip_suffix('\n')
+        .ok_or(io::ErrorKind::InvalidData)?;
+    if identity.len() != 36 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(identity.into())
+}
+
+fn opt_in() -> io::Result<()> {
+    if !getuid().is_root() || !geteuid().is_root() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let devices: Vec<_> = fs::read_dir("/sys/class/net")?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<_>>()?;
+    let marker = open(Path::new(OPT_IN), OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let info = marker.metadata()?;
+    if devices != ["lo"]
+        || !info.is_file()
+        || info.uid() != 0
+        || info.nlink() != 1
+        || info.mode() & 0o7777 != 0o600
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut bytes = Vec::new();
+    marker.take(7).read_to_end(&mut bytes)?;
+    if bytes != b"probe\n" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(in crate::inventory) async fn run(owner: u32) -> io::Result<()> {
+    let deadline = Instant::now() + DEADLINE;
+    opt_in()?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let channel = Channel::accepted(stdin.as_fd(), stdout.as_fd(), deadline)?;
+    let pause = Pause::installed(owner)?;
+    let config_path = Path::new(CONFIG);
+    let config = Config::read(config_path)?;
+    // Keep the lab exchange away from unrelated runtime sockets.
+    if config
+        .instances
+        .iter()
+        .any(|instance| instance.runtime != Runtime::Podman || instance.owner_uid != owner)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let producer = Producer {
+        boot: identifiers(Path::new("/proc/sys/kernel/random/boot_id"))?,
+        watcher: identifiers(Path::new("/proc/sys/kernel/random/uuid"))?,
+        owner,
+        config,
+        config_path: Some(config_path),
+        inventory: Inventory {
+            pause: Some(pause),
+            ..Inventory::default()
+        },
+    };
+    tokio::time::timeout_at(
+        deadline.into(),
+        producer.exchange(BufReader::new(&channel), &channel),
+    )
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn refuses_distinct_input_and_output_endpoints_before_peer_check() {
+        let (input, other) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = Channel::accepted(input.as_fd(), other.as_fd(), deadline);
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}

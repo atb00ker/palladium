@@ -324,11 +324,11 @@ connection, and a second challenge gets no reply in this model.
 The caller retains the exclusive descriptor throughout. The producer
 distinguishes genuine flock contention from invalid evidence and checks both
 the contention and the exact offline shape around each refresh. The mock
-supplies boot and connection identities and a fixed configuration. An
-installed exchange still needs a separate opt-in socket mode with root peer
-checks, kernel-sourced identities, connection deadlines, a configuration
-recheck, and a controller that retains and independently verifies the
-exclusive descriptor through the consumer check.
+supplies boot and connection identities and a fixed configuration. The
+installed worker fixture below checks the peer, uses kernel-sourced
+identities, bounds the exchange and rechecks its configuration. A controller
+still needs to retain and independently verify the exclusive descriptor
+through the consumer check.
 
 ### Test when the consumer could acknowledge a pause
 
@@ -435,6 +435,66 @@ accepted socket. Reconnect uses the same listener only after the first worker
 exits, and requires a new worker and accepted endpoint. This observes sender
 provenance in the disposable setup, without changing the stock unit or
 exercising a challenge or State gate. Discard the guest after the trial.
+
+### Exercise the authenticated worker exchange in a disposable guest
+
+Build the separate debug worker with the explicit exchange feature.
+
+```sh
+cargo build --locked --offline -p palladium-inventory --features fixture-watcher-exchange
+```
+
+Use a fresh Debian QEMU guest with `-nic none`, the packaged inventory socket
+and an inactive firewall daemon. Stage the debug worker as root, mode `0755`,
+at `/usr/lib/palladium/palladium-inventory-pause-exchange`. Provision the
+private watcher pause directory, lock and generation as above, and add a
+root-owned, single-link `0600` file named `exchange` containing `probe` and a
+newline. Configure a protected v1 inventory containing only explicitly bound
+Podman sources for one nonzero UID. The socket paths can be absent for this
+framing trial. The controller must retain the exclusive FD for the exact
+preprovisioned lock from before connect through the last response.
+
+Add `/run/systemd/system/palladium-inventory@.service.d/pause-exchange.conf`
+with this override, replacing `UID` with the selected numeric UID. Reload
+systemd and start only `palladium-inventory.socket`.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/palladium/palladium-inventory-pause-exchange --stream-pause-exchange-fixture UID
+```
+
+From a root shell in the copied fixture directory, run the tracked controller
+with the same selected UID. This example uses UID 1201.
+
+```sh
+python3 -B private-installed-exchange.py --disposable-guest --owner-uid 1201
+```
+
+The worker checks that stdin and stdout share the accepted socket, pins the
+root connector credentials and enables `SO_PASSCRED` before emitting `ready`.
+Every chunk of the reverse challenge must carry those same credentials. The
+controller checks PID 1 as the listener peer, then matches the root frame
+sender to the accepted unit's `MainPID`, staged executable and shared worker
+stdin/stdout inode. It sends the challenge with a fresh nonce, the worker
+token from the checked `ready`, and the independently
+verified boot, configured target set and lease evidence. The lease includes
+device/inode pairs for the directory, lock and generation marker, and the
+marker's numeric generation. The controller compares the evidence against
+that exact request.
+
+One 30-second deadline covers the worker exchange. The worker rechecks the
+protected inventory in source order, including literal socket spelling, and
+rechecks the lease evidence around each refresh. Kernel
+lock contention establishes that the inode is locked. The trusted controller
+establishes continuity by keeping its exclusive descriptor open. The worker
+serves one exchange on that connection, with a fresh token after reconnect.
+Require a matching reply, rejection of the old challenge on reconnect, and
+another matching reply on a third worker. The controller checks that the
+lock, generation, boot, configuration and listener remain the same through
+all three exchanges.
+The fixture produces private evidence only and does not install a daemon view
+or run the State gate. Discard the guest afterward.
 
 ## Docker phase
 

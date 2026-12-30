@@ -25,7 +25,7 @@ pub(super) struct Cycle {
     pub(super) changed: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixture-watcher-exchange"))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Held {
@@ -138,7 +138,7 @@ impl Pause {
         Ok((reader, self.marker(&directory)?.1))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture-watcher-exchange"))]
     pub(super) fn held(&self, owner: u32) -> io::Result<Held> {
         if owner != self.owner {
             return Err(io::ErrorKind::PermissionDenied.into());
