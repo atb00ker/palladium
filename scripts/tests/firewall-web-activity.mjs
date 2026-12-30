@@ -127,7 +127,8 @@ function web({
     body: new Element(),
     getElementById: element,
     createElement: (tag) => {
-      const child = new Element();
+      const child = Object.assign(new Element(), { tagName: tag.toUpperCase() });
+      if (tag === "details") child.open = false;
       if (tag === "a") {
         child.click = () =>
           downloads.push({ filename: child.download, blob: urls.get(child.href) });
@@ -305,8 +306,27 @@ test("the scoped container deep link projects distinct same-name rows and no oth
     ui.rows()[1].text,
     /Same <worker> Docker · system · UID 0 Unsupported · First packet protection unverified/u
   );
-  assert.match(ui.rows()[0].text, new RegExp(discoveredContainer.target.id));
-  assert.match(ui.rows()[1].text, new RegExp(sameNameContainer.target.id));
+  const expectedIds = [discoveredContainer.target.id, sameNameContainer.target.id];
+  for (const [index, row] of ui.rows().entries()) {
+    const id = expectedIds[index];
+    const disclosure = row.children.at(-1);
+    assert.equal(disclosure.tagName, "DETAILS");
+    assert.equal(disclosure.open, false);
+    assert.deepEqual(
+      disclosure.children.map(({ tagName, textContent }) => [tagName, textContent]),
+      [
+        ["SUMMARY", "Workload ID"],
+        ["CODE", id],
+      ]
+    );
+    assert.doesNotMatch(
+      row.children
+        .slice(0, -1)
+        .map((child) => child.text)
+        .join(" "),
+      new RegExp(id)
+    );
+  }
   assert.doesNotMatch(ui.element("container-entries").text, /private|active/);
   assert.equal(ui.workloadReads()[0].options.headers["X-Palladium-Refresh"], "1");
   assert.deepEqual(
@@ -321,6 +341,32 @@ test("the scoped container deep link projects distinct same-name rows and no oth
   ui.navigate("#activity");
   assert.equal(ui.element("containers").open, false);
   assert.equal(ui.rows().length, 0);
+});
+
+test("keeps a Workload ID disclosure open across revalidation of the same inventory only", async () => {
+  const state = {};
+  const ui = await containerBrowser({ state });
+  const disclosure = ui.rows()[0].children.at(-1);
+  disclosure.open = true;
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 2);
+  assert.equal(ui.rows()[0].children.at(-1), disclosure);
+  assert.equal(disclosure.open, true);
+
+  const revision = inventoryRevision.replace(/a$/u, "b");
+  state.access = {
+    ...containerAccess,
+    revisions: { ...rulesStatus, inventory_revision: revision },
+  };
+  state.workloads = () => containerSnapshot([sameNameContainer], revision);
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 3);
+  const replacement = ui.rows()[0].children.at(-1);
+  assert.notEqual(replacement, disclosure);
+  assert.equal(replacement.open, false);
+  assert.equal(replacement.children[1].textContent, sameNameContainer.target.id);
 });
 
 test("does not request ungranted container inventory and clears on a later grant denial", async () => {

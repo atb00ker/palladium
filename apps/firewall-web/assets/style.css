@@ -123,13 +123,18 @@ button:disabled {
   margin-top: 0.75rem;
 }
 #activity summary,
-#containers summary,
+#containers > summary,
 #rules summary {
   cursor: pointer;
   font-weight: 650;
 }
+#container-entries summary {
+  cursor: pointer;
+  margin-block-start: 0.25rem;
+  padding-block: 0.125rem;
+}
 #activity[open] summary,
-#containers[open] summary,
+#containers[open] > summary,
 #rules[open] summary {
   margin-bottom: 0.75rem;
 }
