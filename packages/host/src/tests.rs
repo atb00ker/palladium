@@ -27,6 +27,10 @@ fn refuses_what_is_no_question_of_the_window() {
         ("", "Invalid request."),
         (r#"{"run": "/bin/sh"}"#, "Invalid request."),
         (
+            r#"{"firewall_containers": {"target": "other-owner"}}"#,
+            "Invalid request.",
+        ),
+        (
             r#"{"change": {"edit": {"filename": "a", "revision": "", "rules": [], "policy": "file,"}}}"#,
             "Invalid request.",
         ),
@@ -65,6 +69,11 @@ fn leaves_practice_mode_without_the_service() {
             .as_array()
             .map(Vec::len),
         Some(1)
+    );
+    let containers: Call = serde_json::from_value(json!("firewall_containers")).unwrap();
+    assert_eq!(
+        answer_alone(containers, "Install it.").unwrap_err().message,
+        "Install it."
     );
     let program = Call::Resolve("/usr/bin/env".to_owned());
     assert_eq!(

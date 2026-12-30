@@ -35,6 +35,7 @@ fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<taur
             commands::overview,
             commands::activity,
             commands::firewall_snapshot,
+            commands::firewall_containers,
             commands::firewall_activity,
             commands::firewall_change,
             commands::review,

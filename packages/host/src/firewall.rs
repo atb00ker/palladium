@@ -1,5 +1,6 @@
 //! Unprivileged adapter for the Linux firewall socket. The service authenticates each caller.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -76,6 +77,115 @@ pub(crate) fn snapshot() -> Result<Value, Failure> {
     Ok(
         json!({ "status": status, "rules": rules.apps, "activity": activity, "activity_problem": activity_problem }),
     )
+}
+
+pub(crate) fn containers() -> Value {
+    let workloads = match versioned_reply(v2::Operation::Workloads {}, None) {
+        Ok(reply) => match reply.into_result() {
+            Ok(workloads) => workloads,
+            Err(error) if error.code == v2::ErrorCode::PermissionDenied => {
+                return json!({"kind":"permission"});
+            }
+            Err(_) => return json!({"kind":"unavailable"}),
+        },
+        Err(_) => return json!({"kind":"unavailable"}),
+    };
+    let capabilities = versioned_reply(v2::Operation::Capabilities {}, None)
+        .ok()
+        .and_then(|reply| reply.into_result().ok());
+    capabilities
+        .as_ref()
+        .and_then(|caps| project_containers(&workloads, caps))
+        .map_or_else(
+            || json!({"kind":"unavailable"}),
+            |rows| json!({"kind":"available","containers":rows}),
+        )
+}
+
+fn digest_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn inventory_revision(revision: &str) -> bool {
+    let Some((watcher, report)) = revision.split_once(':') else {
+        return false;
+    };
+    watcher.len() == 36
+        && watcher.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+            }
+        })
+        && digest_id(report)
+}
+
+fn project_containers(workloads: &Value, caps: &Value) -> Option<Vec<Value>> {
+    let revision = workloads["inventory_revision"].as_str()?;
+    if !inventory_revision(revision)
+        || caps["revisions"]["inventory_revision"].as_str() != Some(revision)
+        || !caps["workload_kinds"]
+            .as_array()?
+            .iter()
+            .any(|kind| kind == "container")
+    {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    let mut containers = Vec::new();
+    for row in workloads["workloads"].as_array()? {
+        match row["target"]["kind"].as_str()? {
+            "application" => continue,
+            "container" => {}
+            _ => return None,
+        }
+        let id = row["target"]["id"].as_str()?;
+        if !digest_id(id) || !ids.insert(id) {
+            return None;
+        }
+        containers.push(project_container(row, id)?);
+    }
+    Some(containers)
+}
+
+fn project_container(row: &Value, id: &str) -> Option<Value> {
+    let runtime = row["runtime"].as_str()?;
+    let owner = u32::try_from(row["owner_uid"].as_u64()?).ok()?;
+    let instance = row["instance"].as_str()?;
+    let name = row["display_name"].as_str()?;
+    let coverage = row["coverage"].as_str()?;
+    let reason = row["reason"].as_str()?;
+    if !matches!(runtime, "docker" | "podman")
+        || owner == u32::MAX
+        || !(1..=128).contains(&instance.len())
+        || !instance
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        || name.len() > 256
+        || name.chars().any(char::is_control)
+        || !matches!(
+            (coverage, reason),
+            ("unsupported", "first_packet_unverified" | "unbound")
+                | (
+                    "offline",
+                    "container_stopped"
+                        | "runtime_offline"
+                        | "missing_container"
+                        | "repair_binding"
+                        | "unbound"
+                )
+        )
+    {
+        return None;
+    }
+    Some(json!({
+        "id": id, "runtime": runtime, "owner_uid": owner, "instance": instance,
+        "display_name": name, "coverage": coverage, "reason": reason
+    }))
 }
 
 pub(crate) fn activity(filter: ActivityFilter) -> Result<Activity, Failure> {
@@ -217,13 +327,19 @@ fn network_scope_backup(version: PolicyVersion) -> Result<v2::Backup, Failure> {
 }
 
 fn versioned(operation: v2::Operation, session: Option<String>) -> Result<Value, Failure> {
+    versioned_reply(operation, session)?
+        .into_result()
+        .map_err(|error| Failure::new(&error.message))
+}
+
+fn versioned_reply(
+    operation: v2::Operation,
+    session: Option<String>,
+) -> Result<v2::Reply<Value>, Failure> {
     let mut request = v2::Request::from(operation);
     request.session = session;
     let stream = UnixStream::connect(SOCKET).map_err(|_| unreachable_service())?;
-    let response: v2::Reply<Value> = send(stream, &request)?;
-    response
-        .into_result()
-        .map_err(|error| Failure::new(&error.message))
+    send(stream, &request)
 }
 
 fn lifecycle(action: &'static str) -> Result<Value, Failure> {
@@ -336,4 +452,76 @@ fn send<T: serde::de::DeserializeOwned>(
         return Err(unreachable_service());
     }
     serde_json::from_slice(&line).map_err(|_| unreachable_service())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory() -> (Value, Value) {
+        let revision = format!("381ca7f6-f07b-41fd-ba95-81a0187a8957:{}", "a".repeat(64));
+        (
+            json!({"inventory_revision":revision,"workloads":[]}),
+            json!({"revisions":{"inventory_revision":revision},"workload_kinds":["application","container"]}),
+        )
+    }
+
+    fn row(id: &str, coverage: &str, reason: &str) -> Value {
+        json!({
+            "target":{"kind":"container","id":id},
+            "runtime":"podman","owner_uid":1000,"instance":"local","display_name":"worker",
+            "coverage":coverage,"reason":reason,"incarnation":"private","engine_id":"private",
+            "destinations":["private"],
+        })
+    }
+
+    #[test]
+    fn distinguishes_empty_inventory_from_missing_or_changed_inventory() {
+        let (mut workloads, mut caps) = inventory();
+        assert_eq!(project_containers(&workloads, &caps), Some(vec![]));
+        caps["revisions"]["inventory_revision"] = json!("changed");
+        assert!(project_containers(&workloads, &caps).is_none());
+        let (_, caps) = inventory();
+        workloads
+            .as_object_mut()
+            .unwrap()
+            .remove("inventory_revision");
+        assert!(project_containers(&workloads, &caps).is_none());
+    }
+
+    #[test]
+    fn projects_same_names_separately_and_ignores_application_ids() {
+        let (mut workloads, caps) = inventory();
+        let same = "a".repeat(64);
+        let other = "b".repeat(64);
+        workloads["workloads"] = json!([
+            {"target":{"kind":"application","id":same}},
+            row(&same, "offline", "runtime_offline"),
+            row(&other, "unsupported", "first_packet_unverified")
+        ]);
+        assert_eq!(
+            project_containers(&workloads, &caps),
+            Some(vec![
+                json!({"id":same,"runtime":"podman","owner_uid":1000,"instance":"local",
+                       "display_name":"worker","coverage":"offline","reason":"runtime_offline"}),
+                json!({"id":other,"runtime":"podman","owner_uid":1000,"instance":"local",
+                       "display_name":"worker","coverage":"unsupported","reason":"first_packet_unverified"}),
+            ])
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_inconsistent_container_rows() {
+        let (mut workloads, caps) = inventory();
+        let id = "a".repeat(64);
+        let offline = row(&id, "offline", "runtime_offline");
+        workloads["workloads"] = json!([offline, offline]);
+        assert!(project_containers(&workloads, &caps).is_none());
+        workloads["workloads"] = json!([row(&id, "unsupported", "runtime_offline")]);
+        assert!(project_containers(&workloads, &caps).is_none());
+        workloads["workloads"] = json!([row(&id, "active", "first_packet_unverified")]);
+        assert!(project_containers(&workloads, &caps).is_none());
+        workloads["workloads"] = json!([row("raw-engine-id", "offline", "runtime_offline")]);
+        assert!(project_containers(&workloads, &caps).is_none());
+    }
 }
