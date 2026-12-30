@@ -504,10 +504,16 @@ func (f *Firewall) RecordsAllowed() bool { return f.activity.recordsAllowed() }
 
 // SetActivitySettings persists an updated retention and capture policy.
 func (f *Firewall) SetActivitySettings(settings ActivitySettings) error {
+	f.settingsMu.Lock()
+	defer f.settingsMu.Unlock()
+
+	wasAllowed := f.RecordsAllowed()
 	if err := f.activity.setSettings(settings, f.now()); err != nil {
 		return err
 	}
-	f.Reset()
+	if wasAllowed != settings.Allowed {
+		f.Reset()
+	}
 	return nil
 }
 
