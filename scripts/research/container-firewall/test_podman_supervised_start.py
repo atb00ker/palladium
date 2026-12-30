@@ -81,3 +81,29 @@ class SupervisedFixture(unittest.TestCase):
                     self.assertRaises(RuntimeError, proof.verify_child, *args)
             args[2]["network"] = [3, 41]
             self.assertRaisesRegex(RuntimeError, "namespace", proof.verify_child, *args)
+
+    def test_public_sample_requires_coherent_unsupported_workload(self):
+        target = {"kind": "container", "id": "a" * 64}
+        revisions = dict(zip(proof.REVISIONS, ("watcher:report", "daemon:rules", "daemon:status")))
+        row = {
+            "target": target, "instance": proof.INSTANCE, "runtime": "podman", "owner_uid": 0,
+            "coverage": "unsupported", "reason": "first_packet_unverified", "incarnation": "watcher:" + "b" * 64,
+        }
+        caps = {"workload_kinds": ["application", "container"], "revisions": revisions}
+        workloads = {**revisions, "workloads": [row]}
+        rules = {**revisions, "rules": []}
+
+        def sample(later=caps):
+            with patch.object(proof, "public_read", side_effect=[caps, workloads, rules, later]):
+                return proof.public_sample(42, target)
+
+        self.assertEqual(sample(), (tuple(revisions.values()), row["incarnation"]))
+        self.assertIsNone(sample({**caps, "revisions": {**revisions, "inventory_revision": "new:report"}}))
+        rules["rules"].append({"target": target})
+        self.assertRaisesRegex(RuntimeError, "public rules", sample)
+        rules["rules"].clear()
+        row["incarnation"] = "foreign-watcher:" + "b" * 64
+        self.assertRaisesRegex(RuntimeError, "unsupported", sample)
+        row["incarnation"] = "watcher:" + "b" * 64
+        row["coverage"] = "active"
+        self.assertRaisesRegex(RuntimeError, "unsupported", sample)

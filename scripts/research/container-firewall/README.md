@@ -451,6 +451,29 @@ leaves the service, container, bridge, approvals, guard and attempt in place.
 Never reuse or repair the fixture records. To check the fixture logic offline,
 run `python3 -B -m unittest test_podman_supervised_start` without privileges.
 
+### Correlate installed status with private observation
+
+On a fresh guest with the same prerequisites, install the matching helper
+package so both the firewall daemon and inventory socket unit are present.
+From a root shell in the staged script directory, start the installed daemon
+and run the one-shot fixture with its optional status checks.
+
+```sh
+systemctl start podman.socket palladium-firewalld.service
+mkdir -m 700 /root/pd138-podman-proof
+python3 -B podman_supervised_start.py --disposable-guest --installed-status
+```
+
+The fixture reads the installed v2 Capabilities, Workloads and Rules through
+the daemon's Unix socket. It requires the exact enrolled target, an unsupported
+running workload with a watcher-scoped incarnation, and coherent inventory,
+rules and status revisions. The private enrollment has no corresponding
+public rule. The same public view must persist through successful private
+observation, `guard_unverified` while the pin is unavailable, and successful
+observation after restoration. Results are compared in memory. This measures
+status correlation while the existing guard remains attached. Discard the
+guest afterward.
+
 ## Check Podman Guard-Only Recovery Across Two Boots
 
 This is a test specification for a separate offline harness. The regular
@@ -459,9 +482,10 @@ launch, which is deliberately ineligible for recovery. Use its prerequisites
 and a fresh, writable QEMU overlay for each case. Keep external networking
 disconnected. Use the same binaries on both boots.
 
-1. In boot A call `require_guest()`, set umask `077`, generate a fresh
-   16-byte nonce in lowercase hex and call `prepare(nonce, parent)` from
-   `podman_supervised_start.py` with `parent = f"palladium{nonce}.slice"`.
+1. In boot A call `require_guest()`, set umask `077` and generate a fresh
+   16-byte nonce in lowercase hex. Read the full ID and target from
+   `prepare(nonce, parent)` in `podman_supervised_start.py` with
+   `parent = f"palladium{nonce}.slice"`.
    Install and verify the empty guard as in `main()`. Record the original
    boot ID, full ID, parent and approved file digests outside the service.
 2. From a separate guest observer watch the protected staging directory

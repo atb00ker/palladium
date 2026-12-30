@@ -5,7 +5,9 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -18,9 +20,14 @@ from measure import IMAGE
 LAB = Path("/root/pd138-podman-proof")
 ANCHOR = Path("/var/lib/containers/storage/.palladium")
 SOCKET = Path("/run/podman/podman.sock")
+FIREWALL_SOCKET = Path("/run/palladium/firewall.sock")
+FIREWALL_DAEMON = Path("/usr/bin/palladium-firewalld")
 CGROUP = Path("/sys/fs/cgroup")
 INSTANCE = "proof-supervised-podman"
 EGRESS = "cgroup_inet_egress"
+REVISIONS = ("inventory_revision", "rules_revision", "status_revision")
+PEER = struct.Struct("iII")
+MAX_REPLY = 1024 * 1024
 
 
 def podman(*args):
@@ -92,7 +99,7 @@ def prepare(nonce, parent):
     snapshot = run(ADAPTER, "podman-snapshot", subject)
     save(RESTORE / f"{subject}.podman", snapshot.encode() + b"\n")
     save(STAGED / f"{subject}.json", assignment.read_bytes())
-    return subject
+    return subject, target
 
 
 def pinned(parent, nonce):
@@ -174,16 +181,91 @@ def verify_child(subject, parent, receipt, program):
           "Init placement changed during observation")
 
 
+def daemon_pid():
+    run("systemctl", "is-active", "--quiet", "palladium-firewalld.service")
+    run("systemctl", "is-active", "--quiet", "palladium-inventory.socket")
+    pid = int(run("systemctl", "show", "palladium-firewalld.service", "--value", "--property=MainPID"))
+    daemon = FIREWALL_DAEMON.lstat()
+    endpoint = FIREWALL_SOCKET.lstat()
+    check(pid > 1 and stat.S_ISREG(daemon.st_mode) and daemon.st_uid == 0 and not daemon.st_mode & 0o022
+          and Path(f"/proc/{pid}/exe").samefile(FIREWALL_DAEMON)
+          and stat.S_ISSOCK(endpoint.st_mode) and endpoint.st_uid == 0 and not endpoint.st_mode & 0o007,
+          "Expected the installed root firewall daemon and its local socket")
+    return pid
+
+
+def public_read(pid, operation):
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(3)
+        stream.connect(str(FIREWALL_SOCKET))
+        peer, uid, _ = PEER.unpack(stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER.size))
+        check(peer == pid and uid == 0, "Installed firewall daemon peer changed")
+        stream.sendall(json.dumps({"version": 2, "op": operation}).encode() + b"\n")
+        with stream.makefile("rb") as response:
+            line = response.readline(MAX_REPLY + 1)
+    check(len(line) <= MAX_REPLY and line.endswith(b"\n"), "Invalid firewall reply framing")
+    reply = json.loads(line)
+    check(reply.get("ok") is True and isinstance(reply.get("result"), dict), "Firewall read failed")
+    return reply["result"]
+
+
+def public_sample(pid, target):
+    def revisions(result):
+        return tuple(result.get(key) for key in REVISIONS)
+
+    capabilities = public_read(pid, "capabilities")
+    stamps = revisions(capabilities["revisions"])
+    if "container" not in capabilities["workload_kinds"] or not all(
+        isinstance(item, str) and item for item in stamps
+    ):
+        return None
+    workloads = public_read(pid, "workloads")
+    rules = public_read(pid, "rules")
+    later = public_read(pid, "capabilities")
+    if not (stamps == revisions(workloads) == revisions(rules) == revisions(later["revisions"])):
+        return None
+    selected = [row for row in workloads["workloads"] if row["target"] == target]
+    if not selected:
+        return None
+    check(len(selected) == 1, "Expected one enrolled public workload")
+    row = selected[0]
+    check(row["instance"] == INSTANCE and row["runtime"] == "podman" and row["owner_uid"] == 0,
+          "Public workload does not match the enrolled Podman owner and instance")
+    check(not any(rule["target"] == target for rule in rules["rules"]),
+          "Private enrollment unexpectedly appeared in public rules")
+    if row["coverage"] == "offline" and row["incarnation"] is None:
+        return None
+    incarnation = row["incarnation"]
+    check(isinstance(incarnation, str), "Expected a live public incarnation")
+    watcher, _, stamp = incarnation.partition(":")
+    check(row["coverage"] == "unsupported" and row["reason"] == "first_packet_unverified"
+          and watcher and watcher == stamps[0].partition(":")[0] and re.fullmatch("[0-9a-f]{64}", stamp),
+          "Expected unsupported coverage on the live enrolled public workload")
+    return stamps, incarnation
+
+
+def wait_public_sample(pid, target):
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        sample = public_sample(pid, target)
+        if sample is not None:
+            return sample
+        time.sleep(0.5)
+    raise RuntimeError("Installed daemon did not report the exact live workload with coherent revisions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
-    parser.parse_args()
+    parser.add_argument("--installed-status", action="store_true", help="compare installed public reads")
+    args = parser.parse_args()
     require_guest()
+    pid = daemon_pid() if args.installed_status else None
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     nonce = secrets.token_hex(16)
     parent = f"palladium{nonce}.slice"
-    subject = prepare(nonce, parent)
+    subject, target = prepare(nonce, parent)
     attempt = RESTORE / f"{subject}.attempt"
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)
@@ -203,8 +285,11 @@ def main():
     original = (digest(attempt), digest(result))
     verify_monitor(unit, receipt)
     verify_child(subject, parent, receipt, program)
+    public = wait_public_sample(pid, target) if pid is not None else None
     observed = run(ADAPTER, "podman-observe-init", subject)
     check(observed.startswith("init_guard_observed "), "Expected a positive live init snapshot")
+    if pid is not None:
+        check(public_sample(pid, target) == public, "Public view changed during private observation")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
     run(ADAPTER, "arm", subject, refused=True)
     run(ADAPTER, "podman-install-guard", boot, subject, refused=True)
@@ -219,6 +304,8 @@ def main():
     # Keep the effective guard attached while its required observation evidence is missing.
     pin.rename(unavailable)
     try:
+        if pid is not None:
+            check(public_sample(pid, target) == public, "Public view changed when the guard pin became unavailable")
         observation = subprocess.run(
             [ADAPTER, "podman-observe-init", subject], env=ENV, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=180,
@@ -226,12 +313,17 @@ def main():
         check(observation.returncode == 1 and not observation.stdout
               and "guard_unverified" in observation.stderr,
               "Missing guard pin did not produce an unverified observation")
+        if pid is not None:
+            check(public_sample(pid, target) == public, "Public view changed while private evidence was unavailable")
         verify_child(subject, parent, receipt, program)
     finally:
         unavailable.rename(pin)
     check(run(ADAPTER, "podman-observe-init", subject).startswith("init_guard_observed ")
           and original == (digest(attempt), digest(result)) and pinned(parent, nonce) == program,
           "Observing the missing pin changed the guard or supervised records")
+    if pid is not None:
+        check(public_sample(pid, target) == public, "Public view changed after private evidence was restored")
+        print("PASS installed workload stayed unsupported with coherent revisions across private guard observations")
     print("PASS supervised Podman first start, live init observation, missing pin refusal and effective guard")
 
 
