@@ -8,8 +8,8 @@ use crate::linux::engine::Endpoint;
 use crate::linux::restore::podman::launch::local;
 use crate::linux::restore::podman::launch::phases::{Journal, Receipt};
 use crate::linux::restore::podman::launch::proof::{binding, decode};
-use crate::linux::restore::podman::origin::{self, Controller};
-use crate::linux::restore::{IntentStore, lease};
+use crate::linux::restore::podman::origin::Controller;
+use crate::linux::restore::{IntentStore, lease, pidfd};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan};
 
@@ -91,14 +91,14 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
         .ok()
         .filter(|pid| *pid > 1)
         .ok_or(INIT)?;
-    let init = origin::pin(pid).map_err(|_| INIT)?;
-    let monitor = origin::pin(receipt.monitor.pid).map_err(|_| INIT)?;
+    let init = pidfd::pin(pid).map_err(|_| INIT)?;
+    let monitor = pidfd::pin(receipt.monitor.pid).map_err(|_| INIT)?;
     let socket = plan.engine.endpoint().map_err(|_| INIT)?;
     let check = || -> Result<Value, Error> {
         let record = running(plan, &receipt, &socket)?;
         check_process(plan, &receipt, &controller, pid)?;
-        origin::alive(&init)?;
-        origin::alive(&monitor)?;
+        pidfd::alive(&init)?;
+        pidfd::alive(&monitor)?;
         Ok(record)
     };
     check().map_err(|_| INIT)?;
@@ -115,8 +115,8 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     }
     records()?;
     receipt.running(plan, &last).map_err(|_| INIT)?;
-    origin::alive(&init).map_err(|_| INIT)?;
-    origin::alive(&monitor).map_err(|_| INIT)
+    pidfd::alive(&init).map_err(|_| INIT)?;
+    pidfd::alive(&monitor).map_err(|_| INIT)
 }
 
 pub(crate) fn report(id: &str) -> Result<(), Error> {

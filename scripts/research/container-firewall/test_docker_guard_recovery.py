@@ -31,6 +31,37 @@ class GuestSafety(unittest.TestCase):
             mkdir.assert_not_called()
             prepare.assert_not_called()
 
+    def test_supervised_start_requires_offline_guest_before_writes(self):
+        with patch("sys.argv", ["fixture", "--disposable-guest", "supervised-start"]), patch.object(
+            proof, "preflight"
+        ) as preflight, patch.object(Path, "read_text", return_value=BOOT), patch.object(
+            Path, "iterdir", return_value=[]
+        ), patch.object(proof, "run", side_effect=["[]", "[{}]"]), patch.object(
+            Path, "mkdir"
+        ) as mkdir, patch.object(proof, "supervised_start") as start:
+            self.assertRaisesRegex(RuntimeError, "default route", proof.main)
+            preflight.assert_called_once_with(True, BOOT)
+            mkdir.assert_not_called()
+            start.assert_not_called()
+
+    def test_live_init_requires_only_the_expected_egress_program(self):
+        group = Path("/sys/fs/cgroup/parent.slice")
+        state = {"Pid": 55, "Running": True}
+        expected = "0::/parent.slice/docker-id.scope\n"
+        with patch.object(Path, "stat"), patch.object(Path, "read_text", return_value=expected), patch.object(
+            proof, "run"
+        ) as run:
+            for programs in ([3], [], [4], [3, 4], [3, 3]):
+                run.return_value = proof.json.dumps([
+                    {"attach_type": "cgroup_inet_egress", "id": pid} for pid in programs
+                ])
+                if programs == [3]:
+                    proof.verify_running("id", state, group, 3)
+                else:
+                    self.assertRaises(RuntimeError, proof.verify_running, "id", state, group, 3)
+                run.assert_called_with("bpftool", "-j", "cgroup", "show",
+                                       str(group / "docker-id.scope"), "effective")
+
     def test_refuse_existing_container_and_same_boot(self):
         with tempfile.TemporaryDirectory() as root, patch.object(
             proof, "STATE", Path(root) / "state"

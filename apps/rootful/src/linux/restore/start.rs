@@ -5,9 +5,9 @@ use palladium_firewall_guard::Guard;
 use rustix::fs::OFlags;
 use serde_json::Value;
 
-use crate::linux::restore::IntentStore;
 use crate::linux::restore::lease::Attempt;
 use crate::linux::restore::record::Record;
+use crate::linux::restore::{IntentStore, pidfd};
 use crate::linux::store::{self, Assignment};
 use crate::linux::{Error, Plan};
 
@@ -53,23 +53,22 @@ fn outcome(state: &Value, before: &str, pid: u64) -> Result<Outcome, Error> {
     }
 }
 
-fn observe(
+fn observe<T>(
     mut read: impl FnMut() -> Result<Value, Error>,
     before: &str,
     pid: u64,
-    placement: impl FnOnce() -> Result<(), Error>,
+    pin: impl FnOnce() -> Result<T, Error>,
+    placement: impl Fn(&T) -> Result<(), Error>,
+    guard: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Outcome, Error> {
     let record = read()?;
     let state = &record["State"];
-    let result = outcome(state, before, pid)?;
-    if result == Outcome::Running
-        && let Err(error) = placement()
-    {
-        if !matches!(&error, Error::Io(source) if source.kind() == io::ErrorKind::NotFound) {
-            return Err(error);
-        }
-        // A short-lived init may have exited between inspect and opening /proc.
-        // Observe the same launch again. Never issue another start.
+    if outcome(state, before, pid)? == Outcome::Exited {
+        return Ok(Outcome::Exited);
+    }
+    // A short-lived init may disappear before we can pin it or open /proc.
+    // Only this initial absence permits a clean exit observation.
+    let mut exited = || {
         let final_record = read()?;
         let state_after = &final_record["State"];
         if started(state_after)? != started(state)?
@@ -77,9 +76,26 @@ fn observe(
         {
             return Err(Error::Placement);
         }
-        return Ok(Outcome::Exited);
+        Ok(Outcome::Exited)
+    };
+    let handle = match pin() {
+        Err(Error::Io(source))
+            if source.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return exited();
+        }
+        other => other?,
+    };
+    match placement(&handle) {
+        Err(Error::Io(source)) if source.kind() == io::ErrorKind::NotFound => return exited(),
+        other => other?,
     }
-    Ok(result)
+    guard()?;
+    if read()? != record {
+        return Err(Error::Runtime);
+    }
+    placement(&handle)?;
+    Ok(Outcome::Running)
 }
 
 impl Plan {
@@ -154,7 +170,12 @@ impl Assignment {
                 || plan.record(&socket),
                 before,
                 process[0],
-                || plan.running_identity(process),
+                || pidfd::pin(u32::try_from(process[0]).map_err(|_| Error::Placement)?),
+                |handle| {
+                    plan.running_identity(process)?;
+                    pidfd::alive(handle)
+                },
+                || Ok(guard.verify_docker_init(process[2])?),
             )?;
             guard.verify()?;
             socket.recheck()?;
@@ -189,11 +210,114 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const BEFORE: &str = "2026-01-01T00:00:00Z";
+
+    fn running() -> Value {
+        json!({"Status":"running","Running":true,"Pid":33,"StartedAt":"2026-01-02T00:00:00Z",
+            "Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"Error":""})
+    }
+
+    #[test]
+    fn running_brackets_child_guard_with_same_record_and_live_placement() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = observe(
+            || {
+                events.borrow_mut().push("inspect");
+                Ok(json!({"State":running()}))
+            },
+            BEFORE,
+            33,
+            || {
+                events.borrow_mut().push("pin");
+                Ok(55)
+            },
+            |handle| {
+                assert_eq!(*handle, 55);
+                events.borrow_mut().push("live");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("guard");
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), Outcome::Running);
+        assert_eq!(
+            *events.borrow(),
+            ["inspect", "pin", "live", "guard", "inspect", "live"]
+        );
+    }
+
+    #[test]
+    fn guard_or_final_identity_loss_never_falls_back_to_exit() {
+        let missing = || Error::Io(io::Error::from(io::ErrorKind::NotFound));
+        for fail_guard in [true, false] {
+            let mut reads = 0;
+            let checked = std::cell::Cell::new(false);
+            let result = observe(
+                || {
+                    reads += 1;
+                    Ok(json!({"State":running()}))
+                },
+                BEFORE,
+                33,
+                || Ok(()),
+                |_| {
+                    if checked.replace(true) {
+                        Err(missing())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || if fail_guard { Err(missing()) } else { Ok(()) },
+            );
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(reads, if fail_guard { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn repeat_inspect_rejects_even_non_state_changes() {
+        let mut records = ["one", "two"].into_iter();
+        let result = observe(
+            || Ok(json!({"State":running(),"Image":records.next().unwrap()})),
+            BEFORE,
+            33,
+            || Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        );
+        assert!(matches!(result, Err(Error::Runtime)));
+    }
+
+    #[test]
+    fn clean_exit_after_live_guard_observation_remains_unresolved() {
+        let live = running();
+        let mut finished = live.clone();
+        finished["Status"] = json!("exited");
+        finished["Running"] = json!(false);
+        finished["Pid"] = json!(0);
+        finished["ExitCode"] = json!(0);
+        finished["FinishedAt"] = json!("2026-01-02T00:00:01Z");
+        assert_eq!(outcome(&finished, BEFORE, 33).unwrap(), Outcome::Exited);
+
+        let mut records = [live, finished].into_iter();
+        let result = observe(
+            || Ok(json!({"State":records.next().unwrap()})),
+            BEFORE,
+            33,
+            || Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        );
+        assert!(matches!(result, Err(Error::Runtime)));
+        assert!(records.next().is_none());
+    }
+
     #[test]
     fn success_requires_fresh_running_identity_or_observed_clean_exit() {
-        let mut state = json!({"Status":"running","Running":true,"Pid":33,"StartedAt":"2026-01-02T00:00:00Z",
-            "Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"Error":""});
-        let before = "2026-01-01T00:00:00Z";
+        let mut state = running();
+        let before = BEFORE;
         assert_eq!(outcome(&state, before, 33).unwrap(), Outcome::Running);
         assert!(outcome(&state, before, 34).is_err());
         assert!(outcome(&state, started(&state).unwrap(), 33).is_err());
@@ -205,6 +329,20 @@ mod tests {
         assert!(outcome(&state, before, 33).is_err());
         state["FinishedAt"] = json!("2026-01-02T00:00:01Z");
         assert_eq!(outcome(&state, before, 33).unwrap(), Outcome::Exited);
+        for first in [state.clone(), running.clone()] {
+            let expected_reads = if first == state { 1 } else { 2 };
+            let mut records = [first, state.clone()].into_iter();
+            let result = observe(
+                || Ok(json!({"State":records.next().unwrap()})),
+                before,
+                33,
+                || Err(Error::Io(rustix::io::Errno::SRCH.into())),
+                |_: &()| panic!("no pinned init"),
+                || panic!("no live init"),
+            );
+            assert_eq!(result.unwrap(), Outcome::Exited);
+            assert_eq!(records.len(), 2 - expected_reads);
+        }
         for (after, allowed) in [
             (state.clone(), true),
             (running.clone(), false),
@@ -222,7 +360,9 @@ mod tests {
                 || Ok(json!({"State":records.next().unwrap()})),
                 before,
                 33,
-                || Err(io::Error::from(io::ErrorKind::NotFound).into()),
+                || Ok(()),
+                |_| Err(io::Error::from(io::ErrorKind::NotFound).into()),
+                || panic!("no live init"),
             );
             assert_eq!(result.is_ok(), allowed);
         }
@@ -231,7 +371,9 @@ mod tests {
                 || Ok(json!({"State":running})),
                 before,
                 33,
-                || Err(Error::Placement)
+                || Ok(()),
+                |_| Err(Error::Placement),
+                || panic!("wrong placement"),
             )
             .is_err()
         );

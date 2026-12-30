@@ -4,12 +4,12 @@ use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::fs::{OFlags, fstatfs};
-use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
+use rustix::process::getppid;
 use serde::{Deserialize, Serialize};
 
+use crate::linux::restore::pidfd::{alive, pin};
 use crate::linux::runtime::{self, ADAPTER_RUNTIME};
 use crate::linux::{Error, store};
 
@@ -198,30 +198,6 @@ impl Process {
         }
         Ok(())
     }
-}
-
-pub(super) fn pin(pid: u32) -> Result<OwnedFd, Error> {
-    let pid = i32::try_from(pid)
-        .ok()
-        .and_then(Pid::from_raw)
-        .ok_or(Error::Approval)?;
-    Ok(pidfd_open(pid, PidfdFlags::empty()).map_err(std::io::Error::from)?)
-}
-
-pub(super) fn alive(handle: &OwnedFd) -> Result<(), Error> {
-    if poll(
-        &mut [PollFd::new(handle, PollFlags::IN)],
-        Some(&Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        }),
-    )
-    .map_err(std::io::Error::from)?
-        != 0
-    {
-        return Err(Error::Approval);
-    }
-    Ok(())
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]

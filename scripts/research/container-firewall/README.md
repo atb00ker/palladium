@@ -408,6 +408,26 @@ normal v2 first-start fixture and the ordinary unenrolled Podman and Docker
 fixtures separately. Retain only aggregate test observations and discard
 the guest after each case.
 
+## Check Supervised Docker Start Outcomes
+
+Use a separate disposable guest with the same prerequisites and isolation as
+steps 1 and 2 of [Docker guard recovery](#recover-an-empty-docker-guard-after-reboot).
+Remove all network adapters and default routes. Keep the local Docker bridges.
+From the copied directory as root, run the single-boot test once.
+
+```sh
+mkdir -m 700 /root/pd138-docker-proof
+python3 -B docker_guard_recovery.py --disposable-guest supervised-start
+```
+
+Require both `PASS` lines. Each subject has its own enrollment and guard.
+The first command runs `/bin/true` and requires a clean `exited` observation.
+The second runs `sleep 180` and requires `running` with the original program
+as the only effective egress hook on that init's scope. Both must leave no
+attempt or phase file. This tests one observation during each
+[supervised start](../../../docs/rootful-launch.md#experimental-supervised-start).
+Discard the guest after either success or failure.
+
 ## Recover an Empty Docker Guard After Reboot
 
 Use a fresh, isolated [QEMU guest](#guest) solely for this test. Never run the
