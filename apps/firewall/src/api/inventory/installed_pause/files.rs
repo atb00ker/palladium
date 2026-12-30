@@ -3,16 +3,19 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::api::inventory::installed_pause::{invalid, refused};
+use crate::api::inventory::installed_pause::{Mode as ProbeMode, invalid, refused, remaining};
 use crate::api::inventory::tests::pause::wire::{Held, SourceSet};
 use crate::api::inventory::{INVENTORY_CONFIG, digest};
 
 const DOMAIN: &str = "/run/palladium-watch-pause";
+const LIVE_MARKER: &str = "state-live";
 
 pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
     let info = file.metadata()?;
@@ -105,7 +108,7 @@ fn label(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
-fn selected(bytes: &[u8]) -> io::Result<(u32, SourceSet)> {
+fn selected(bytes: &[u8], mode: ProbeMode) -> io::Result<(u32, SourceSet, String)> {
     let config: Config = serde_json::from_slice(bytes)?;
     let [instance] = config.instances.as_slice() else {
         return Err(invalid("fixture requires one configured source"));
@@ -114,7 +117,10 @@ fn selected(bytes: &[u8]) -> io::Result<(u32, SourceSet)> {
         return Err(invalid("fixture requires one configured binding"));
     };
     let owner = instance.owner_uid;
-    let socket = format!("/run/user/{owner}/lab-podman.sock");
+    let socket = match mode {
+        ProbeMode::Offline => format!("/run/user/{owner}/lab-podman.sock"),
+        ProbeMode::Live => format!("/run/user/{owner}/podman/podman.sock"),
+    };
     if config.version != 1
         || owner == 0
         || owner == u32::MAX
@@ -145,6 +151,7 @@ fn selected(bytes: &[u8]) -> io::Result<(u32, SourceSet)> {
             instance: instance.id.clone(),
             targets: vec![target],
         },
+        binding.container_id.clone(),
     ))
 }
 
@@ -153,30 +160,71 @@ pub(super) struct Lease {
     lock: File,
     config: File,
     config_bytes: Vec<u8>,
+    live_marker: Option<(File, String)>,
     pub(super) owner: u32,
     pub(super) sources: Vec<SourceSet>,
 }
 
 impl Lease {
-    pub(super) fn acquire() -> io::Result<Self> {
+    pub(super) fn open(mode: ProbeMode) -> io::Result<Self> {
         let config = protected(Path::new(INVENTORY_CONFIG), OFlags::RDONLY)?;
         private(&config)?;
         let config_bytes = read(&config, 256 * 1024)?;
-        let (owner, source) = selected(&config_bytes)?;
+        let (owner, source, subject) = selected(&config_bytes, mode)?;
         let directory = protected(Path::new(DOMAIN), OFlags::DIRECTORY | OFlags::RDONLY)?;
         if directory.metadata()?.mode() & 0o7777 != 0o700 {
             return Err(refused("fixture lease directory is not private"));
         }
         let lock = Self::entry(&directory, &format!("{owner}.lock"))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        let live_marker = match mode {
+            ProbeMode::Offline => {
+                flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+                None
+            }
+            ProbeMode::Live => {
+                let marker = Self::entry(&directory, LIVE_MARKER)?;
+                let expected = format!("{subject}\n");
+                if read(&marker, expected.len() as u64)? != expected.as_bytes() {
+                    return Err(refused(
+                        "live fixture subject did not match the independent ID",
+                    ));
+                }
+                Some((marker, expected))
+            }
+        };
         Ok(Self {
             directory,
             lock,
             config,
             config_bytes,
+            live_marker,
             owner,
             sources: vec![source],
         })
+    }
+
+    pub(super) fn require_contention(&self) -> io::Result<()> {
+        match flock(&self.lock, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(()) => {
+                flock(&self.lock, FlockOperation::Unlock)?;
+                Err(refused("live worker did not retain the shared lease"))
+            }
+        }
+    }
+
+    pub(super) fn acquire_after_release(&self, deadline: Instant) -> io::Result<()> {
+        loop {
+            let budget = remaining(deadline)?;
+            match flock(&self.lock, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return remaining(deadline).map(|_| ()),
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    thread::sleep(budget.min(Duration::from_millis(10)));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     fn entry(directory: &File, name: &str) -> io::Result<File> {
@@ -204,6 +252,14 @@ impl Lease {
         {
             return Err(refused("fixture config or exclusive lease changed"));
         }
+        if let Some((saved, expected)) = &self.live_marker {
+            let current = Self::entry(&directory, LIVE_MARKER)?;
+            if identity(&current)? != identity(saved)?
+                || read(&current, expected.len() as u64)? != expected.as_bytes()
+            {
+                return Err(refused("live fixture subject marker changed"));
+            }
+        }
         let marker = Self::entry(&directory, &format!("{}.generation", self.owner))?;
         let bytes = read(&marker, 21)?;
         let generation = std::str::from_utf8(&bytes)
@@ -230,7 +286,7 @@ mod tests {
     #[test]
     fn prepared_binding_derives_the_literal_fixture_target() {
         let config = r#"{"version":1,"instances":[{"id":"pause-proof","runtime":"podman","owner_uid":1201,"socket":"/run/user/1201/lab-podman.sock","bindings":[{"deployment":"worker","container_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]}"#;
-        let (owner, source) = selected(config.as_bytes()).unwrap();
+        let (owner, source, _) = selected(config.as_bytes(), ProbeMode::Offline).unwrap();
         assert_eq!(owner, 1201);
         assert_eq!(source.instance, "pause-proof");
         assert_eq!(
@@ -238,6 +294,11 @@ mod tests {
             ["cf4d2debc57f3bb3820b6270d7583a3f7efdc4c1675034d8f88dac09d6b41ea0"]
         );
         let alternate = config.replace("1201/lab-podman", "1201//lab-podman");
-        assert!(selected(alternate.as_bytes()).is_err());
+        assert!(selected(alternate.as_bytes(), ProbeMode::Offline).is_err());
+        let live = config.replace("lab-podman.sock", "podman/podman.sock");
+        let (_, live_source, subject) = selected(live.as_bytes(), ProbeMode::Live).unwrap();
+        assert_ne!(source.targets, live_source.targets);
+        assert_eq!(subject, "a".repeat(64));
+        assert!(selected(config.as_bytes(), ProbeMode::Live).is_err());
     }
 }

@@ -1,0 +1,479 @@
+//! Installed live handoff. State locks are held only while inspecting or installing a view.
+use std::fs;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use palladium_firewall::contract::v2::ErrorCode;
+use serde::{Deserialize, Serialize};
+
+use crate::api::inventory::installed_pause::peer::Connection;
+use crate::api::inventory::installed_pause::{BOOT, Probe, invalid, refused, remaining, token};
+use crate::api::inventory::tests::pause::wire::{Request, SourceSet};
+use crate::api::inventory::{
+    Binding, Coverage, Endpoint, Frame, Inventory, Reason, Runtime, Stream, View, WATCH_DEADLINE,
+};
+use crate::sessions::new_token;
+use crate::state::{Enforcer, Shared};
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Message {
+    LiveReady {
+        boot: String,
+        watcher: String,
+        frame: Frame,
+    },
+    Released {
+        echo: Request,
+    },
+    Evidence {
+        echo: Request,
+        frame: Frame,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Outgoing<'a> {
+    Release { request: &'a Request },
+}
+
+fn send(connection: &Connection, value: &impl Serialize, deadline: Instant) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    if bytes.len() > 64 * 1024 {
+        return Err(invalid("private live handoff request exceeded its bound"));
+    }
+    connection.send(&bytes, deadline)
+}
+
+fn release(connection: &mut Connection, request: &Request, deadline: Instant) -> io::Result<()> {
+    send(connection, &Outgoing::Release { request }, deadline)?;
+    let Message::Released { echo } = serde_json::from_slice(&connection.receive(deadline)?)? else {
+        return Err(invalid("expected installed live worker release echo"));
+    };
+    if echo != *request {
+        return Err(refused(
+            "installed live worker acknowledged a different release",
+        ));
+    }
+    Ok(())
+}
+
+fn receive_evidence(
+    connection: &mut Connection,
+    request: &Request,
+    deadline: Instant,
+) -> io::Result<Frame> {
+    send(connection, request, deadline)?;
+    let Message::Evidence { echo, frame } = serde_json::from_slice(&connection.receive(deadline)?)?
+    else {
+        return Err(invalid("expected installed live worker offline evidence"));
+    };
+    if echo != *request {
+        return Err(refused(
+            "installed live worker evidence did not match the offline challenge",
+        ));
+    }
+    Ok(frame)
+}
+
+impl Probe {
+    pub(super) fn verify_live<E: Enforcer>(self, shared: &Shared<E>) -> io::Result<()> {
+        let deadline = self.deadline;
+        let mut connection = Connection::connect(deadline)?;
+        let Message::LiveReady {
+            boot,
+            watcher,
+            frame,
+        } = serde_json::from_slice(&connection.receive(deadline)?)?
+        else {
+            return Err(invalid("expected authenticated live worker baseline"));
+        };
+        token(&watcher)?;
+        if boot != self.boot {
+            return Err(refused("live worker boot changed"));
+        }
+        let worker = connection.worker(self.lease.owner, self.mode, deadline)?;
+        let recheck = |connection: &Connection| -> io::Result<()> {
+            worker.check(connection, deadline)?;
+            if self.lease.current()? != self.held || fs::read_to_string(BOOT)?.trim() != self.boot {
+                return Err(refused("installed live fixture lease or boot changed"));
+            }
+            remaining(deadline)?;
+            Ok(())
+        };
+        recheck(&connection)?;
+        self.lease.require_contention()?;
+        let mut request = Request {
+            version: 1,
+            boot,
+            watcher,
+            owner: self.lease.owner,
+            sources: self.lease.sources.clone(),
+            held: self.held.clone(),
+            flushed: 1,
+            nonce: token(&new_token()?)?,
+        };
+        let mut exchange = LiveExchange::install(shared, &request, frame, deadline)?;
+        release(&mut connection, &request, deadline)?;
+        self.lease.acquire_after_release(deadline)?;
+        recheck(&connection)?;
+        let next_nonce = token(&new_token()?)?;
+        if next_nonce == [0; 16] || next_nonce == request.nonce {
+            return Err(invalid("offline challenge nonce was not fresh"));
+        }
+        request.nonce = next_nonce;
+        let frame = receive_evidence(&mut connection, &request, deadline)?;
+        recheck(&connection)?;
+        let offline = exchange.install_offline(shared, &request, frame)?;
+        recheck(&connection)?;
+        exchange.finish(shared, &offline)?;
+        // The worker has no resume path. Close before dropping the exclusive FD.
+        drop(connection);
+        drop(self);
+        Ok(())
+    }
+}
+
+fn same_fresh_view(observed: &View, expected: &View) -> bool {
+    Arc::ptr_eq(&observed.watcher, &expected.watcher)
+        && Arc::ptr_eq(&observed.report, &expected.report)
+        && observed.seen == expected.seen
+        && observed.seen.elapsed() <= WATCH_DEADLINE
+}
+
+struct LiveExchange {
+    stream: Stream,
+    baseline: View,
+    binding: Binding,
+    deadline: Instant,
+}
+
+impl LiveExchange {
+    fn install<E: Enforcer>(
+        shared: &Shared<E>,
+        request: &Request,
+        frame: Frame,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        remaining(deadline)?;
+        let [SourceSet { instance, targets }] = request.sources.as_slice() else {
+            return Err(invalid("live fixture requires exactly one source"));
+        };
+        let [target] = targets.as_slice() else {
+            return Err(invalid("live fixture requires exactly one target"));
+        };
+        if request.version != 1
+            || request.flushed != 1
+            || request.owner == 0
+            || request.nonce == [0; 16]
+        {
+            return Err(invalid("invalid live worker challenge scope"));
+        }
+        let mut stream = Stream::new(request.watcher.clone());
+        let baseline = stream.ingest(frame, Instant::now())?;
+        let report = &baseline.report;
+        let [row] = report.workloads.as_slice() else {
+            return Err(refused("live fixture did not report one running target"));
+        };
+        if report.endpoints.len() != 1
+            || !matches!(report.endpoints.get(instance), Some(Endpoint::Online))
+            || row.target.id != *target
+            || row.instance != *instance
+            || row.owner_uid != request.owner
+            || row.runtime != Runtime::Podman
+            || row.display_name != "pd137-watch-pause"
+            || !matches!(
+                (row.coverage, row.reason),
+                (Coverage::Unsupported, Reason::FirstPacketUnverified)
+            )
+        {
+            return Err(refused(
+                "live worker did not report the exact unsupported Podman target",
+            ));
+        }
+        let incarnation = baseline
+            .incarnation(row)
+            .ok_or_else(|| refused("missing live incarnation"))?;
+        let state = shared
+            .try_lock()
+            .map_err(|_| refused("installed State is unavailable"))?;
+        if state.fixture_has_pending_change() {
+            return Err(refused(
+                "installed State already has pending or recovering work",
+            ));
+        }
+        remaining(deadline)?;
+        {
+            let mut current = state
+                .inventory
+                .0
+                .try_lock()
+                .map_err(|_| refused("installed inventory is unavailable"))?;
+            if current.is_some() {
+                return Err(refused("installed State already has inventory"));
+            }
+            *current = Some(baseline.clone());
+        }
+        let installed = state
+            .inventory
+            .snapshot()
+            .filter(|view| same_fresh_view(view, &baseline))
+            .ok_or_else(|| refused("installed live inventory is missing or stale"))?;
+        let binding = installed
+            .bind(&row.target, Some(&incarnation))
+            .map_err(|_| refused("installed live target was not bindable"))?;
+        if !Binding::current(std::slice::from_ref(&binding), &state.inventory) {
+            return Err(refused("installed live binding is not current"));
+        }
+        Ok(Self {
+            stream,
+            baseline,
+            binding,
+            deadline,
+        })
+    }
+
+    fn install_offline<E: Enforcer>(
+        &mut self,
+        shared: &Shared<E>,
+        request: &Request,
+        frame: Frame,
+    ) -> io::Result<View> {
+        if !matches!(&frame, Frame::Snapshot { report, .. }
+            if report.endpoints.len() == 1 && report.workloads.len() == 1)
+            || !request.matches(&frame, 2)
+        {
+            return Err(refused(
+                "offline evidence did not match the exact target set",
+            ));
+        }
+        let mut state = shared
+            .try_lock()
+            .map_err(|_| refused("installed State is unavailable"))?;
+        remaining(self.deadline)?;
+        if state.fixture_has_pending_change() {
+            return Err(refused("installed State has pending or recovering work"));
+        }
+        let offline = {
+            let mut current = state
+                .inventory
+                .0
+                .try_lock()
+                .map_err(|_| refused("installed inventory is unavailable"))?;
+            if !current
+                .as_ref()
+                .is_some_and(|view| same_fresh_view(view, &self.baseline))
+            {
+                return Err(refused(
+                    "installed live inventory changed before offline evidence",
+                ));
+            }
+            let offline = self.stream.ingest(frame, Instant::now())?;
+            if !Arc::ptr_eq(&offline.watcher, &self.baseline.watcher)
+                || offline.report.revision == self.baseline.report.revision
+                || Arc::ptr_eq(&offline.report, &self.baseline.report)
+            {
+                return Err(refused("offline evidence did not refresh the same watcher"));
+            }
+            *current = Some(offline.clone());
+            offline
+        };
+        self.require_invalidated(&state.inventory, &offline)?;
+        // expire() may consult inventory. The Inventory lock is already released.
+        state.expire();
+        if state.fixture_has_pending_change() {
+            return Err(refused(
+                "installed State retained pending or recovering work",
+            ));
+        }
+        Ok(offline)
+    }
+
+    fn require_invalidated(&self, inventory: &Inventory, expected: &View) -> io::Result<()> {
+        let view = inventory
+            .snapshot()
+            .ok_or_else(|| refused("offline inventory is missing or stale"))?;
+        let target = &self.binding.target;
+        if !same_fresh_view(&view, expected)
+            || Binding::current(std::slice::from_ref(&self.binding), inventory)
+            || !view
+                .bind(target, self.binding.incarnation.as_deref())
+                .is_err_and(|error| error.code == ErrorCode::StaleTarget)
+            || !view
+                .bind(target, None)
+                .is_err_and(|error| error.code == ErrorCode::StaleTarget)
+        {
+            return Err(refused(
+                "installed offline inventory did not invalidate the live binding",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish<E: Enforcer>(self, shared: &Shared<E>, offline: &View) -> io::Result<()> {
+        let state = shared
+            .try_lock()
+            .map_err(|_| refused("installed State is unavailable"))?;
+        remaining(self.deadline)?;
+        if state.fixture_has_pending_change() {
+            return Err(refused(
+                "installed State has pending or recovering work at close",
+            ));
+        }
+        self.require_invalidated(&state.inventory, offline)?;
+        let mut current = state
+            .inventory
+            .0
+            .try_lock()
+            .map_err(|_| refused("installed inventory is unavailable"))?;
+        if !current
+            .as_ref()
+            .is_some_and(|view| same_fresh_view(view, offline))
+        {
+            return Err(refused("installed offline inventory changed before close"));
+        }
+        remaining(self.deadline)?;
+        *current = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::api::inventory::tests::pause::wire::Held;
+    use crate::state::tests::{flush_test_activity, open};
+
+    fn request() -> Request {
+        Request {
+            version: 1,
+            boot: "boot".into(),
+            watcher: "watcher".into(),
+            owner: 1201,
+            sources: vec![SourceSet {
+                instance: "live".into(),
+                targets: vec!["a".repeat(64)],
+            }],
+            held: Held {
+                directory: (1, 2),
+                lock: (1, 3),
+                marker: (1, 4),
+                generation: 1,
+            },
+            flushed: 1,
+            nonce: [1; 16],
+        }
+    }
+
+    fn snapshot(live: bool, revision: &str, target: &str) -> Frame {
+        serde_json::from_value(json!({
+            "version": 1,
+            "kind": "snapshot",
+            "sequence": if live { 1 } else { 2 },
+            "report": {
+                "revision": revision.repeat(64),
+                "endpoints": {"live": if live { "online" } else { "offline" }},
+                "workloads": [{
+                    "target": {"kind": "container", "id": target.repeat(64)},
+                    "display_name": "pd137-watch-pause", "instance": "live", "runtime": "podman", "owner_uid": 1201,
+                    "incarnation": live.then(|| "b".repeat(64)),
+                    "coverage": if live { "unsupported" } else { "offline" },
+                    "reason": if live { "first_packet_unverified" } else { "runtime_offline" }
+                }]
+            }
+        })).unwrap()
+    }
+
+    #[test]
+    fn installs_the_live_binding_then_proves_invalidation_before_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(open(temp.path())));
+        let saved = shared.try_lock().unwrap().api_export();
+        let request = request();
+        let mut exchange = LiveExchange::install(
+            &shared,
+            &request,
+            snapshot(true, "c", "a"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(Binding::current(
+            std::slice::from_ref(&exchange.binding),
+            &shared.try_lock().unwrap().inventory
+        ));
+        let offline = exchange
+            .install_offline(&shared, &request, snapshot(false, "d", "a"))
+            .unwrap();
+        {
+            let state = shared.try_lock().unwrap();
+            assert!(same_fresh_view(
+                &state.inventory.snapshot().unwrap(),
+                &offline
+            ));
+            assert!(!Binding::current(
+                std::slice::from_ref(&exchange.binding),
+                &state.inventory
+            ));
+            assert!(!state.fixture_has_pending_change());
+        }
+        exchange.finish(&shared, &offline).unwrap();
+        let state = shared.try_lock().unwrap();
+        assert!(state.inventory.snapshot().is_none());
+        assert_eq!(state.api_export(), saved);
+        flush_test_activity(&state);
+    }
+
+    #[test]
+    fn rejects_wrong_targets_stale_reports_and_a_replaced_current_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(open(temp.path())));
+        let request = request();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            LiveExchange::install(&shared, &request, snapshot(true, "c", "e"), deadline,).is_err()
+        );
+        assert!(shared.try_lock().unwrap().inventory.snapshot().is_none());
+        let mut exchange =
+            LiveExchange::install(&shared, &request, snapshot(true, "c", "a"), deadline).unwrap();
+        assert!(
+            exchange
+                .install_offline(&shared, &request, snapshot(false, "d", "e"))
+                .is_err()
+        );
+        let mut extra = snapshot(false, "d", "a");
+        if let Frame::Snapshot { report, .. } = &mut extra {
+            report
+                .endpoints
+                .insert("unconfigured".into(), Endpoint::Offline);
+        }
+        assert!(exchange.install_offline(&shared, &request, extra).is_err());
+        assert!(
+            exchange
+                .install_offline(&shared, &request, snapshot(false, "c", "a"))
+                .is_err()
+        );
+        let mut replaced = exchange.baseline.clone();
+        replaced.seen -= Duration::from_millis(1);
+        *shared.try_lock().unwrap().inventory.lock() = Some(replaced.clone());
+        assert!(
+            exchange
+                .install_offline(&shared, &request, snapshot(false, "d", "a"))
+                .is_err()
+        );
+        let state = shared.try_lock().unwrap();
+        assert!(same_fresh_view(
+            &state.inventory.snapshot().unwrap(),
+            &replaced
+        ));
+        flush_test_activity(&state);
+    }
+}
