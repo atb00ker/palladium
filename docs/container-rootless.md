@@ -197,7 +197,7 @@ over peer-verified read requests. It syncs the versioned restart barrier
 It repeats the stopped checks and verifies the empty guarded parent.
 Success leaves the barrier in place. A partial write, an existing record
 or uncertainty blocks further enrollment. Preserve all records and pins
-for inspection. No command clears or adopts a prior barrier.
+for inspection. No command clears or replaces a prior barrier.
 
 Version 2 requires two matching observations before the write and one
 after guard installation. The record binds the generation, a hash of the
@@ -215,6 +215,30 @@ afterwards. With explicit gateways in the third experiment all 14 recorded
 identity fields matched across boots. Starts stayed inhibited throughout.
 The experiment restarted the owner daemon without reinstalling a guard
 or launching a container.
+
+### Restore an Empty Docker Guard After Reboot
+
+For a prior-boot version 2 enrollment, a host administrator can explicitly
+reinstall only the empty guard. Use the same binaries, account, Docker
+store and untouched approval, inventory and barrier files. Keep starts
+inhibited. Prepare the host runtime directories and the dedicated empty
+slice again. Start only the owner's original Docker daemon, leaving the
+bridge and never-started container intact.
+
+Run `/usr/lib/palladium/palladium-rootless restore-inhibited <uid> <full-id> <instance>`
+as host root. The command needs a different boot, matching stopped
+observations and an exact reconstruction of the protected barrier. It
+keeps the original boot and parent identifiers as historical evidence and
+pins the current parent separately. The barrier records the approved intent
+before attachment. It cannot prove the previous installation completed.
+
+Before attempting installation the command exclusively creates
+`/run/palladium-rootless/<uid>.restore-attempt`. Preserve the directory and
+file for the rest of the boot. Even an incomplete marker blocks another
+attempt. An occupied cgroup, existing pins or a failed readback can leave
+an attempt or partial guard in place. Keep starts inhibited and inspect
+the records and pins. Success verifies an empty guarded parent only.
+It issues no permit, starts no broker and leaves the barrier unchanged.
 
 ### Additional Host Supervision Requirements
 

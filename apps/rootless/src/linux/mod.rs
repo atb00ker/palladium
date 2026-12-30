@@ -84,9 +84,16 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
-        ["enroll-inhibited", uid, id, instance] => {
-            managed::enroll(uid.parse().map_err(|_| Error::Operation)?, id, instance)
-        }
+        ["enroll-inhibited", uid, id, instance] => managed::Action::Enroll.install(
+            uid.parse().map_err(|_| Error::Operation)?,
+            id,
+            instance,
+        ),
+        ["restore-inhibited", uid, id, instance] => managed::Action::Restore.install(
+            uid.parse().map_err(|_| Error::Operation)?,
+            id,
+            instance,
+        ),
         ["recover", uid, id, instance] => {
             broker::recover(uid.parse().map_err(|_| Error::Operation)?, id, instance)
         }
