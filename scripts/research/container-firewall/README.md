@@ -1067,6 +1067,52 @@ observation after restoration. Results are compared in memory. This measures
 status correlation while the existing guard remains attached. Discard the
 guest afterward.
 
+### Check a terminal private observation failure
+
+Use the fresh offline installed-status guest above. Append `--guard-window`
+to the Python command instead of either restart option. Keep the matching
+daemon, watcher and Podman API running. This test uses one supervised
+sleeping container and makes no policy requests that change state.
+
+The fixture requires two matching private samples. It holds the API socket
+and process handles for the daemon, init and conmon. Each sample checks
+the original launch records, target and public incarnation, unchanged
+confirmed policy and status, and exact effective child program. Each must
+finish within 15 seconds and before 25 seconds have elapsed since the
+previous sample began. The overall observation cutoff is 120 seconds
+from the start request. A missed deadline, changed identity or refusal
+closes that window. The fixture checks deadlines when sampling and does
+not provide an independent watchdog.
+
+The existing temporary pin rename must yield `guard_unverified` while the
+child hook remains attached. After restoration, a fresh observation must
+succeed and the original window must stay closed. Require the final
+`PASS` and discard the guest. This tests sampled loss of evidence only.
+It provides no active status, traffic attribution or recovery authority.
+
+#### Separate lab rehearsals
+
+These controls require separate fresh no-NIC guests and an independent
+lab controller. The flag above does not perform them.
+
+1. **Independent containment.** Before starting the sleeping fixture,
+   verify a separate deny policy outside the measured cgroup and prove
+   it blocks an isolated test sender. Hold that containment for the
+   entire run. After two positive samples, a second restrictive egress
+   filter on the fixture child should break sole-program identity while
+   retaining the original guard. Require the same live init and receipts,
+   an independently observed effective program mismatch and a terminal
+   `guard_unverified`. This checks a mismatch. Literal loss still requires
+   independent evidence of an absent hook on the same live child. Never
+   detach a live guard for the test.
+2. **Same-name replacement.** After two positive samples, stop and drain
+   the exact fixture through the trusted owner. Preserve the approvals,
+   guard and inventory binding. Replace only the disposable container
+   with a stopped one of the same name and a different full ID. Require
+   the old window to close, the old incarnation to become stale and the
+   replacement to remain unbound. Verify unchanged confirmed policy and
+   no new approval, trial or launch. Discard the guest after either result.
+
 ### Check a live inventory reconnect
 
 Use the same fresh, offline guest recipe and append `--inventory-restart` to

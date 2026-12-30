@@ -5,12 +5,13 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import stat
 import struct
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from docker_guard_recovery import (
@@ -222,7 +223,7 @@ def daemon_pid():
 
 def remaining(deadline):
     seconds = deadline - time.monotonic()
-    check(seconds > 0, "Restart trial exceeded its deadline")
+    check(seconds > 0, "Observation exceeded its deadline")
     return seconds
 
 
@@ -488,14 +489,109 @@ def engine_cycle(pid, subject, target, baseline, deadline, init, verify):
     remaining(deadline)
 
 
+class ObservationWindow:
+    """A late, failed or uncertain sample permanently closes this one trial."""
+
+    def __init__(self, deadline, probe):
+        self.deadline = deadline
+        self.probe = probe
+        self.until = deadline
+
+    def sample(self):
+        check(self.until is not None, "Observation window already closed")
+        start = time.monotonic()
+        limit = min(self.until, start + 15)
+        self.until = None
+        remaining(limit)
+        observed = self.probe(limit)
+        remaining(limit)
+        if observed is True:
+            self.until = min(self.deadline, start + 25)
+        return observed
+
+
+@contextmanager
+def missing_pin(nonce):
+    pin, = [path for path in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
+    unavailable = pin.with_name("unavailable")
+    check(not os.path.lexists(unavailable), "Expected an unused temporary pin name")
+    # Keep the effective guard attached while its required observation evidence is missing.
+    pin.rename(unavailable)
+    try:
+        yield
+    finally:
+        unavailable.rename(pin)
+
+
+def observe_guard(subject, deadline):
+    reply = subprocess.run(
+        [ADAPTER, "podman-observe-init", subject], env=ENV, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=min(10, remaining(deadline)), check=False,
+    )
+    if reply.returncode == 0 and not reply.stderr and reply.stdout.startswith("init_guard_observed "):
+        return True
+    check(reply.returncode == 1 and not reply.stdout and reply.stderr.startswith("Palladium: guard_unverified "),
+          "Unexpected private init observation")
+    return False
+
+
+def guard_window(pid, subject, target, public, deadline, receipt, program, evidence):
+    assignment = staged_assignment(subject)
+    check(assignment["target"] == target and assignment["rule"] == {"mode": "block", "sites": []},
+          "Expected the original restrictive assignment")
+    nonce = bytes(assignment["nonce"]).hex()
+    parent = f"palladium{nonce}.slice"
+    saved = policy_sample(pid, deadline)
+    check("pending" not in saved[1] and "reason" not in saved[1], "Expected no pending policy trial")
+    init = receipt["process"][0]
+    with ExitStack() as stack:
+        descriptor, endpoint = stack.enter_context(pin_endpoint())
+        processes = select.poll()
+        for process in (init, receipt["monitor"]["pid"], pid):
+            handle = os.pidfd_open(process)
+            stack.callback(os.close, handle)
+            processes.register(handle, select.POLLIN)
+
+        def verify(limit):
+            check(public_sample(pid, target, limit) == public and policy_sample(pid, limit) == saved,
+                  "Public identity, policy or status changed")
+            check(launch_evidence(nonce)[0] == evidence[0] and identity(SOCKET) == endpoint
+                  and not processes.poll(0), "Pinned process, endpoint or launch record changed")
+
+        def probe(limit):
+            verify(limit)
+            positive = observe_guard(subject, limit)
+            verify_remote(descriptor, endpoint, subject, init, limit)
+            verify_monitor(f"palladium-podman-{subject}.service", receipt)
+            verify_child(subject, parent, receipt, program, deadline=limit)
+            if positive:
+                def execute(*command):
+                    return run(*command, timeout=min(10, remaining(limit)))
+
+                check(pinned(parent, nonce, execute=execute) == program and launch_evidence(nonce) == evidence,
+                      "Original guard identity changed")
+            verify(limit)
+            return positive
+
+        window = ObservationWindow(deadline, probe)
+        check(window.sample() is True and window.sample() is True, "Expected two timely verified observations")
+        with missing_pin(nonce):
+            check(window.sample() is False, "Expected private guard refusal with the pin unavailable")
+        fresh = ObservationWindow(deadline, probe)
+        check(fresh.sample() is True and window.until is None, "Fresh evidence revived an invalid observation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
     parser.add_argument("--installed-status", action="store_true", help="compare installed public reads")
     restart = parser.add_mutually_exclusive_group()
+    restart.add_argument("--guard-window", action="store_true", help="test terminal private observation loss")
     restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     args = parser.parse_args()
+    if args.guard_window and not args.installed_status:
+        parser.error("--guard-window requires --installed-status")
     if args.inventory_restart and not args.installed_status:
         parser.error("--inventory-restart requires --installed-status")
     if args.engine_restart and not args.installed_status:
@@ -527,6 +623,7 @@ def main():
         "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
     owner = wait_result(unit, result)
     receipt = verify_records(subject, boot, owner, attempt, result)
+    baseline = launch_evidence(nonce) if args.guard_window else None
     original = (digest(attempt), digest(result))
     verify_monitor(unit, receipt)
     verify_child(subject, parent, receipt, program)
@@ -543,6 +640,11 @@ def main():
           "Duplicate requests changed the records or guard")
     verify_records(subject, boot, owner, attempt, result)
     verify_child(subject, parent, receipt, program)
+
+    if args.guard_window:
+        guard_window(pid, subject, target, public, inventory_deadline, receipt, program, baseline)
+        print("PASS private observation stayed closed after guard evidence returned, effective child hook retained")
+        return
 
     if args.engine_restart:
         evidence = launch_evidence(nonce)
@@ -561,11 +663,7 @@ def main():
               " and refused private observation")
         return
 
-    pin, = [path for path in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
-    unavailable = pin.with_name("unavailable")
-    # Keep the effective guard attached while its required observation evidence is missing.
-    pin.rename(unavailable)
-    try:
+    with missing_pin(nonce):
         if pid is not None:
             check(public_sample(pid, target) == public, "Public view changed when the guard pin became unavailable")
         observation = subprocess.run(
@@ -578,8 +676,6 @@ def main():
         if pid is not None:
             check(public_sample(pid, target) == public, "Public view changed while private evidence was unavailable")
         verify_child(subject, parent, receipt, program)
-    finally:
-        unavailable.rename(pin)
     check(run(ADAPTER, "podman-observe-init", subject).startswith("init_guard_observed ")
           and original == (digest(attempt), digest(result)) and pinned(parent, nonce) == program,
           "Observing the missing pin changed the guard or supervised records")
