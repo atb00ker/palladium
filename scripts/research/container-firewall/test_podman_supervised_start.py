@@ -1,8 +1,12 @@
 """Check supervised Podman fixture gates without a guest or root."""
 
 import json
+import os
+import socket
+import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -199,3 +203,169 @@ class SupervisedFixture(unittest.TestCase):
                     call("systemctl", "stop", proof.INVENTORY_UNIT, timeout=7),
                     call("systemctl", "start", proof.INVENTORY_UNIT, timeout=10),
                 ])
+
+
+class EngineRestart(unittest.TestCase):
+    target = {"kind": "container", "id": "a" * 64}
+    rule = {"mode": "block", "sites": []}
+    initial = (("watcher:online", "rules", "status"), "watcher:original")
+    outage = (("watcher:offline", "rules", "status"), None)
+    restored = (("watcher:recovered", "rules", "status"), "watcher:fresh")
+    saved = ({}, {}, {"confirmed": "policy"})
+
+    def test_flag_requires_installed_status_and_excludes_inventory_restart(self):
+        for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"]):
+            with self.subTest(flags=flags), patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch(
+                "sys.stderr"
+            ), patch.object(proof, "require_guest") as guest:
+                with self.assertRaises(SystemExit) as error:
+                    proof.main()
+                self.assertEqual(error.exception.code, 2)
+                guest.assert_not_called()
+
+    def test_offline_row_keeps_exact_owner_target_and_watcher(self):
+        row = {"target": self.target, "instance": proof.INSTANCE, "runtime": "podman", "owner_uid": 0,
+               "coverage": "offline", "reason": "runtime_offline", "incarnation": None}
+        revisions = dict(zip(proof.REVISIONS, self.outage[0]))
+        caps = {"workload_kinds": ["application", "container"], "revisions": revisions}
+        workloads = {**revisions, "workloads": [row]}
+        rules = {**revisions, "rules": []}
+
+        def sample(later=caps):
+            with patch.object(proof, "public_read", side_effect=[caps, workloads, rules, later]):
+                return proof.public_sample(42, self.target, 50, watcher="watcher", offline=True)
+
+        self.assertEqual(sample(), self.outage)
+        with self.assertRaisesRegex(RuntimeError, "watcher changed"):
+            sample({**caps, "revisions": {**revisions, "inventory_revision": "new:offline"}})
+        with self.assertRaisesRegex(RuntimeError, "endpoint to be offline"):
+            row["reason"] = "missing_container"
+            sample()
+        row["reason"] = "runtime_offline"
+        row["owner_uid"] = 1000
+        self.assertRaisesRegex(RuntimeError, "owner and instance", sample)
+
+    def test_restores_socket_when_stop_outage_or_child_checks_fail(self):
+        policy = self.initial[0][1:]
+        for failure in ("stop", "watcher", "child", None):
+            with (
+                self.subTest(failure=failure),
+                patch.object(proof, "run") as run,
+                patch.object(proof.time, "monotonic", return_value=20),
+                patch.object(proof, "public_sample", return_value=self.outage) as sample,
+                patch.object(proof, "policy_sample", return_value=self.saved),
+            ):
+                verify = Mock()
+                run.side_effect = ["", "inactive\n\ninactive", ""]
+                if failure == "stop":
+                    run.side_effect = [subprocess.TimeoutExpired("stop", 7), ""]
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proof.cycle_podman(42, self.target, "watcher", policy, self.saved, 27, verify)
+                    sample.assert_not_called()
+                    verify.assert_not_called()
+                elif failure == "watcher":
+                    def expire(*args, **kwargs):
+                        proof.time.monotonic.return_value = 27
+                        return None
+
+                    sample.side_effect = expire
+                    with self.assertRaisesRegex(RuntimeError, "exceeded its deadline"):
+                        proof.cycle_podman(42, self.target, "watcher", policy, self.saved, 27, verify)
+                    verify.assert_not_called()
+                elif failure == "child":
+                    verify.side_effect = RuntimeError("Unexpected running init")
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected running init"):
+                        proof.cycle_podman(42, self.target, "watcher", policy, self.saved, 27, verify)
+                    verify.assert_called_once_with(27)
+                else:
+                    proof.cycle_podman(42, self.target, "watcher", policy, self.saved, 27, verify)
+                    sample.assert_called_once_with(42, self.target, 27, watcher="watcher", offline=True)
+                    verify.assert_called_once_with(27)
+                self.assertEqual(run.call_args_list[0],
+                                 call("systemctl", "stop", proof.PODMAN_SOCKET, proof.PODMAN_SERVICE, timeout=7))
+                self.assertEqual(run.call_args_list[-1],
+                                 call("systemctl", "start", proof.PODMAN_SOCKET, timeout=proof.UNIT_TIMEOUT))
+
+    def test_pin_keeps_unlinked_socket_inode_alive(self):
+        fstat = os.fstat
+
+        def root_socket(descriptor):
+            entry = fstat(descriptor)
+            return SimpleNamespace(st_mode=entry.st_mode, st_uid=0, st_nlink=entry.st_nlink,
+                                   st_dev=entry.st_dev, st_ino=entry.st_ino)
+
+        with tempfile.TemporaryDirectory() as directory:
+            endpoint = Path(directory) / "podman.sock"
+            with socket.socket(socket.AF_UNIX) as original, socket.socket(socket.AF_UNIX) as replacement:
+                original.bind(str(endpoint))
+                with patch.object(proof, "SOCKET", endpoint), patch.object(os, "fstat", side_effect=root_socket):
+                    with proof.pin_endpoint() as (descriptor, held):
+                        endpoint.unlink()
+                        replacement.bind(str(endpoint))
+                        self.assertNotEqual(proof.identity(endpoint), held)
+                        self.assertEqual(fstat(descriptor).st_nlink, 0)
+                        self.assertEqual([fstat(descriptor).st_dev, fstat(descriptor).st_ino], held)
+                    self.assertRaises(OSError, fstat, descriptor)
+
+    def test_remote_inspection_rejects_replaced_init(self):
+        subject = "b" * 64
+        endpoint = [4, 22]
+        row = {"Id": subject, "State": {"Pid": 55, "Running": True}}
+        with patch.object(proof, "run") as run, patch.object(
+            proof.time, "monotonic", return_value=20
+        ), patch.object(proof, "identity", return_value=endpoint):
+            run.return_value = json.dumps([row])
+            proof.verify_remote(7, endpoint, subject, 55, 27)
+            run.assert_called_once_with("/usr/bin/podman", "--remote", "--url",
+                                        f"unix:///proc/{os.getpid()}/fd/7", "inspect", "--type=container", subject,
+                                        timeout=7)
+            row["State"]["Pid"] = 56
+            run.return_value = json.dumps([row])
+            self.assertRaisesRegex(RuntimeError, "original live init",
+                                   proof.verify_remote, 7, endpoint, subject, 55, 27)
+
+    def test_reconnect_requires_distinct_inode_and_private_refusal(self):
+        for current, stderr in (
+            ([4, 22], "Palladium: records_unverified message"),
+            ([4, 23], "Palladium: init_unverified message"),
+            ([4, 23], "Palladium: records_unverified message"),
+        ):
+            with (
+                self.subTest(current=current, stderr=stderr),
+                patch.object(proof, "staged_assignment", return_value={"target": self.target, "rule": self.rule}),
+                patch.object(proof, "public_sample", side_effect=[self.initial, self.restored, self.restored]),
+                patch.object(proof, "policy_sample", return_value=self.saved),
+                patch.object(proof.time, "monotonic", return_value=20),
+                patch.object(proof, "identity", return_value=[4, 22]),
+                patch.object(proof, "pin_endpoint", side_effect=[nullcontext((7, [4, 22])), nullcontext((8, current))]),
+                patch.object(proof, "cycle_podman") as cycle,
+                patch.object(proof, "validate_block") as validate,
+                patch.object(proof, "verify_remote") as inspect,
+                patch.object(proof, "run", return_value="init_guard_observed baseline"),
+                patch.object(proof.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=1, stdout="", stderr=stderr
+                )) as observe,
+            ):
+                verify = Mock()
+                args = (42, "a" * 64, self.target, self.initial, 50, 55, verify)
+                if current == [4, 22]:
+                    with self.assertRaisesRegex(RuntimeError, "device and inode were reused"):
+                        proof.engine_cycle(*args)
+                    self.assertEqual(inspect.call_count, 1)
+                    observe.assert_not_called()
+                elif "init_unverified" in stderr:
+                    with self.assertRaisesRegex(RuntimeError, "Expected records_unverified"):
+                        proof.engine_cycle(*args)
+                else:
+                    proof.engine_cycle(*args)
+                    validate.assert_has_calls([
+                        call(42, self.target, self.rule, "rules", self.initial[1], 50),
+                        call(42, self.target, self.rule, "rules", self.initial[1], 50, error="stale_target"),
+                        call(42, self.target, self.rule, "rules", self.restored[1], 50),
+                    ])
+                    self.assertEqual(inspect.call_args_list, [
+                        call(7, [4, 22], args[1], 55, 50),
+                        call(8, [4, 23], args[1], 55, 50),
+                        call(8, [4, 23], args[1], 55, 50),
+                    ])
+                cycle.assert_called_once_with(42, self.target, "watcher", ("rules", "status"), self.saved, 50, verify)

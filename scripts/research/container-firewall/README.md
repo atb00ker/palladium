@@ -652,6 +652,31 @@ ordinary `first_packet_unverified` refusal. Compare the confirmed policy
 export, policy and status revisions, and the original private init and guard
 evidence across the trial. Discard the guest after either outcome.
 
+### Check a Live Podman API Replacement
+
+Use a fresh guest from the installed-status recipe with stock Debian Podman
+units and add `--engine-restart` to the command. This replaces the
+`--inventory-restart` trial. The fixture establishes a positive baseline on
+its own supervised workload, then stops only `podman.socket` and
+`podman.service`. It restores `podman.socket` in a bounded cleanup step even
+if the outage checks fail. The installed firewall daemon and its inventory
+stream stay running throughout.
+
+Require the same watcher to report the selected workload as `offline` with
+reason `runtime_offline` and a null incarnation before restoring the socket.
+The fixture holds the old socket inode open with `O_PATH` and requires a
+different device/inode pair after restoration. Local and remote Podman
+inspection must find the same full container ID and running init.
+
+The same watcher must report a new unsupported incarnation. Validate rejects
+the old incarnation as `stale_target` and reports `first_packet_unverified`
+for the new one. Check that Rules, Status and the confirmed policy export
+stay the same. The private observer must refuse with `records_unverified`
+after Podman responds again. The fixture checks the original conmon, init,
+network namespace, child cgroup, effective egress program, pins and launch
+records without changing them or issuing another start. Discard the guest
+after either outcome.
+
 ## Check Podman Guard-Only Recovery Across Two Boots
 
 This is a test specification for a separate offline harness. The regular
