@@ -187,6 +187,7 @@ public final class VpnProbe {
     }
 
     private void screenshot(String name) {
+        device.waitForIdle();
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         assertTrue("The emulator should save the " + name + " screen",
             device.takeScreenshot(new File(context.getFilesDir(), "destination-" + name + ".png")));
