@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -101,16 +102,17 @@ var activityLimits = map[ActivityKind]int{
 // Activity keeps a bounded log in the private firewall data directory. Changes
 // to settings and Clear are durable before they return.
 type Activity struct {
-	ioMu      sync.Mutex
-	mu        sync.Mutex
-	path      string
-	settings  ActivitySettings
-	entries   map[activityKey]Entry
-	counts    map[ActivityKind]int
-	dirty     bool
-	recovered bool
-	revision  int64
-	damagedAt time.Time
+	ioMu       sync.Mutex
+	mu         sync.Mutex
+	path       string
+	settings   ActivitySettings
+	entries    map[activityKey]Entry
+	counts     map[ActivityKind]int
+	oldestLast int64 // Lower bound on retained Last timestamps after trimming.
+	dirty      bool
+	recovered  bool
+	revision   int64
+	damagedAt  time.Time
 }
 
 func loadActivity(path string, now time.Time) *Activity {
@@ -291,12 +293,15 @@ func compareActivity(a, b Entry) int {
 
 func (a *Activity) trimLocked(now time.Time) {
 	oldest := now.Add(-a.retention()).Unix()
+	a.oldestLast = math.MaxInt64
 	for key, entry := range a.entries {
 		if entry.Last < oldest {
 			delete(a.entries, key)
 			a.counts[entry.Kind]--
 			a.dirty = true
 			a.revision++
+		} else {
+			a.oldestLast = min(a.oldestLast, entry.Last)
 		}
 	}
 	for kind, limit := range activityLimits {
@@ -386,6 +391,7 @@ func (a *Activity) clear() error {
 	}
 	clear(a.entries)
 	clear(a.counts)
+	a.oldestLast = 0
 	a.dirty = false
 	a.recovered = false
 	a.damagedAt = time.Time{}
@@ -398,6 +404,10 @@ func (a *Activity) save(now time.Time) error {
 	defer a.ioMu.Unlock()
 	a.mu.Lock()
 	a.expireDamagedLocked(now)
+	if !a.dirty && (len(a.entries) == 0 || a.oldestLast >= now.Add(-a.retention()).Unix()) {
+		a.mu.Unlock()
+		return nil
+	}
 	a.trimLocked(now)
 	if !a.dirty || a.path == "" {
 		a.mu.Unlock()
