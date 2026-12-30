@@ -39,6 +39,7 @@
         </div>
       </div>
       <ul id="rules-entries" aria-label="Application Rules"></ul>
+      <button id="add-rule" type="button" hidden>Add Application Rule</button>
     </details>
     <details id="activity" hidden>
       <summary>Activity</summary>
@@ -70,8 +71,14 @@
       <h2 id="rule-editor-heading">Edit Application Rule</h2>
       <p id="rule-target"></p>
       <form id="rule-form" autocomplete="off">
+        <div id="rule-application-fields" hidden>
+          <label for="rule-application">Application</label>
+          <input id="rule-application" type="text" spellcheck="false" autocapitalize="off" aria-describedby="rule-application-help">
+          <p id="rule-application-help">Enter the exact desktop ID (such as org.mozilla.firefox) or the absolute executable path on this device.</p>
+        </div>
         <label for="rule-mode">Access</label>
-        <select id="rule-mode">
+        <select id="rule-mode" required>
+          <option value="" disabled>Choose Access</option>
           <option value="allow">Allow Everything</option>
           <option value="block">Block Everything</option>
           <option value="limit">Only These Sites</option>
