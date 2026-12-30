@@ -1,11 +1,10 @@
-mod shared;
+pub(super) mod shared;
 
-use std::fs::{File, Metadata, read_dir};
+use std::fs::{File, read_dir};
 use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::process::Stdio;
 
 use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
@@ -14,11 +13,13 @@ use rustix::net::{
     sendmsg, socketpair,
 };
 
+use crate::linux::ROOT;
+use crate::linux::netns_probe::reservation::{Reservation, Supervisor};
 use crate::linux::netns_probe::{
     ProbeChild, Process, construct, file_id, members, opt_in, peer, trusted_command,
     verify_kernel_owner,
 };
-use shared::{HELPER, ROLE, deadline, receive, signal, target};
+use shared::{HELPER, ROLE, deadline, receive, signal};
 
 fn open_owner_path(process: &Process, path: &str) -> File {
     let root = process.file("root", OFlags::PATH | OFlags::DIRECTORY);
@@ -29,7 +30,7 @@ fn open_owner_path(process: &Process, path: &str) -> File {
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
     )
-    .unwrap()
+    .expect("Expected the fresh reservation in the keeper's existing mount view")
     .into()
 }
 
@@ -50,22 +51,6 @@ fn private_mount(process: &Process, file: &File) -> u64 {
     }));
     assert!(rows.next().is_none());
     mount.stx_mnt_id
-}
-
-fn verify_placeholder(metadata: &Metadata) {
-    assert!(metadata.is_file() && metadata.uid() == 0 && metadata.gid() == 0);
-    assert_eq!(metadata.mode() & 0o7777, 0o444);
-    assert_eq!(metadata.nlink(), 1);
-}
-
-fn protected_placeholder(path: &str) -> File {
-    for directory in Path::new(path).ancestors().skip(1) {
-        let metadata = peer::trusted(directory.to_str().unwrap()).unwrap();
-        assert!(metadata.is_dir() && metadata.gid() == 0);
-    }
-    let placeholder = peer::open(path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
-    verify_placeholder(&placeholder.metadata().unwrap());
-    placeholder
 }
 
 fn verify_placement(process: &Process, host: &Process, source: u32, destination: u32) {
@@ -103,11 +88,17 @@ fn present_retained_namespace() {
     assert_ne!(file_id(&mount), host_mount);
     verify_kernel_owner("mnt", request.keeper, &mount, &user);
 
-    let path = target(request.uid);
-    let placeholder = protected_placeholder(&path);
+    for ancestor in ["/", "/run", ROOT] {
+        let metadata = peer::trusted(ancestor).unwrap();
+        assert!(metadata.is_dir() && metadata.gid() == 0);
+    }
+    let root = peer::open(ROOT, OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
+    let supervisor = Supervisor::host_root(&root);
+    let reservation = Reservation::allocate(&supervisor, request.uid).unwrap();
+    let path = reservation.path();
     let original = open_owner_path(&keeper, &path);
     let mount_id = private_mount(&keeper, &original);
-    assert_eq!(file_id(&original), file_id(&placeholder));
+    reservation.verify_placeholder(&original).unwrap();
     let network = construct(&request, &host, &keeper, &user);
 
     let metadata = peer::trusted(HELPER).unwrap();
@@ -134,15 +125,16 @@ fn present_retained_namespace() {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut control = SendAncillaryBuffer::new(&mut storage);
     assert!(control.push(SendAncillaryMessage::ScmRights(&handles)));
+    let nonce = reservation.nonce();
     assert_eq!(
         sendmsg(
             &parent,
-            &[IoSlice::new(b"f")],
+            &[IoSlice::new(&nonce)],
             &mut control,
             SendFlags::NOSIGNAL
         )
         .unwrap(),
-        1
+        nonce.len()
     );
 
     assert_eq!(receive::<1>(&parent), *b"u");
@@ -164,7 +156,7 @@ fn present_retained_namespace() {
     let source_fd = process.file(&format!("fd/{source}"), OFlags::PATH);
     let destination_fd = process.file(&format!("fd/{destination}"), OFlags::PATH);
     assert_eq!(file_id(&source_fd), file_id(&network));
-    assert_eq!(file_id(&destination_fd), file_id(&placeholder));
+    reservation.verify_placeholder(&destination_fd).unwrap();
     assert_eq!(private_mount(&process, &destination_fd), mount_id);
     assert_eq!(file_id(&process.ns("user")), file_id(&user));
     assert_eq!(file_id(&process.ns("mnt")), file_id(&mount));
@@ -181,10 +173,10 @@ fn present_retained_namespace() {
     assert!(!process.alive());
     assert_eq!(file_id(&open_owner_path(&keeper, &path)), file_id(&network));
     assert!(members(file_id(&network)).unwrap().is_empty());
-    let unchanged = peer::trusted(&path).unwrap();
-    verify_placeholder(&unchanged);
-    assert_eq!(peer::identity(&unchanged), file_id(&placeholder));
+    let unchanged = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
+    reservation.verify_placeholder(&unchanged).unwrap();
     assert_eq!(file_id(&keeper.ns("user")), file_id(&user));
     assert_eq!(file_id(&keeper.ns("mnt")), file_id(&mount));
     keeper.check();
+    reservation.check_exclusive_binding();
 }

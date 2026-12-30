@@ -1,6 +1,7 @@
 //! Disposable guest probe. No broker path consumes its result.
 
 mod present;
+mod reservation;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};

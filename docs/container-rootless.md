@@ -310,11 +310,11 @@ is a controlled construction test. It confers no admission authority.
 Use the same keeper and root-private opt-in in the disposable QEMU guest.
 Copy the `netns-presenter` test executable printed by the Cargo build to
 `/usr/lib/palladium/netns-diagnostic-presenter` as guest root, with
-owner and group `root` and mode `0700`. Create a fresh regular placeholder
-owned by root with mode `0444` at
-`/run/palladium-rootless/netns/<uid>/diagnostic/net`. Its directories must
-be root-owned with no group or other write permission. Use the same
-numeric host UID as in the opt-in file.
+owner and group `root` and mode `0700`. Create the root-owned
+`/run/palladium-rootless/netns` directory with mode `0755` before starting
+the keeper. The probe allocates a fresh token and placeholder after the
+keeper is running. It verifies that the existing private mount view sees
+the exact new placeholder before authorizing any mount.
 
 ```sh
 ./palladium-rootless-test --ignored --nocapture --exact \
@@ -327,9 +327,34 @@ the helper enters the pinned private mount namespace. It checks the IDs
 and exact bind operands again before allowing the mount. The helper
 executes no program in the owner mount view. The supervisor checks that
 the owner path still names the exact empty namespace after the helper
-exits and that the host placeholder is unchanged. Stop the keeper to drop
-the private mount before removing the unused placeholder, helper and
+exits and that the host placeholder is unchanged. It then verifies that
+the token cannot be reserved twice and binds it once to a synthetic
+Podman subject. A substituted container ID fails the check. This fixture
+does not create or start a Podman container. Stop the keeper to drop the
+private mount before removing the unused token directory, helper and
 opt-in file.
+
+### Reservation Boundary
+
+The tested reservation primitives cover the Podman 5.4.2 experiment. A
+trusted host supervisor reserves a fresh nonce and a root-owned
+`/run/palladium-rootless/netns/<uid>/<nonce>/net` placeholder before
+Podman assigns the full container ID. Root-owned directories with mode
+`0755` and a `0444` placeholder keep the path traversable by the mapped
+owner. An exclusive token directory and retained FDs prevent a second
+allocation from adopting that path. Bind the token once, after verifying
+the exact stopped Podman instance, target, ID and current assignment.
+
+Any future activation still requires the live supervisor, verified keeper,
+retained namespace, exact owner and OCI paths, supervised pasta helper
+and attached guard. A broker change can make a ticket stale while those
+resources remain intact. Reconcile only with starts inhibited after
+checking the original live supervisor, the stopped binding and the
+guard. Loss of the supervisor, logout, reboot or a replaced resource
+requires explicit inspection and draining before fresh enrollment.
+Keep the guard attached and preserve ambiguous resources for inspection.
+Paths and inode numbers cannot restore the lost authority. The reservation
+tests issue no approval and have no production entry point.
 
 ## Two Docker Owners
 
