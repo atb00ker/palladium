@@ -91,10 +91,35 @@ staging socket. Keep starts inhibited and have the supervisor reconcile any
 unexpected resources while the broker is stopped.
 
 A permit issued by the previous broker cannot authorize either half of a
-launch. Reconcile any incomplete runtime create with the trusted owner and
-disarm obsolete permits before explicitly rearming. A missing or unexpected
-broker, or a full listener queue, causes arm to fail closed. Other owners'
-brokers and permits have independent identities.
+launch. Keep starts inhibited and have the trusted owner clean up any
+incomplete runtime create before checking recovery. Keep the engine, user
+session and network helper in place throughout this procedure.
+
+Install the matching `palladium-inventory` binary at
+`/usr/bin/palladium-inventory`. Configure its [rootless inventory
+instance](container-inventory.md#choose-local-endpoints) for the owner's
+conventional engine socket and bind the exact full container ID. The
+assignment's target must match that binding's opaque inventory target.
+
+```sh
+sudo /usr/lib/palladium/palladium-rootless recover "$OWNER_UID" "$CONTAINER_ID" "$INSTANCE"
+```
+
+Recovery checks the selected owner's active broker, the exact stopped
+inventory binding, and the original guard on its empty cgroup. It can remove
+one permit from an earlier broker in the same boot if the assignment
+matches. For Docker, a saved permit must also match the current daemon and
+socket identities. A permit from the active broker, a changed assignment or
+an ambiguous permit state requires operator inspection. The command keeps
+the guard attached and writes no approval. Other owners' brokers, permits
+and guards are independent.
+
+After recovery succeeds, explicitly `arm` the stopped container before
+allowing a managed start. Create and start repeat their ordinary placement
+and isolation checks. If recovery fails, keep starts inhibited and inspect
+the owner runtime, the assignment and the guard. The stopped observation
+cannot establish continuity when an engine, helper or user manager has
+been replaced. Reboot and logout require separate recovery procedures.
 
 When replacing a version whose broker did not record its socket identity,
 inhibit starts, stop that broker and use the existing operator-controlled

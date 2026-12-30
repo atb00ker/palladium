@@ -184,6 +184,24 @@ impl Ticket {
         }
         assignment.recheck()
     }
+
+    fn check_obsolete(
+        &self,
+        assignment: &Assignment,
+        broker: Generation,
+        phase: &str,
+    ) -> Result<(), Error> {
+        if self.broker == [0; 16]
+            || self.broker == broker
+            || self.assignment != assignment.digest
+            || self.boot != boot()?
+            || self.prepared.is_some() != (phase == "created")
+            || self.endpoint != assignment.plan.endpoint()?
+        {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Assignment {
@@ -254,6 +272,29 @@ impl Assignment {
         Ok(())
     }
 
+    pub(crate) fn discard_obsolete(&self, broker: Generation) -> Result<(), Error> {
+        let mut obsolete = None;
+        for phase in ["armed", "created"] {
+            let path = self.phase(phase);
+            match fs::symlink_metadata(&path) {
+                Ok(_) if obsolete.is_some() => return Err(Error::Approval),
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let file = private(&path)?;
+            let ticket: Ticket =
+                serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
+            ticket.check_obsolete(self, broker, phase)?;
+            obsolete = Some(path);
+        }
+        self.recheck()?;
+        if let Some(path) = obsolete {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn disarm(&self) -> Result<(), Error> {
         for phase in ["armed", "created"] {
             match fs::remove_file(self.phase(phase)) {
@@ -306,6 +347,21 @@ fn verify_assignment(current: &File, lock: &File, digest: [u8; 32]) -> Result<()
 mod tests {
     use super::*;
 
+    fn assignment() -> Assignment {
+        Assignment {
+            path: "/nonexistent-palladium-test-assignment".into(),
+            lock: File::open("/dev/null").unwrap(),
+            digest: [1; 32],
+            plan: serde_json::from_value(serde_json::json!({
+                "engine": "podman", "owner_uid": 1000, "home": "/home/fixture",
+                "target": {"kind": "container", "id": "a".repeat(64)},
+                "container_id": "b".repeat(64), "nonce": vec![3; 16], "generation": 1,
+                "rule": {"mode": "block", "sites": []},
+            }))
+            .unwrap(),
+        }
+    }
+
     #[test]
     fn permits_require_the_current_broker_incarnation() {
         let ticket = Ticket {
@@ -322,22 +378,75 @@ mod tests {
         json.as_object_mut().unwrap().remove("broker");
         assert!(serde_json::from_value::<Ticket>(json).is_err());
 
-        let assignment = Assignment {
-            path: "/nonexistent-palladium-test-assignment".into(),
-            lock: File::open("/dev/null").unwrap(),
-            digest: [1; 32],
-            plan: serde_json::from_value(serde_json::json!({
-                "engine": "podman", "owner_uid": 1000, "home": "/home/fixture",
-                "target": {"kind": "container", "id": "a".repeat(64)},
-                "container_id": "b".repeat(64), "nonce": vec![3; 16], "generation": 1,
-                "rule": {"mode": "block", "sites": []},
-            }))
-            .unwrap(),
-        };
         assert!(matches!(
-            updated.check(&assignment, [9; 16]),
+            updated.check(&assignment(), [9; 16]),
             Err(Error::Approval)
         ));
+    }
+
+    #[test]
+    fn recovery_accepts_only_obsolete_permits_of_the_exact_assignment() {
+        let assignment = assignment();
+        let current = [2; 16];
+        let mut ticket = Ticket {
+            assignment: assignment.digest,
+            boot: boot().unwrap(),
+            broker: [3; 16],
+            deadline: 0,
+            endpoint: None,
+            prepared: None,
+        };
+        assert!(ticket.check_obsolete(&assignment, current, "armed").is_ok());
+        assert!(ticket.check(&assignment, current).is_err());
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_err()
+        );
+        ticket.prepared = Some(Prepared {
+            bundle: "/bundle".into(),
+            config: [1; 32],
+            process: [1; 3],
+            netns: [1; 2],
+            mountns: [1; 2],
+            userns: [1; 2],
+        });
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_ok()
+        );
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "armed")
+                .is_err()
+        );
+        ticket.broker = [0; 16];
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_err()
+        );
+        ticket.broker = current;
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_err()
+        );
+        ticket.broker = [3; 16];
+        ticket.assignment = [4; 32];
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_err()
+        );
+        ticket.assignment = assignment.digest;
+        ticket.boot = "different boot".into();
+        assert!(
+            ticket
+                .check_obsolete(&assignment, current, "created")
+                .is_err()
+        );
     }
 
     #[test]
