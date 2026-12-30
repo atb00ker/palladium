@@ -13,9 +13,10 @@ PORT = 28150
 EXTRA = PORT + 1
 INTERNAL = 28152
 PROXY6 = "fdff:26::1"
+SO_COOKIE = getattr(socket, "SO_COOKIE", 57)  # Linux UAPI on the fixture architecture.
 
 
-def serve():
+def serve(mark_receive=False):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     events = selectors.DefaultSelector()
     for family, address in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
@@ -48,6 +49,12 @@ def serve():
                 print("observed", peer[0], flush=True)
                 if peer[0] not in (*CLIENTS, PROXY6) or data != b"ok":
                     raise RuntimeError("Unexpected peer")
+                if mark_receive and listener.family == socket.AF_INET:
+                    received = time.monotonic_ns()
+                    cookie = int.from_bytes(
+                        listener.getsockopt(socket.SOL_SOCKET, SO_COOKIE, 8), sys.byteorder
+                    )
+                    print("recvfrom", cookie, received, peer[0], peer[1], flush=True)
                 for addr, dest in [
                     (peer[0], peer[1]),
                     (CLIENTS[int(listener.family == socket.AF_INET6)], EXTRA),
@@ -89,7 +96,7 @@ def probe():
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "serve":
-        serve()
+    if sys.argv[1] in ("serve", "serve-shadow"):
+        serve(mark_receive=sys.argv[1] == "serve-shadow")
     else:
         probe()
