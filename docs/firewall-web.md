@@ -98,7 +98,8 @@ removal leaves the unrelated nftables table in place.
 
 In a fresh no-NIC Debian or Fedora QEMU guest with the helper dependencies,
 run the restart fixture using one official helper package and its SHA-256
-from the artifact manifest. Keep SELinux enforcing on Fedora.
+from the artifact manifest. Keep SELinux enforcing on Fedora. The fixture accepts
+Fedora’s packaged systemd timeout drop-in after checking its file digest.
 
 ```sh
 sudo python3 scripts/tests/firewall-headless-restart.py --disposable-guest --sha256 CHECKSUM HELPER.deb
