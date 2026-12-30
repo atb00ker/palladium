@@ -1,3 +1,5 @@
+mod quiesce;
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
@@ -152,6 +154,14 @@ fn mock_config(socket: &Path, kind: Runtime) -> Config {
 }
 
 fn serve(socket: &Path, replies: Vec<(String, String)>) -> thread::JoinHandle<()> {
+    serve_checked(socket, replies, || {})
+}
+
+fn serve_checked(
+    socket: &Path,
+    replies: Vec<(String, String)>,
+    before_reply: impl Fn() + Send + 'static,
+) -> thread::JoinHandle<()> {
     let listener = UnixListener::bind(socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     thread::spawn(move || {
@@ -168,6 +178,12 @@ fn serve(socket: &Path, replies: Vec<(String, String)>) -> thread::JoinHandle<()
                 }
             };
             socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let mut reader = BufReader::new(&socket);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -180,6 +196,7 @@ fn serve(socket: &Path, replies: Vec<(String, String)>) -> thread::JoinHandle<()
                     break;
                 }
             }
+            before_reply();
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
