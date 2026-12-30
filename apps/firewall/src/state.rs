@@ -1227,15 +1227,15 @@ impl<E: Enforcer> State<E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[derive(Default)]
-    struct Kernel {
+    pub(crate) struct Kernel {
         loaded: Option<usize>,
-        reject_apps: Option<usize>,
+        pub(crate) reject_apps: Option<usize>,
     }
 
     impl Enforcer for Kernel {
@@ -1262,7 +1262,7 @@ mod tests {
         }
     }
 
-    fn open(directory: &Path) -> State<Kernel> {
+    pub(crate) fn open(directory: &Path) -> State<Kernel> {
         State::open(options(directory), Kernel::default()).expect("starts")
     }
 
@@ -1285,7 +1285,7 @@ mod tests {
         path
     }
 
-    fn flush_test_activity(state: &State<Kernel>) {
+    pub(crate) fn flush_test_activity(state: &State<Kernel>) {
         // A List request can wake the worker just after it checked the event queue. The next
         // List runs after another pass, so the test's queued events cannot write during cleanup.
         for _ in 0..2 {
