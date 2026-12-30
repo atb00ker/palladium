@@ -91,8 +91,13 @@ The helper builds from [PR #188](https://github.com/atb00ker/palladium/pull/188)
 and [PR #193](https://github.com/atb00ker/palladium/pull/193) have the same
 package version. This pair checks replacement across builds. The fixture
 checks that the package restarts the running service, checks the confirmed
-rules after the restart and verifies that helper
-removal leaves the unrelated nftables table in place.
+rules after the restart and verifies that helper removal leaves the unrelated
+nftables table in place. It also checks that a separate unprivileged systemd
+service keeps its PID and invocation and can use the same TCP connection before
+installation, after replacement, and before and after removal. Keep loopback
+port 24818 free for this control. The fixture stops its transient control unit
+when it exits, and systemd limits the unit to 15 minutes. Discard the guest if
+the package operation is interrupted.
 
 ### Verify Restart With a Pending Trial
 

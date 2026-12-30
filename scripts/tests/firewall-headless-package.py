@@ -5,13 +5,35 @@ import copy
 import hashlib
 import json
 import os
+import re
+import secrets
+import socket
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 HELPER = "palladium-helper"
 FIREWALL = "palladium-firewalld.service"
 WEB = "palladium-firewall-web.service"
 CONTROL = "palladium_package_control"
+CONTROL_ADDRESS = ("127.0.0.1", 24818)
+CONTROL_SERVER = r"""
+import os
+import socket
+import sys
+
+with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as listener:
+    address = os.environ["NOTIFY_SOCKET"]
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", address)
+    while True:
+        stream, _ = listener.accept()
+        with stream, stream.makefile("rb") as reader:
+            while line := reader.readline(64):
+                stream.sendall(line)
+"""
 
 
 def run(*arguments, input=None, check=True, umask=-1):
@@ -70,13 +92,52 @@ def tables():
     }
 
 
-def exercise(old, replacement, rpm, private_umask):
+def application_identity(unit):
+    result = run("systemctl", "show", "--property=ActiveState,MainPID,InvocationID", unit)
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    pid, invocation_id = int(fields["MainPID"]), fields["InvocationID"]
+    require(fields["ActiveState"] == "active" and pid > 1
+            and re.fullmatch(r"[0-9a-f]{32}", invocation_id) and invocation_id != "0" * 32,
+            "The unrelated application service is not active")
+    return pid, invocation_id
+
+
+@contextmanager
+def unrelated_application():
+    unit = f"package-control-{secrets.token_hex(8)}.service"
+    run("systemd-run", "--quiet", "--collect", f"--unit={unit}", "--uid=nobody",
+        "--property=Type=notify", "--property=TimeoutStartSec=10", "--property=TimeoutStopSec=5",
+        "--property=RuntimeMaxSec=15min", "--property=Restart=no", "--",
+        "/usr/bin/python3", "-I", "-c", CONTROL_SERVER, str(CONTROL_ADDRESS[1]))
+    try:
+        original = application_identity(unit)
+        with (socket.create_connection(CONTROL_ADDRESS, timeout=3) as stream,
+              stream.makefile("rb") as reader):
+            def verify():
+                require(application_identity(unit) == original,
+                        "The unrelated application service changed identity")
+                token = secrets.token_hex(16).encode("ascii") + b"\n"
+                stream.sendall(token)
+                require(reader.readline(64) == token,
+                        "The unrelated application's original connection failed")
+
+            verify()
+            yield verify
+    finally:
+        stopped = run("systemctl", "stop", unit, check=False)
+        if stopped.returncode:
+            load = run("systemctl", "show", "--property=LoadState", "--value", unit, check=False)
+            require(load.stdout.strip() == "not-found", "Could not stop the unrelated application")
+
+
+def exercise(old, replacement, rpm, private_umask, verify_application):
     install = ("rpm", "-U", "--replacepkgs") if rpm else ("dpkg", "-i")
     remove = ("rpm", "-e") if rpm else ("dpkg", "-r")
     run(*install, old)
     require(run("systemctl", "is-active", "--quiet", FIREWALL, WEB, check=False).returncode != 0,
             "A fresh helper install started a service")
     require(not web_listener(), "A fresh helper install opened the Web listener")
+    verify_application()
     run("palladium-firewalld", "enable")
     enforcing()
 
@@ -95,6 +156,7 @@ def exercise(old, replacement, rpm, private_umask):
     require(invocation() != previous_invocation, "Package replacement did not restart the active firewall")
     require(not web_listener() and api("export") == backup,
             "Package replacement changed the confirmed rules or Web state")
+    verify_application()
     restore_rules(original)
     restore_rules(backup)
     print("PASS helper replacement restarted the active firewall, retained rules and allowed CLI restore", flush=True)
@@ -107,6 +169,7 @@ def exercise(old, replacement, rpm, private_umask):
     try:
         before = tables()
         require(("inet", "palladium") in before, "The installed firewall did not create its table")
+        verify_application()
         run(*remove, HELPER)
         require(run("systemctl", "is-active", "--quiet", FIREWALL, WEB, check=False).returncode != 0,
                 "A service is still active after helper removal")
@@ -116,11 +179,13 @@ def exercise(old, replacement, rpm, private_umask):
         require(("inet", "palladium") not in after
                 and after.get(("inet", CONTROL)) == before[("inet", CONTROL)],
                 "Helper removal did not preserve the unrelated table and release its own table")
+        verify_application()
     finally:
         run("nft", "delete", "table", "inet", CONTROL)
     if rpm:
         require(run("getenforce").stdout.strip() == "Enforcing", "SELinux enforcement changed")
     print("PASS helper removal stopped both services and released only its own firewall table", flush=True)
+    print("PASS the unrelated application kept its service identity and original TCP connection", flush=True)
 
 
 def main():
@@ -161,7 +226,8 @@ def main():
             digests.add(hashlib.file_digest(package, "sha256").hexdigest())
     require(len(digests) == 2 and metadata[0] == metadata[1],
             "Use distinct helper builds with the same version and architecture")
-    exercise(old, replacement, rpm, args.private_umask)
+    with unrelated_application() as verify_application:
+        exercise(old, replacement, rpm, args.private_umask, verify_application)
 
 
 if __name__ == "__main__":
