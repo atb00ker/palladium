@@ -101,3 +101,29 @@ Each refused trial adds zero receiver SYNs. Expect eight direct controls,
 The variant covers serial TLS
 connections from disposable cgroups. Container, production routing and
 other transport coverage are outside this fixture.
+
+## Two clients waiting on the same name
+
+Stage the same seven files in a fresh disposable QEMU guest with only
+loopback and no default routes. Run `sudo bash /run/pd139/run.sh --tls-overlap`.
+The guest needs GNU `timeout` for the 90-second relay limit.
+
+Both cgroups connect to the same unlisted address and port 28140 from
+the same UID and namespace. Both send part of a ClientHello for the same
+name. The listener checks the two distinct live tuples in reverse accept
+order. It compares each kernel-attested client cookie with the value the
+corresponding child reported over its own pipe. Both parsers must return
+`waiting` before either child can finish sending its ClientHello.
+
+The shared two-second inspection deadline covers both verdicts. For
+`alpha.test` only A can proceed. For `wrong.test` only B can proceed.
+The fixture requires unchanged receiver SYN counts through both decisions
+and closure of the denied connection. It rechecks the allowed client before
+forwarding and requires one new SYN and the expected authenticated
+address and name. Each family should have four receiver SYNs, two direct
+controls and two allowed relays. Missing redirects must still add none.
+The cookie map must be empty at the end.
+
+This measures overlapping connections with one reader consuming the
+records serially. It leaves atomic consumption by multiple readers,
+policy changes during a connection and Docker or Podman attribution unverified.

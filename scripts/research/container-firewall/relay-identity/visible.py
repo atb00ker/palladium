@@ -1,4 +1,4 @@
-"""Serial end-to-end TLS trials for the isolated cookie fixture."""
+"""End-to-end TLS trials for the isolated cookie fixture."""
 
 import errno
 import json
@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -83,7 +84,10 @@ def client(side, address, name, expected, phase, matrix):
         if side != "control" and phase == "name":
             cut = hello.index(name.encode()) + 2 if name != address else 3
             transport.sendall(hello[:cut])
-            print(cut, flush=True)
+            if matrix == "overlap":
+                print(identity.cookie(transport, 57), cut, flush=True)
+            else:
+                print(cut, flush=True)
             assert line(sys.stdin) == "continue"
             hello = hello[cut:]
         if side != "control" and phase == "address":
@@ -147,6 +151,32 @@ def forward(stream, bound, prefix):
                 (stream if sender is upstream else upstream).sendall(chunk)
 
 
+def hold_hello(stream, bound, opened, deadline, hosts, profile):
+    assert 0 < opened < LIMIT
+    stream.settimeout(deadline - time.monotonic())
+    data = stream.recv(opened, socket.MSG_WAITALL)
+    assert len(data) == opened and classify(bound, data, deadline, hosts, profile) == b"waiting"
+    return data
+
+
+def finish_hello(stream, child, bound, data, deadline, hosts, profile):
+    child.stdin.write("continue\n")
+    child.stdin.flush()
+    decision = b"waiting"
+    while decision == b"waiting":
+        stream.settimeout(deadline - time.monotonic())
+        chunk = stream.recv(LIMIT - len(data))
+        assert chunk
+        data += chunk
+        decision = classify(bound, data, deadline, hosts, profile)
+    return data, decision
+
+
+def verify_live(stream, bound, live):
+    assert (identity.CG / bound[0]).stat().st_ino == live[1]
+    assert identity.live_client(stream) == live
+
+
 def inspect(stream, child, expected, hosts, profile, phase, want):
     live = identity.live_client(stream)
     bound = identity.attest(stream)
@@ -154,21 +184,10 @@ def inspect(stream, child, expected, hosts, profile, phase, want):
     data = b""
     if phase == "name":
         opened = int(line(child.stdout))
-        assert 0 < opened < LIMIT
         deadline = time.monotonic() + 2
-        stream.settimeout(2)
-        data = stream.recv(opened, socket.MSG_WAITALL)
-        assert len(data) == opened and classify(bound, data, deadline, hosts, profile) == b"waiting"
+        data = hold_hello(stream, bound, opened, deadline, hosts, profile)
         assert identity.snapshot(hosts) == expected, "SYN during incomplete hello"
-        child.stdin.write("continue\n")
-        child.stdin.flush()
-        decision = b"waiting"
-        while decision == b"waiting":
-            stream.settimeout(deadline - time.monotonic())
-            chunk = stream.recv(LIMIT - len(data))
-            assert chunk
-            data += chunk
-            decision = classify(bound, data, deadline, hosts, profile)
+        data, decision = finish_hello(stream, child, bound, data, deadline, hosts, profile)
     else:
         assert phase == "address"
         deadline = time.monotonic() + 2
@@ -176,8 +195,7 @@ def inspect(stream, child, expected, hosts, profile, phase, want):
     assert decision == want.encode(), "Unexpected verdict for the attested flow"
     assert time.monotonic() <= deadline
     assert identity.snapshot(hosts) == expected, "SYN before policy verdict"
-    assert (identity.CG / bound[0]).stat().st_ino == live[1]
-    assert identity.live_client(stream) == live
+    verify_live(stream, bound, live)
     if phase == "address":
         child.stdin.write("continue\n")
         child.stdin.flush()
@@ -271,6 +289,88 @@ def matrix_trials():
     assert identity.snapshot(MATRIX_HOSTS) == [4, 0, 4, 0, 3, 0, 4, 0, 3, 0, 4, 0, 4, 0, 4, 0]
 
 
+def attest_pair(streams, children, address):
+    # Each client independently reports its cookie for comparison. Only the
+    # kernel binding selects the workload, destination and client control pipe.
+    reports = {side: tuple(map(int, line(child.stdout).split())) for side, child in children.items()}
+    assert len({stream.getpeername() for stream in streams}) == 2
+    assert len({identity.cookie(stream, 71) for stream in streams}) == 1
+    flows = {}
+    for stream in reversed(streams):
+        live = identity.live_client(stream)
+        bound = identity.attest(stream)
+        assert bound is not None and bound[1:] == (address, PORT)
+        side = bound[0]
+        cookie, opened = reports[side]
+        assert side not in flows and live[0] == cookie
+        flows[side] = SimpleNamespace(
+            stream=stream, child=children[side], live=live, bound=bound, opened=opened
+        )
+    assert flows.keys() == {"a", "b"}
+    assert flows["a"].live[0] != flows["b"].live[0]
+    assert flows["a"].live[1] != flows["b"].live[1]
+    return flows
+
+
+def inspect_pair(flows, expected, verdicts):
+    deadline = time.monotonic() + 2
+    for flow in flows.values():
+        flow.data = hold_hello(flow.stream, flow.bound, flow.opened, deadline, MATRIX_HOSTS, "precedence")
+    assert identity.snapshot(MATRIX_HOSTS) == expected, "SYN during two incomplete hellos"
+    decisions = {}
+    for side in ("a", "b"):
+        flow = flows[side]
+        flow.data, decision = finish_hello(
+            flow.stream, flow.child, flow.bound, flow.data, deadline, MATRIX_HOSTS, "precedence"
+        )
+        assert decision == verdicts[side].encode()
+        assert time.monotonic() <= deadline
+        decisions[decision] = flow
+    assert identity.snapshot(MATRIX_HOSTS) == expected, "SYN before both verdicts"
+    denied, allowed = decisions[b"deny"], decisions[b"allow"]
+    verify_live(denied.stream, denied.bound, denied.live)
+    verify_live(allowed.stream, allowed.bound, allowed.live)
+    denied.stream.close()
+    assert denied.child.wait(5) == 0
+    assert identity.snapshot(MATRIX_HOSTS) == expected, "SYN after refusal"
+    verify_live(allowed.stream, allowed.bound, allowed.live)
+    forward(allowed.stream, allowed.bound, allowed.data)
+    assert allowed.child.wait(5) == 0
+
+
+def overlap_trial(server, index, name, permitted):
+    address = MATRIX_HOSTS[index]
+    expected = identity.snapshot(MATRIX_HOSTS)
+    verdicts = {side: "allow" if side == permitted else "deny" for side in ("a", "b")}
+    with ExitStack() as stack:
+        children = {}
+        for side, want in verdicts.items():
+            command = [sys.executable, "-I", "-u", __file__, "client", side, address, name, want, "name", "overlap"]
+            child = stack.enter_context(subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            ))
+            stack.callback(child.kill)
+            children[side] = child
+        streams = [stack.enter_context(server.accept()[0]) for _ in range(2)]
+        flows = attest_pair(streams, children, address)
+        inspect_pair(flows, expected, verdicts)
+    expected[2 * index] += 1
+    assert identity.snapshot(MATRIX_HOSTS) == expected
+    print("overlap", address, name, verdicts, expected)
+
+
+def overlap_trials():
+    assert identity.snapshot(MATRIX_HOSTS) == [0] * (2 * len(MATRIX_HOSTS))
+    for index, loop in zip((1, 5), identity.LOCAL, strict=True):
+        for name in ("alpha.test", "wrong.test"):
+            trial(None, "control", index, name, "allow", hosts=MATRIX_HOSTS)
+        with identity.listener(loop, identity.RELAY) as server:
+            overlap_trial(server, index, "alpha.test", "a")
+            overlap_trial(server, index, "wrong.test", "b")
+        check_missing_redirect(MATRIX_HOSTS[index], MATRIX_HOSTS)
+    assert identity.snapshot(MATRIX_HOSTS) == [0, 0, 4, 0, 0, 0, 0, 0] * 2
+
+
 def relay(matrix=""):
     for _ in range(60):
         if (ROOT / "receiver").read_text().startswith("ready"):
@@ -278,7 +378,9 @@ def relay(matrix=""):
         time.sleep(0.1)
     else:
         raise RuntimeError("no TLS receiver")
-    if matrix:
+    if matrix == "overlap":
+        overlap_trials()
+    elif matrix:
         matrix_trials()
     else:
         name_trials()
@@ -290,7 +392,9 @@ def relay(matrix=""):
         )
         == []
     )
-    if matrix:
+    if matrix == "overlap":
+        print("PASS dual-stack overlapping TLS clients with opposite V2 name decisions")
+    elif matrix:
         print("PASS dual-stack V2 address precedence, visible names and authenticated destination data")
     else:
         print("PASS dual-stack verified TLS, name decisions and missing redirects")
