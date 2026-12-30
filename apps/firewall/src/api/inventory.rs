@@ -30,7 +30,7 @@ enum Endpoint {
     Offline,
 }
 
-#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Runtime {
     Docker,
@@ -66,6 +66,8 @@ struct Workload {
     incarnation: Option<String>,
     coverage: Coverage,
     reason: Reason,
+    #[serde(skip)]
+    eligible_since: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -119,11 +121,45 @@ fn valid(report: &Report) -> bool {
         })
 }
 
+impl Report {
+    // A stopped or missing target has no live incarnation. Carry the first
+    // continuous sequence across eligible snapshots, never across an outage.
+    fn track_bindings(&mut self, previous: Option<&Self>, sequence: u64) {
+        let prior: BTreeMap<_, _> = previous
+            .into_iter()
+            .flat_map(|report| &report.workloads)
+            .map(|row| (row.target.id.as_str(), row))
+            .collect();
+        for row in &mut self.workloads {
+            if !matches!(self.endpoints.get(&row.instance), Some(Endpoint::Online))
+                || !matches!(
+                    (row.reason, &row.incarnation),
+                    (Reason::FirstPacketUnverified, Some(_))
+                        | (Reason::ContainerStopped | Reason::MissingContainer, None)
+                )
+            {
+                continue;
+            }
+            row.eligible_since = prior
+                .get(row.target.id.as_str())
+                .filter(|old| {
+                    old.instance == row.instance
+                        && old.runtime == row.runtime
+                        && old.owner_uid == row.owner_uid
+                        && old.incarnation == row.incarnation
+                })
+                .and_then(|old| old.eligible_since)
+                .or(Some(sequence));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub target: Target,
     pub incarnation: Option<String>,
     watcher: Arc<str>,
+    eligible_since: u64,
 }
 
 impl Binding {
@@ -132,7 +168,8 @@ impl Binding {
             || inventory.snapshot().is_some_and(|view| {
                 bindings.iter().all(|binding| {
                     binding.watcher == view.watcher
-                        && view.matches(&binding.target, binding.incarnation.as_deref())
+                        && view.eligible_since(&binding.target, binding.incarnation.as_deref())
+                            == Some(binding.eligible_since)
                 })
             })
     }
@@ -180,31 +217,21 @@ impl View {
         })
     }
 
-    fn matches(&self, target: &Target, incarnation: Option<&str>) -> bool {
-        self.report.workloads.iter().any(|workload| {
-            if workload.target != *target {
-                return false;
-            }
-            if let Some(incarnation) = incarnation {
-                return matches!(workload.reason, Reason::FirstPacketUnverified)
-                    && self.incarnation(workload).as_deref() == Some(incarnation);
-            }
-            matches!(
-                workload.reason,
-                Reason::ContainerStopped | Reason::MissingContainer
-            ) && matches!(
-                self.report.endpoints.get(&workload.instance),
-                Some(Endpoint::Online)
-            )
-        })
+    fn eligible_since(&self, target: &Target, incarnation: Option<&str>) -> Option<u64> {
+        self.report
+            .workloads
+            .iter()
+            .find(|row| row.target == *target && self.incarnation(row).as_deref() == incarnation)
+            .and_then(|row| row.eligible_since)
     }
 
     pub fn bind(&self, target: &Target, incarnation: Option<&str>) -> Result<Binding, v2::Error> {
-        if self.matches(target, incarnation) {
+        if let Some(eligible_since) = self.eligible_since(target, incarnation) {
             Ok(Binding {
                 target: target.clone(),
                 incarnation: incarnation.map(str::to_owned),
                 watcher: Arc::clone(&self.watcher),
+                eligible_since,
             })
         } else {
             Err(v2::Error {
@@ -237,8 +264,11 @@ impl Stream {
             Frame::Snapshot {
                 version,
                 sequence,
-                report,
-            } if valid(&report) => (version, sequence, Arc::new(report)),
+                mut report,
+            } if valid(&report) => {
+                report.track_bindings(self.report.as_deref(), sequence);
+                (version, sequence, Arc::new(report))
+            }
             Frame::Heartbeat {
                 version,
                 sequence,
@@ -297,6 +327,16 @@ pub struct Inventory(Arc<Mutex<Option<View>>>);
 
 impl Inventory {
     #[cfg(test)]
+    pub(crate) fn test_stream(&self, watcher: &str) -> impl Fn(Value) + '_ {
+        let stream = std::cell::RefCell::new(Stream::new(watcher.into()));
+        move |frame| {
+            let frame = serde_json::from_value(frame).unwrap();
+            let view = stream.borrow_mut().ingest(frame, Instant::now()).unwrap();
+            *self.lock() = Some(view);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_container(&self, watcher: &str, id: &str) -> Binding {
         self.seed_workload(watcher, id, true)
     }
@@ -317,6 +357,7 @@ impl Inventory {
                 owner_uid: 0,
                 display_name: "Worker".into(),
                 incarnation: online.then(|| "b".repeat(64)),
+                eligible_since: None,
                 coverage: if online {
                     Coverage::Unsupported
                 } else {
@@ -480,6 +521,80 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_interrupted_bindings_expire_on_one_stream() {
+        let inventory = Inventory::default();
+        let publish = inventory.test_stream("one");
+        let row = |id: &str, instance, reason| {
+            json!({
+                "target": {"kind":"container", "id":id.repeat(64)},
+                "instance": instance, "runtime": "podman", "owner_uid": 1201,
+                "display_name": "Worker", "incarnation": null, "coverage": "offline", "reason": reason
+            })
+        };
+        let frame = |sequence, revision: &str, primary, reason| {
+            json!({
+                "version": 1, "sequence": sequence, "kind": "snapshot",
+                "report": {
+                    "revision": revision.repeat(64), "endpoints": {"primary": primary, "other": "online"},
+                    "workloads": [
+                        row("a", "primary", reason),
+                        row("b", "other", "missing_container"),
+                        row("c", "other", "container_stopped")
+                    ]
+                }
+            })
+        };
+        publish(frame(1, "a", "online", "container_stopped"));
+        let bind = |id: &str| {
+            let target = Target {
+                kind: WorkloadKind::Container,
+                id: id.repeat(64),
+            };
+            inventory.snapshot().unwrap().bind(&target, None).unwrap()
+        };
+        let first = bind("a");
+        let sibling = bind("b");
+        let unaffected = bind("c");
+        publish(json!({"version":1,"sequence":2,"kind":"heartbeat","revision":"a".repeat(64)}));
+        assert!(Binding::current(std::slice::from_ref(&first), &inventory));
+        let mut outage = frame(3, "b", "offline", "runtime_offline");
+        outage["report"]["workloads"][1]["reason"] = json!("repair_binding");
+        publish(outage);
+        assert!(!Binding::current(std::slice::from_ref(&first), &inventory));
+        assert!(!Binding::current(
+            std::slice::from_ref(&sibling),
+            &inventory
+        ));
+        assert!(Binding::current(
+            std::slice::from_ref(&unaffected),
+            &inventory
+        ));
+        publish(frame(4, "a", "online", "container_stopped"));
+        assert!(!Binding::current(&[first], &inventory));
+        assert!(!Binding::current(&[sibling], &inventory));
+        let current = [bind("a"), bind("b"), unaffected];
+        assert!(Binding::current(&current, &inventory));
+        let mut changed = frame(5, "c", "online", "missing_container");
+        changed["report"]["workloads"][2]["display_name"] = json!("Renamed");
+        publish(changed);
+        assert!(Binding::current(&current, &inventory));
+
+        let mut absent = frame(6, "d", "online", "missing_container");
+        absent["report"]["workloads"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        publish(absent);
+        publish(frame(7, "a", "online", "container_stopped"));
+        assert!(!Binding::current(&current, &inventory));
+        assert!(Binding::current(&current[1..], &inventory));
+        assert!(Binding::current(&[], &inventory));
+        let mut forged = frame(8, "a", "online", "container_stopped");
+        forged["report"]["workloads"][0]["eligible_since"] = json!(1);
+        assert!(serde_json::from_value::<Frame>(forged).is_err());
     }
 
     #[test]
