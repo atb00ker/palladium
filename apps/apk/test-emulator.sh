@@ -59,7 +59,11 @@ import socketserver
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.sendall(self.request.recv(4096))
+        try:
+            while data := self.request.recv(4096):
+                self.request.sendall(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -90,6 +94,9 @@ run_probe() {
 }
 
 status=0
+run_probe appliesFirstRuleInBlockedOnlyOnExistingVpn || status=$?
+
+adb shell pm clear "$pkg"
 run_probe filtersRestartsAndRecoversFromVpnTakeover || status=$?
 
 adb shell pm clear "$pkg"

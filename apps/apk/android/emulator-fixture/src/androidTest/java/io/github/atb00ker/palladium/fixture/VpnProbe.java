@@ -32,6 +32,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -190,6 +192,61 @@ public final class VpnProbe {
             device.takeScreenshot(new File(context.getFilesDir(), "destination-" + name + ".png")));
     }
 
+    @Test public void appliesFirstRuleInBlockedOnlyOnExistingVpn() throws Exception {
+        assertTrue("The direct probe must echo before enabling protection", connects(DIRECT));
+        shell(LAUNCH);
+        click("Activity");
+        click("Activity Settings");
+        click(By.res("activity-record-allowed"));
+        assertNotNull("Allowed capture can be turned off",
+            find("Blocked only. Firewall and network changes are still recorded."));
+        saveActivitySettings();
+        click("Firewall");
+        activate("Turn On");
+        assertTrue("The app without a rule should reach the VPN-only echo server", connects(PERMITTED));
+
+        click("Add Rule");
+        enterText(FIXTURE_PACKAGE);
+        openFixtureRuleEditor();
+        assertFalse("The app must begin without a saved rule",
+            device.hasObject(By.res("app-rule-remove").pkg(PACKAGE)));
+        clickVisibleRuleControl(By.text("Block Everything").pkg(PACKAGE), "Block Everything");
+        var context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        var manager = context.getSystemService(ConnectivityManager.class);
+        try (var existing = new Socket()) {
+            existing.connect(new InetSocketAddress(PERMITTED, 8765), 6_000);
+            existing.setSoTimeout(6_000);
+            assertTrue("The connection must carry traffic before saving the rule", echoes(existing));
+            withoutDirectPath(manager, () -> {
+                clickRuleSave();
+                click("Firewall");
+                assertTrue("Saving the first rule should return to Firewall", awaitFirewallScreen());
+            });
+            assertFalse("The new rule must stop the established connection", echoes(existing));
+        }
+        assertEquals("The first restriction must be saved", "block", savedFixtureMode());
+        assertFalse("The new rule must also block new connections", connects(PERMITTED));
+        click("Activity");
+        click("Allowed");
+        assertNotNull("Blocked Only must leave allowed traffic out of Activity", find("No matching Activity."));
+        click("Blocked");
+        assertFixtureBlockRecorded();
+        click("Changes");
+        assertNotNull("Blocked Only must still record rule changes", find("Rules changed"));
+        click("Firewall");
+        click("Turn Off");
+        assertNotNull("The fixture VPN should stop at the end of the test", find("Protection off"));
+    }
+
+    private static boolean echoes(Socket socket) {
+        try {
+            socket.getOutputStream().write('p');
+            return socket.getInputStream().read() == 'p';
+        } catch (IOException denied) {
+            return false;
+        }
+    }
+
     @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws Exception {
         assertTrue("The direct probe must echo before enabling protection", connects(DIRECT));
         shell(LAUNCH);
@@ -291,29 +348,38 @@ public final class VpnProbe {
     }
 
     private Network saveBlockedOnlyWithoutBypass(ConnectivityManager manager) throws Exception {
+        Network original = withoutDirectPath(manager, this::saveActivitySettings);
+        assertFalse("Changing Activity capture must preserve the block rule", connects(PERMITTED));
+        return original;
+    }
+
+    private void saveActivitySettings() {
+        click("Save");
+        assertTrue("Activity settings should finish saving",
+            Boolean.TRUE.equals(device.wait(Until.gone(By.text("Save")), 15_000)));
+    }
+
+    private Network withoutDirectPath(ConnectivityManager manager, Runnable change) throws Exception {
         Network original = awaitPalladium(manager);
-        assertNotNull("The blocked app should start on the Palladium VPN", original);
+        assertNotNull("The fixture app should start on the Palladium VPN", original);
         var finished = new AtomicBoolean();
         var probing = new CountDownLatch(1);
         var executor = Executors.newSingleThreadExecutor();
         try {
             var bypassed = executor.submit(() -> {
-                probing.countDown();
                 do {
-                    if (connects(DIRECT, 250)) return true;
+                    boolean connected = connects(DIRECT, 250);
+                    probing.countDown();
+                    if (connected) return true;
                 } while (!finished.get());
                 return false;
             });
             assertTrue("The direct-path probe should start before saving", probing.await(5, TimeUnit.SECONDS));
-            click("Save");
-            assertTrue("Activity settings should finish saving",
-                Boolean.TRUE.equals(device.wait(Until.gone(By.text("Save")), 15_000)));
-            assertEquals("Changing Activity capture must keep the same VPN active",
-                original, awaitPalladium(manager));
-            assertFalse("Changing Activity capture must preserve the block rule", connects(PERMITTED));
-            assertFalse("The blocked app must not reach the direct echo server", connects(DIRECT));
+            change.run();
+            assertEquals("Saving must keep the same VPN active", original, awaitPalladium(manager));
+            assertFalse("The fixture app must not reach the direct echo server", connects(DIRECT));
             finished.set(true);
-            assertFalse("Changing Activity capture must not give the blocked app a direct path",
+            assertFalse("Saving must not give the fixture app a direct path",
                 bypassed.get(5, TimeUnit.SECONDS));
             return original;
         } finally {
