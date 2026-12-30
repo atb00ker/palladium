@@ -20,7 +20,7 @@ tempfile.workspace = true
 nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "user", "fs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { workspace = true, features = ["event", "net"] }
+rustix = { workspace = true, features = ["event", "net", "time"] }
 sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]

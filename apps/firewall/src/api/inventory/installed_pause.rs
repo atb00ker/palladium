@@ -2,6 +2,7 @@
 mod files;
 mod live;
 mod peer;
+mod supervisor;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
-use rustix::process::{geteuid, getpid, getuid};
+use rustix::process::{Pid, geteuid, getpid, getuid};
 use serde_json::Value;
 
 use crate::api::inventory::installed_pause::files::{Lease, exact, identity, protected};
@@ -26,6 +27,9 @@ const EXE: &str = "/usr/local/libexec/palladium-firewalld-pause-state-tests";
 const TEST: &str = "api::inventory::installed_pause::installed_offline_pause_state";
 const LIVE_TEST: &str = "api::inventory::installed_pause::installed_live_pause_state";
 const TRIAL_TEST: &str = "api::inventory::installed_pause::installed_trial_rollback";
+const ACK_TEST: &str = "api::inventory::installed_pause::installed_rollback_ack";
+const ACK_DROP_IN: &str =
+    "/run/systemd/system/palladium-firewalld.service.d/pause-ack-state-fixture.conf";
 const DROP_IN: &str = "/run/systemd/system/palladium-firewalld.service.d/pause-state-fixture.conf";
 const LIVE_DROP_IN: &str =
     "/run/systemd/system/palladium-firewalld.service.d/pause-live-state-fixture.conf";
@@ -40,6 +44,7 @@ enum Mode {
     Offline,
     Live,
     Trial,
+    Acknowledgment,
 }
 
 fn refused(detail: &'static str) -> io::Error {
@@ -74,7 +79,7 @@ fn command(deadline: Instant, program: &str, args: &[&str]) -> io::Result<String
     String::from_utf8(output.stdout).map_err(|_| invalid("invalid fixture control output"))
 }
 
-fn preflight(mode: Mode, deadline: Instant) -> io::Result<()> {
+fn preflight(mode: Mode, main: Pid, deadline: Instant) -> io::Result<()> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(refused("fixture requires root"));
     }
@@ -85,6 +90,7 @@ fn preflight(mode: Mode, deadline: Instant) -> io::Result<()> {
         }
         Mode::Live => (LIVE_TEST, LIVE_DROP_IN),
         Mode::Trial => (TRIAL_TEST, TRIAL_DROP_IN),
+        Mode::Acknowledgment => (ACK_TEST, ACK_DROP_IN),
     };
     let devices = fs::read_dir("/sys/class/net")?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -115,7 +121,7 @@ fn preflight(mode: Mode, deadline: Instant) -> io::Result<()> {
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    let pid = getpid().as_raw_nonzero().get().to_string();
+    let pid = main.as_raw_nonzero().get().to_string();
     for (field, value) in [
         ("MainPID", pid.as_str()),
         ("DropInPaths", path),
@@ -198,7 +204,7 @@ impl Probe {
                 "installed fixture lease or boot changed during startup",
             ));
         }
-        if matches!(self.mode, Mode::Live | Mode::Trial) {
+        if self.mode != Mode::Offline {
             return self.verify_live(shared);
         }
         let mut connection = Connection::connect(deadline)?;
@@ -269,7 +275,8 @@ impl Probe {
 
 fn installed_probe(mode: Mode) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    preflight(mode, deadline).expect("verify disposable installed daemon fixture before startup");
+    preflight(mode, getpid(), deadline)
+        .expect("verify disposable installed daemon fixture before startup");
     let lease = Lease::open(mode).expect("prepare protected fixture lease before startup");
     let held = lease.current().expect("retain protected lease tuple");
     let boot = fs::read_to_string(BOOT).unwrap().trim().to_owned();
@@ -311,9 +318,7 @@ fn installed_live_pause_state() {
     .unwrap();
 }
 
-#[test]
-#[ignore = "requires a fresh installed firewalld research fixture and live stock Podman in a no-NIC QEMU guest"]
-fn installed_trial_rollback() {
+fn installed_trial(mode: Mode) {
     let options = crate::daemon::Options::default();
     let rules = options.firewall.rules;
     let unused = || {
@@ -325,11 +330,28 @@ fn installed_trial_rollback() {
         }
     };
     unused();
-    installed_probe(Mode::Trial);
+    installed_probe(mode);
     unused();
+}
+
+#[test]
+#[ignore = "requires a fresh installed firewalld research fixture and live stock Podman in a no-NIC QEMU guest"]
+fn installed_trial_rollback() {
+    installed_trial(Mode::Trial);
     writeln!(
         stdout().lock(),
         "PASS installed State rolled back the live container trial before its deadline on the same worker"
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires the isolated installed rollback acknowledgment fixture in a no-NIC QEMU guest"]
+fn installed_rollback_ack() {
+    installed_trial(Mode::Acknowledgment);
+    writeln!(
+        stdout().lock(),
+        "PASS installed State acknowledged rollback while the separate supervisor child held the exclusive lease"
     )
     .unwrap();
 }
