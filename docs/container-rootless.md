@@ -52,8 +52,10 @@ and its content digest.
    runtime identity before issuing its start permit.
 3. Start consumes the permit before it can return approval. The verifier
    checks the same immutable assignment and bundle and the current guard,
-   PID, cgroup and namespace identities. A subsequent restart needs an
-   explicit new arm after the previous instance has drained.
+   PID, cgroup and namespace identities. For Podman, both approval steps
+   check that Palladium's egress program is effective on the exact init
+   cgroup. A subsequent restart needs an explicit new arm after the
+   previous instance has drained.
 4. `disarm <owner-uid> <full-container-id>` removes unused permits. After
    stopping and removing the workload, use `retire <owner-uid>
    <full-container-id>` to detach the verified and drained guard, then stop
@@ -128,12 +130,14 @@ removing its socket. Disarm earlier permits before using the new broker.
 
 ## Shipping Status
 
-The standalone admission path has been exercised for one delegated owner with
-Podman/pasta, Podman/slirp4netns and Docker/RootlessKit, and for two independent
-Podman/pasta owners in one disposable Debian guest. Live helper replacement and
-startup ordering across reboot or upgrade still need acceptance coverage before
-distribution or default activation. A host supervisor must own configuration,
-recovery and admission for every managed runtime.
+Separate disposable Debian 13 guest runs verified opposite IPv4 and IPv6
+first-send policies for two independent owners with each of Podman/pasta,
+Podman/slirp4netns and Docker/RootlessKit. Generated Podman networking can
+still refuse a launch when it observes an unexpected task in the workload
+namespace. Live helper replacement and startup ordering across reboot or
+upgrade still need acceptance coverage before distribution or default
+activation. A host supervisor must own configuration, recovery and admission
+for every managed runtime.
 
 ## Disposable Guest Proof
 
