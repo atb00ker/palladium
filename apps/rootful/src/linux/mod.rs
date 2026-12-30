@@ -99,6 +99,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .last()
         .filter(|id| full_id(id))
         .ok_or(Error::Operation)?;
+    if args.len() == 2 && args[0] == "stage-restore" {
+        return restore::stage(id);
+    }
     let assignment = Assignment::open(id)?;
     let plan = &assignment.plan;
     let guard = plan.guard()?;
@@ -108,6 +111,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
             guard.install()?;
         }
         Operation::SealRestore => assignment.seal_restore(&guard)?,
+        Operation::EnrollRestore => assignment.enroll_restore()?,
         Operation::RestoreGuard => assignment.restore_guard(&guard)?,
         Operation::Arm => {
             let socket = plan.inspect()?;

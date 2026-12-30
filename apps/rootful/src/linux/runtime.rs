@@ -9,6 +9,7 @@ use crate::linux::{Engine, Error, Plan};
 pub(crate) enum Operation {
     Install,
     SealRestore,
+    EnrollRestore,
     RestoreGuard,
     Arm,
     Cancel,
@@ -119,6 +120,9 @@ impl Plan {
         if options == ["seal-restore"] {
             return Ok(Operation::SealRestore);
         }
+        if options == ["enroll-restore"] {
+            return Ok(Operation::EnrollRestore);
+        }
         if options == ["restore-guard"] {
             return Ok(Operation::RestoreGuard);
         }
@@ -179,6 +183,7 @@ mod tests {
         let plan = fixture(Engine::Docker);
         for (verb, operation) in [
             ("seal-restore", Operation::SealRestore),
+            ("enroll-restore", Operation::EnrollRestore),
             ("restore-guard", Operation::RestoreGuard),
         ] {
             let id = plan.container_id.as_str();

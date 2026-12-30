@@ -24,12 +24,18 @@ The launch mutex is the assignment file lock. The supervisor must serialize assi
 
 ## Experimental empty guard restore
 
-This opt-in Docker experiment restores a guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the same independently approved boot-local assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. Configured inventory has no trusted stopped target-to-full-ID binding exposed to this adapter. Both the original assignment and its reprovisioning therefore remain the supervisor's responsibility. The two commands leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
+This opt-in Docker experiment stages an explicitly enrolled assignment and restores an empty guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the independently approved assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. Configured inventory has no trusted stopped target-to-full-ID binding exposed to this adapter. The supervisor must establish that binding before approval. All commands leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
 
-- `seal-restore <full-id>` checks the stopped container, verifies the existing empty guard and writes an exclusive, durable intent to `/etc/palladium/rootful-restore/<full-id>.json`. Provision the directory as root with mode `0700`. The record is root-only with mode `0600`. It stores the complete binding, image ID, exact assignment digest and a digest of inspected metadata. The metadata includes the Docker engine ID, server version, cgroup and storage settings, custom runtime registration, container name and creation time, container and host configuration, and the bridge ID and settings. Live peer lists and engine counters are excluded. The file contains no container environment or command values. Interrupted sealing can leave a root-only `.pending` file. Inspect and remove that file only while the supervisor has inhibited starts.
-- `restore-guard <full-id>` requires the durable record and an exact match to the current assignment and stopped metadata. It calls the same kernel installer used by `install`, which refuses any preexisting pin directory, occupied parent or existing attachment. The adapter then verifies the empty attachment and rechecks the intent, assignment and stopped metadata before returning success. After a partial failure, keep starts inhibited and have the supervisor reconcile the actual pins, cgroup and attachment. The experiment leaves any created pins in place for reconciliation.
+Provision `/etc/palladium/rootful-restore` and `/run/palladium-rootful` as root with mode `0700`. The persistent files are root-owned with mode `0600`. The restore commands serialize per container ID on a separate persistent `<full-id>.lock` file. Keep that lock in place while any restore operation may run. Boot-local launch operations continue to lock the transient assignment inode.
 
-Use the following procedure only in a disposable guest with the existing rootful Docker runtime configuration, preloaded guard image with ID `1acc583eae14dc672aeab2274861c1283ed5a631556b4417169588d4328a7f7a`, `pd131` bridge, bpffs mount and installed egress object. Use a root shell in that guest. This fixture uses a synthetic approved target and a separate durable copy of the exact test assignment to simulate independent reprovisioning.
+- `seal-restore <full-id>` checks the stopped container, verifies the existing empty guard and writes an exclusive, durable intent to `/etc/palladium/rootful-restore/<full-id>.json`. The record stores the complete binding, image ID, exact assignment digest and a digest of inspected metadata. The metadata includes the Docker engine ID, server version, cgroup and storage settings, custom runtime registration, container name and creation time, container and host configuration, and the bridge ID and settings. The fingerprint excludes live peer lists and engine counters. The file contains no container environment or command values.
+- `enroll-restore <full-id>` checks the existing v1 seal against the exact locked assignment and current stopped Docker metadata, then publishes the raw assignment bytes to `/etc/palladium/rootful-restore/<full-id>.assignment`. It refuses to overwrite an existing enrollment.
+- `stage-restore <full-id>` requires the persistent assignment and a current v1 seal. With Docker available, it revalidates the stopped container and publishes the exact assignment bytes to `/run/palladium-rootful/<full-id>.json`. An idle existing assignment with identical bytes can be reused. A divergent file, a launch record or an interrupted staging file blocks staging.
+- `restore-guard <full-id>` requires the durable seal and an exact match to the current assignment and stopped metadata. It calls the same kernel installer used by `install`, which refuses any preexisting pin directory, occupied parent or existing attachment. The adapter then verifies the empty attachment and rechecks the intent, assignment and stopped metadata before returning success.
+
+The seal, enrollment and staged assignment are published exclusively after syncing the file, then the containing directory is synced. Interrupted publication can leave a root-only `.pending` file. If a command fails or the enrollment becomes stale, inhibit starts before reconciling persistent records, the boot-local assignment, and the actual pins, cgroup and attachment. The experiment leaves any created pins in place for reconciliation.
+
+Use the following procedure only in a disposable guest with the existing rootful Docker runtime configuration, preloaded guard image with ID `1acc583eae14dc672aeab2274861c1283ed5a631556b4417169588d4328a7f7a`, `pd131` bridge, bpffs mount and installed egress object. Use a root shell in that guest. This fixture uses a synthetic approved target.
 
 ```sh
 set -eu
@@ -45,7 +51,8 @@ systemctl start "$unit"
 id=$(docker create --pull=never --name "palladium-restore-$nonce" \
   --network=pd131 --ipc=private --cap-drop=ALL --security-opt=no-new-privileges \
   --cgroup-parent="$unit" --runtime=palladium "$image" /bin/true)
-python3 - "$id" "$image" "$nonce" > "$proof/assignment.json" <<'PY'
+umask 077
+python3 - "$id" "$image" "$nonce" > "/run/palladium-rootful/$id.json" <<'PY'
 import json
 import sys
 
@@ -54,17 +61,16 @@ print(json.dumps(dict(engine="docker", container_id=container, image_id=image,
     target=dict(kind="container", id="a" * 64), nonce=list(bytes.fromhex(nonce)),
     network="pd131", generation=1, rule=dict(mode="block", sites=[]))))
 PY
-chmod 600 "$proof/assignment.json"
 printf '%s\n' "$id" > "$proof/id"
 printf '%s\n' "$nonce" > "$proof/nonce"
 cat /proc/sys/kernel/random/boot_id > "$proof/boot-id"
-install -m600 "$proof/assignment.json" "/run/palladium-rootful/$id.json"
 "$runtime" install "$id"
 "$runtime" seal-restore "$id"
+"$runtime" enroll-restore "$id"
 systemctl reboot
 ```
 
-After the guest returns, use a root shell again and wait for the local Docker service. Pin state and the boot-local assignment should be absent. Recreate only the dedicated empty slice and the exact assignment before restoring.
+After the guest returns, use a root shell again and wait for the local Docker service. Pin state and the boot-local assignment should be absent. Recreate the dedicated empty slice, then stage the enrolled assignment before restoring.
 
 ```sh
 set -eu
@@ -75,9 +81,9 @@ nonce=$(cat "$proof/nonce")
 unit=palladium$nonce.slice
 assignment=/run/palladium-rootful/$id.json
 pins=/sys/fs/bpf/palladium/$nonce
-refuses_restore() {
-  if "$runtime" restore-guard "$id"; then
-    printf '%s\n' 'Expected restore to be refused' >&2
+refuses() {
+  if "$runtime" "$1" "$id"; then
+    printf 'Expected %s to be refused\n' "$1" >&2
     exit 1
   fi
 }
@@ -85,19 +91,24 @@ test "$(cat /proc/sys/kernel/random/boot_id)" != "$(cat "$proof/boot-id")"
 test "$(docker inspect --format '{{.State.Status}} {{.State.Pid}}' "$id")" = 'created 0'
 test ! -e "$assignment"
 test ! -e "$pins"
-refuses_restore
+refuses restore-guard
 install -d -m700 /run/palladium-rootful /sys/fs/bpf/palladium
 systemctl start "$unit"
-install -m600 "$proof/assignment.json" "$assignment"
-printf ' ' >> "$assignment"
-refuses_restore
+umask 077
+printf ' ' > "$assignment"
+refuses stage-restore
+test "$(cat "$assignment")" = ' '
 test ! -e "$pins"
-install -m600 "$proof/assignment.json" "$assignment"
+rm "$assignment"
+"$runtime" stage-restore "$id"
+"$runtime" stage-restore "$id"
+cmp "$assignment" "/etc/palladium/rootful-restore/$id.assignment"
+test ! -e "$pins"
 mkdir -m700 "$pins"
-refuses_restore
+refuses restore-guard
 rmdir "$pins"
 "$runtime" restore-guard "$id"
-refuses_restore
+refuses restore-guard
 cg=$(systemctl show "$unit" -p ControlGroup --value)
 bpftool -j cgroup show "/sys/fs/cgroup$cg"
 test "$(docker inspect --format '{{.State.Status}} {{.State.Pid}}' "$id")" = 'created 0'

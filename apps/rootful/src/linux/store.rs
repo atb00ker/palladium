@@ -2,14 +2,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{
+    AtFlags, CWD, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with, statat,
+};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::linux::{Error, Plan, full_id};
 
-const ROOT: &str = "/run/palladium-rootful";
-const MAX_ASSIGNMENT: u64 = 64 * 1024;
+pub(super) const ROOT: &str = "/run/palladium-rootful";
+pub(super) const MAX_ASSIGNMENT: u64 = 64 * 1024;
 const MAX_TICKET: u64 = 2048;
 const WINDOW_SECONDS: u64 = 120;
 
@@ -31,6 +34,124 @@ pub(crate) fn read(file: &File, max: u64) -> Result<Vec<u8>, Error> {
         return Err(Error::Approval);
     }
     Ok(bytes)
+}
+
+pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+pub(super) struct RestoreDirectory {
+    path: String,
+    file: File,
+}
+
+#[cfg(test)]
+fn restore_owner() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[cfg(not(test))]
+fn restore_owner() -> u32 {
+    0
+}
+
+impl RestoreDirectory {
+    pub(super) fn open(path: &str) -> Result<Self, Error> {
+        let file = open(path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        let meta = file.metadata()?;
+        if meta.uid() != restore_owner() || meta.mode() & 0o7777 != 0o700 {
+            return Err(Error::Restore);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), Error> {
+        let current = Self::open(&self.path)?;
+        if identity(&current.file)? != identity(&self.file)? {
+            return Err(Error::Restore);
+        }
+        Ok(())
+    }
+
+    pub(super) fn private(&self, name: &str, flags: OFlags) -> Result<File, Error> {
+        self.recheck()?;
+        let file = File::from(
+            openat2(
+                &self.file,
+                name,
+                flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::from_raw_mode(if flags.contains(OFlags::CREATE) {
+                    0o600
+                } else {
+                    0
+                }),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|_| Error::Restore)?,
+        );
+        let meta = file.metadata()?;
+        if meta.uid() != restore_owner()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+            || !meta.is_file()
+        {
+            return Err(Error::Restore);
+        }
+        Ok(file)
+    }
+
+    pub(super) fn absent(&self, name: &str) -> Result<bool, Error> {
+        self.recheck()?;
+        match statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(false),
+            Err(Errno::NOENT) => Ok(true),
+            Err(_) => Err(Error::Restore),
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        before_rename: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !self.absent(name)? {
+            return Err(Error::Restore);
+        }
+        let pending = format!(".{name}.pending");
+        let mut file = self.private(&pending, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
+        file.try_lock().map_err(|_| Error::Restore)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        before_rename()?;
+        self.recheck()?;
+        renameat_with(
+            &self.file,
+            &*pending,
+            &self.file,
+            name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| Error::Restore)?;
+        self.file.sync_all()?;
+        let current = self.private(name, OFlags::RDONLY)?;
+        if identity(&current)? != identity(&file)? || read(&current, bytes.len() as u64)? != bytes {
+            return Err(Error::Restore);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn parse_assignment(id: &str, bytes: &[u8]) -> Result<(Plan, [u8; 32]), Error> {
+    let plan: Plan = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+    if plan.container_id != id || !full_id(&plan.image_id) {
+        return Err(Error::Approval);
+    }
+    Ok((plan, Sha256::digest(bytes).into()))
 }
 
 fn private(path: &str) -> Result<File, Error> {
@@ -84,15 +205,8 @@ impl Assignment {
         let lock = private(&format!("{ROOT}/{id}.json"))?;
         lock.try_lock().map_err(|_| Error::Approval)?;
         let bytes = read(&lock, MAX_ASSIGNMENT)?;
-        let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
-        if plan.container_id != id || !full_id(&plan.image_id) {
-            return Err(Error::Approval);
-        }
-        Ok(Self {
-            lock,
-            digest: Sha256::digest(bytes).into(),
-            plan,
-        })
+        let (plan, digest) = parse_assignment(id, &bytes)?;
+        Ok(Self { lock, digest, plan })
     }
 
     fn check_directory() -> Result<(), Error> {
@@ -108,15 +222,18 @@ impl Assignment {
     }
 
     pub(crate) fn recheck(&self) -> Result<(), Error> {
+        self.bytes().map(|_| ())
+    }
+
+    pub(super) fn bytes(&self) -> Result<Vec<u8>, Error> {
         Self::check_directory()?;
         let file = private(&self.path("json"))?;
-        let current = file.metadata()?;
-        let locked = self.lock.metadata()?;
-        let digest: [u8; 32] = Sha256::digest(read(&file, MAX_ASSIGNMENT)?).into();
-        if (current.dev(), current.ino()) != (locked.dev(), locked.ino()) || digest != self.digest {
+        let bytes = read(&file, MAX_ASSIGNMENT)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if identity(&file)? != identity(&self.lock)? || digest != self.digest {
             return Err(Error::Approval);
         }
-        Ok(())
+        Ok(bytes)
     }
 
     pub(crate) fn cancel(&self) -> Result<(), Error> {
