@@ -247,6 +247,18 @@ member must still fail admission. Prove create and start with the same
 exact namespace and attached guard, and repeat the two-owner first-packet
 and denied-member controls.
 
+A separate Podman 5.4.2 experiment supplied the namespace through
+`--network=ns:<path>`. The short-lived creator exited before OCI create.
+The stopped workload and OCI spec named the same path. The runtime view
+and paused init matched the namespace handle held by root. A separately
+supervised pasta helper owned the namespace TAP with port forwarding
+disabled. The isolated receiver observed IPv4 and IPv6 TCP and UDP, and
+the paths disappeared
+when the helper exited. The fixture used a diagnostic runtime. Before
+Palladium can admit this network mode, it needs an owner-bound reservation
+and proof that the same namespace, helper, init and guard still match at
+both OCI phases.
+
 Review the coverage of the verifier's process-leader scan separately.
 It reads `/proc/<pid>/ns/net`. Threads in a process can belong to
 different network namespaces, so the review needs to consider the
