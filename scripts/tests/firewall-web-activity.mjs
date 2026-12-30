@@ -740,6 +740,10 @@ const ruleAdmin = {
   permissions: [...rulesAccess.permissions, "policy.manage", "destinations.read"],
   operations: [...rulesAccess.operations, "validate", "apply", "remove", "confirm", "rollback"],
 };
+const switchAccess = {
+  permissions: [...rulesAccess.permissions, "policy.manage"],
+  operations: [...rulesAccess.operations, "switch", "confirm", "rollback"],
+};
 const ruleTarget = { kind: "application", id: "/usr/bin/browser" };
 const trial = { revision: "pending:original", deadline: "2032-01-02T03:04:05Z", effective: true };
 const rulesPage = (id, fields = {}, stamp = rulesStatus) => ({
@@ -784,6 +788,204 @@ async function ruleBrowser({ api, state, capabilities = ruleAdmin, role = "admin
     posts: () => ui.requests.filter((item) => item.options.method === "POST"),
   };
 }
+
+test("tries either firewall power state and resolves the daemon's exact switch receipt", async () => {
+  for (const [on, resolution] of [
+    [false, "confirm"],
+    [true, "rollback"],
+  ]) {
+    const previous = { ...rulesStatus, on: !on };
+    const state = { status: previous };
+    const effective = resolution === "confirm";
+    const receipt = { ...trial, effective, revision: "status:switch" };
+    const ui = await ruleBrowser({
+      state,
+      capabilities: switchAccess,
+      api(path) {
+        if (path === "firewall/switch") {
+          state.status = {
+            ...previous,
+            on,
+            enforcing: effective,
+            status_revision: receipt.revision,
+            reason: "confirmation_pending",
+            pending: { ...receipt, confirmable: effective },
+          };
+          return {
+            rules_revision: previous.rules_revision,
+            status_revision: receipt.revision,
+            pending: receipt,
+          };
+        }
+        assert.equal(path, `firewall/${resolution}`);
+        state.status = {
+          ...previous,
+          on: resolution === "confirm" ? on : previous.on,
+          rules_revision: "rules:resolved",
+          status_revision: "status:resolved",
+        };
+        return {
+          rules_revision: state.status.rules_revision,
+          status_revision: state.status.status_revision,
+        };
+      },
+    });
+    const button = ui.element("switch-firewall");
+    assert.equal(button.hidden, false);
+    assert.equal(button.textContent, `Try Turning Firewall ${on ? "On" : "Off"}`);
+    assert.equal(ui.posts().length, 0);
+    button.emit("click");
+    button.emit("click");
+    await setImmediate();
+    const [post] = ui.posts();
+    assert.equal(ui.posts().length, 1);
+    assert.equal(post.path, "firewall/switch");
+    assert.deepEqual(post.body, { op: "switch", on, expected_revision: "rules:1" });
+    const preflight = ui.requests.slice(ui.requests.indexOf(post) - 2, ui.requests.indexOf(post));
+    assert.deepEqual(
+      preflight.map(({ path }) => path),
+      ["auth/session", "firewall/status"]
+    );
+    assert.equal(preflight[1].options.headers["X-Palladium-Refresh"], "1");
+    assert.equal(button.hidden, true);
+    assert.equal(ui.element("rules-trial-actions").hidden, false);
+    assert.equal(ui.element("rules-deadline").dateTime, receipt.deadline);
+    assert.equal(ui.element("confirm-rule").disabled, !effective);
+    if (!effective) ui.element("confirm-rule").emit("click");
+    ui.element(`${resolution}-rule`).emit("click");
+    await setImmediate();
+    assert.equal(ui.posts().length, 2);
+    assert.deepEqual(ui.posts()[1].body, { op: resolution, pending_revision: receipt.revision });
+    assert.ok(
+      ui.posts().every(({ options }) => options.headers["X-Palladium-CSRF"] === "test-csrf")
+    );
+    assert.equal(
+      ui.element("rule-notice").textContent,
+      effective ? "Firewall turned off." : "Firewall trial rolled back."
+    );
+  }
+});
+
+test("withholds the firewall switch without authorization or an idle coherent Rules view", async () => {
+  const pending = { ...rulesStatus, pending: { ...trial, confirmable: true } };
+  for (const setup of [
+    { role: "reader" },
+    { capabilities: { ...switchAccess, permissions: rulesAccess.permissions } },
+    { capabilities: { ...switchAccess, operations: ["rules", "status", "switch", "confirm"] } },
+    { state: { status: pending } },
+    { state: { status: { ...rulesStatus, on: "on" } } },
+    { state: { status: rulesStatus, row: { pending: true } } },
+    {
+      state: {
+        status: rulesStatus,
+        page: rulesPage(
+          ruleTarget.id,
+          { pending: false },
+          { ...rulesStatus, status_revision: "status:other" }
+        ),
+      },
+    },
+  ]) {
+    const ui = await ruleBrowser({
+      capabilities: switchAccess,
+      state: { status: rulesStatus },
+      ...setup,
+      api: (path) => assert.fail(path),
+    });
+    assert.equal(ui.element("switch-firewall").hidden, true);
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    ui.element("switch-firewall").emit("click");
+    ui.element("confirm-rule").emit("click");
+    ui.element("rollback-rule").emit("click");
+    await setImmediate();
+    assert.equal(ui.posts().length, 0);
+  }
+});
+
+test("drops stale and offline firewall switches without retrying a write", async () => {
+  for (const stage of [
+    "stale before POST",
+    "other trial before POST",
+    "stale POST",
+    "offline POST",
+  ]) {
+    const state = { status: rulesStatus };
+    let finish;
+    const ui = await ruleBrowser({
+      state,
+      capabilities: switchAccess,
+      api(path) {
+        assert.equal(path, "firewall/switch");
+        if (stage === "offline POST")
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        assert.equal(stage, "stale POST");
+        state.status = {
+          ...rulesStatus,
+          rules_revision: "rules:other",
+          status_revision: "status:other",
+        };
+        return { http: 409, error: { code: "stale_revision" } };
+      },
+    });
+    if (stage === "stale before POST")
+      state.status = { ...rulesStatus, status_revision: "status:stale" };
+    if (stage === "other trial before POST")
+      state.status = { ...rulesStatus, pending: { ...trial, confirmable: true } };
+    ui.element("switch-firewall").emit("click");
+    await setImmediate();
+    if (stage === "offline POST") {
+      ui.window.emit("offline");
+      assert.equal(ui.posts()[0].options.signal.aborted, true);
+      finish({
+        rules_revision: "rules:1",
+        status_revision: "status:offline",
+        pending: { ...trial, revision: "status:offline" },
+      });
+      await setImmediate();
+      assert.equal(ui.element("switch-firewall").hidden, true);
+    }
+    assert.deepEqual(
+      ui.posts().map(({ path }) => path),
+      stage.endsWith("before POST") ? [] : ["firewall/switch"]
+    );
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    assert.equal(ui.element("rules-deadline").textContent, "");
+  }
+});
+
+test("won't adopt a mismatched firewall switch receipt or status", async () => {
+  for (const mismatch of ["receipt", "power state"]) {
+    const state = { status: rulesStatus };
+    const ui = await ruleBrowser({
+      state,
+      capabilities: switchAccess,
+      api(path) {
+        assert.equal(path, "firewall/switch");
+        const receipt = { ...trial, revision: "status:switch" };
+        state.status = {
+          ...rulesStatus,
+          on: mismatch === "power state",
+          status_revision: receipt.revision,
+          pending: { ...receipt, confirmable: true },
+        };
+        return {
+          rules_revision: "rules:1",
+          status_revision: receipt.revision,
+          pending: mismatch === "receipt" ? { ...receipt, revision: "status:other" } : receipt,
+        };
+      },
+    });
+    ui.element("switch-firewall").emit("click");
+    await setImmediate();
+    assert.equal(ui.element("switch-firewall").hidden, true);
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    ui.element("confirm-rule").emit("click");
+    ui.element("rollback-rule").emit("click");
+    assert.equal(ui.posts().length, 1);
+  }
+});
 
 test("previews and tries the exact new application ID on both supported policy versions", async () => {
   for (const [version, id] of [
