@@ -493,6 +493,72 @@ fn stopped_verification_requires_exact_target_id_and_unambiguous_binding() {
 }
 
 #[test]
+fn rootful_podman_projection_requires_explicit_stopped_inspection() {
+    let id = "a".repeat(64);
+    let mut setup = entry();
+    setup["runtime"] = json!("podman");
+    setup["owner_uid"] = json!(0);
+    setup["socket"] = json!("/run/podman/podman.sock");
+    let instance = &config(setup).instances[0];
+    let target = instance
+        .target_id(instance.bindings[0].target_key())
+        .unwrap();
+    for (status, pid, reason) in [
+        ("paused", 42, "repair_binding"),
+        ("dead", 0, "repair_binding"),
+        ("restarting", 42, "repair_binding"),
+        ("removing", 0, "repair_binding"),
+        ("created", 42, "repair_binding"),
+        ("exited", 42, "repair_binding"),
+        ("created", 0, "container_stopped"),
+        ("exited", 0, "container_stopped"),
+        ("stopped", 0, "container_stopped"),
+        ("configured", 0, "container_stopped"),
+        ("running", 42, "first_packet_unverified"),
+    ] {
+        let mut record = inspect(&id);
+        record["State"]["Status"] = json!(status);
+        record["State"]["Pid"] = json!(pid);
+        let observed = [row(record)];
+        let workloads = instance.reconcile(Some(&observed), 0).unwrap();
+        assert_eq!(
+            workloads.len(),
+            1,
+            "duplicate row for {status} with PID {pid}"
+        );
+        let workload = &workloads[0];
+        let running = reason == "first_packet_unverified";
+        assert_eq!(workload.target.id, target);
+        assert_eq!(workload.reason, reason, "{status} with PID {pid}");
+        assert_eq!(workload.incarnation.is_some(), running);
+        assert_eq!(
+            workload.coverage,
+            if running { "unsupported" } else { "offline" }
+        );
+        assert_eq!(
+            instance.verifies_stopped(&target, &id, &observed).unwrap(),
+            reason == "container_stopped"
+        );
+    }
+
+    let mut sibling = inspect(&"b".repeat(64));
+    sibling["State"]["Status"] = json!("paused");
+    let workloads = instance.reconcile(Some(&[row(sibling)]), 0).unwrap();
+    assert_eq!(workloads.len(), 2);
+    assert_eq!(workloads[0].target.id, target);
+    assert_eq!(workloads[0].reason, "missing_container");
+    assert_eq!(workloads[1].reason, "unbound");
+    assert_ne!(workloads[1].target.id, target);
+    assert!(workloads.iter().all(|row| row.incarnation.is_none()));
+
+    let offline = instance.reconcile(None, 0).unwrap();
+    assert_eq!(offline.len(), 1);
+    assert_eq!(offline[0].target.id, target);
+    assert_eq!(offline[0].reason, "runtime_offline");
+    assert!(offline[0].incarnation.is_none());
+}
+
+#[test]
 fn stopped_verification_rejects_rewritten_socket_spelling() {
     let original = config(entry()).instances.remove(0);
     let mut rewritten = original.clone();

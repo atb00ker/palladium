@@ -202,10 +202,12 @@ impl Reconcile for Instance {
             .transpose()?;
         let reason = if !bound {
             "unbound"
-        } else if !row.running {
+        } else if row.running {
+            "first_packet_unverified"
+        } else if row.stopped {
             "container_stopped"
         } else {
-            "first_packet_unverified"
+            "repair_binding"
         };
         self.workload(key, &row.display_name, incarnation, reason)
     }
