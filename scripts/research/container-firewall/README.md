@@ -222,6 +222,14 @@ fresh guest with the same empty-owner setup. The fixture checks the stopped
 binding and requires silent refusal for a different listener PID, GID,
 opaque target or full container ID. Both reservation samples must be empty.
 
+To observe the ordinary watcher, use `--case inventory-watch` in a fresh
+guest with the same held namespace, direct listener and stopped workload.
+The driver starts the installed `palladium-inventory --watch` and terminates
+it on the first report from its initial authoritative refresh. It records
+the endpoint outcome and samples the pinned listener and reservation before
+the refresh and after that report. The initial result describes a cold
+watcher cycle. An unchanged later revision does not produce a watch report.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
