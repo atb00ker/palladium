@@ -71,6 +71,20 @@ services off. After enabling the firewall and rebooting, enforcement
 resumed with Web access off. Enabling Web opened the loopback listener,
 and disabling Web left local enforcement active.
 
+In a disposable Debian QEMU guest with only loopback and the helper
+dependencies installed, verify rules-only backup and restore, helper
+package replacement and removal of the active services:
+
+```sh
+sudo python3 scripts/tests/firewall-headless-package.py --disposable-guest OLD_HELPER.deb REPLACEMENT_HELPER.deb
+```
+
+The helper builds from [PR #188](https://github.com/atb00ker/palladium/pull/188)
+and [PR #193](https://github.com/atb00ker/palladium/pull/193) have the same
+package version. This pair checks replacement across builds. The fixture
+checks the confirmed rules after a service restart and verifies that helper
+removal leaves the unrelated nftables table in place.
+
 ## HTTPS and a Base Path
 
 For an explicit HTTPS listener, install a certificate chain and its private
