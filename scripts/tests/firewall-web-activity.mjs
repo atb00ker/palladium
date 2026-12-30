@@ -160,6 +160,7 @@ function web({
     window,
     fetch,
     AbortController,
+    AbortSignal,
     Blob,
     BroadcastChannel,
     TextEncoder,
@@ -2070,6 +2071,102 @@ test("ignores a late Rules reply after disconnect or session replacement", async
     assert.equal(ui.element("rules").hidden, true);
     assert.equal(ui.element("sign-in").hidden, false);
   }
+});
+
+test("canceling Web shutdown leaves the session and retained Activity open", async () => {
+  const ui = web({ role: "administrator", api: () => page([connection("saved")]) });
+  await setImmediate();
+  ui.open();
+  await setImmediate();
+  ui.element("disable").emit("click");
+  assert.equal(ui.element("shutdown").open, true);
+  ui.element("cancel").emit("click");
+  assert.equal(ui.element("shutdown").open, false);
+  assert.equal(ui.element("device").hidden, false);
+  assert.match(ui.rows(), /saved/);
+  assert.equal(
+    ui.requests.some(({ path }) => path === "auth/disable"),
+    false
+  );
+});
+
+test("clears authorized data while verifying Web shutdown and handles the exact reply", async () => {
+  for (const [result, message, signedOut] of [
+    [{ disabled: true, rollback_checked: true }, /Manage the firewall locally/, true],
+    [{ disabled: true, rollback_checked: false }, /trial will expire/, true],
+    [{ disabled: true }, /Could not verify shutdown/, false],
+    [{ http: 503, error: { code: "firewall_unavailable" } }, /local firewall service/, false],
+    [null, /Could not verify shutdown/, false],
+  ]) {
+    let finish;
+    const ui = web({
+      role: "administrator",
+      api: (path) => {
+        if (path === "firewall/activity") return page([connection("saved")]);
+        assert.equal(path, "auth/disable");
+        return new Promise((resolve, reject) => {
+          finish = () => (result ? resolve(result) : reject(new Error("Offline")));
+        });
+      },
+    });
+    await setImmediate();
+    ui.open();
+    await setImmediate();
+    assert.match(ui.rows(), /saved/);
+    ui.element("disable").emit("click");
+    ui.element("confirm").emit("click");
+    ui.element("confirm").emit("click");
+    assert.equal(ui.element("device").hidden, true);
+    assert.equal(ui.element("sign-in").hidden, true);
+    assert.doesNotMatch(ui.rows(), /saved/);
+    const changes = ui.requests.filter(({ path }) => path === "auth/disable");
+    assert.equal(changes.length, 1);
+    assert.deepEqual(changes[0].body, { confirm: true });
+    assert.equal(changes[0].options.headers["X-Palladium-CSRF"], "test-csrf");
+    assert.ok(changes[0].options.signal instanceof AbortSignal);
+    finish();
+    await setImmediate();
+    assert.match(ui.element("message").textContent, message);
+    assert.equal(ui.element("device").hidden, true);
+    assert.equal(ui.element("sign-in").hidden, signedOut);
+    assert.doesNotMatch(ui.rows(), /saved/);
+  }
+});
+
+test("ignores a shutdown reply after a fresh sign-in", async () => {
+  let credentials = { csrf: "old-session", role: "administrator" };
+  let finish;
+  let channel;
+  const ui = web({
+    auth: () => credentials,
+    BroadcastChannel: class {
+      constructor() {
+        channel = this;
+      }
+
+      postMessage() {}
+    },
+    api: (path) => {
+      if (path === "auth/login") return credentials;
+      assert.equal(path, "auth/disable");
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  });
+  await setImmediate();
+  ui.element("disable").emit("click");
+  ui.element("confirm").emit("click");
+  channel.onmessage();
+  assert.equal(ui.element("sign-in").hidden, false);
+  credentials = { csrf: "new-session", role: "administrator" };
+  ui.element("login").querySelector = () => ({ disabled: false });
+  ui.element("login").emit("submit");
+  await setImmediate();
+  finish({ disabled: true, rollback_checked: true });
+  await setImmediate();
+  assert.equal(ui.element("device").hidden, false);
+  assert.equal(ui.element("status").textContent, "Firewall On");
 });
 
 test("uses the advertised Activity grant and suppresses destinations for readers", async () => {
