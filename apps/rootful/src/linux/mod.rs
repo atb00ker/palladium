@@ -104,11 +104,17 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .last()
         .filter(|id| full_id(id))
         .ok_or(Error::Operation)?;
-    if args.len() == 2 && args[0] == "attempt-status" {
-        return restore::status::report(id);
+    if args.len() == 3 && args[0] == "podman-install-guard" {
+        return restore::podman::install(id, &args[1]);
     }
-    if args.len() == 2 && args[0] == "stage-restore" {
-        return restore::stage(id);
+    if args.len() == 2 {
+        match args[0].as_str() {
+            "attempt-status" => return restore::status::report(id),
+            "stage-restore" => return restore::stage(id),
+            "podman-snapshot" => return restore::podman::snapshot(id),
+            "podman-preflight" => return restore::podman::preflight(id),
+            _ => {}
+        }
     }
     let assignment = Assignment::open(id)?;
     let plan = &assignment.plan;
@@ -119,6 +125,14 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         Operation::Install | Operation::Arm | Operation::Cancel | Operation::Retire
     ) {
         assignment.require_no_attempt()?;
+    }
+    if plan.engine == Engine::Podman
+        && matches!(
+            operation,
+            Operation::Install | Operation::Arm | Operation::Create | Operation::Start
+        )
+    {
+        assignment.authorize(None)?;
     }
     match operation {
         Operation::Install => {

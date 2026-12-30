@@ -75,12 +75,7 @@ impl Pending {
         if directory.absent(&marker)? {
             return Ok(None);
         }
-        let lock = directory.private(&format!("{id}.lock"), OFlags::RDONLY)?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => Error::Pending,
-            std::fs::TryLockError::Error(_) => Error::Restore,
-        })?;
-        let store = IntentStore::from_locked(directory, id, lock)?;
+        let store = IntentStore::existing(directory, id)?;
         // Never take the attempt lock. The callback checks that lock for liveness.
         let file = store.completed(&marker)?;
         let bytes = store::read(&file, MAX_RECORD)?;

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::linux::restore::record::Record;
 use crate::linux::restore::{DIRECTORY, MAX_INTENT};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
-use crate::linux::{Engine, Error};
+use crate::linux::{Engine, Error, Plan};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +50,27 @@ fn approval(directory: &RestoreDirectory, id: &str, record: &Record) -> Result<[
     Ok(digest.finalize().into())
 }
 
+fn authorize_subject(
+    directory: Option<&RestoreDirectory>,
+    plan: &Plan,
+    assignment: (u64, u64),
+    lease: Option<Lease>,
+) -> Result<(), Error> {
+    if plan.instance.is_some() != lease.is_some()
+        || (plan.engine != Engine::Docker && lease.is_some())
+    {
+        return Err(Error::Approval);
+    }
+    let Some(directory) = directory else {
+        return if lease.is_none() {
+            Ok(())
+        } else {
+            Err(Error::Approval)
+        };
+    };
+    authorize(directory, &plan.container_id, assignment, lease)
+}
+
 fn authorize(
     directory: &RestoreDirectory,
     id: &str,
@@ -62,7 +83,11 @@ fn authorize(
         return Err(Error::Approval);
     }
     let Some(lease) = lease else {
-        if !directory.absent(&enrollment)? || !directory.absent(&name)? {
+        if !directory.absent(&enrollment)?
+            || !directory.absent(&name)?
+            || !directory.absent(&format!("{id}.podman"))?
+            || !directory.absent(&format!(".{id}.podman.pending"))?
+        {
             return Err(Error::Approval);
         }
         return Ok(());
@@ -101,24 +126,12 @@ impl Assignment {
     }
 
     pub(crate) fn authorize(&self, lease: Option<Lease>) -> Result<(), Error> {
-        if self.plan.engine != Engine::Docker {
-            return if lease.is_none() {
-                Ok(())
-            } else {
-                Err(Error::Approval)
-            };
-        }
-        if self.plan.instance.is_some() && lease.is_none() {
-            return Err(Error::Approval);
-        }
-        let Some(directory) = restore_directory()? else {
-            return if lease.is_none() {
-                Ok(())
-            } else {
-                Err(Error::Approval)
-            };
-        };
-        authorize(&directory, &self.plan.container_id, self.identity()?, lease)
+        authorize_subject(
+            restore_directory()?.as_ref(),
+            &self.plan,
+            self.identity()?,
+            lease,
+        )
     }
 }
 
@@ -285,5 +298,48 @@ mod tests {
             assert!(directory.absent(&marker(&id)).unwrap());
             std::fs::write(&path, original).unwrap();
         }
+    }
+
+    #[test]
+    fn durable_records_prevent_downgrade_to_ordinary_launch() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        let mut plan = fixture(Engine::Podman);
+        plan.instance = None;
+        let ordinary = || authorize_subject(Some(&directory), &plan, (1, 2), None);
+        for name in [
+            format!("{id}.assignment"),
+            format!(".{id}.assignment.pending"),
+            format!("{id}.podman"),
+            format!(".{id}.podman.pending"),
+            marker(&id),
+        ] {
+            ordinary().unwrap();
+            directory.publish(&name, b"legacy", || Ok(())).unwrap();
+            assert!(ordinary().is_err());
+            std::fs::remove_file(temp.0.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn podman_observations_cannot_arm_a_launch() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let mut plan = fixture(Engine::Podman);
+        plan.instance = Some("podman-main".into());
+        assert!(authorize_subject(None, &plan, (1, 2), None).is_err());
+        assert!(authorize_subject(Some(&directory), &plan, (1, 2), None).is_err());
+        plan.instance = None;
+        authorize_subject(None, &plan, (1, 2), None).unwrap();
+        authorize_subject(Some(&directory), &plan, (1, 2), None).unwrap();
+        let id = &plan.container_id;
+        enroll(&directory, id);
+        let attempt = Attempt::begin(&directory, id, (1, 2), &record(&directory, id)).unwrap();
+        let launch =
+            |plan: &Plan| authorize_subject(Some(&directory), plan, (1, 2), Some(attempt.lease));
+        launch(&fixture(Engine::Docker)).unwrap();
+        assert!(launch(&plan).is_err());
+        assert!(launch(&fixture(Engine::Podman)).is_err());
     }
 }
