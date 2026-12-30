@@ -29,6 +29,12 @@ The web command creates the activation marker required by
 the first time. Open `http://127.0.0.1:24817/` on the machine, or use SSH
 forwarding from your workstation.
 
+The command creates a missing `/etc/palladium` as `root:root` with mode
+`0711` and a missing `/var/lib/palladium-web` as `root:palladium-web` with
+mode `0710`. If enablement reports a blocked directory, check the service
+account's search permission on that directory and its ancestors. Existing
+parent permissions are managed by the host administrator.
+
 ```sh
 ssh -N -L 24817:127.0.0.1:24817 administrator@managed-host
 ```

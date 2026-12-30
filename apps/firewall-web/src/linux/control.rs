@@ -1,12 +1,16 @@
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nix::unistd::{Group, User};
 use palladium_firewall::contract::v2::Grant;
-use rustix::fs::{CWD, FlockOperation, Mode, OFlags, ResolveFlags, flock, openat2};
+use rustix::fd::AsFd;
+use rustix::fs::{CWD, FlockOperation, Mode, OFlags, ResolveFlags, flock, mkdirat, openat2};
+use rustix::io::Errno;
+use rustix::process::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -15,6 +19,7 @@ use crate::linux::credentials::{Credentials, Role};
 
 const SERVICE: &str = "palladium-firewall-web.service";
 const ACCOUNT: &str = "palladium-web";
+const CONFIG_DIRECTORY: &str = "/etc/palladium";
 const GRANTS: &str = "/etc/palladium/firewall-grants.json";
 const MAX_GRANTS_BYTES: u64 = 64 * 1024;
 const MAX_PRINCIPALS: usize = 128;
@@ -60,18 +65,15 @@ pub fn command(words: &[&str]) -> Result<(), String> {
         ["enable" | "disable" | "recover"] | ["grant-reader" | "revoke-reader", _] => {}
         _ => return Err("Usage: palladium-firewall-web enable|status|disable|recover|grant-reader <name>|revoke-reader <name>".into()),
     }
-    let _lock = lock_configuration().map_err(|error| error.to_string())?;
+    let _lock = lock_configuration()
+        .map_err(|error| format!("Cannot lock Web configuration in {CONFIG_DIRECTORY}: {error}"))?;
     if words == ["disable"] {
         super::disable_gate().map_err(|error| error.to_string())?;
         return systemctl(&["disable", "--now", SERVICE]);
     }
-    let (_, gid) = account()?;
+    let (uid, gid) = account()?;
     match words {
-        ["enable"] => enable(gid),
-        ["recover"] => {
-            issue("admin", Role::Administrator, gid).map_err(|error| error.to_string())?;
-            enable(gid)
-        }
+        ["enable" | "recover"] => enable(uid, gid, words == ["recover"]),
         ["grant-reader", id] => issue(id, Role::Reader, gid).map_err(|error| error.to_string()),
         ["revoke-reader", id] => {
             let mut store = read_credentials().map_err(|error| error.to_string())?;
@@ -84,32 +86,20 @@ pub fn command(words: &[&str]) -> Result<(), String> {
     }
 }
 
-fn enable(gid: u32) -> Result<(), String> {
+fn enable(uid: u32, gid: u32, recover: bool) -> Result<(), String> {
+    require_traversal(Path::new(CONFIG_DIRECTORY), uid, gid)?;
     let config = Config::load()?;
     config.tls_acceptor()?;
-    let (uid, _) = account()?;
     let directory = Path::new(GATE).parent().expect("fixed gate directory");
-    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    for path in [
-        directory,
-        directory.parent().expect("fixed state directory"),
-    ] {
-        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-        if !metadata.is_dir() || metadata.uid() != 0 {
-            return Err("The web activation directory must belong to root.".into());
-        }
-    }
-    let directory_handle = fs::File::open(directory).map_err(|error| error.to_string())?;
-    rustix::fs::fchown(
-        &directory_handle,
-        None,
-        Some(rustix::process::Gid::from_raw(gid)),
-    )
-    .map_err(|error| error.to_string())?;
-    directory_handle
-        .set_permissions(fs::Permissions::from_mode(0o770))
-        .map_err(|error| error.to_string())?;
+    let state_path = directory.parent().expect("fixed state directory");
+    let state = ensure_parent(state_path, Uid::ROOT, Gid::from_raw(gid), 0o710)
+        .map_err(|error| format!("Cannot prepare {}: {error}", state_path.display()))?;
+    require_traversal(state_path, uid, gid)?;
+    prepare_gate(&state, directory, gid).map_err(|error| error.to_string())?;
 
+    if recover {
+        issue("admin", Role::Administrator, gid).map_err(|error| error.to_string())?;
+    }
     register_grants(uid)?;
     if !read_credentials()
         .map_err(|error| error.to_string())?
@@ -187,17 +177,10 @@ fn encode_grants(config: &FileGrants) -> Result<Vec<u8>, String> {
 }
 
 fn lock_configuration() -> io::Result<fs::File> {
-    let directory = Path::new("/etc/palladium");
-    fs::create_dir_all(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return Err(io::Error::other(
-            "The configuration directory must be writable only by root.",
-        ));
-    }
+    let directory = ensure_parent(Path::new(CONFIG_DIRECTORY), Uid::ROOT, Gid::ROOT, 0o711)?;
     let file = fs::File::from(openat2(
-        CWD,
-        directory.join(".firewall-web.lock"),
+        &directory,
+        ".firewall-web.lock",
         OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::RUSR | Mode::WUSR,
         ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
@@ -210,6 +193,82 @@ fn lock_configuration() -> io::Result<fs::File> {
     }
     flock(&file, FlockOperation::LockExclusive)?;
     Ok(file)
+}
+
+fn open_directory(base: impl AsFd, path: &Path) -> io::Result<fs::File> {
+    Ok(openat2(
+        base,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )?
+    .into())
+}
+
+fn protect_parent(directory: &fs::File, owner: Uid) -> io::Result<()> {
+    let metadata = directory.metadata()?;
+    if metadata.uid() != owner.as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "The web parent directory must be owned and writable only by root.",
+        ));
+    }
+    Ok(())
+}
+
+fn create_directory(base: &fs::File, name: &Path) -> io::Result<(fs::File, bool)> {
+    let created = match mkdirat(base, name, Mode::RWXU) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((open_directory(base, name)?, created))
+}
+
+fn ensure_parent(path: &Path, owner: Uid, gid: Gid, mode: u32) -> io::Result<fs::File> {
+    let parent = open_directory(CWD, path.parent().expect("directory has a parent"))?;
+    protect_parent(&parent, owner)?;
+    let name = Path::new(path.file_name().expect("directory has a name"));
+    let (directory, created) = create_directory(&parent, name)?;
+    protect_parent(&directory, owner)?;
+    if created {
+        rustix::fs::fchown(&directory, None, Some(gid))?;
+        directory.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    Ok(directory)
+}
+
+fn require_traversal(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    // Let the kernel check search permission, including ACLs on the full path.
+    let status = Command::new("/usr/bin/test")
+        .args([Path::new("-x"), path])
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("Cannot check Web access to {}: {error}", path.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "The {ACCOUNT} service account must be able to traverse {}.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_gate(state: &fs::File, path: &Path, gid: u32) -> io::Result<()> {
+    let name = Path::new(path.file_name().expect("fixed gate name"));
+    let (gate, _) = create_directory(state, name)?;
+    if gate.metadata()?.uid() != 0 {
+        return Err(io::Error::other(
+            "The web activation directory must belong to root.",
+        ));
+    }
+    rustix::fs::fchown(&gate, None, Some(Gid::from_raw(gid)))?;
+    gate.set_permissions(fs::Permissions::from_mode(0o770))
 }
 
 fn issue(id: &str, role: Role, gid: u32) -> io::Result<()> {
@@ -240,7 +299,6 @@ fn store(path: &Path, bytes: &[u8], mode: u32, gid: u32) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing configuration directory."))?;
-    fs::create_dir_all(parent)?;
     let parent_metadata = fs::symlink_metadata(parent)?;
     if !parent_metadata.is_dir() || parent_metadata.uid() != 0 {
         return Err(io::Error::other(
@@ -298,9 +356,44 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use palladium_firewall::contract::v2::Grant;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-    use crate::linux::control::{FileGrants, Principal, encode_grants};
+    use palladium_firewall::contract::v2::Grant;
+    use rustix::process::{getegid, geteuid};
+
+    use crate::linux::control::{FileGrants, Principal, encode_grants, ensure_parent};
+
+    #[test]
+    fn new_web_parents_supply_only_the_requested_traversal() {
+        let temporary = tempfile::tempdir().unwrap();
+        for (name, mode) in [("configuration", 0o711), ("state", 0o710)] {
+            let path = temporary.path().join(name);
+            let directory = ensure_parent(&path, geteuid(), getegid(), mode).unwrap();
+            let metadata = directory.metadata().unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o7777, mode);
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (geteuid().as_raw(), getegid().as_raw())
+            );
+        }
+    }
+
+    #[test]
+    fn existing_private_web_parent_and_symlink_target_keep_their_permissions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let private = temporary.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::metadata(&private).unwrap();
+        let directory = ensure_parent(&private, geteuid(), getegid(), 0o711).unwrap();
+        let alias = temporary.path().join("alias");
+        symlink(&private, &alias).unwrap();
+        assert!(ensure_parent(&alias, geteuid(), getegid(), 0o710).is_err());
+        let after = directory.metadata().unwrap();
+        assert_eq!((after.ino(), after.gid()), (before.ino(), before.gid()));
+        assert_eq!(after.permissions().mode() & 0o7777, 0o700);
+    }
 
     #[test]
     fn rejects_a_registration_that_would_overflow_the_daemon_acl() {
