@@ -28,6 +28,8 @@ pub(crate) enum Error {
     Restore,
     #[error("The workload requires an unsupported launch or socket configuration.")]
     Isolation,
+    #[error("Published ports are unsupported. Omit --publish and --publish-all.")]
+    PublishedPorts,
     #[error("The initial process is outside its approved placement.")]
     Placement,
     #[error(

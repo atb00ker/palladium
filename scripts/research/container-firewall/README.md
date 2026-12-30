@@ -362,6 +362,42 @@ root-only fixture state. The state also records resource identities for
 cleanup. The comparison measures stability and replacement drift so a future
 restore design can evaluate these fields.
 
+## Check stopped publication refusals
+
+Use separate disposable Debian 13 QEMU guests with no network adapters
+(`-nic none`). Follow the setup for [Podman](#verify-one-supervised-podman-start)
+or steps 1 and 2 of [Docker guard recovery](#recover-an-empty-docker-guard-after-reboot).
+Leave both engines empty. Skip the launch and recovery commands.
+Keep exclusive control of starts. From a root shell in the copied directory,
+run only the commands for the selected guest.
+
+For Docker 26, allow only loopback and empty local bridges.
+
+```sh
+mkdir -m 700 /root/pd138-docker-proof
+python3 -B published_preflight.py --disposable-guest docker
+```
+
+For Podman 5.4.2, require only loopback.
+
+```sh
+systemctl start podman.socket
+mkdir -m 700 /root/pd138-podman-proof
+python3 -B published_preflight.py --disposable-guest podman
+```
+
+Require six `PASS` lines per engine. The fixture creates stopped containers
+for explicit, wildcard, dynamic and automatic publication, exposure alone
+and no binding. It tests `install` and also checks `podman-snapshot` on
+Podman after comparing local and socket inspection. Each refusal must match
+the expected static error, leave the parent empty without pins or an
+attachment, and preserve the assignment and phase directories. Successful
+controls require the pinned guard and its matching parent attachment.
+
+No container starts, traffic or published replies are tested. Discard each
+guest after success or failure. Run `python3 -B -m unittest test_published_preflight`
+without privileges for the fixture checks.
+
 ## Verify One Supervised Podman Start
 
 This is an opt-in, one-shot experiment for the

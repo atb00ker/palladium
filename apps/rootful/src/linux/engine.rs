@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::process::Stdio;
@@ -107,6 +108,44 @@ fn empty(field: &Value) -> bool {
     field.is_null() || field.as_array().is_some_and(Vec::is_empty)
 }
 
+fn port(value: &str) -> bool {
+    !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u16>().is_ok()
+}
+
+fn host_binding(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.len() == 2)
+        && value["HostIp"]
+            .as_str()
+            .is_some_and(|ip| ip.is_empty() || ip.parse::<IpAddr>().is_ok())
+        && value["HostPort"]
+            .as_str()
+            .is_some_and(|n| n.is_empty() || port(n))
+}
+
+fn check_ports(host: &Value) -> Result<(), Error> {
+    let bindings = host["PortBindings"].as_object().ok_or(Error::Isolation)?;
+    // Only classify known publication shapes. Any other nonempty map still fails.
+    for (key, values) in bindings {
+        if !key
+            .split_once('/')
+            .is_some_and(|(n, protocol)| port(n) && matches!(protocol, "tcp" | "udp" | "sctp"))
+            || !values
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty() && rows.iter().all(host_binding))
+        {
+            return Err(Error::Isolation);
+        }
+    }
+    // Docker can assign ports at start even when the stopped mapping is empty.
+    let automatic = host["PublishAllPorts"].as_bool().ok_or(Error::Isolation)?;
+    if bindings.is_empty() && !automatic {
+        return Ok(());
+    }
+    Err(Error::PublishedPorts)
+}
+
 impl Plan {
     pub(crate) fn inspect(&self) -> Result<[u64; 2], Error> {
         let socket = self.engine.endpoint()?;
@@ -188,7 +227,6 @@ impl Plan {
             || config["Tty"] != false
             || !config["Healthcheck"].is_null()
             || record["Mounts"] != json!([])
-            || host["PortBindings"] != json!({})
             || [
                 "CapAdd",
                 "Binds",
@@ -202,7 +240,7 @@ impl Plan {
         {
             return Err(Error::Isolation);
         }
-        Ok(())
+        check_ports(host)
     }
 }
 
@@ -212,7 +250,7 @@ mod tests {
     use crate::linux::fixture;
 
     fn stopped(plan: &Plan) -> Value {
-        json!({
+        let mut record = json!({
             "Id":plan.container_id,
             "Image":format!("sha256:{}",plan.image_id),
             "Mounts":[],
@@ -220,12 +258,22 @@ mod tests {
             "Config":{"OpenStdin":false,"Tty":false},
             "NetworkSettings":{"Networks":{plan.network.clone():{}}},
             "HostConfig":{
-                "CgroupParent":plan.slice(),"Runtime":"palladium","PortBindings":{},
+                "CgroupParent":plan.slice(),"Runtime":"palladium","PortBindings":{},"PublishAllPorts":false,
                 "NetworkMode":plan.network,"CgroupnsMode":"private","PidMode":"","UTSMode":"",
                 "CapDrop":["ALL"],"Privileged":false,"SecurityOpt":["no-new-privileges"],
                 "IpcMode":"private","RestartPolicy":{"Name":"no"},"AutoRemove":false
             }
-        })
+        });
+        if plan.engine == Engine::Podman {
+            let host = &mut record["HostConfig"];
+            host["CgroupMode"] = json!("private");
+            host["CgroupManager"] = json!("systemd");
+            host["NetworkMode"] = json!("bridge");
+            host["PidMode"] = json!("private");
+            host["UTSMode"] = json!("private");
+            record["OCIRuntime"] = json!(runtime::ADAPTER_RUNTIME);
+        }
+        record
     }
 
     #[test]
@@ -266,15 +314,114 @@ mod tests {
     fn requires_dedicated_podman_runtime() {
         let plan = fixture(Engine::Podman);
         let mut record = stopped(&plan);
-        let host = &mut record["HostConfig"];
-        host["CgroupMode"] = json!("private");
-        host["CgroupManager"] = json!("systemd");
-        host["NetworkMode"] = json!("bridge");
-        host["PidMode"] = json!("private");
-        host["UTSMode"] = json!("private");
-        record["OCIRuntime"] = json!(runtime::ADAPTER_RUNTIME);
         plan.check_container(&record).unwrap();
         record["OCIRuntime"] = json!("/usr/bin/crun");
         assert!(plan.check_container(&record).is_err());
+    }
+
+    #[test]
+    fn publication_refusal_needs_an_otherwise_matching_subject() {
+        for engine in [Engine::Docker, Engine::Podman] {
+            let plan = fixture(engine);
+            let mut record = stopped(&plan);
+            record["Config"]["ExposedPorts"] = json!({"8080/tcp":{}});
+            plan.check_container(&record).unwrap();
+            for bindings in [
+                json!({"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"39101"}]}),
+                json!({"8080/udp":[{"HostIp":"","HostPort":"39102"}]}),
+                json!({"8080/tcp":[{"HostIp":"","HostPort":""}]}),
+                json!({"8080/tcp":[{"HostIp":"::1","HostPort":"1"},{"HostIp":"::","HostPort":"65535"}]}),
+            ] {
+                record["HostConfig"]["PortBindings"] = bindings;
+                assert!(matches!(
+                    plan.check_container(&record),
+                    Err(Error::PublishedPorts)
+                ));
+            }
+            record["HostConfig"]["Privileged"] = json!(true);
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::Isolation)
+            ));
+            record["Id"] = json!("other");
+            assert!(matches!(plan.check_container(&record), Err(Error::Engine)));
+        }
+    }
+
+    #[test]
+    fn automatic_publication_is_refused_even_with_an_empty_binding_map() {
+        for engine in [Engine::Docker, Engine::Podman] {
+            let plan = fixture(engine);
+            let mut record = stopped(&plan);
+            record["Config"]["ExposedPorts"] = json!({"8080/tcp":{}});
+            plan.check_container(&record).unwrap();
+            record["HostConfig"]
+                .as_object_mut()
+                .unwrap()
+                .remove("PublishAllPorts");
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::Isolation)
+            ));
+            for value in [Value::Null, json!("false"), json!(0)] {
+                record["HostConfig"]["PublishAllPorts"] = value;
+                assert!(matches!(
+                    plan.check_container(&record),
+                    Err(Error::Isolation)
+                ));
+            }
+            record["HostConfig"]["PublishAllPorts"] = json!(true);
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::PublishedPorts)
+            ));
+            record["Config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ExposedPorts");
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::PublishedPorts)
+            ));
+            record["HostConfig"]["PortBindings"] = json!({"8080/tcp": null});
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::Isolation)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_bindings_remain_generic_isolation_failures() {
+        let plan = fixture(Engine::Docker);
+        let mut record = stopped(&plan);
+        record["HostConfig"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PortBindings");
+        assert!(matches!(
+            plan.check_container(&record),
+            Err(Error::Isolation)
+        ));
+        for bindings in [
+            Value::Null,
+            json!([]),
+            json!({"80/tcp": null}),
+            json!({"80/tcp":[]}),
+            json!({"80/tcp":[{}]}),
+            json!({"80/tcp":[{"HostIp":"","HostPort":80}]}),
+            json!({"80/tcp":[{"HostIp":"invalid","HostPort":"8080"}]}),
+            json!({"80/tcp":[{"HostIp":"","HostPort":"65536"}]}),
+            json!({"80/tcp":[{"HostIp":"","HostPort":"80","extra":0}]}),
+            json!({"0/tcp":[{"HostIp":"","HostPort":"80"}]}),
+            json!({"80/other":[{"HostIp":"","HostPort":"80"}]}),
+            json!({"80/tcp":[{"HostIp":"","HostPort":"80"}],"81/tcp":[]}),
+        ] {
+            record["HostConfig"]["PortBindings"] = bindings;
+            assert!(matches!(
+                plan.check_container(&record),
+                Err(Error::Isolation)
+            ));
+        }
     }
 }
