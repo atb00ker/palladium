@@ -482,6 +482,28 @@ test("a matching Workloads and Capabilities pair cannot override the latest Stat
   assert.equal(ui.element("containers-message").textContent, "Container inventory is unavailable.");
 });
 
+test("a status change invalidates containers even before the disclosure's toggle event", async () => {
+  const state = {};
+  const ui = await containerBrowser({ state });
+  let finish;
+  state.workloads = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 2);
+  ui.element("containers").open = false;
+  state.status = { ...rulesStatus, status_revision: "status:while-closed" };
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.rows().length, 0);
+  assert.equal(ui.workloadReads()[1].options.signal.aborted, true);
+  finish(containerSnapshot());
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 2);
+});
+
 const importAccess = {
   permissions: [...rulesAccess.permissions, "destinations.read", "policy.manage"],
   operations: [
@@ -1027,6 +1049,110 @@ const switchAccess = {
   permissions: [...rulesAccess.permissions, "policy.manage"],
   operations: [...rulesAccess.operations, "switch", "confirm", "rollback"],
 };
+
+test("rule reconciliation clears containers before replacement Status returns", async () => {
+  for (const outcome of [
+    "changed before POST",
+    "stale before POST",
+    "stale write",
+    "trial receipt",
+  ]) {
+    const current = { csrf: "test-csrf", role: "administrator" };
+    const latest = { ...rulesStatus, status_revision: "status:after-switch" };
+    const receipt = {
+      revision: latest.status_revision,
+      deadline: "2032-01-02T03:04:05Z",
+      effective: true,
+    };
+    if (outcome === "trial receipt") {
+      latest.on = false;
+      latest.pending = { ...receipt, confirmable: true };
+    }
+    let status = rulesStatus;
+    let statusRead = () => status;
+    let auth = () => current;
+    let workloads = () => containerSnapshot();
+    let finishAuth;
+    let finishStatus;
+    const holdStatus = () =>
+      new Promise((resolve) => {
+        finishStatus = resolve;
+      });
+    const ui = web({
+      hash: "#containers",
+      capabilities: () => ({
+        ...containerAccess,
+        permissions: switchAccess.permissions,
+        operations: [...switchAccess.operations, "workloads"],
+        revisions: { ...status, inventory_revision: inventoryRevision },
+      }),
+      auth: () => auth(),
+      status: () => statusRead(),
+      api(path) {
+        if (path === "firewall/workloads") return workloads();
+        if (path === "firewall/rules") return { ...status, rules: [] };
+        assert.equal(path, "firewall/switch");
+        statusRead = holdStatus;
+        return outcome === "stale write"
+          ? { http: 409, error: { code: "stale_revision" } }
+          : {
+              rules_revision: latest.rules_revision,
+              status_revision: latest.status_revision,
+              pending: receipt,
+            };
+      },
+    });
+    await setImmediate();
+    ui.open("rules");
+    await setImmediate();
+    const rows = ui.element("container-entries");
+    const workloadReads = () => ui.requests.filter(({ path }) => path === "firewall/workloads");
+    const initialReads = workloadReads().length;
+    assert.equal(rows.children.length, 1);
+    workloads = () => {
+      auth = () => {
+        auth = () => current;
+        return new Promise((resolve) => {
+          finishAuth = resolve;
+        });
+      };
+      return containerSnapshot([sameNameContainer]);
+    };
+    ui.tick();
+    await setImmediate();
+    assert.equal(typeof finishAuth, "function");
+    if (outcome.endsWith("before POST")) {
+      statusRead = () => {
+        statusRead = holdStatus;
+        return outcome === "stale before POST"
+          ? { http: 409, error: { code: "stale_revision" } }
+          : latest;
+      };
+    }
+    ui.element("switch-firewall").emit("click");
+    await setImmediate();
+    assert.equal(typeof finishStatus, "function");
+    assert.equal(rows.children.length, 0);
+    assert.equal(workloadReads().at(-1).options.signal.aborted, true);
+
+    finishAuth(current);
+    await setImmediate();
+    assert.equal(rows.children.length, 0);
+    assert.equal(workloadReads().length, initialReads + 1);
+    status = latest;
+    statusRead = () => status;
+    workloads = () => ({ ...containerSnapshot(), ...status });
+    finishStatus(status);
+    await setImmediate();
+    assert.equal(rows.children.length, 1);
+    assert.match(rows.text, /Podman/);
+    assert.equal(workloadReads().length, initialReads + 2);
+    assert.equal(
+      ui.requests.filter(({ path }) => path === "firewall/switch").length,
+      outcome.endsWith("before POST") ? 0 : 1
+    );
+  }
+});
 const ruleTarget = { kind: "application", id: "/usr/bin/browser" };
 const trial = { revision: "pending:original", deadline: "2032-01-02T03:04:05Z", effective: true };
 const rulesPage = (id, fields = {}, stamp = rulesStatus) => ({
