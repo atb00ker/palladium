@@ -24,7 +24,7 @@ pub(super) struct Record {
     seal: [u8; 32],
 }
 
-fn valid_boot(boot: &str) -> bool {
+pub(super) fn valid_boot(boot: &str) -> bool {
     boot.len() == 36
         && boot.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',

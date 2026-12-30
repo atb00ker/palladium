@@ -11,10 +11,12 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::restore::podman::origin::{self, CONMON, Controller, Identity, PODMAN, Process};
 use crate::linux::restore::podman::{ANCHOR, MAX_BASELINE, anchors};
-use crate::linux::restore::record::boot_id;
+use crate::linux::restore::record::{boot_id, valid_boot};
 use crate::linux::restore::{IntentStore, lease, require_no_tickets};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
-use crate::linux::{Engine, Error, full_id, runtime};
+use crate::linux::{Engine, Error, Plan, full_id, runtime};
+
+const VERSION: u32 = 2;
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|_| Error::Approval)
@@ -44,37 +46,60 @@ fn digest_file(digest: &mut Sha256, file: &File, max: u64) -> Result<[u8; 32], E
     Ok(hash.into())
 }
 
-// Never inspect through the Podman API during an OCI callback. The engine is
-// waiting on us and may hold its container lock.
-pub(super) fn binding(staged: &Assignment) -> Result<[u8; 32], Error> {
-    let plan = &staged.plan;
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Approval {
+    pub(super) persistent: [u8; 32],
+    live: [u8; 32],
+}
+
+fn persistent(
+    assignment: [u8; 32],
+    baseline: [u8; 32],
+    anchor: [u8; 32],
+    inventory: [u8; 32],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"palladium.podman.approval.v2");
+    for hash in [assignment, baseline, anchor, inventory] {
+        digest.update(hash);
+    }
+    digest.finalize().into()
+}
+
+pub(super) fn binding(staged: &Assignment) -> Result<Approval, Error> {
+    staged.recheck()?;
+    observe(&staged.plan, staged.digest())
+}
+
+// Called under either the launch assignment lock or the recovery staging
+// lock. Never inspect through the Podman API during an OCI callback.
+pub(super) fn observe(plan: &Plan, expected: [u8; 32]) -> Result<Approval, Error> {
     let id = &plan.container_id;
     if plan.engine != Engine::Podman {
         return Err(Error::Approval);
     }
     plan.instance()?;
-    staged.recheck()?;
-    let persistent = IntentStore::directory()?;
+    let directory = IntentStore::directory()?;
     let transient = RestoreDirectory::open(store::ROOT)?;
     require_no_tickets(&transient, id)?;
     let mut digest = Sha256::new();
-    for (directory, suffix, max) in [
-        (&persistent, "assignment", store::MAX_ASSIGNMENT),
-        (&persistent, "podman", MAX_BASELINE),
-        (&persistent, "lock", 0),
-        (&transient, "json", store::MAX_ASSIGNMENT),
-    ] {
+    digest.update(b"palladium.podman.live.v2");
+    let mut read = |directory: &RestoreDirectory, suffix: &str, max: u64| {
         if !directory.absent(&format!(".{id}.{suffix}.pending"))? {
             return Err(Error::Approval);
         }
         let file = directory.private(&format!("{id}.{suffix}"), OFlags::RDONLY)?;
-        let hash = digest_file(&mut digest, &file, max)?;
-        if matches!(suffix, "assignment" | "json") && hash != staged.digest() {
-            return Err(Error::Approval);
-        }
+        digest_file(&mut digest, &file, max)
+    };
+    let assignment = read(&directory, "assignment", store::MAX_ASSIGNMENT)?;
+    let baseline = read(&directory, "podman", MAX_BASELINE)?;
+    read(&directory, "lock", 0)?;
+    if assignment != expected || read(&transient, "json", store::MAX_ASSIGNMENT)? != expected {
+        return Err(Error::Approval);
     }
-    let anchor = anchors()?.private(ANCHOR, OFlags::RDONLY)?;
-    digest_file(&mut digest, &anchor, 32)?;
+    let file = anchors()?.private(ANCHOR, OFlags::RDONLY)?;
+    let anchor = digest_file(&mut digest, &file, 32)?;
     let inventory = store::open(
         "/etc/palladium/firewall-inventory.json",
         OFlags::RDONLY | OFlags::NONBLOCK,
@@ -83,7 +108,7 @@ pub(super) fn binding(staged: &Assignment) -> Result<[u8; 32], Error> {
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 || !meta.is_file() || meta.nlink() != 1 {
         return Err(Error::Approval);
     }
-    digest_file(&mut digest, &inventory, 256 * 1024)?;
+    let config = digest_file(&mut digest, &inventory, 256 * 1024)?;
     for path in [
         PODMAN,
         CONMON,
@@ -101,7 +126,10 @@ pub(super) fn binding(staged: &Assignment) -> Result<[u8; 32], Error> {
     )?;
     digest.update(encode(&store::identity(&slice)?)?);
     digest.update(encode(&plan.engine.endpoint()?.identity())?);
-    Ok(digest.finalize().into())
+    Ok(Approval {
+        persistent: persistent(assignment, baseline, anchor, config),
+        live: digest.finalize().into(),
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -116,7 +144,8 @@ pub(super) struct Attempt {
     pub(super) controller: Controller,
     descriptor: i32,
     pub(super) deadline: u64,
-    approval: [u8; 32],
+    approval: Approval,
+    checksum: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -163,7 +192,7 @@ impl Attempt {
         store: &IntentStore,
         staged: &Assignment,
         boot: &str,
-        approval: [u8; 32],
+        approval: Approval,
         controller: Controller,
     ) -> Result<(Self, File), Error> {
         let id = &staged.plan.container_id;
@@ -181,8 +210,8 @@ impl Attempt {
             &lease::marker(id),
             OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL,
         )?;
-        let attempt = Self {
-            version: 1,
+        let mut attempt = Self {
+            version: VERSION,
             boot: boot.to_owned(),
             id: id.clone(),
             instance,
@@ -192,7 +221,9 @@ impl Attempt {
             descriptor: file.as_raw_fd(),
             deadline,
             approval,
+            checksum: [0; 32],
         };
+        attempt.checksum = attempt.checksum()?;
         file.try_lock().map_err(|_| Error::Pending)?;
         file.write_all(&encode(&attempt)?)
             .map_err(|_| Error::Pending)?;
@@ -201,15 +232,60 @@ impl Attempt {
         Ok((attempt, file))
     }
 
-    pub(super) fn verify(&self, staged: &Assignment) -> Result<(), Error> {
-        if self.version != 1
+    // Detect corruption of the historical fields as well as both digests.
+    // The host administrator and protected store remain trust boundaries.
+    fn checksum(&self) -> Result<[u8; 32], Error> {
+        Ok(Sha256::digest(encode(&(
+            "palladium.podman.attempt.v2",
+            self.version,
+            &self.boot,
+            &self.id,
+            &self.instance,
+            self.nonce,
+            &self.label,
+            &self.controller,
+            self.descriptor,
+            self.deadline,
+            self.approval,
+        ))?)
+        .into())
+    }
+
+    fn validate(&self, plan: &Plan) -> Result<(), Error> {
+        if self.version != VERSION
+            || !valid_boot(&self.boot)
+            || !full_id(&self.id)
             || !full_id(&self.label)
             || self.nonce == [0; 32]
-            || self.boot != boot_id()?
-            || self.id != staged.plan.container_id
-            || self.instance != staged.plan.instance()?
-            || self.approval != binding(staged)?
+            || !self.controller.valid_record()
+            || self.descriptor < 0
+            || self.deadline < store::WINDOW_SECONDS
+            || self.approval.live == [0; 32]
+            || self.approval.persistent == [0; 32]
+            || plan.engine != Engine::Podman
+            || self.id != plan.container_id
+            || self.instance != plan.instance()?
+            || self.checksum != self.checksum()?
         {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+
+    // Only the reproducible digest crosses boots. Never return an Attempt
+    // or test the historical descriptor, pid or lease lock for recovery.
+    pub(super) fn prior(bytes: &[u8], plan: &Plan, boot: &str) -> Result<[u8; 32], Error> {
+        let attempt: Self = decode(bytes)?;
+        attempt.validate(plan)?;
+        if boot_id()? != boot || attempt.boot == boot {
+            return Err(Error::Pending);
+        }
+        Ok(attempt.approval.persistent)
+    }
+
+    pub(super) fn verify(&self, staged: &Assignment) -> Result<(), Error> {
+        self.validate(&staged.plan)?;
+        if self.boot != boot_id()? || self.approval != binding(staged)? {
             return Err(Error::Approval);
         }
         self.controller.verify(&self.id)?;
@@ -231,7 +307,7 @@ impl Attempt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -240,7 +316,7 @@ mod tests {
     fn current(file: &File) -> Attempt {
         let controller = serde_json::from_value(json!({"owner":{"pid":std::process::id(),"directory":[11,12]},"group":[13,14],"invocation":"a".repeat(32)})).unwrap();
         Attempt {
-            version: 1,
+            version: VERSION,
             boot: "boot".into(),
             id: "test".into(),
             instance: "local".into(),
@@ -249,7 +325,74 @@ mod tests {
             controller,
             descriptor: file.as_raw_fd(),
             deadline: store::seconds().unwrap() + 100,
-            approval: [1; 32],
+            approval: Approval {
+                persistent: [1; 32],
+                live: [2; 32],
+            },
+            checksum: [0; 32],
+        }
+    }
+
+    pub(in crate::linux::restore::podman::launch) fn fixture_record(
+        plan: &Plan,
+        file: &File,
+        boot: &str,
+    ) -> Vec<u8> {
+        let mut attempt = current(file);
+        attempt.boot = boot.to_owned();
+        attempt.id = plan.container_id.clone();
+        attempt.instance = plan.instance().unwrap().to_owned();
+        attempt.deadline = store::WINDOW_SECONDS;
+        attempt.checksum = attempt.checksum().unwrap();
+        encode(&attempt).unwrap()
+    }
+
+    #[test]
+    fn only_a_canonical_v2_of_another_boot_is_eligible() {
+        let root = TestDirectory::new();
+        let file = File::open(&root.0).unwrap();
+        let plan = crate::linux::fixture(Engine::Podman);
+        let boot = boot_id().unwrap();
+        let mut prior = boot.clone();
+        prior.replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
+        let bytes = fixture_record(&plan, &file, &prior);
+        assert_eq!(Attempt::prior(&bytes, &plan, &boot).unwrap(), [1; 32]);
+        assert!(Attempt::prior(&bytes, &plan, &prior).is_err());
+        assert!(Attempt::prior(&fixture_record(&plan, &file, &boot), &plan, &boot).is_err());
+        assert!(Attempt::prior(&fixture_record(&plan, &file, "malformed"), &plan, &boot).is_err());
+        assert!(Attempt::prior(&[7; 32], &plan, &boot).is_err());
+        assert!(Attempt::prior(&[bytes.as_slice(), b" "].concat(), &plan, &boot).is_err());
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        legacy["version"] = json!(1);
+        legacy["approval"] = json!(vec![1; 32]);
+        legacy.as_object_mut().unwrap().remove("checksum");
+        assert!(Attempt::prior(&encode(&legacy).unwrap(), &plan, &boot).is_err());
+        for version in [1, 3] {
+            let mut other: Attempt = decode(&bytes).unwrap();
+            other.version = version;
+            other.checksum = other.checksum().unwrap();
+            assert!(Attempt::prior(&encode(&other).unwrap(), &plan, &boot).is_err());
+        }
+        let mut altered: Attempt = decode(&bytes).unwrap();
+        altered.approval.live[0] ^= 1;
+        assert!(Attempt::prior(&encode(&altered).unwrap(), &plan, &boot).is_err());
+        let mut other = crate::linux::fixture(Engine::Docker);
+        assert!(Attempt::prior(&bytes, &other, &boot).is_err());
+        other.engine = Engine::Podman;
+        other.instance = Some("other".to_string());
+        assert!(Attempt::prior(&bytes, &other, &boot).is_err());
+    }
+
+    #[test]
+    fn persistent_approval_binds_each_original_input() {
+        let original = persistent([1; 32], [2; 32], [3; 32], [4; 32]);
+        for change in [
+            persistent([9; 32], [2; 32], [3; 32], [4; 32]),
+            persistent([1; 32], [9; 32], [3; 32], [4; 32]),
+            persistent([1; 32], [2; 32], [9; 32], [4; 32]),
+            persistent([1; 32], [2; 32], [3; 32], [9; 32]),
+        ] {
+            assert_ne!(original, change);
         }
     }
 
@@ -277,7 +420,7 @@ mod tests {
                 .is_err()
         );
         let mut changed = current(&file);
-        changed.approval = [2; 32];
+        changed.approval.live = [3; 32];
         assert!(
             client
                 .match_request(&encode(&changed).unwrap(), &attempt.label, client.marker)

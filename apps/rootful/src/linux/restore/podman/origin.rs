@@ -100,17 +100,19 @@ fn service(id: &str, pid: u32) -> Result<String, Error> {
     )
 }
 
+fn valid_invocation(value: &str) -> bool {
+    value.len() == 32
+        && !value.bytes().all(|byte| byte == b'0')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
 fn properties(id: &str, pid: u32, text: &str) -> Result<String, Error> {
     let invocation = text
         .lines()
         .find_map(|line| line.strip_prefix("InvocationID="))
-        .filter(|value| {
-            value.len() == 32
-                && !value.bytes().all(|byte| byte == b'0')
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        })
+        .filter(|value| valid_invocation(value))
         .ok_or(Error::Approval)?;
     let expected = [
         "Type=exec",
@@ -210,6 +212,13 @@ pub(super) struct Controller {
 }
 
 impl Controller {
+    pub(super) fn valid_record(&self) -> bool {
+        self.owner.pid > 1
+            && self.owner.directory.1 != 0
+            && self.group.1 != 0
+            && valid_invocation(&self.invocation)
+    }
+
     pub(super) fn claim(id: &str) -> Result<(Self, File), Error> {
         let owner = Process::observe(std::process::id())?;
         let group = controller(id)?;

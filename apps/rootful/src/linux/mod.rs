@@ -107,6 +107,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
     if args.len() == 3 {
         match args[0].as_str() {
             "podman-supervised-start" => return restore::podman::start(id, &args[1]),
+            "podman-recover-guard" => return restore::podman::recover(id, &args[1]),
             "podman-install-guard" => return restore::podman::install(id, &args[1]),
             "docker-recover-guard" => return restore::recovery::install(id, &args[1]),
             _ => {}
