@@ -1,22 +1,33 @@
 # Standalone Firewall Web Access
 
-The native Palladium package includes an optional Linux web service for
-headless machines. The service runs under its own unprivileged account.
-The local firewall service remains responsible for policy, trial deadlines,
-rollback and retained Activity. No hub or external account is needed.
+Install the `palladium-helper` DEB or RPM on a headless Linux machine. It
+includes the firewall daemon and CLI, the optional web service, and the
+local inventory reader. The native desktop package includes the same
+components. The web service runs under its own unprivileged account, and
+the local firewall service owns policy, trial deadlines, rollback and
+retained Activity.
 
 ## Start Locally
 
-Enable the firewall service on the managed machine, then enable web access.
+A fresh installation leaves both services off. If you have a saved policy
+from an earlier installation, keep console access available before enabling
+the firewall. This command turns on enforcement and enables startup at boot.
 
 ```sh
 sudo palladium-firewalld enable
+```
+
+The firewall daemon can run with web access disabled. Enable the optional
+listener separately on the managed machine.
+
+```sh
 sudo palladium-firewall-web enable
 ```
 
-Save the administrator access key shown the first time. Open
-`http://127.0.0.1:24817/` on the machine, or use SSH forwarding from
-your workstation.
+The web command creates the activation marker required by
+`palladium-firewall-web.service`. Save the administrator access key shown
+the first time. Open `http://127.0.0.1:24817/` on the machine, or use SSH
+forwarding from your workstation.
 
 ```sh
 ssh -N -L 24817:127.0.0.1:24817 administrator@managed-host
@@ -33,6 +44,25 @@ sudo palladium-firewall-web revoke-reader review
 Use `sudo palladium-firewall-web recover` to replace the administrator key and reopen web access.
 The prior key and its sessions become invalid. Use
 `sudo palladium-firewall-web status` for current availability.
+
+## Check Startup and Recovery
+
+After a reboot or package upgrade, check the firewall's boot setting,
+running state and policy status separately from web access.
+
+```sh
+systemctl is-enabled palladium-firewalld.service
+systemctl is-active palladium-firewalld.service
+sudo palladium-firewalld status
+sudo palladium-firewall-web status
+```
+
+Package upgrades restart services that are already active and preserve
+your enablement choices. The firewall daemon loads the saved policy when
+it starts. If you administer the machine over SSH, keep console access
+available and verify the actual listener and service against the
+[management settings](firewall.md#management-and-network-maintenance)
+before trying a restrictive policy remotely.
 
 ## HTTPS and a Base Path
 

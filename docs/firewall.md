@@ -21,6 +21,9 @@ back in after adding a user. An administrator can stop the service with
 blocks stay in the kernel when the service crashes. Removal clears
 Palladium's own table.
 
+For a helper-only installation and separate firewall and web startup
+checks, use the [headless guide](firewall-web.md).
+
 ## Rules and Backups
 
 An application can allow internet access, block it, allow only listed sites,
