@@ -1,5 +1,6 @@
 //! Disposable installed-State fixture, compiled only into the test executable.
 mod files;
+mod live;
 mod peer;
 
 use std::collections::BTreeMap;
@@ -23,10 +24,19 @@ use crate::state::{Enforcer, Shared};
 
 const EXE: &str = "/usr/local/libexec/palladium-firewalld-pause-state-tests";
 const TEST: &str = "api::inventory::installed_pause::installed_offline_pause_state";
+const LIVE_TEST: &str = "api::inventory::installed_pause::installed_live_pause_state";
 const DROP_IN: &str = "/run/systemd/system/palladium-firewalld.service.d/pause-state-fixture.conf";
+const LIVE_DROP_IN: &str =
+    "/run/systemd/system/palladium-firewalld.service.d/pause-live-state-fixture.conf";
 const BOOT: &str = "/proc/sys/kernel/random/boot_id";
 const OPT_IN: &str = "/run/palladium-watch-pause/state";
 static BOOTSTRAP: OnceLock<Mutex<Option<Probe>>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Offline,
+    Live,
+}
 
 fn refused(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, detail)
@@ -60,11 +70,17 @@ fn command(deadline: Instant, program: &str, args: &[&str]) -> io::Result<String
     String::from_utf8(output.stdout).map_err(|_| invalid("invalid fixture control output"))
 }
 
-fn preflight(deadline: Instant) -> io::Result<()> {
+fn preflight(mode: Mode, deadline: Instant) -> io::Result<()> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(refused("fixture requires root"));
     }
-    exact(OPT_IN, b"probe\n", true)?;
+    let (test, path) = match mode {
+        Mode::Offline => {
+            exact(OPT_IN, b"probe\n", true)?;
+            (TEST, DROP_IN)
+        }
+        Mode::Live => (LIVE_TEST, LIVE_DROP_IN),
+    };
     let devices = fs::read_dir("/sys/class/net")?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
@@ -76,9 +92,9 @@ fn preflight(deadline: Instant) -> io::Result<()> {
         ));
     }
     let drop_in = format!(
-        "[Service]\nType=exec\nRestart=no\nRuntimeMaxSec=30s\nTimeoutStopSec=1s\nExecStart=\nExecStart={EXE} {TEST} --exact --ignored --nocapture\n"
+        "[Service]\nType=exec\nRestart=no\nRuntimeMaxSec=30s\nTimeoutStopSec=1s\nExecStart=\nExecStart={EXE} {test} --exact --ignored --nocapture\n"
     );
-    exact(DROP_IN, drop_in.as_bytes(), false)?;
+    exact(path, drop_in.as_bytes(), false)?;
     let properties = command(
         deadline,
         "/usr/bin/systemctl",
@@ -97,7 +113,7 @@ fn preflight(deadline: Instant) -> io::Result<()> {
     let pid = getpid().as_raw_nonzero().get().to_string();
     for (field, value) in [
         ("MainPID", pid.as_str()),
-        ("DropInPaths", DROP_IN),
+        ("DropInPaths", path),
         ("RestrictSUIDSGID", "yes"),
         ("NoNewPrivileges", "yes"),
         ("ProtectSystem", "strict"),
@@ -150,6 +166,7 @@ fn token(value: &str) -> io::Result<[u8; 16]> {
 }
 
 pub(crate) struct Probe {
+    mode: Mode,
     lease: Lease,
     held: Held,
     boot: String,
@@ -176,9 +193,12 @@ impl Probe {
                 "installed fixture lease or boot changed during startup",
             ));
         }
+        if self.mode == Mode::Live {
+            return self.verify_live(shared);
+        }
         let mut connection = Connection::connect(deadline)?;
         let ready = connection.receive(deadline)?;
-        let worker = connection.worker(self.lease.owner, deadline)?;
+        let worker = connection.worker(self.lease.owner, self.mode, deadline)?;
         let header: Value = serde_json::from_slice(&ready)?;
         let watcher = header["watcher"]
             .as_str()
@@ -242,18 +262,17 @@ impl Probe {
     }
 }
 
-#[test]
-#[ignore = "requires the isolated installed firewalld research fixture in a no-NIC QEMU guest"]
-fn installed_offline_pause_state() {
+fn installed_probe(mode: Mode) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    preflight(deadline).expect("verify disposable installed daemon fixture before startup");
-    let lease = Lease::acquire().expect("own protected fixture lease before startup");
+    preflight(mode, deadline).expect("verify disposable installed daemon fixture before startup");
+    let lease = Lease::open(mode).expect("prepare protected fixture lease before startup");
     let held = lease.current().expect("retain protected lease tuple");
     let boot = fs::read_to_string(BOOT).unwrap().trim().to_owned();
     token(&boot).expect("read current fixture boot identity");
     assert!(
         BOOTSTRAP
             .set(Mutex::new(Some(Probe {
+                mode,
                 lease,
                 held,
                 boot,
@@ -261,11 +280,28 @@ fn installed_offline_pause_state() {
             })))
             .is_ok()
     );
-    crate::linux::run(vec!["daemon".into()]).expect("verify already-offline installed State");
+    crate::linux::run(vec!["daemon".into()]).expect("verify installed State fixture");
     assert!(BOOTSTRAP.get().unwrap().lock().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "requires the isolated installed firewalld research fixture in a no-NIC QEMU guest"]
+fn installed_offline_pause_state() {
+    installed_probe(Mode::Offline);
     writeln!(
         stdout().lock(),
         "PASS already-offline installed State checked with the same held worker and lease"
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires the isolated installed firewalld research fixture and live stock Podman in a no-NIC QEMU guest"]
+fn installed_live_pause_state() {
+    installed_probe(Mode::Live);
+    writeln!(
+        stdout().lock(),
+        "PASS installed State accepted the live binding and invalidated it in the fresh offline view on the same worker"
     )
     .unwrap();
 }

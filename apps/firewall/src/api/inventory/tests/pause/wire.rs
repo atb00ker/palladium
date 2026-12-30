@@ -51,7 +51,7 @@ pub(in crate::api::inventory) struct Request {
 }
 
 impl Request {
-    fn matches(&self, frame: &Frame, expected: u64) -> bool {
+    pub(in crate::api::inventory) fn matches(&self, frame: &Frame, expected: u64) -> bool {
         let Frame::Snapshot {
             sequence, report, ..
         } = frame

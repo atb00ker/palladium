@@ -19,7 +19,7 @@ use rustix::process::{PidfdFlags, pidfd_open};
 
 use crate::api::inventory::INVENTORY_SOCKET;
 use crate::api::inventory::installed_pause::files::{exact, identity, protected};
-use crate::api::inventory::installed_pause::{command, invalid, refused, remaining};
+use crate::api::inventory::installed_pause::{Mode, command, invalid, refused, remaining};
 
 const WORKER: &str = "/usr/lib/palladium/palladium-inventory-pause-exchange";
 const TEMPLATE: &str = "/usr/lib/systemd/system/palladium-inventory@.service";
@@ -132,7 +132,7 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn worker(&self, owner: u32, deadline: Instant) -> io::Result<Worker> {
+    pub(super) fn worker(&self, owner: u32, mode: Mode, deadline: Instant) -> io::Result<Worker> {
         let sender = self
             .sender
             .ok_or_else(|| refused("no credentialed worker frame"))?;
@@ -171,6 +171,7 @@ impl Connection {
             sender,
             unit: unit.into(),
             owner,
+            mode,
             endpoint: (0, 0),
         };
         let endpoint = worker.endpoint()?;
@@ -186,6 +187,7 @@ pub(super) struct Worker {
     sender: UCred,
     unit: String,
     owner: u32,
+    mode: Mode,
     endpoint: (u64, u64),
 }
 
@@ -246,7 +248,18 @@ impl Worker {
                 "inventory worker is not using the packaged template",
             ));
         }
-        exact(DROP_IN, format!("[Service]\nExecStart=\nExecStart={WORKER} --stream-pause-exchange-fixture {} --hold-for-verifier\n", self.owner).as_bytes(), false)?;
+        let args = match self.mode {
+            Mode::Offline => format!(
+                "--stream-pause-exchange-fixture {} --hold-for-verifier",
+                self.owner
+            ),
+            Mode::Live => format!("--stream-pause-live-exchange-fixture {}", self.owner),
+        };
+        exact(
+            DROP_IN,
+            format!("[Service]\nExecStart=\nExecStart={WORKER} {args}\n").as_bytes(),
+            false,
+        )?;
         let executable = protected(Path::new(WORKER), OFlags::RDONLY)?;
         let running = statat(&self.proc, "exe", AtFlags::empty())?;
         let local = fstat(&connection.socket)?;

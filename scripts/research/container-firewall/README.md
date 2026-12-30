@@ -653,9 +653,48 @@ lines and exit 0. The worker must close without further evidence before the
 controller drops the lock.
 
 After release, the cooperating worker's blocked refresh never contacts
-Podman. The installed State binding and expiry trial is separate. This
-controller gives no launch or policy authority. Discard the guest after the
-trial.
+Podman. This controller gives no launch or policy authority. Discard the
+guest after the trial.
+
+### Check live binding invalidation in the installed daemon
+
+Prepare the same stock live owner, exact container and inventory worker as
+above in a new disposable no-NIC guest with unused installed firewall State.
+Leave the workload running. The daemon test uses the inventory socket
+itself, so omit the Python controller's `main` exchange. Before startup, use
+its `check_subject` helper to verify stock Podman and record the full ID from
+fixture preparation. Create `/run/palladium-watch-pause/state-live` as a
+root-owned, single-link `0600` file containing that independently recorded
+full ID and a newline. Leave the stable lease unheld and keep the generation
+fixed through the trial.
+
+Stage the daemon test binary as in the already-offline trial, at
+`/usr/local/libexec/palladium-firewalld-pause-state-tests`. Set the only
+daemon override at
+`/run/systemd/system/palladium-firewalld.service.d/pause-live-state-fixture.conf`.
+
+```ini
+[Service]
+Type=exec
+Restart=no
+RuntimeMaxSec=30s
+TimeoutStopSec=1s
+ExecStart=
+ExecStart=/usr/local/libexec/palladium-firewalld-pause-state-tests api::inventory::installed_pause::installed_live_pause_state --exact --ignored --nocapture
+```
+
+Reload systemd and start `palladium-firewalld.service`. Require the `PASS`
+line, service success and exit, and absence of the public firewall socket.
+The ignored test opens the real nftables State under the installed sandbox
+before spawning the ordinary watcher. It verifies the configured target's
+live binding is current in sequence 1 while the authenticated worker holds
+the shared lease. It takes the exclusive lease after the matching release,
+installs the fresh offline sequence 2 on the same Stream, and checks that
+the old binding is invalid and that offline rebinding is refused. It runs
+normal State expiry, checks the same installed view with no pending or
+recovering change, rechecks the worker and held lease, and closes the socket
+under that lease. Discard the guest after the trial. This trial starts no
+workload and neither stages a policy change nor exercises rollback.
 
 ## Docker phase
 
