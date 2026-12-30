@@ -205,6 +205,48 @@ leaves the service, container, bridge, approvals, guard and attempt in place.
 Never reuse or repair the fixture records. To check the fixture logic offline,
 run `python3 -B -m unittest test_podman_supervised_start` without privileges.
 
+## Check Podman Guard-Only Recovery Across Two Boots
+
+This is a test specification for a separate offline harness. The regular
+[one-shot test](#verify-one-supervised-podman-start) expects a completed
+launch, which is deliberately ineligible for recovery. Use its prerequisites
+and a fresh, writable QEMU overlay for each case. Keep external networking
+disconnected. Use the same binaries on both boots.
+
+1. In boot A call `require_guest()`, set umask `077`, generate a fresh
+   16-byte nonce in lowercase hex and call `prepare(nonce, parent)` from
+   `podman_supervised_start.py` with `parent = f"palladium{nonce}.slice"`.
+   Install and verify the empty guard as in `main()`. Record the original
+   boot ID, full ID, parent and approved file digests outside the service.
+2. From a separate guest observer watch the protected staging directory
+   for publication of `<id>.podman-client`. Start the exact dedicated
+   supervisor service once. Interrupt that test service as soon as the
+   client record appears. Require the genuine synced v2 attempt, no
+   `podman-create` claim, no result or pending result, and the original
+   never-started state. If the observer misses the window, discard the
+   trial. Never manufacture a marker or edit an approval. Save the marker
+   digest. Require same-boot recovery to fail and preserve all records.
+3. Reboot the same overlay. Require a different kernel boot ID, the same
+   approval and marker digests, the exact stopped inventory binding, no
+   launch records in the new boot directory and no existing pins. Once
+   the local API is ready, follow the
+   [manual staging and recovery steps](../../../docs/rootful-launch.md#recover-an-empty-podman-guard-after-reboot).
+   First require refusal with the old boot ID. With the new boot ID require
+   success, the expected pinned program on the parent and `populated 0` in
+   `cgroup.events`. Confirm that all eight guard counters remain zero.
+4. Recheck the marker digest and exact staged bytes. Verify no tickets,
+   phase files, result or workload start. Repeat recovery and require
+   refusal. Require refusal of ordinary arming, fresh guard installation
+   and an explicit new supervised start in a fresh controller. Verify
+   the original marker and guard remain unchanged.
+
+On separate disposable copies, require refusal for an old v1 marker,
+a completed or pending result, changed inventory, replaced subject,
+missing staging, an occupied slice and a stale phase record. Recheck the
+normal v2 first-start fixture and the ordinary unenrolled Podman and Docker
+fixtures separately. Retain only aggregate test observations and discard
+the guest after each case.
+
 ## Recover an Empty Docker Guard After Reboot
 
 Use a fresh, isolated [QEMU guest](#guest) solely for this test. Never run the

@@ -220,6 +220,21 @@ Require both phase receipts, successful supervisor exit and the supervisor's new
 
 Require refusal for a stale boot, wrong unit, delegated or occupied cgroup, changed approval, previously started subject, copied flag from another service, repeated phase or lost controller. Verify that an unrelated callback leaves the legitimate phase records unchanged. Interrupt fresh fixtures before and after each runtime phase. Keep any published attempt, guard and receipts even on success. A timeout, missing result or failure can leave a running workload. Inhibit starts and reconcile the subject and guard independently. Neither exit status nor any record permits a retry, reset or retirement. The Docker status command does not interpret Podman attempts.
 
+## Recover an Empty Podman Guard After Reboot
+
+Use `palladium-rootful podman-recover-guard <current-boot-id> <full-id>` only for an unresolved, interrupted first start in a disposable guest. The command can install one empty guard. The original attempt stays in place and all starts remain inhibited. Reconciliation, cancellation, launch retries and guard retirement are outside this command.
+
+New supervised Podman attempts use version 2. A persistent digest covers the exact enrollment, approved Podman snapshot, storage anchor and inventory file contents. A separate live digest also binds file identities, staging, trusted executables, the current cgroup and the API socket. Current-boot launch checks require both digests. A checksum covers the historical record to detect corruption. Only the protected host and trusted administrator establish provenance. Neither digest proves store continuity or detects rollback of an entire deployment.
+
+Keep one reviewed binary set throughout each trial. Stop and reconcile old controllers before an upgrade. Version 1 lacks a separately verifiable persistent digest. The adapter leaves earlier, malformed, incomplete and unknown versions blocked. Never convert or rewrite a marker to qualify it for recovery.
+
+1. Inhibit other lifecycle operations and independently verify a real reboot, unchanged deployment, exact stopped subject and absence of a completed or pending supervisor result. Require the original canonical v2 attempt from a different boot. Even an expired current-boot attempt blocks recovery.
+2. Recreate the approved empty slice and prepare bpffs and the local Podman socket. Create a fresh root-only staging directory and exclusively stage the original assignment bytes with mode `0600` as in the [fresh guard installation](#install-a-fresh-empty-podman-guard). Do not restore boot-local phase records. Supply the **current** kernel boot ID and full Podman ID.
+3. The adapter locks the existing restore lock followed by the staged assignment. It reads the original marker without taking its lease lock. It requires fresh local and socket observations under the same [never-started profile](#supervise-a-first-podman-start), including the exact approved snapshot, stopped inventory binding, `created` state and zero start time. It compares the persistent digest and checks the new boot's live identities for drift across installation. Historical process and socket identities grant no authority.
+4. Require `guard_installed`, an unchanged attempt, an empty parent with the expected egress policy and a stopped subject. Repeated installation must fail. On any failure keep starts inhibited and retain the marker and any pins, including partially installed guards.
+
+Use the [two-boot test specification](../scripts/research/container-firewall/README.md#check-podman-guard-only-recovery-across-two-boots) to test this path separately from a successful launch.
+
 ## Reproduce in a disposable guest
 
 Build on a compatible Linux system with `cargo build --locked -p palladium-rootful`. Copy the binary and `scripts/tests/rootful-guard.py` into the [guard test guest](container-guard.md#reproduce-the-isolated-test). Keep the receiver, counters, root-only pin directory and local image stores from that setup. Use the same repository-relative script locations.

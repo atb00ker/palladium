@@ -125,8 +125,10 @@ def verify_records(subject, boot, owner, attempt, result):
     record = json.loads(attempt.read_bytes())
     receipt = json.loads(result.read_bytes())
     client = receipt["client"]
-    check(record["version"] == 1 and record["boot"] == boot and record["id"] == subject
+    check(record["version"] == 2 and record["boot"] == boot and record["id"] == subject
           and record["instance"] == INSTANCE and record["controller"]["owner"]["pid"] == owner
+          and all(len(bytes(value)) == 32 and any(value) for value in (
+              record["approval"]["persistent"], record["approval"]["live"], record["checksum"]))
           and client["marker"] == [attempt.stat().st_dev, attempt.stat().st_ino]
           and bytes(client["digest"]).hex() == digest(attempt), "Unrelated launch result")
     for phase in ("client", "create", "created", "start", "started"):

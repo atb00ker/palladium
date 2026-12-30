@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
-pub(crate) use crate::linux::restore::podman::launch::{callback, labelled, start};
+pub(crate) use crate::linux::restore::podman::launch::{callback, labelled, recover, start};
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};
@@ -188,16 +188,24 @@ impl<'a> Source<'a> {
     ) -> Result<Vec<u8>, Error> {
         let metadata = inspect(&self.plan)?;
         self.recheck()?;
-        let snapshot = Snapshot {
-            version: 1,
-            assignment: self.digest,
-            anchor: Sha256::digest(&self.token).into(),
-            metadata,
-        };
-        let mut result = serde_json::to_vec(&snapshot).map_err(|_| Error::Restore)?;
-        result.push(b'\n');
-        Ok(result)
+        snapshot_bytes(self.digest, &self.token, metadata)
     }
+}
+
+fn snapshot_bytes(
+    assignment: [u8; 32],
+    token: &[u8],
+    metadata: [u8; 32],
+) -> Result<Vec<u8>, Error> {
+    let snapshot = Snapshot {
+        version: 1,
+        assignment,
+        anchor: Sha256::digest(token).into(),
+        metadata,
+    };
+    let mut result = serde_json::to_vec(&snapshot).map_err(|_| Error::Restore)?;
+    result.push(b'\n');
+    Ok(result)
 }
 
 fn measure(
