@@ -263,6 +263,19 @@ Palladium can admit this network mode, it needs an owner-bound reservation
 and proof that the same namespace, helper, init and guard still match at
 both OCI phases.
 
+The installed-wrapper fixture also held a guarded stopped init and verified
+that the packaged pasta helper created its TAP and both address-family
+routes. Reaping the helper removed the TAP and routes while the init
+remained stopped and guarded.
+
+A follow-up on the same Podman release sampled the pinned API service
+leader before and after the compatibility inventory reads. The leader
+started in the host network namespace, then stayed in the reserved
+namespace after the reads. The fixture refused before submitting an OCI
+request. End-to-end support for this launch path requires a repeatable
+inventory read that preserves the empty reservation and supplies the
+required identity and state evidence.
+
 Threads in one process can belong to different network namespaces.
 After OCI create and before start, the verifier checks each visible
 `/proc/<pid>/task/<tid>/ns/net`. Podman requires a single-threaded

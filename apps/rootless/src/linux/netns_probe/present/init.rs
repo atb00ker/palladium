@@ -36,7 +36,7 @@ struct Selection {
 
 // Each line is a separate driver step. Also accept EOF after the original
 // positive fixture's JSON selection. Do not wait indefinitely on a dead driver.
-fn message(seconds: u64) -> Vec<u8> {
+pub(super) fn message(seconds: u64) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut bytes = Vec::new();
     let mut source = stdin().lock();
