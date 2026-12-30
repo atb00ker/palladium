@@ -28,6 +28,9 @@ const TEST: &str = "api::inventory::installed_pause::installed_offline_pause_sta
 const LIVE_TEST: &str = "api::inventory::installed_pause::installed_live_pause_state";
 const TRIAL_TEST: &str = "api::inventory::installed_pause::installed_trial_rollback";
 const ACK_TEST: &str = "api::inventory::installed_pause::installed_rollback_ack";
+const RESUME_TEST: &str = "api::inventory::installed_pause::installed_rollback_resume";
+const RESUME_DROP_IN: &str =
+    "/run/systemd/system/palladium-firewalld.service.d/pause-resume-state-fixture.conf";
 const ACK_DROP_IN: &str =
     "/run/systemd/system/palladium-firewalld.service.d/pause-ack-state-fixture.conf";
 const DROP_IN: &str = "/run/systemd/system/palladium-firewalld.service.d/pause-state-fixture.conf";
@@ -45,6 +48,7 @@ enum Mode {
     Live,
     Trial,
     Acknowledgment,
+    Resume,
 }
 
 fn refused(detail: &'static str) -> io::Error {
@@ -91,6 +95,14 @@ fn preflight(mode: Mode, main: Pid, deadline: Instant) -> io::Result<()> {
         Mode::Live => (LIVE_TEST, LIVE_DROP_IN),
         Mode::Trial => (TRIAL_TEST, TRIAL_DROP_IN),
         Mode::Acknowledgment => (ACK_TEST, ACK_DROP_IN),
+        Mode::Resume => {
+            exact(
+                "/run/palladium-watch-pause/exchange-resume",
+                b"probe\n",
+                true,
+            )?;
+            (RESUME_TEST, RESUME_DROP_IN)
+        }
     };
     let devices = fs::read_dir("/sys/class/net")?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -102,8 +114,13 @@ fn preflight(mode: Mode, main: Pid, deadline: Instant) -> io::Result<()> {
             "fixture requires a disposable QEMU guest with only loopback",
         ));
     }
+    let access = if mode == Mode::Resume {
+        "ReadWritePaths=/run/palladium-watch-pause\n"
+    } else {
+        ""
+    };
     let drop_in = format!(
-        "[Service]\nType=exec\nRestart=no\nRuntimeMaxSec=30s\nTimeoutStopSec=1s\nExecStart=\nExecStart={EXE} {test} --exact --ignored --nocapture\n"
+        "[Service]\nType=exec\nRestart=no\nRuntimeMaxSec=30s\nTimeoutStopSec=1s\n{access}ExecStart=\nExecStart={EXE} {test} --exact --ignored --nocapture\n"
     );
     exact(path, drop_in.as_bytes(), false)?;
     let properties = command(
@@ -352,6 +369,17 @@ fn installed_rollback_ack() {
     writeln!(
         stdout().lock(),
         "PASS installed State acknowledged rollback while the separate supervisor child held the exclusive lease"
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires the isolated installed resume fixture in a no-NIC QEMU guest"]
+fn installed_rollback_resume() {
+    installed_trial(Mode::Resume);
+    writeln!(
+        stdout().lock(),
+        "PASS installed State resumed the same worker with a new binding after rollback and generation advance"
     )
     .unwrap();
 }

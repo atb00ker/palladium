@@ -19,6 +19,7 @@ use rustix::process::{PidfdFlags, pidfd_open};
 
 use crate::api::inventory::INVENTORY_SOCKET;
 use crate::api::inventory::installed_pause::files::{exact, identity, protected};
+use crate::api::inventory::installed_pause::supervisor::owner::check_shared;
 use crate::api::inventory::installed_pause::{Mode, command, invalid, refused, remaining};
 
 const WORKER: &str = "/usr/lib/palladium/palladium-inventory-pause-exchange";
@@ -192,6 +193,14 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    pub(super) fn shared(&self, descriptor: i32, lock: (u64, u64)) -> io::Result<()> {
+        let current = statat(&self.proc, format!("fd/{descriptor}"), AtFlags::empty())?;
+        if descriptor < 3 || (current.st_dev, current.st_ino) != lock {
+            return Err(refused("resumed reader descriptor changed"));
+        }
+        check_shared(self.sender.pid, descriptor, lock)
+    }
+
     fn endpoint(&self) -> io::Result<(u64, u64)> {
         let input = statat(&self.proc, "fd/0", AtFlags::empty())?;
         let output = statat(&self.proc, "fd/1", AtFlags::empty())?;
@@ -256,6 +265,7 @@ impl Worker {
             Mode::Live | Mode::Trial | Mode::Acknowledgment => {
                 format!("--stream-pause-live-exchange-fixture {}", self.owner)
             }
+            Mode::Resume => format!("--stream-pause-resume-exchange-fixture {}", self.owner),
         };
         exact(
             DROP_IN,

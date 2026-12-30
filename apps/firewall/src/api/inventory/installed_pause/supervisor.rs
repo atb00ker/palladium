@@ -1,6 +1,8 @@
 //! A separate child inside the installed test service. No listening socket.
 mod channel;
-mod owner;
+pub(super) mod owner;
+mod resume;
+pub(super) use crate::api::inventory::installed_pause::supervisor::resume::Released;
 
 use std::fs;
 use std::io;
@@ -29,6 +31,7 @@ use crate::api::inventory::tests::pause::wire::Request;
 use crate::sessions::new_token;
 
 const HELPER: &str = "api::inventory::installed_pause::supervisor::hold_lease";
+const RESUME_HELPER: &str = "api::inventory::installed_pause::supervisor::advance_lease";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -38,9 +41,9 @@ struct Held {
     challenge: [u8; 16],
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Ack {
+pub(super) struct Ack {
     held: Held,
     sequence: u64,
     revision: String,
@@ -65,7 +68,12 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    pub(super) fn contend(request: &Request, deadline: Instant) -> io::Result<Self> {
+    pub(super) fn contend(request: &Request, mode: Mode, deadline: Instant) -> io::Result<Self> {
+        let helper = match mode {
+            Mode::Acknowledgment => HELPER,
+            Mode::Resume => RESUME_HELPER,
+            _ => return Err(invalid("unexpected supervisor mode")),
+        };
         let (socket, input) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -78,7 +86,7 @@ impl Supervisor {
         let mut command = Command::new(EXE);
         command
             .env_clear()
-            .args([HELPER, "--exact", "--ignored", "--nocapture"])
+            .args([helper, "--exact", "--ignored", "--nocapture"])
             .stdin(Stdio::from(input))
             .stdout(Stdio::null());
         channel::set_deadline(&mut command, deadline)?;
@@ -127,11 +135,11 @@ impl Writer {
     pub(super) fn check(&self) -> io::Result<()> {
         self.supervisor
             .child
-            .exclusive(self.held.descriptor, self.held.request.held.lock)?;
+            .lock(self.held.descriptor, self.held.request.held.lock, false)?;
         remaining(self.supervisor.deadline).map(|_| ())
     }
 
-    pub(super) fn acknowledge(&self, revision: &str) -> io::Result<()> {
+    pub(super) fn acknowledge(&self, revision: &str) -> io::Result<Ack> {
         let peer = &self.supervisor;
         let ack = Ack {
             held: self.held.clone(),
@@ -145,12 +153,19 @@ impl Writer {
                 "supervisor did not echo the rollback acknowledgment",
             ));
         }
-        self.check()
+        self.check()?;
+        Ok(ack)
     }
 
-    pub(super) fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(self) -> io::Result<()> {
         self.check()?;
-        let peer = &mut self.supervisor;
+        self.supervisor.finish()
+    }
+}
+
+impl Supervisor {
+    fn finish(mut self) -> io::Result<()> {
+        let peer = &mut self;
         shutdown(&peer.socket, Shutdown::Write)?;
         loop {
             let left = remaining(peer.deadline)?;
@@ -185,6 +200,16 @@ fn verify(lease: &Lease, parent: &Peer, request: &Request) -> io::Result<()> {
 #[test]
 #[ignore = "private child of the installed acknowledgment fixture only"]
 fn hold_lease() -> io::Result<()> {
+    controller(Mode::Acknowledgment)
+}
+
+#[test]
+#[ignore = "private child of the installed resume fixture only"]
+fn advance_lease() -> io::Result<()> {
+    controller(Mode::Resume)
+}
+
+fn controller(mode: Mode) -> io::Result<()> {
     let deadline = channel::deadline()?;
     let socket = io::stdin();
     let creator = socket_peercred(&socket)?;
@@ -195,8 +220,8 @@ fn hold_lease() -> io::Result<()> {
         return Err(refused("expected the installed fixture parent"));
     }
     let parent = Peer::pin(creator.pid, None)?;
-    preflight(Mode::Acknowledgment, parent.pid, deadline)?;
-    let lease = Lease::open(Mode::Acknowledgment)?;
+    preflight(mode, parent.pid, deadline)?;
+    let lease = Lease::open(mode)?;
     let mut baseline: Request = channel::read(&socket, parent.pid, deadline)?;
     verify(&lease, &parent, &baseline)?;
     lease.require_contention()?;
@@ -226,6 +251,9 @@ fn hold_lease() -> io::Result<()> {
     }
     check()?;
     channel::write(&socket, &ack, deadline)?;
+    if mode == Mode::Resume {
+        return resume::advance(&socket, &lease, &parent, ack, previous, deadline);
+    }
     // Keep EX through the parent's ownership recheck and closure of the worker connection.
     set_socket_timeout(&socket, Timeout::Recv, Some(remaining(deadline)?))?;
     if recv(&socket, &mut [0u8; 1], RecvFlags::empty())?.1 != 0 {

@@ -778,6 +778,50 @@ Podman socket and one binding. The worker refuses EOF or `done` in place of
 the resume challenge. The model covers the reader side only. It cannot
 establish daemon rollback, a new network namespace or launch authority.
 
+### Resume the Installed Worker After Acknowledged Rollback
+
+Use the fresh no-NIC guest setup from the installed rollback trial. Keep
+the same stock subject, independent `state-live` ID, empty policy and
+absent public socket. Build the debug inventory worker with
+`--features fixture-watcher-resume` and stage it at the same lab path.
+In the live preparation script, create `wire.DOMAIN / "exchange-resume"`
+in place of `trial.MARKER` with the same private contents. Set the worker
+argument to `--stream-pause-resume-exchange-fixture {uid}` in the same
+inventory override. Omit the Python controller. Record the lock and
+generation marker device and inode pairs with initial generation 1.
+
+Use this sole daemon override at
+`/run/systemd/system/palladium-firewalld.service.d/pause-resume-state-fixture.conf`.
+
+```ini
+[Service]
+Type=exec
+Restart=no
+RuntimeMaxSec=30s
+TimeoutStopSec=1s
+ReadWritePaths=/run/palladium-watch-pause
+ExecStart=
+ExecStart=/usr/local/libexec/palladium-firewalld-pause-state-tests api::inventory::installed_pause::installed_rollback_resume --exact --ignored --nocapture
+```
+
+The write exception applies only to this disposable test service. The
+daemon and its separate supervisor child share that confinement. The
+shipped unit and the previous acknowledgment fixture stay unchanged.
+Reload systemd and start the service as above. Require successful exit and
+`PASS installed State resumed the same worker with a new binding after rollback and generation advance`.
+Verify generation 2 at a new marker inode with the original lock inode.
+Discard the guest even on failure. A failed trial may leave a staged or
+advanced marker.
+
+After rollback acknowledgment, the child atomically exchanges the marker
+under its exclusive lease. The daemon verifies the new marker, writer and
+offline view before authorizing unlock. Only the matching authenticated
+release completion permits a fresh challenge. At sequence 3 the daemon
+checks the same worker's shared lock, the new binding and rejection of the
+old incarnation. The confirmed export must stay unchanged. This demonstrates
+an inventory epoch change for one running subject. It grants no launch
+authority and proves no namespace replacement or traffic enforcement.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
