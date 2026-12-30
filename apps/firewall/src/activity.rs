@@ -29,6 +29,8 @@ use rusqlite::{Connection, Error, ErrorCode, params};
 pub use crate::activity::journal::{JournalChange, JournalCursor, JournalRead};
 
 const DATABASE: &str = "activity.sqlite";
+const DAMAGED_DATABASE: &str = "activity.sqlite.damaged";
+const ROLLBACK_JOURNAL: &str = "activity.sqlite-journal";
 const LEGACY_DATABASE: &str = "activity.json";
 const SETTINGS: &str = "activity-settings.json";
 const MAX_BLOCKED: i64 = 1000;
@@ -647,21 +649,21 @@ impl Worker {
         operation: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
         if self.database.is_none() {
-            let damaged = self.directory.join("activity.sqlite.damaged");
-            self.recovered |= damaged.exists();
+            let damaged = self.directory.join(DAMAGED_DATABASE);
+            let preserved = damaged.try_exists();
+            self.recovered |= matches!(preserved, Ok(true));
             let path = self.directory.join(DATABASE);
+            // An interrupted recovery can leave an orphan journal beside the damaged copy.
+            if (self.recovered || preserved.is_err())
+                && !path.try_exists().map_err(|_| UNAVAILABLE.to_owned())?
+            {
+                preserved.map_err(|_| UNAVAILABLE.to_owned())?;
+                self.discard_rollback_journal()?;
+            }
             match self.open_database(&path) {
                 Ok(database) => self.database = Some(database),
                 Err(error) if corrupt(&error) => {
-                    // Preserve one damaged copy. Rollback files contain the same private data.
-                    fs::rename(&path, damaged).map_err(|_| UNAVAILABLE.to_owned())?;
-                    match fs::remove_file(self.directory.join("activity.sqlite-journal")) {
-                        Ok(()) => (),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(_) => return Err(UNAVAILABLE.to_owned()),
-                    }
-                    self.recovered = true;
-                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.preserve_damaged(&path, &damaged)?;
                     self.database = self.open_database(&path).ok();
                 }
                 Err(_) => return Err(UNAVAILABLE.into()),
@@ -693,6 +695,21 @@ impl Worker {
                 }
                 Err(UNAVAILABLE.into())
             }
+        }
+    }
+
+    fn preserve_damaged(&mut self, path: &Path, damaged: &Path) -> Result<(), String> {
+        fs::rename(path, damaged).map_err(|_| UNAVAILABLE.to_owned())?;
+        self.recovered = true;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.discard_rollback_journal()
+    }
+
+    fn discard_rollback_journal(&self) -> Result<(), String> {
+        match fs::remove_file(self.directory.join(ROLLBACK_JOURNAL)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(UNAVAILABLE.into()),
         }
     }
 
@@ -1551,7 +1568,7 @@ mod tests {
         }
         assert_eq!(fs::read(&rules).expect("rules"), b"rules");
         assert_eq!(
-            fs::read(directory.path().join("activity.sqlite.damaged")).expect("damaged copy"),
+            fs::read(directory.path().join(DAMAGED_DATABASE)).expect("damaged copy"),
             b"damaged"
         );
         #[cfg(unix)]
@@ -1563,6 +1580,95 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn failed_rollback_cleanup_blocks_replacement_across_worker_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(DATABASE);
+        let damaged = directory.path().join(DAMAGED_DATABASE);
+        let rollback = directory.path().join(ROLLBACK_JOURNAL);
+        let generation = Arc::new(AtomicU64::new(0));
+        let new_worker = |generation| {
+            Worker::new(
+                directory.path().into(),
+                generation,
+                Arc::new(Mutex::new(ActivitySettings::default())),
+                #[cfg(target_os = "linux")]
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        fs::write(&path, b"damaged").unwrap();
+        fs::create_dir(&rollback).unwrap();
+        let mut worker = new_worker(Arc::clone(&generation));
+
+        assert_eq!(
+            worker.preserve_damaged(&path, &damaged),
+            Err(UNAVAILABLE.into())
+        );
+        assert!(worker.recovered);
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert_eq!(fs::read(&damaged).unwrap(), b"damaged");
+        assert!(!path.exists());
+
+        let list = |worker: &mut Worker| worker.recent(&ActivityFilter::default());
+        assert_eq!(list(&mut worker).err().as_deref(), Some(UNAVAILABLE));
+        assert!(!path.exists());
+        drop(worker);
+
+        let restarted_generation = Arc::new(AtomicU64::new(0));
+        let mut restarted = new_worker(Arc::clone(&restarted_generation));
+        assert_eq!(list(&mut restarted).err().as_deref(), Some(UNAVAILABLE));
+        assert!(!path.exists());
+
+        fs::remove_dir(&rollback).unwrap();
+        fs::write(&rollback, b"orphaned rollback data").unwrap();
+        let view = list(&mut restarted).unwrap();
+        assert!(view.recovered && view.entries.is_empty());
+        assert!(!rollback.exists());
+        assert!(path.exists());
+        assert_eq!(fs::read(&damaged).unwrap(), b"damaged");
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert_eq!(restarted_generation.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_recovery_metadata_blocks_open_only_without_a_primary() {
+        let directory = tempfile::tempdir().unwrap();
+        let primary = directory.path().join(DATABASE);
+        let damaged = directory.path().join(DAMAGED_DATABASE);
+        let rollback = directory.path().join(ROLLBACK_JOURNAL);
+        let healthy = directory.path().join("healthy.sqlite");
+        open(&healthy)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE retained (value INTEGER); INSERT INTO retained VALUES (17);",
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(DAMAGED_DATABASE, &damaged).unwrap();
+        assert!(damaged.try_exists().is_err());
+        fs::write(&rollback, b"orphaned rollback data").unwrap();
+        let mut worker = Worker::new(
+            directory.path().into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(ActivitySettings::default())),
+            #[cfg(target_os = "linux")]
+            Arc::new(AtomicU64::new(0)),
+        );
+        let read = |worker: &mut Worker| {
+            worker.use_db(|db| {
+                db.query_row("SELECT value FROM retained", [], |row| row.get::<_, i64>(0))
+            })
+        };
+        assert_eq!(read(&mut worker), Err(UNAVAILABLE.into()));
+        assert!(!primary.exists());
+        assert_eq!(fs::read(&rollback).unwrap(), b"orphaned rollback data");
+
+        fs::remove_file(&rollback).unwrap();
+        fs::rename(&healthy, &primary).unwrap();
+        assert_eq!(read(&mut worker), Ok(17));
+        assert!(!worker.recovered);
     }
 
     #[test]
