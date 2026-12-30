@@ -410,7 +410,7 @@ mod tests {
             "placement",
             "release",
         ];
-        for fail_at in 0..expected.len() {
+        for fail_at in 0..=expected.len() {
             let alive = Cell::new(true);
             let observed = observe(
                 || Ok(json!({"State":running()})),
