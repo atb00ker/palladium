@@ -18,6 +18,15 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [] => Mode::Once,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
+        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+        [arg, uid] if arg == "--stream-pause-fixture" => {
+            let uid = uid
+                .to_str()
+                .and_then(|uid| uid.parse().ok())
+                .filter(|uid| *uid != 0)
+                .ok_or("The watcher pause fixture requires a nonzero owner UID.")?;
+            Mode::PauseStream(uid)
+        }
         [arg, uid, gid, pid, instance, target, container] if arg == DIAGNOSE_PODMAN_STOPPED => {
             let uid = uid.to_str().and_then(|uid| uid.parse().ok()).ok_or(USAGE)?;
             Mode::DiagnosePodmanStopped(PodmanStopped {

@@ -251,6 +251,68 @@ The test requires a poll during the pause. It does not cover pauses missed
 between polls, delivery of the offline report to a consumer, or independent
 Podman clients. It grants no launch authority.
 
+### Exercise the installed inventory reader during a fixture pause
+
+Use a fresh disposable QEMU guest with `-nic none`, an installed helper
+package, and the two real rootless Podman owners from the fixture setup above.
+Configure the actual inventory with separate owner UIDs and Podman sockets,
+including any additional selected-owner endpoints with distinct socket paths.
+Build the optional debug inventory binary and run its fixture tests as an
+unprivileged user with local Unix socket support.
+
+```sh
+cargo build --locked --offline -p palladium-inventory --features fixture-watcher-pause
+cargo test --locked --offline -p palladium-inventory --features fixture-watcher-pause \
+  inventory::tests::quiesce::installed -- --include-ignored
+```
+
+In the guest, stage that binary at `/usr/lib/palladium/palladium-inventory-pause-fixture`
+as root, mode `0755`. Before starting any inventory reader, preprovision the
+private directory, stable lock and generation file. Use the actual selected
+account in place of `verifier`.
+
+```sh
+owner_uid=$(id -u verifier)
+domain=/run/palladium-watch-pause
+mkdir -m 700 "$domain"
+(umask 077; set -C; : > "$domain/$owner_uid.lock"; printf '1\n' > "$domain/$owner_uid.generation")
+```
+
+Create a drop-in under `/run/systemd/system/palladium-inventory@.service.d`,
+replacing `UID` with the numeric owner UID.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/palladium/palladium-inventory-pause-fixture --stream-pause-fixture UID
+```
+
+Reload systemd and start the installed daemon normally. The inventory unit
+retains its packaged sandbox and produces the ordinary v1 feed.
+
+Sample the enrolled targets and incarnations through the installed daemon.
+With the selected owner's activation socket still open, let its Podman
+service become inactive. In a root shell, acquire the exclusive lock with
+`exec 9<"$domain/$owner_uid.lock"` and `flock -x -w 30 9`. While holding it,
+require every selected Podman source to report `runtime_offline` with no live
+incarnation, the second owner's live binding to remain available, and no
+activation of the selected service by the inventory reader. Atomically replace
+the generation file under the lock, using a fresh `0600` sibling containing
+the next decimal number and a newline followed by `mv -T` to the generation
+path. Keep the directory and lock inode in place. Release with `flock -u 9`
+and `exec 9<&-`. Require the original target with a fresh incarnation after
+the selected reader resumes. The unit test separately changes the marker
+entirely between polls and requires full refreshes of both selected aliases.
+
+This opt-in covers the installed stream reader's cache, hint reads and full
+snapshot requests for the selected UID. The one-shot inventory commands,
+stopped-binding verifiers, supervised broker and independent Podman clients
+use their existing paths. In a separate control trial, an independent
+read-only request on the selected Podman socket can still activate its
+service while the fixture lock is held. A private lock held by the lab is
+evidence of reader suppression, with no v1 acknowledgment or launch
+authority. Discard the guest after either trial.
+
 ### Test when the consumer could acknowledge a pause
 
 Run the separate consumer test without a watcher, engine or socket.

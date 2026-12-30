@@ -4,6 +4,9 @@ use std::fs::{File, TryLockError};
 
 use super::*;
 
+#[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+mod installed;
+
 fn add_slot(inventory: &mut Inventory, root: &Path, slot: &str) {
     File::create_new(root.join(slot)).unwrap();
     let socket = root.join(format!("{slot}.sock"));

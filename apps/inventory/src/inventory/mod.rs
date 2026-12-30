@@ -2,6 +2,8 @@
 
 mod config;
 mod endpoint;
+#[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+mod fixture_pause;
 mod runtime;
 mod stream;
 mod verify;
@@ -261,6 +263,8 @@ pub(crate) struct Inventory {
     sources: BTreeMap<String, Source>,
     // Allocate fresh epochs even when an endpoint is removed and later re-added.
     cycle: u64,
+    #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+    pause: Option<fixture_pause::Pause>,
 }
 
 impl Inventory {
@@ -274,6 +278,8 @@ impl Inventory {
             .cycle
             .checked_add(1)
             .ok_or_else(|| io::Error::other("inventory cycle exhausted"))?;
+        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+        let pause = self.pause.as_mut().map(fixture_pause::Pause::cycle);
         let mut tasks = JoinSet::new();
         for instance in config.instances {
             let source = match self.sources.remove(&instance.id) {
@@ -283,6 +289,22 @@ impl Inventory {
                     Source::new(instance, old.epoch)
                 }
                 _ => Source::new(instance, self.cycle),
+            };
+            #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+            let source = if let Some(pause) = &pause
+                && pause.includes(&source.instance)
+            {
+                if pause.blocked() {
+                    tasks.spawn(std::future::ready(Source::new(source.instance, self.cycle)));
+                    continue;
+                }
+                if pause.changed {
+                    Source::new(source.instance, self.cycle)
+                } else {
+                    source
+                }
+            } else {
+                source
             };
             tasks.spawn(source.refresh(self.cycle));
         }
@@ -349,6 +371,8 @@ pub(crate) enum Mode<'a> {
     Once,
     Watch,
     Stream,
+    #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+    PauseStream(u32),
     VerifyStopped(StoppedBinding<'a>),
     DiagnosePodmanStopped(PodmanStopped<'a>),
 }
@@ -361,7 +385,14 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
     let result = match mode {
         Mode::Once => runtime.block_on(inspect(false)),
         Mode::Watch => runtime.block_on(inspect(true)),
-        Mode::Stream => runtime.block_on(stream::run()),
+        Mode::Stream => runtime.block_on(stream::run(Inventory::default())),
+        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+        Mode::PauseStream(uid) => fixture_pause::Pause::installed(uid).and_then(|pause| {
+            runtime.block_on(stream::run(Inventory {
+                pause: Some(pause),
+                ..Inventory::default()
+            }))
+        }),
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };
