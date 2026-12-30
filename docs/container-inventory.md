@@ -68,6 +68,11 @@ sudo ./target/debug/palladium-inventory --watch
 
 The report contains an opaque revision, endpoint availability by configured instance ID and workload rows. A running bound workload reports `unsupported` with `first_packet_unverified`. An unbound observation reports `unbound`. An offline binding can report `runtime_offline`, `missing_container`, `container_stopped` or `repair_binding`. Check the endpoint map even when the command succeeds. A cold socket-activated service may appear offline until a subsequent sample. A missing, unsafe or invalid configuration stops the command. Discard previous results when the watcher exits.
 
+An explicit stopped inspection with PID zero is required for `container_stopped`.
+A bound workload in a temporary state such as paused or restarting reports
+`offline` with `repair_binding` and no incarnation, even when its runtime endpoint
+is online. Reinspect after the workload state settles before acting on the binding.
+
 The watcher checks the configuration and polls for event hints three seconds after each cycle. Events only request a fresh snapshot. A delayed or replayed event cannot install, move or remove a binding. The watcher takes a full snapshot on startup, after instance configuration changes and on the next poll after a failed snapshot. To recover missed hints it also takes a snapshot on the first poll at least 30 seconds after the last snapshot began. Slow reads can extend the interval. Each instance has a 12-second snapshot deadline, with six seconds per request. A failed, oversized, malformed or partial snapshot marks that instance offline and removes live references. The client limits a list to 4 MiB and 512 containers, an inspection to 512 KiB, version metadata to 64 KiB and event reads to 128 KiB. Unrelated instances reconcile independently.
 
 Runtime responses can include private data. The diagnostic omits socket paths, full runtime IDs, credentials, command lines, environment, addresses, raw labels and mounts from output. Keep snapshots local. A future supervised consumer must recheck the trusted configuration, live endpoint, binding and incarnation at admission, then verify the external guard and placement before startup under [ADR 002](adr/002-container-enforcement.md). A cached observation cannot authorize a launch.
