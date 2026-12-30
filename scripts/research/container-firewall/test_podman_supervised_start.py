@@ -39,7 +39,7 @@ class SupervisedFixture(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "existing records", proof.require_guest)
 
     def test_no_provisioning_if_gate_fails(self):
-        for flags in ([], ["--guard-window", "--installed-status"]):
+        for flags in ([], ["--guard-window", "--installed-status"], ["--natural-exit", "--installed-status"]):
             with patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch.object(
                 proof, "require_guest", side_effect=RuntimeError("refused")
             ), patch.object(proof, "prepare") as prepare, patch.object(proof, "daemon_pid") as daemon:
@@ -207,6 +207,64 @@ class SupervisedFixture(unittest.TestCase):
                 ])
 
 
+class NaturalExit(unittest.TestCase):
+    def test_requires_the_original_init_exit_and_preserves_receipts_and_guard(self):
+        target = {"kind": "container", "id": "a" * 64}
+        subject = "b" * 64
+        rule = {"mode": "block", "sites": []}
+        initial = (("watcher:live", "rules", "status"), "watcher:incarnation")
+        stopped = (("watcher:stopped", "rules", "status"), None)
+        receipt = {"process": [55], "monitor": {"pid": 56}}
+        started = "2026-12-30T00:00:00Z"
+        refusal = SimpleNamespace(returncode=1, stdout="", stderr="Palladium: init_unverified observation failed")
+        for failure, message in (
+            ("timeout", "did not exit"), ("identity", "same supervised container"),
+            ("observer", "private observation to refuse"), ("guard", "parent guard or records"),
+            ("receipts", "parent guard or records"), (None, ""),
+        ):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                def mock(name, **kwargs):
+                    return stack.enter_context(patch.object(proof, name, **kwargs))
+
+                held, exited = Mock(), Mock()
+                held.poll.side_effect = [[], [(7, proof.select.POLLIN)]]
+                exited.poll.return_value = [] if failure == "timeout" else [(7, proof.select.POLLIN)]
+                stack.enter_context(patch.object(proof.select, "poll", side_effect=[held, exited]))
+                stack.enter_context(patch.object(proof.os, "pidfd_open", side_effect=[7, 8, 9], create=True))
+                close = stack.enter_context(patch.object(proof.os, "close"))
+                stack.enter_context(patch.object(Path, "read_text", return_value="populated 0\n"))
+                mock("pin_endpoint", return_value=nullcontext((6, [1, 2])))
+                mock("identity", return_value=[1, 2])
+                mock("policy_sample", return_value=({}, {}, {}))
+                mock("remaining", return_value=10)
+                mock("staged_assignment", return_value={"rule": rule, "target": target, "nonce": [1] * 16})
+                mock("public_sample", side_effect=[initial, stopped, stopped])
+                mock("verify_remote", return_value={"StartedAt": started})
+                mock("verify_monitor")
+                mock("verify_child")
+                validate = mock("validate_block")
+                mock("observe_guard", return_value=True)
+                mock("observe_init", return_value=refusal if failure != "observer" else
+                     SimpleNamespace(returncode=0, stdout="init_guard_observed ", stderr=""))
+                record = {"Id": subject, "State": {"Status": "exited", "Pid": 0, "Running": False,
+                                                  "ExitCode": 0, "StartedAt": started}}
+                mock("podman", return_value=json.dumps([record]))
+                mock("remote_record", return_value={**record, "Id": "c" * 64} if failure == "identity" else record)
+                mock("pinned", side_effect=[91, 92 if failure == "guard" else 91])
+                mock("launch_evidence", side_effect=["original", "changed" if failure == "receipts" else "original"])
+                args = (42, subject, target, initial, 50, receipt, 91)
+                if failure:
+                    self.assertRaisesRegex(RuntimeError, message, proof.natural_exit, *args)
+                else:
+                    proof.natural_exit(*args)
+                    validate.assert_has_calls([
+                        call(42, target, rule, "rules", "watcher:incarnation", 50),
+                        call(42, target, rule, "rules", "watcher:incarnation", 50, error="stale_target"),
+                    ])
+                exited.register.assert_called_once_with(7, proof.select.POLLIN)
+                self.assertEqual(close.call_args_list, [call(9), call(8), call(7)])
+
+
 class EngineRestart(unittest.TestCase):
     target = {"kind": "container", "id": "a" * 64}
     rule = {"mode": "block", "sites": []}
@@ -218,7 +276,8 @@ class EngineRestart(unittest.TestCase):
     def test_flag_requires_installed_status_and_excludes_inventory_restart(self):
         for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"],
                       ["--guard-window"], ["--guard-window", "--inventory-restart", "--installed-status"],
-                      ["--guard-window", "--engine-restart", "--installed-status"]):
+                      ["--guard-window", "--engine-restart", "--installed-status"], ["--natural-exit"],
+                      ["--natural-exit", "--guard-window", "--installed-status"]):
             with self.subTest(flags=flags), patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch(
                 "sys.stderr"
             ), patch.object(proof, "require_guest") as guest:
@@ -235,16 +294,18 @@ class EngineRestart(unittest.TestCase):
         workloads = {**revisions, "workloads": [row]}
         rules = {**revisions, "rules": []}
 
-        def sample(later=caps):
+        def sample(later=caps, reason="runtime_offline"):
             with patch.object(proof, "public_read", side_effect=[caps, workloads, rules, later]):
-                return proof.public_sample(42, self.target, 50, watcher="watcher", offline=True)
+                return proof.public_sample(42, self.target, 50, watcher="watcher", offline_reason=reason)
 
         self.assertEqual(sample(), self.outage)
         with self.assertRaisesRegex(RuntimeError, "watcher changed"):
             sample({**caps, "revisions": {**revisions, "inventory_revision": "new:offline"}})
-        with self.assertRaisesRegex(RuntimeError, "endpoint to be offline"):
+        with self.assertRaisesRegex(RuntimeError, "Unexpected reason"):
             row["reason"] = "missing_container"
             sample()
+        row["reason"] = "container_stopped"
+        self.assertEqual(sample(reason="container_stopped"), self.outage)
         row["reason"] = "runtime_offline"
         row["owner_uid"] = 1000
         self.assertRaisesRegex(RuntimeError, "owner and instance", sample)
@@ -283,7 +344,8 @@ class EngineRestart(unittest.TestCase):
                     verify.assert_called_once_with(27)
                 else:
                     proof.cycle_podman(42, self.target, "watcher", policy, self.saved, 27, verify)
-                    sample.assert_called_once_with(42, self.target, 27, watcher="watcher", offline=True)
+                    sample.assert_called_once_with(42, self.target, 27, watcher="watcher",
+                                                   offline_reason="runtime_offline")
                     verify.assert_called_once_with(27)
                 self.assertEqual(run.call_args_list[0],
                                  call("systemctl", "stop", proof.PODMAN_SOCKET, proof.PODMAN_SERVICE, timeout=7))
