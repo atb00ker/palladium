@@ -223,6 +223,38 @@ The fixture removes its temporary user, containers, slices, brokers, guard pins
 and receiver. It compares existing Podman workloads and the original owner's
 Docker service state before and after the run.
 
+### Podman Namespace Membership
+
+In the Debian 13 recovery fixture, Palladium intermittently refused a
+rootless Podman 5.4.2 launch with pasta when the broker found the owner's
+`podman start` process in the workload network namespace. The refusal
+occurred under both owner brokers. Two runs under default scheduling
+completed reconciliation and first-packet IPv4 and IPv6 TCP and UDP
+checks. The diagnostic build kept the existing admission decisions.
+
+Setting `GOMAXPROCS=1` for the isolated fixture's `podman start` reproduced
+the refusal. The process leader was the only matching task in both
+samples, taken 75 milliseconds apart. Its wait channel indicated a futex,
+and all eight other tasks were outside the workload namespace. This
+supports the explanation that the namespace helper returns from a locked
+Go thread and Go parks it if it is the initial OS thread
+([Podman namespace creation][podman-netns], [Go thread exit][go-thread-exit]).
+
+A candidate runtime fix creates the namespace in a short-lived subprocess
+and reaps it before OCI create. A bounded readiness check can only help if
+an unexpected member leaves before admission. A persistent unexpected
+member must still fail admission. Prove create and start with the same
+exact namespace and attached guard, and repeat the two-owner first-packet
+and denied-member controls.
+
+Review the coverage of the verifier's process-leader scan separately.
+It reads `/proc/<pid>/ns/net`. Threads in a process can belong to
+different network namespaces, so the review needs to consider the
+task-level namespace handles as well.
+
+[podman-netns]: https://github.com/podman-container-tools/podman/blob/v5.4.2/vendor/github.com/containers/common/pkg/netns/netns_linux.go#L223-L257
+[go-thread-exit]: https://github.com/golang/go/blob/go1.24.4/src/runtime/proc.go#L1901-L1923
+
 ## Two Docker Owners
 
 Use the same disposable QEMU guest before the single-owner or Podman fixture
