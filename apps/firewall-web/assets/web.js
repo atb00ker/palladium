@@ -29,6 +29,7 @@ let ruleReceipt = null;
 let containersLoad = null;
 let containersExpiry = null;
 let containersStatusStamp = null;
+let renderedInventoryRevision = null;
 let activityAccess = null;
 let activity = null;
 let activityAction = null;
@@ -251,7 +252,7 @@ function projectContainers(snapshot, capabilities, stamp) {
     if (!container || rows.has(container.id)) return null;
     rows.set(container.id, container);
   }
-  return [...rows.values()];
+  return { revision, containers: [...rows.values()] };
 }
 
 function containersOpen() {
@@ -261,6 +262,7 @@ function containersOpen() {
 function clearContainers(message = "") {
   clearTimeout(containersExpiry);
   containersExpiry = null;
+  renderedInventoryRevision = null;
   byId("container-entries").replaceChildren();
   byId("containers-message").textContent = message;
 }
@@ -279,30 +281,43 @@ function updateContainerStatus(status) {
   stopContainerRead(containersOpen() ? message : "");
 }
 
-function renderContainers(containers, remaining) {
-  if (!containers || remaining <= 0) {
+function renderContainerRow(container) {
+  const row = document.createElement("li");
+  const title = document.createElement("strong");
+  title.textContent = container.name || "Unnamed Container";
+  row.append(title);
+  for (const text of [
+    `${container.runtime} · ${container.instance} · UID ${container.owner}`,
+    `${container.status} · ${container.description}`,
+  ]) {
+    const details = document.createElement("span");
+    details.className = "rule-details";
+    details.textContent = text;
+    row.append(details);
+  }
+  const disclosure = document.createElement("details");
+  disclosure.className = "rule-details";
+  const summary = document.createElement("summary");
+  summary.textContent = "Workload ID";
+  const id = document.createElement("code");
+  id.textContent = container.id;
+  disclosure.append(summary, id);
+  row.append(disclosure);
+  return row;
+}
+
+function renderContainers(inventory, remaining) {
+  if (!inventory || remaining <= 0) {
     clearContainers(containersUnavailable);
     return;
   }
-  const rows = containers.map((container) => {
-    const row = document.createElement("li");
-    const title = document.createElement("strong");
-    title.textContent = container.name || "Unnamed Container";
-    row.append(title);
-    for (const text of [
-      `${container.runtime} · ${container.instance} · UID ${container.owner}`,
-      `${container.status} · ${container.description}`,
-      `Workload ID ${container.id}`,
-    ]) {
-      const details = document.createElement("span");
-      details.className = "rule-details";
-      details.textContent = text;
-      row.append(details);
-    }
-    return row;
-  });
-  byId("container-entries").replaceChildren(...rows);
-  byId("containers-message").textContent = rows.length ? "" : "No containers discovered.";
+  // Preserve native disclosure state and focus while the verified report is unchanged.
+  if (renderedInventoryRevision !== inventory.revision) {
+    const rows = inventory.containers.map(renderContainerRow);
+    byId("container-entries").replaceChildren(...rows);
+    byId("containers-message").textContent = rows.length ? "" : "No containers discovered.";
+    renderedInventoryRevision = inventory.revision;
+  }
   clearTimeout(containersExpiry);
   containersExpiry = setTimeout(() => clearContainers(containersUnavailable), remaining);
 }
