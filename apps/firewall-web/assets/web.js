@@ -381,7 +381,9 @@ function followContainerLink() {
 
 containersPanel.addEventListener("toggle", () => {
   if (containersOpen()) {
-    byId("containers-message").textContent = "Loading container inventory…";
+    if (renderedInventoryRevision === null) {
+      byId("containers-message").textContent = "Loading container inventory…";
+    }
     void refreshContainers();
   } else stopContainerRead();
 });
