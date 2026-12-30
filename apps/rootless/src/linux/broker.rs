@@ -1,13 +1,16 @@
 use std::fs;
 use std::io::Write;
+use std::process::{Command, Stdio};
 
 use rustix::net::{SocketFlags, accept_with};
 
 use crate::linux::incarnation::{self, Broker, Generation};
 use crate::linux::peer::{self, Peer};
 use crate::linux::protocol::{Channel, Frame, Reply, State};
-use crate::linux::store::Assignment;
-use crate::linux::{Error, ROOT, WRAPPER, owner};
+use crate::linux::store::{Assignment, Plan};
+use crate::linux::{Engine, Error, ROOT, WRAPPER, owner};
+
+const INVENTORY: &str = "/usr/bin/palladium-inventory";
 
 fn host_root(uid: u32) -> Result<(), Error> {
     let uid_map = fs::read_to_string("/proc/self/uid_map")?;
@@ -41,6 +44,48 @@ pub(crate) fn admin(action: &str, uid: u32, id: &str) -> Result<(), Error> {
         }
         _ => Err(Error::Operation),
     }
+}
+
+pub(crate) fn recover(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
+    host_root(uid)?;
+    let assignment = Assignment::open(uid, id)?;
+    let broker = incarnation::active(uid)?;
+    let endpoint = assignment.plan.endpoint()?;
+    verify_stopped(&assignment.plan, instance)?;
+    let _reservation = assignment.plan.guard()?.admit()?;
+    if incarnation::active(uid)? != broker || assignment.plan.endpoint()? != endpoint {
+        return Err(Error::Approval);
+    }
+    assignment.discard_obsolete(broker)
+}
+
+fn verify_stopped(plan: &Plan, instance: &str) -> Result<(), Error> {
+    if !peer::trusted(INVENTORY)?.is_file() {
+        return Err(Error::RecoveryBinding);
+    }
+    let engine = match plan.engine {
+        Engine::Docker => "docker",
+        Engine::Podman => "podman",
+    };
+    let status = Command::new(INVENTORY)
+        .env_clear()
+        .current_dir("/")
+        .args([
+            "--verify-rootless-stopped-binding",
+            engine,
+            &plan.owner_uid.to_string(),
+            instance,
+            &plan.target.id,
+            &plan.container_id,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(Error::RecoveryBinding);
+    }
+    Ok(())
 }
 
 pub(crate) fn serve(uid: u32) -> Result<(), Error> {

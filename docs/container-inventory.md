@@ -112,6 +112,23 @@ It cannot prove that the engine or its storage survived a restart unchanged.
 A socket can outlive an API service process, and its inode can change after
 a reboot. This check grants no authority to restore a guard or start a workload.
 
+### Require a Specific Rootless Owner and Engine
+
+The [rootless recovery preflight](container-rootless.md#restart-one-owner-broker)
+uses the owner-scoped check. A local administrator can also run it directly.
+
+```sh
+sudo palladium-inventory --verify-rootless-stopped-binding docker "$OWNER_UID" "$INSTANCE" "$PALLADIUM_TARGET" "$CONTAINER_ID"
+```
+
+The selected instance must match the specified non-root owner and engine.
+The check pins the socket at `/run/user/<uid>/docker.sock` for Docker or
+`/run/user/<uid>/podman/podman.sock` for Podman. It verifies the socket and
+connected peer UID, rejects world-writable sockets, and requires exactly one
+matching engine among the Docker and Podman engine components. Like the
+other stopped checks, success confirms a fresh observation of that exact
+binding. Start approval is a separate operation.
+
 ## Verification
 
 Run `cargo test --locked -p palladium-inventory` for the Unix socket fixtures and reconciliation tests. A disposable Debian 13 guest with Docker 26.1.5 and Podman 5.4.2 exercised the four local endpoints. The same image and name appeared under four separate targets. The watcher observed rootless Docker start and stop, and loss and restoration of the rootful Podman socket. Running as a non-root account was refused.

@@ -213,7 +213,9 @@ async fn collect(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
         .filter(|name| matches!(*name, "Engine" | "Podman Engine"));
     let matches_engine = match scope {
         Scope::Configured => engines.any(|name| name == engine),
-        Scope::Rootful(expected) => expected == instance.runtime && engines.eq([engine]),
+        Scope::Rootful(expected) | Scope::Rootless(expected, _) => {
+            expected == instance.runtime && engines.eq([engine])
+        }
     };
     if !matches_engine {
         return Err(io::ErrorKind::InvalidData.into());

@@ -560,12 +560,74 @@ fn explicit_rootful_scope_requires_the_named_engine_owner_and_literal_socket() {
 }
 
 #[test]
+fn rootless_scope_requires_exact_owner_engine_and_socket() {
+    let original = "a".repeat(64);
+    let mut stopped = inspect(&original);
+    stopped["State"]["Status"] = json!("exited");
+    stopped["State"]["Pid"] = json!(0);
+    let rows = [row(stopped)];
+    for (name, socket) in [
+        ("docker", "/run/user/1001/docker.sock"),
+        ("podman", "/run/user/1001/podman/podman.sock"),
+    ] {
+        let mut valid = entry();
+        valid["runtime"] = name.into();
+        valid["socket"] = socket.into();
+        let target = config(valid.clone()).instances[0]
+            .reconcile(Some(&rows), 0)
+            .unwrap()
+            .remove(0)
+            .target
+            .id;
+        let args = [
+            "--verify-rootless-stopped-binding",
+            name,
+            "1001",
+            "a",
+            &target,
+            &original,
+        ]
+        .map(std::ffi::OsString::from);
+        let Mode::VerifyStopped(binding) = crate::mode(&args).unwrap() else {
+            panic!()
+        };
+        let instance = binding.select(config(valid.clone())).unwrap();
+        assert!(
+            instance
+                .verifies_stopped(binding.target, binding.container, &rows)
+                .unwrap()
+        );
+        for (engine, owner, socket) in [
+            (name, 1002, socket.replace("1001", "1002")),
+            (name, 1001, "/run/user/1001/custom.sock".into()),
+            (name, 1001, socket.replace("1001/", "1001//")),
+            (
+                if name == "docker" { "podman" } else { "docker" },
+                1001,
+                socket.into(),
+            ),
+            (name, 0, "/run/custom.sock".into()),
+        ] {
+            let mut other = valid.clone();
+            other["runtime"] = engine.into();
+            other["owner_uid"] = owner.into();
+            other["socket"] = socket.into();
+            assert!(binding.select(config(other)).is_err());
+        }
+    }
+}
+
+#[test]
 fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
     for args in [
         "--verify-rootful-stopped-binding a target id",
         "--verify-rootful-stopped-binding custom a target id",
         "--verify-rootful-stopped-binding Docker a target id",
         "--verify-rootful-stopped-binding podman a target id extra",
+        "--verify-rootless-stopped-binding docker a target id",
+        "--verify-rootless-stopped-binding docker owner a target id",
+        "--verify-rootless-stopped-binding custom 1001 a target id",
+        "--verify-rootless-stopped-binding podman 1001 a target id extra",
         "--verify-stopped-binding docker a target id",
     ] {
         let args = args
@@ -577,7 +639,7 @@ fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
 }
 
 #[test]
-fn rootful_preflight_rejects_world_writable_socket_without_changing_generic_reads() {
+fn strict_preflight_refuses_world_writable_sockets() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let socket = temp.path().join("socket");
@@ -597,11 +659,19 @@ fn rootful_preflight_rejects_world_writable_socket_without_changing_generic_read
             .identity_for(Scope::Rootful(Runtime::Podman))
             .is_err()
     );
+    assert!(
+        pinned
+            .identity_for(Scope::Rootless(
+                Runtime::Podman,
+                config.instances[0].owner_uid
+            ))
+            .is_err()
+    );
     assert!(pinned.identity().is_ok());
 }
 
 #[test]
-fn rootful_preflight_rejects_mismatched_or_ambiguous_live_engines() {
+fn strict_preflight_refuses_mismatched_or_ambiguous_engines() {
     for (engine, other) in [
         (Runtime::Docker, Runtime::Podman),
         (Runtime::Podman, Runtime::Docker),
@@ -609,17 +679,16 @@ fn rootful_preflight_rejects_mismatched_or_ambiguous_live_engines() {
         let wrong = responses(other, &"a".repeat(64)).remove(0).1;
         let ambiguous =
             json!({"Components":[{"Name":"Engine"},{"Name":"Podman Engine"}]}).to_string();
-        for body in [wrong, ambiguous] {
-            let temp = tempfile::tempdir().unwrap();
-            let socket = temp.path().join("socket");
-            let server = serve(&socket, vec![("/version".into(), body)]);
-            let config = mock_config(&socket, engine);
-            let result = runtime().block_on(runtime::snapshot_in(
-                &config.instances[0],
-                Scope::Rootful(engine),
-            ));
-            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
-            server.join().unwrap();
+        for scope in [Scope::Rootful(engine), Scope::Rootless(engine, 1001)] {
+            for body in [&wrong, &ambiguous] {
+                let temp = tempfile::tempdir().unwrap();
+                let socket = temp.path().join("socket");
+                let server = serve(&socket, vec![("/version".into(), body.clone())]);
+                let config = mock_config(&socket, engine);
+                let result = runtime().block_on(runtime::snapshot_in(&config.instances[0], scope));
+                assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+                server.join().unwrap();
+            }
         }
     }
 }

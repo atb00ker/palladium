@@ -8,6 +8,7 @@ use crate::inventory::{CONFIG, runtime};
 pub(crate) enum Scope {
     Configured,
     Rootful(Runtime),
+    Rootless(Runtime, u32),
 }
 
 pub(crate) struct StoppedBinding<'a> {
@@ -32,6 +33,19 @@ impl StoppedBinding<'_> {
             if instance.runtime != engine
                 || instance.owner_uid != 0
                 || instance.socket.as_os_str() != socket
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        if let Scope::Rootless(engine, owner) = self.scope {
+            let socket = match engine {
+                Runtime::Docker => format!("/run/user/{owner}/docker.sock"),
+                Runtime::Podman => format!("/run/user/{owner}/podman/podman.sock"),
+            };
+            if matches!(owner, 0 | 65534 | u32::MAX)
+                || instance.runtime != engine
+                || instance.owner_uid != owner
+                || instance.socket.as_os_str() != socket.as_str()
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }

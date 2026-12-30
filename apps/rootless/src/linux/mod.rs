@@ -21,6 +21,8 @@ pub(crate) enum Error {
     Peer,
     #[error("The host assignment or one-use approval is missing or stale.")]
     Approval,
+    #[error("The exact stopped rootless inventory binding could not be verified.")]
+    RecoveryBinding,
     #[error("The workload requires an unsupported isolation configuration.")]
     Isolation,
     #[error("The initial process is outside its approved placement.")]
@@ -77,6 +79,9 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
+        ["recover", uid, id, instance] => {
+            broker::recover(uid.parse().map_err(|_| Error::Operation)?, id, instance)
+        }
         [action @ ("install" | "arm" | "disarm" | "retire"), uid, id] => {
             broker::admin(action, uid.parse().map_err(|_| Error::Operation)?, id)
         }

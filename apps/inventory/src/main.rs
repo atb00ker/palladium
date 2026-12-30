@@ -5,7 +5,12 @@ mod inventory;
 fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
     use crate::inventory::{Mode, Runtime, Scope, StoppedBinding};
 
-    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID]";
+    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID]";
+    let runtime = |engine: &std::ffi::OsStr| match engine.to_str() {
+        Some("docker") => Ok(Runtime::Docker),
+        Some("podman") => Ok(Runtime::Podman),
+        _ => Err(USAGE),
+    };
     Ok(match args {
         [] => Mode::Once,
         [arg] if arg == "--watch" => Mode::Watch,
@@ -14,11 +19,14 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
             let scope = match options {
                 [arg] if arg == "--verify-stopped-binding" => Scope::Configured,
                 [arg, engine] if arg == "--verify-rootful-stopped-binding" => {
-                    Scope::Rootful(match engine.to_str() {
-                        Some("docker") => Runtime::Docker,
-                        Some("podman") => Runtime::Podman,
-                        _ => return Err(USAGE),
-                    })
+                    Scope::Rootful(runtime(engine)?)
+                }
+                [arg, engine, owner] if arg == "--verify-rootless-stopped-binding" => {
+                    let owner = owner
+                        .to_str()
+                        .and_then(|owner| owner.parse().ok())
+                        .ok_or(USAGE)?;
+                    Scope::Rootless(runtime(engine)?, owner)
                 }
                 _ => return Err(USAGE),
             };

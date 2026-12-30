@@ -44,7 +44,7 @@ impl<'a> Endpoint<'a> {
 
     pub(super) fn identity_for(&self, scope: Scope) -> io::Result<(u64, u64, i64, i64)> {
         let meta = self.socket.metadata()?;
-        if matches!(scope, Scope::Rootful(_)) && meta.mode() & 0o002 != 0 {
+        if scope != Scope::Configured && meta.mode() & 0o002 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
