@@ -1,15 +1,17 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, Cursor, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::inventory::fixture_exchange::handoff::{Parked, Reading, Release};
 use crate::inventory::fixture_exchange::{
     BASELINE, CHALLENGE_BYTES, Challenge, Producer, same_config, selected,
 };
 use crate::inventory::fixture_pause::Pause;
-use crate::inventory::{Config, Inventory};
+use crate::inventory::{Config, Inventory, Report, Runtime, Target, Workload};
 
 const OWNER: u32 = 1201;
 
@@ -113,6 +115,172 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
+}
+
+fn live_report(expected: &Challenge) -> Report {
+    Report {
+        revision: "d".repeat(64),
+        endpoints: expected
+            .sources
+            .iter()
+            .map(|source| (source.instance.clone(), "online"))
+            .collect(),
+        workloads: expected
+            .sources
+            .iter()
+            .flat_map(|source| {
+                source.targets.iter().map(|id| Workload {
+                    target: Target {
+                        kind: "container",
+                        id: id.clone(),
+                    },
+                    instance: source.instance.clone(),
+                    runtime: Runtime::Podman,
+                    owner_uid: OWNER,
+                    display_name: "worker".into(),
+                    incarnation: Some("e".repeat(64)),
+                    coverage: "unsupported",
+                    reason: "first_packet_unverified",
+                })
+            })
+            .collect(),
+    }
+}
+
+fn release_bytes(mut scope: Challenge) -> Vec<u8> {
+    scope.nonce = [3; 16];
+    let mut bytes = serde_json::to_vec(&Release::Release { request: scope }).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn parked(producer: &Producer, scope: &Challenge) -> Parked {
+    Reading::begin(producer, Instant::now() + Duration::from_secs(5))
+        .unwrap()
+        .live(producer, &live_report(scope))
+        .unwrap()
+        .release(producer, release_bytes(scope.clone()).as_slice())
+        .unwrap()
+}
+
+#[test]
+fn shared_to_exclusive_handoff_keeps_the_fixed_generation() {
+    let lab = Lab::new();
+    let initial = lab.writer();
+    let scope = lab.request();
+    drop(initial);
+    let mut producer = lab.producer();
+    let reading = Reading::begin(&producer, Instant::now() + Duration::from_secs(5)).unwrap();
+    let writer = File::open(lab.directory.path().join("1201.lock")).unwrap();
+    assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+    let live = reading.live(&producer, &live_report(&scope)).unwrap();
+    assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
+    let parked = live
+        .release(&producer, release_bytes(scope.clone()).as_slice())
+        .unwrap();
+    writer
+        .try_lock()
+        .expect("exclusive writer after matching release");
+    let request = parked
+        .challenge(&producer, line(&scope).as_slice())
+        .unwrap();
+    assert_eq!(request, scope);
+    let report = runtime()
+        .block_on(producer.offline_after_release(&request))
+        .unwrap();
+    assert!(
+        report
+            .endpoints
+            .values()
+            .all(|endpoint| *endpoint == "offline")
+    );
+    assert_eq!(report.workloads.len(), scope.sources.len());
+    assert!(report.workloads.iter().all(|row| row.incarnation.is_none()));
+    drop(writer);
+    assert!(
+        runtime()
+            .block_on(producer.offline_after_release(&request))
+            .is_err()
+    );
+}
+
+#[test]
+fn release_requires_an_exact_live_snapshot_and_its_own_scope() {
+    let lab = Lab::new();
+    let writer = lab.writer();
+    let scope = lab.request();
+    drop(writer);
+    let producer = lab.producer();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(Reading::begin(&producer, Instant::now()).is_err());
+    let mut offline = live_report(&scope);
+    offline.workloads[0].incarnation = None;
+    assert!(
+        Reading::begin(&producer, deadline)
+            .unwrap()
+            .live(&producer, &offline)
+            .is_err()
+    );
+    let live = Reading::begin(&producer, deadline)
+        .unwrap()
+        .live(&producer, &live_report(&scope))
+        .unwrap();
+    assert!(live.release(&producer, line(&scope).as_slice()).is_err());
+    let live = Reading::begin(&producer, deadline)
+        .unwrap()
+        .live(&producer, &live_report(&scope))
+        .unwrap();
+    let mut stale = scope;
+    stale.watcher = "previous-worker".into();
+    assert!(
+        live.release(&producer, release_bytes(stale).as_slice())
+            .is_err()
+    );
+}
+
+#[test]
+fn parked_challenge_rejects_no_exclusive_reused_nonce_and_changed_evidence() {
+    let lab = Lab::new();
+    let initial = lab.writer();
+    let scope = lab.request();
+    drop(initial);
+    let mut producer = lab.producer();
+    assert!(
+        parked(&producer, &scope)
+            .challenge(&producer, line(&scope).as_slice())
+            .is_err()
+    );
+
+    let released = parked(&producer, &scope);
+    let writer = lab.writer();
+    let mut reused = scope.clone();
+    reused.nonce = [3; 16];
+    assert!(
+        released
+            .challenge(&producer, line(&reused).as_slice())
+            .is_err()
+    );
+    drop(writer);
+
+    let released = parked(&producer, &scope);
+    let writer = lab.writer();
+    producer.config = fixture_config("//");
+    assert!(
+        released
+            .challenge(&producer, line(&scope).as_slice())
+            .is_err()
+    );
+    drop(writer);
+
+    producer.config = fixture_config("/");
+    let released = parked(&producer, &scope);
+    let _writer = lab.writer();
+    fs::write(lab.directory.path().join("1201.generation"), b"2\n").unwrap();
+    assert!(
+        released
+            .challenge(&producer, line(&scope).as_slice())
+            .is_err()
+    );
 }
 
 #[test]

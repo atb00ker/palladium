@@ -1,13 +1,15 @@
-//! One fixture exchange. The caller retains the exclusive fixture FD.
+//! One fixture exchange. The caller retains the exclusive fixture FD for offline evidence.
 use std::io::{self, BufRead, Cursor, Write};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::inventory::config::full_id;
 use crate::inventory::fixture_pause::Held;
 use crate::inventory::stream::{FRAME_BYTES, Frame};
 use crate::inventory::{Config, Inventory, Report, Runtime};
 
+mod handoff;
 #[cfg(feature = "fixture-watcher-exchange")]
 pub(super) mod socket;
 
@@ -42,6 +44,14 @@ enum Message<'a> {
         watcher: &'a str,
         frame: Frame<'a>,
     },
+    #[cfg(feature = "fixture-watcher-exchange")]
+    LiveReady {
+        boot: &'a str,
+        watcher: &'a str,
+        frame: Frame<'a>,
+    },
+    #[cfg(feature = "fixture-watcher-exchange")]
+    Released { echo: &'a Challenge },
     Evidence {
         echo: &'a Challenge,
         frame: Frame<'a>,
@@ -76,10 +86,19 @@ fn selected(config: &Config, owner: u32) -> io::Result<Vec<SourceSet>> {
 }
 
 fn offline(report: &Report, owner: u32, expected: &[SourceSet]) -> bool {
+    exact_report(report, owner, expected, false)
+}
+
+fn exact_report(report: &Report, owner: u32, expected: &[SourceSet], live: bool) -> bool {
+    let (endpoint, coverage, reason) = if live {
+        ("online", "unsupported", "first_packet_unverified")
+    } else {
+        ("offline", "offline", "runtime_offline")
+    };
     let mut actual = expected.to_vec();
     if expected
         .iter()
-        .any(|source| report.endpoints.get(&source.instance) != Some(&"offline"))
+        .any(|source| report.endpoints.get(&source.instance) != Some(&endpoint))
     {
         return false;
     }
@@ -93,9 +112,13 @@ fn offline(report: &Report, owner: u32, expected: &[SourceSet]) -> bool {
         if row.owner_uid != owner
             || row.runtime != Runtime::Podman
             || row.target.kind != "container"
-            || row.coverage != "offline"
-            || row.reason != "runtime_offline"
-            || row.incarnation.is_some()
+            || row.coverage != coverage
+            || row.reason != reason
+            || if live {
+                !row.incarnation.as_deref().is_some_and(full_id)
+            } else {
+                row.incarnation.is_some()
+            }
         {
             return false;
         }
@@ -108,7 +131,7 @@ fn offline(report: &Report, owner: u32, expected: &[SourceSet]) -> bool {
     actual.iter().all(|source| source.targets.is_empty())
 }
 
-fn challenge(input: impl BufRead) -> io::Result<Challenge> {
+fn request<T: DeserializeOwned>(input: impl BufRead) -> io::Result<T> {
     let mut line = Vec::new();
     input
         .take((CHALLENGE_BYTES + 1) as u64)
@@ -203,7 +226,7 @@ impl Producer {
                 frame: Frame::snapshot(BASELINE, &baseline),
             },
         )?;
-        let request = challenge(input)?;
+        let request: Challenge = request(input)?;
         if request.nonce == expected.nonce {
             return Err(io::ErrorKind::InvalidData.into());
         }

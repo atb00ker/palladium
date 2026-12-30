@@ -282,12 +282,27 @@ impl Inventory {
     }
 
     async fn refresh(&mut self, config: Config) -> io::Result<()> {
+        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+        let pause = self.pause.as_mut().map(fixture_pause::Pause::cycle);
+        self.refresh_sources(
+            config,
+            #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
+            pause,
+        )
+        .await
+    }
+
+    async fn refresh_sources(
+        &mut self,
+        config: Config,
+        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))] pause: Option<
+            fixture_pause::Cycle,
+        >,
+    ) -> io::Result<()> {
         self.cycle = self
             .cycle
             .checked_add(1)
             .ok_or_else(|| io::Error::other("inventory cycle exhausted"))?;
-        #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
-        let pause = self.pause.as_mut().map(fixture_pause::Pause::cycle);
         let mut tasks = JoinSet::new();
         for instance in config.instances {
             let source = match self.sources.remove(&instance.id) {
@@ -386,6 +401,8 @@ pub(crate) enum Mode<'a> {
         uid: u32,
         hold: bool,
     },
+    #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
+    PauseLiveExchange(u32),
     VerifyStopped(StoppedBinding<'a>),
     DiagnosePodmanStopped(PodmanStopped<'a>),
 }
@@ -408,7 +425,13 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         }),
         #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
         Mode::PauseExchange { uid, hold } => {
-            runtime.block_on(fixture_exchange::socket::run(uid, hold))
+            use fixture_exchange::socket::{Exchange, run};
+            runtime.block_on(run(uid, Exchange::Offline { hold }))
+        }
+        #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
+        Mode::PauseLiveExchange(uid) => {
+            use fixture_exchange::socket::{Exchange, run};
+            runtime.block_on(run(uid, Exchange::Live))
         }
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),

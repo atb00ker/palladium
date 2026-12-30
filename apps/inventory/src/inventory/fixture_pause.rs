@@ -139,22 +139,60 @@ impl Pause {
     }
 
     #[cfg(any(test, feature = "fixture-watcher-exchange"))]
+    fn lease(&self, directory: &File, lock: &File) -> io::Result<Held> {
+        let (marker, generation) = self.marker(directory)?;
+        Ok(Held {
+            directory: identity(directory)?,
+            lock: identity(lock)?,
+            marker: identity(&marker)?,
+            generation,
+        })
+    }
+
+    #[cfg(any(test, feature = "fixture-watcher-exchange"))]
     pub(super) fn held(&self, owner: u32) -> io::Result<Held> {
         if owner != self.owner {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (directory, reader) = self.checked_lock()?;
         match flock(&reader, FlockOperation::NonBlockingLockShared) {
-            Err(rustix::io::Errno::WOULDBLOCK) => {}
-            Err(error) => return Err(error.into()),
-            Ok(()) => return Err(io::ErrorKind::PermissionDenied.into()),
+            Err(rustix::io::Errno::WOULDBLOCK) => self.lease(&directory, &reader),
+            Err(error) => Err(error.into()),
+            Ok(()) => Err(io::ErrorKind::PermissionDenied.into()),
         }
-        let (marker, generation) = self.marker(&directory)?;
-        Ok(Held {
-            directory: identity(&directory)?,
-            lock: identity(&reader)?,
-            marker: identity(&marker)?,
-            generation,
+    }
+
+    #[cfg(any(test, feature = "fixture-watcher-exchange"))]
+    pub(super) fn shared_fixture(&self, owner: u32) -> io::Result<(File, Held)> {
+        if owner != self.owner {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (directory, reader) = self.checked_lock()?;
+        flock(&reader, FlockOperation::NonBlockingLockShared)?;
+        let lease = self.lease(&directory, &reader)?;
+        Ok((reader, lease))
+    }
+
+    #[cfg(any(test, feature = "fixture-watcher-exchange"))]
+    pub(super) fn recheck_shared_fixture(&self, reader: &File, expected: &Held) -> io::Result<()> {
+        let (directory, current) = self.checked_lock()?;
+        if identity(reader)? != identity(&current)?
+            || self.lease(&directory, &current)? != *expected
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "fixture-watcher-exchange"))]
+    pub(super) fn blocked_cycle(&self, owner: u32, expected: &Held) -> io::Result<Cycle> {
+        if self.held(owner)? != *expected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Cycle {
+            owner,
+            reader: None,
+            changed: false,
         })
     }
 
