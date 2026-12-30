@@ -2,6 +2,7 @@
 //! socket and parent descriptors. A match grants no admission or provenance.
 mod fields;
 mod pins;
+mod preflight;
 #[cfg(test)]
 mod tests;
 
@@ -18,10 +19,12 @@ use crate::inventory::config::{Config, Instance, Runtime, full_id, identifier};
 use crate::inventory::endpoint::{Endpoint, SocketIdentity};
 use crate::inventory::runtime::podman_stopped::listener::Listener;
 use crate::inventory::runtime::podman_stopped::profile::pins::Pins;
+use crate::inventory::runtime::podman_stopped::profile::preflight::Approval;
 use crate::inventory::runtime::podman_stopped::{
     NATIVE_LIST, Named, VERSION, binding_matches, host_root,
 };
 use crate::inventory::runtime::{MAX_INSPECT_BYTES, SNAPSHOT_LIMIT};
+use crate::inventory::verify::select;
 use crate::inventory::{CONFIG, Scope, StoppedBinding};
 
 const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
@@ -43,6 +46,27 @@ struct Subject {
     home: String,
     slice: String,
     token: String,
+}
+
+// The preflight has no container ID yet. Retain the original flat, strict
+// Subject request for the stopped-profile verifier.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    uid: u32,
+    gid: u32,
+    pid: i32,
+    socket: SocketIdentity,
+    parent: [u64; 2],
+    instance: String,
+    image_id: String,
+    home: String,
+    slice: String,
+}
+
+enum Check<'a> {
+    Empty(&'a Approval),
+    Stopped(&'a Subject),
 }
 
 fn require(condition: bool) -> io::Result<()> {
@@ -96,6 +120,25 @@ fn headers(map: &HeaderMap) -> io::Result<()> {
 }
 
 impl Subject {
+    fn validate(&self) -> io::Result<Setup> {
+        require(identifier(&self.name) && token(&self.token))?;
+        let setup = Setup {
+            uid: self.uid,
+            gid: self.gid,
+            pid: self.pid,
+            socket: self.socket,
+            parent: self.parent,
+            instance: self.instance.clone(),
+            image_id: self.image_id.clone(),
+            home: self.home.clone(),
+            slice: self.slice.clone(),
+        };
+        setup.validate()?;
+        Ok(setup)
+    }
+}
+
+impl Setup {
     fn scope(&self) -> Scope {
         Scope::Rootless(Runtime::Podman, self.uid)
     }
@@ -108,12 +151,11 @@ impl Subject {
                 && self.socket.1 != 0
                 && self.parent[1] != 0
                 && full_id(&self.image_id)
-                && identifier(&self.name)
+                && identifier(&self.instance)
                 && self
                     .home
                     .strip_prefix("/home/")
                     .is_some_and(|user| identifier(user) && !matches!(user, "." | ".."))
-                && token(&self.token)
                 && self
                     .slice
                     .strip_prefix("palladium")
@@ -122,7 +164,7 @@ impl Subject {
         )
     }
 
-    fn select(&self, config: Config) -> io::Result<Instance> {
+    fn select(&self, config: Config, probe: &Check<'_>) -> io::Result<Instance> {
         require(
             config
                 .instances
@@ -131,26 +173,35 @@ impl Subject {
                 .count()
                 == 1,
         )?;
-        let binding = StoppedBinding {
-            scope: self.scope(),
-            instance: &self.instance,
-            target: &self.target,
-            container: &self.container,
-        };
-        let approved = binding.select(config)?;
-        require(approved.bindings.len() == 1)?;
-        binding_matches(&binding, &approved)?;
+        let approved = select(config, self.scope(), &self.instance)?;
+        match probe {
+            Check::Empty(_) => require(approved.bindings.is_empty())?,
+            Check::Stopped(subject) => {
+                require(approved.bindings.len() == 1)?;
+                binding_matches(
+                    &StoppedBinding {
+                        scope: self.scope(),
+                        instance: &self.instance,
+                        target: &subject.target,
+                        container: &subject.container,
+                    },
+                    &approved,
+                )?;
+            }
+        }
         Ok(approved)
     }
 
-    async fn observe(&self) -> io::Result<()> {
-        self.validate()?;
+    async fn observe(&self, probe: Check<'_>) -> io::Result<()> {
         let pins = Pins::pin(self)?;
-        let configured = || self.select(Config::read(Path::new(CONFIG))?);
+        let configured = || self.select(Config::read(Path::new(CONFIG))?, &probe);
         let approved = configured()?;
         let listener = Listener::pin(self.uid, self.gid, self.pid)?;
         let endpoint = Endpoint::pin(&approved)?;
         let check = || {
+            if let Check::Empty(approval) = &probe {
+                approval.check()?;
+            }
             pins.check(self, &listener)?;
             require(
                 endpoint.identity_for(self.scope())? == self.socket
@@ -172,10 +223,24 @@ impl Subject {
             check()?;
             io::Result::Ok(body)
         };
-        let defaults = fields::info(self, &get("/v5.4.2/libpod/info").await?)?;
-        fields::list(self, &get(NATIVE_LIST).await?)?;
-        let path = format!("/v5.4.2/libpod/containers/{}/json", self.container);
-        fields::inspect(self, &defaults, &get(&path).await?)?;
+        let info = "/v5.4.2/libpod/info";
+        match probe {
+            Check::Stopped(subject) => {
+                let defaults = fields::info(self, &get(info).await?, 1)?;
+                fields::list(subject, &get(NATIVE_LIST).await?)?;
+                let path = format!("/v5.4.2/libpod/containers/{}/json", subject.container);
+                fields::inspect(subject, &defaults, &get(&path).await?)?;
+            }
+            Check::Empty(approval) => {
+                let defaults = fields::info(self, &get(info).await?, 0)?;
+                preflight::empty(&get(NATIVE_LIST).await?)?;
+                let path = format!("/v5.4.2/libpod/images/{}/json", self.image_id);
+                approval.image(&get(&path).await?)?;
+                approval.image(&get(&path).await?)?;
+                preflight::empty(&get(NATIVE_LIST).await?)?;
+                require(fields::info(self, &get(info).await?, 0)? == defaults)?;
+            }
+        }
         require(approved.same_configuration(&configured()?))?;
         check()
     }
@@ -184,7 +249,21 @@ impl Subject {
 pub(in crate::inventory) async fn verify() -> io::Result<()> {
     host_root()?;
     let request = read_request(io::stdin())?;
-    tokio::time::timeout(SNAPSHOT_LIMIT, request.observe())
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)?
+    tokio::time::timeout(
+        SNAPSHOT_LIMIT,
+        request.validate()?.observe(Check::Stopped(&request)),
+    )
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+pub(in crate::inventory) async fn preflight() -> io::Result<()> {
+    host_root()?;
+    let approval = Approval::read(io::stdin())?;
+    tokio::time::timeout(
+        SNAPSHOT_LIMIT,
+        approval.setup().observe(Check::Empty(&approval)),
+    )
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }

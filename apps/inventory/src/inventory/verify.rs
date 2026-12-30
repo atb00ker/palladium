@@ -41,7 +41,7 @@ impl StoppedBinding<'_> {
     }
 }
 
-fn select(config: Config, scope: Scope, name: &str) -> io::Result<Instance> {
+pub(super) fn select(config: Config, scope: Scope, name: &str) -> io::Result<Instance> {
     let instance = config
         .instances
         .into_iter()

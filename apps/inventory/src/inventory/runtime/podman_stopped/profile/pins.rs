@@ -10,7 +10,7 @@ use crate::inventory::CONFIG;
 use crate::inventory::config::open;
 use crate::inventory::endpoint::{SocketIdentity, socket_identity};
 use crate::inventory::runtime::podman_stopped::listener::Listener;
-use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Subject, require};
+use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Setup, require};
 
 struct Pin {
     path: PathBuf,
@@ -70,7 +70,7 @@ pub(super) struct Pins {
 }
 
 impl Pins {
-    pub(super) fn pin(subject: &Subject) -> io::Result<Self> {
+    pub(super) fn pin(subject: &Setup) -> io::Result<Self> {
         let uid = subject.uid;
         let runtime = format!("/run/user/{uid}");
         let group = format!(
@@ -90,7 +90,7 @@ impl Pins {
         })
     }
 
-    pub(super) fn check(&self, subject: &Subject, listener: &Listener) -> io::Result<()> {
+    pub(super) fn check(&self, subject: &Setup, listener: &Listener) -> io::Result<()> {
         for path in [
             "/",
             "/etc",
