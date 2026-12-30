@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 pub(crate) use crate::inventory::config::Runtime;
 use crate::inventory::config::{Binding, Config, Instance, Slot};
 pub(crate) use crate::inventory::runtime::podman_stopped::PodmanStopped;
+use crate::inventory::verify::RunningBinding;
 pub(crate) use crate::inventory::verify::{Scope, StoppedBinding};
 
 const CONFIG: &str = "/etc/palladium/firewall-inventory.json";
@@ -164,6 +165,16 @@ impl Instance {
         container: &str,
         rows: &[Observation],
     ) -> io::Result<bool> {
+        self.verifies_binding(target, container, rows, |row| row.stopped)
+    }
+
+    fn verifies_binding(
+        &self,
+        target: &str,
+        container: &str,
+        rows: &[Observation],
+        matches: impl Fn(&Observation) -> bool,
+    ) -> io::Result<bool> {
         let Some(binding) = self
             .bindings
             .iter()
@@ -174,7 +185,7 @@ impl Instance {
         Ok(self.target_id(binding.target_key())? == target
             && rows
                 .iter()
-                .any(|row| row.id == container && row.stopped && binding.matches_slot(row, rows)))
+                .any(|row| row.id == container && matches(row) && binding.matches_slot(row, rows)))
     }
 
     fn live(
@@ -406,6 +417,7 @@ pub(crate) enum Mode<'a> {
     #[cfg(all(feature = "fixture-watcher-resume", debug_assertions))]
     PauseResumeExchange(u32),
     VerifyStopped(StoppedBinding<'a>),
+    VerifyRunningPodman,
     DiagnosePodmanStopped(PodmanStopped<'a>),
 }
 
@@ -441,6 +453,7 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
             runtime.block_on(run(uid, Exchange::Resume))
         }
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
+        Mode::VerifyRunningPodman => runtime.block_on(RunningBinding::verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };
     result.map_err(|error| {

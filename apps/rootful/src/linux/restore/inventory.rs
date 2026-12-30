@@ -1,6 +1,8 @@
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 use palladium_firewall::contract::v2::WorkloadKind;
+use serde_json::json;
 
 use crate::linux::{Engine, Error, Plan, full_id, runtime};
 
@@ -49,6 +51,42 @@ impl Plan {
 
     pub(super) fn verify_stopped(&self) -> Result<(), Error> {
         if !self.inventory_command()?.status()?.success() {
+            return Err(Error::Engine);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_podman_running(
+        &self,
+        pid: u64,
+        started_at: &str,
+        socket: [u64; 2],
+    ) -> Result<(), Error> {
+        let request = json!({
+            "instance": self.instance()?,
+            "target": self.target.id,
+            "container": self.container_id,
+            "pid": pid,
+            "started_at": started_at,
+            "image": self.image_id,
+            "socket": socket,
+        });
+        let bytes = serde_json::to_vec(&request).map_err(|_| Error::Restore)?;
+        let mut child = runtime::command("/usr/bin/timeout")
+            .args([
+                "--kill-after=1",
+                "15",
+                "/usr/bin/palladium-inventory",
+                "--verify-rootful-podman-running-binding",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let sent = child.stdin.take().ok_or(Error::Engine)?.write_all(&bytes);
+        let status = child.wait()?;
+        sent?;
+        if !status.success() {
             return Err(Error::Engine);
         }
         Ok(())

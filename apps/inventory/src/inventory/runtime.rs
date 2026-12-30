@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 use crate::inventory::config::{Instance, Runtime, Slot, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
+use crate::inventory::verify::RunningBinding;
 use crate::inventory::{Observation, Scope, digest};
 
 pub(super) mod podman_stopped;
@@ -119,6 +120,14 @@ struct Link {
 }
 
 impl Inspection {
+    fn matches_running(&self, running: &RunningBinding) -> bool {
+        self.id == running.container
+            && self.state.status == "running"
+            && self.state.pid == running.pid
+            && self.state.started_at == running.started_at
+            && self.image.strip_prefix("sha256:").unwrap_or(&self.image) == running.image
+    }
+
     fn observation(self, expected: &str) -> io::Result<Observation> {
         let name = self.name.strip_prefix('/').unwrap_or(&self.name);
         let running = match self.state.status.as_str() {
@@ -153,6 +162,7 @@ impl Inspection {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode(bytes: &[u8], expected: &str) -> io::Result<Observation> {
     let inspect: Inspection = serde_json::from_slice(bytes)?;
     inspect.observation(expected)
@@ -194,14 +204,33 @@ pub(crate) async fn snapshot(instance: &Instance) -> io::Result<Snapshot> {
 }
 
 pub(super) async fn snapshot_in(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
-    timeout(SNAPSHOT_LIMIT, collect(instance, scope))
+    timeout(SNAPSHOT_LIMIT, collect(instance, scope, None))
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-async fn collect(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
+pub(super) async fn snapshot_running(
+    instance: &Instance,
+    running: &RunningBinding,
+) -> io::Result<Snapshot> {
+    timeout(
+        SNAPSHOT_LIMIT,
+        collect(instance, Scope::Rootful(Runtime::Podman), Some(running)),
+    )
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+async fn collect(
+    instance: &Instance,
+    scope: Scope,
+    running: Option<&RunningBinding>,
+) -> io::Result<Snapshot> {
     let endpoint = Endpoint::pin(instance)?;
     let socket = endpoint.identity_for(scope)?;
+    if running.is_some_and(|expected| expected.socket != [socket.0, socket.1]) {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
     let version: Version =
         serde_json::from_slice(&endpoint.get("/version", MAX_VERSION_BYTES).await?)?;
     let engine = match instance.runtime {
@@ -238,7 +267,13 @@ async fn collect(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
         }
         let path = format!("{base}/containers/{}/json", summary.id);
         let data = endpoint.get(&path, MAX_INSPECT_BYTES).await?;
-        let mut row = decode(&data, &summary.id)?;
+        let inspect: Inspection = serde_json::from_slice(&data)?;
+        if running.is_some_and(|expected| {
+            expected.container == summary.id && !inspect.matches_running(expected)
+        }) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut row = inspect.observation(&summary.id)?;
         row.stamp = digest(&(socket, row.stamp))?;
         rows.push(row);
     }
