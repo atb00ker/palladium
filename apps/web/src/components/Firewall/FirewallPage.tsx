@@ -150,6 +150,7 @@ function FirewallHeader({
   select: (view: DesktopView) => void;
 }) {
   const showContainers = hasContainers && !isWindows;
+  const viewingContainers = active === "Containers";
   const views = (
     <FirewallViews
       active={active}
@@ -161,12 +162,12 @@ function FirewallHeader({
   return (
     <>
       {showContainers && views}
-      {active !== "Containers" && (
-        <>
-          <FirewallStatus controls isWindows={isWindows} />
-          {!isWindows && <NetworkScope names={names} />}
-        </>
-      )}
+      <FirewallStatus
+        controls={!viewingContainers}
+        pendingNoticeOnly={viewingContainers}
+        isWindows={isWindows}
+      />
+      {!viewingContainers && !isWindows && <NetworkScope names={names} />}
       {!showContainers && views}
     </>
   );

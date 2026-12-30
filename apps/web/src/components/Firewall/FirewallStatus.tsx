@@ -1,22 +1,28 @@
 import Button from "@web/components/Button/Button";
 import { ConfirmDialog } from "@web/components/Dialog/ConfirmDialog";
 import { Notice } from "@web/components/Layout/Notice";
-import { type FirewallStatusView, useFirewall } from "@web/state/FirewallProvider";
+import {
+  type FirewallSnapshot,
+  type FirewallStatusView,
+  useFirewall,
+} from "@web/state/FirewallProvider";
 import { useEffect, useState } from "react";
 
 export function FirewallStatus({
   controls = false,
+  pendingNoticeOnly = false,
   isWindows = false,
 }: {
   controls?: boolean;
+  pendingNoticeOnly?: boolean;
   isWindows?: boolean;
 }) {
   const { snapshot, refresh, problem, isBusy, change } = useFirewall();
-  const pending = snapshot?.status.kind === "available" ? snapshot.status.pending : undefined;
-  const scopeTrial =
-    snapshot?.status.kind === "available" &&
-    snapshot.status.policy_version !== snapshot.status.saved_policy_version;
-  useRefreshStatus(pending);
+  const available = snapshot?.status.kind === "available" ? snapshot.status : undefined;
+  const pending = available?.pending;
+  const scopeTrial = available?.policy_version !== available?.saved_policy_version;
+  useRefreshStatus(pending, pendingNoticeOnly);
+  if (pendingNoticeOnly) return <PendingRuleNotice snapshot={snapshot} problem={problem} />;
   if (!snapshot) {
     return problem ? (
       <Notice kind="error">
@@ -73,11 +79,37 @@ export function FirewallStatus({
   );
 }
 
-function useRefreshStatus(pending?: number) {
+function PendingRuleNotice({
+  snapshot,
+  problem,
+}: {
+  snapshot: FirewallSnapshot | null;
+  problem: string | null;
+}) {
+  const status = snapshot?.status;
+  const trial = snapshot?.desktop_trial;
+  if (
+    problem ||
+    status?.kind !== "available" ||
+    status.pending === undefined ||
+    status.policy_version !== status.saved_policy_version ||
+    !trial ||
+    trial.revision !== status.pending_revision
+  ) {
+    return null;
+  }
+  return (
+    <Notice kind="warning">
+      Review the pending rule change in Applications before it rolls back.
+    </Notice>
+  );
+}
+
+function useRefreshStatus(pending: number | undefined, pendingNoticeOnly: boolean) {
   const { refresh, isBusy } = useFirewall();
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!pendingNoticeOnly) void refresh();
+  }, [pendingNoticeOnly, refresh]);
   useEffect(() => {
     if (pending === undefined || isBusy) return;
     const timer = window.setTimeout(() => void refresh(), (pending + 1) * 1000);
