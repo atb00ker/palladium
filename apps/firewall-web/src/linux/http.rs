@@ -193,6 +193,17 @@ impl Web {
         operation: v2::Operation,
         refresh: bool,
     ) -> Result<Value, local::Failure> {
+        if !matches!(
+            operation,
+            v2::Operation::Status {} | v2::Operation::Rules {} | v2::Operation::Workloads {}
+        ) {
+            if changes_device(&operation) {
+                self.cache.lock().await.invalidate();
+            }
+            let result = local::call(Some(&session.daemon), operation).await;
+            self.live(session).await?;
+            return result;
+        }
         let versions = |capabilities: &Value| {
             Versions::from_capabilities(
                 capabilities,
@@ -201,15 +212,24 @@ impl Web {
                 &operation,
             )
         };
-        let Some(initial) = versions(&capabilities) else {
-            if changes_device(&operation) {
-                self.cache.lock().await.invalidate();
-            }
-            let result = local::call(Some(&session.daemon), operation).await;
-            self.live(session).await?;
-            return result;
-        };
-        let action = self.cache.lock().await.begin(&initial, refresh);
+        let initial = versions(&capabilities).ok_or_else(stale_read)?;
+        self.read_versioned(
+            &initial,
+            refresh,
+            local::call(Some(&session.daemon), operation.clone()),
+            async { Ok(versions(&self.live(session).await?)) },
+        )
+        .await
+    }
+
+    async fn read_versioned(
+        &self,
+        initial: &Versions,
+        refresh: bool,
+        fetch: impl Future<Output = Result<Value, local::Failure>>,
+        verify: impl Future<Output = Result<Option<Versions>, local::Failure>>,
+    ) -> Result<Value, local::Failure> {
+        let action = self.cache.lock().await.begin(initial, refresh);
         let mut pending = None;
         let cached = match action {
             Read::Direct => None,
@@ -229,24 +249,24 @@ impl Web {
         };
         let result = match cached {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| local::Failure::Disconnected),
-            None => local::call(Some(&session.daemon), operation.clone()).await,
+            None => fetch.await,
         };
-        let current = self.live(session).await;
-        let info = current.as_ref().ok().and_then(versions);
+        let current = verify.await;
+        let info = current.as_ref().ok().and_then(Option::as_ref);
         let accepted = if let Some(id) = pending {
             self.cache
                 .lock()
                 .await
-                .finish(&initial, &id, info.as_ref(), result.as_ref().ok())
+                .finish(initial, &id, info, result.as_ref().ok())
         } else {
-            true
+            info == Some(initial)
+                && result
+                    .as_ref()
+                    .is_ok_and(|value| initial.matches_reply(value))
         };
         current?;
-        if result.is_ok() && (!accepted || info.as_ref() != Some(&initial)) {
-            return Err(local::Failure::Denied(v2::Error {
-                code: v2::ErrorCode::StaleRevision,
-                message: "Firewall state changed while loading. Refresh and retry.".into(),
-            }));
+        if result.is_ok() && !accepted {
+            return Err(stale_read());
         }
         result
     }
@@ -562,6 +582,13 @@ fn write_route(path: &str, operation: &v2::Operation) -> bool {
     )
 }
 
+fn stale_read() -> local::Failure {
+    local::Failure::Denied(v2::Error {
+        code: v2::ErrorCode::StaleRevision,
+        message: "Firewall state changed while loading. Refresh and retry.".into(),
+    })
+}
+
 fn local_error(failure: local::Failure) -> HttpResponse {
     match failure {
         local::Failure::Disconnected => {
@@ -607,8 +634,120 @@ fn answer(status: StatusCode, kind: &'static str, data: Bytes) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
-    use crate::linux::http::{cookie_id, read_route, write_route};
-    use palladium_firewall::contract::v2::{Grant, Operation};
+    use std::future::{Future, ready};
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    use palladium_firewall::contract::v2::{CachePolicy, ErrorCode, Grant, Operation};
+    use serde_json::{Value, json};
+    use tokio::sync::watch;
+
+    use crate::linux::cache::{Read, Versions};
+    use crate::linux::config::Config;
+    use crate::linux::http::{Web, cookie_id, read_route, write_route};
+    use crate::linux::local::Failure;
+
+    fn web() -> Web {
+        Web::new(
+            Config::default(),
+            watch::channel(false).0,
+            watch::channel(None).1,
+        )
+    }
+
+    fn workloads(inventory: &str) -> Value {
+        json!({
+            "rules_revision": "r1", "status_revision": "s1", "inventory_revision": inventory,
+            "workloads": []
+        })
+    }
+
+    fn versions(inventory: &str, enabled: bool) -> Versions {
+        Versions::from_capabilities(
+            &json!({
+                "device": "host",
+                "grant_generation": "g1",
+                "permissions": ["policy.read"],
+                "cache": CachePolicy { generation: "c1".into(), enabled, ..CachePolicy::default() },
+                "revisions": {
+                    "rules_revision": "r1", "status_revision": "s1", "inventory_revision": inventory
+                },
+            }),
+            "session",
+            "reader",
+            &Operation::Workloads {},
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_and_refresh_reads_reject_the_intermediate_inventory_reply() {
+        for (cache, refresh) in [(false, false), (true, true)] {
+            let web = web();
+            let initial = versions("a", cache);
+            let result = web
+                .read_versioned(
+                    &initial,
+                    refresh,
+                    ready(Ok(workloads("b"))),
+                    ready(Ok(Some(versions("a", cache)))),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(Failure::Denied(error)) if error.code == ErrorCode::StaleRevision)
+            );
+
+            let result = web
+                .read_versioned(
+                    &initial,
+                    refresh,
+                    ready(Ok(workloads("a"))),
+                    ready(Ok(Some(versions("a", cache)))),
+                )
+                .await;
+            assert!(matches!(result, Ok(payload) if payload == workloads("a")));
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_and_cached_reads_keep_live_revision_checks() {
+        let web = web();
+        let initial = versions("a", true);
+        let Read::Fetch(id) = web.cache.lock().await.begin(&initial, false) else {
+            panic!("expected leader");
+        };
+        let read = web.read_versioned(
+            &initial,
+            false,
+            async { panic!("coalesced read unexpectedly fetched") },
+            ready(Ok(Some(versions("a", true)))),
+        );
+        let mut read = pin!(read);
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(web.cache.lock().await.finish(
+            &initial,
+            &id,
+            Some(&initial),
+            Some(&workloads("a"))
+        ));
+        assert!(matches!(read.await, Ok(payload) if payload == workloads("a")));
+
+        let result = web
+            .read_versioned(
+                &initial,
+                false,
+                async { panic!("cache hit unexpectedly fetched") },
+                ready(Ok(Some(versions("b", true)))),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Failure::Denied(error)) if error.code == ErrorCode::StaleRevision)
+        );
+    }
 
     #[test]
     fn rejects_duplicate_cookie_names_and_accepts_only_exact_session_tokens() {
