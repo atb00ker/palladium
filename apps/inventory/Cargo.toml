@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+research-podman-stopped-profile = []
 fixture-watcher-pause = []
 fixture-watcher-exchange = ["fixture-watcher-pause", "rustix/net"]
 fixture-watcher-resume = ["fixture-watcher-exchange"]

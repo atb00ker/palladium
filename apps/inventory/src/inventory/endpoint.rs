@@ -66,9 +66,22 @@ impl<'a> Endpoint<'a> {
         limit: usize,
         check_peer: impl FnOnce(UCred) -> io::Result<()>,
     ) -> io::Result<Bytes> {
-        timeout(REQUEST_LIMIT, self.request(path, limit, check_peer))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
+        self.get_checked(path, limit, check_peer, |_| Ok(())).await
+    }
+
+    pub(super) async fn get_checked(
+        &self,
+        path: &str,
+        limit: usize,
+        check_peer: impl FnOnce(UCred) -> io::Result<()>,
+        check_headers: impl FnOnce(&hyper::HeaderMap) -> io::Result<()>,
+    ) -> io::Result<Bytes> {
+        timeout(
+            REQUEST_LIMIT,
+            self.request(path, limit, check_peer, check_headers),
+        )
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     async fn request(
@@ -76,6 +89,7 @@ impl<'a> Endpoint<'a> {
         path: &str,
         limit: usize,
         check_peer: impl FnOnce(UCred) -> io::Result<()>,
+        check_headers: impl FnOnce(&hyper::HeaderMap) -> io::Result<()>,
     ) -> io::Result<Bytes> {
         // Connect through the pinned socket so a rename cannot redirect this snapshot.
         let stream =
@@ -105,6 +119,7 @@ impl<'a> Endpoint<'a> {
         if reply.status() != 200 {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        check_headers(reply.headers())?;
         let body = Limited::new(reply.into_body(), limit)
             .collect()
             .await
