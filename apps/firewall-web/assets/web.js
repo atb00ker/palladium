@@ -7,6 +7,7 @@ const authChannel =
   typeof BroadcastChannel === "function" ? new BroadcastChannel("palladium-firewall-auth") : null;
 const sessionEnded = "Connection ended. Sign in to reload firewall status.";
 const rulesPanel = byId("rules");
+const containersPanel = byId("containers");
 const activityPanel = byId("activity");
 let accessDiscovery = null;
 let accessChecked = false;
@@ -25,6 +26,8 @@ let exportDownload = null;
 let ruleDraft = null;
 let ruleAction = null;
 let ruleReceipt = null;
+let containersLoad = null;
+let containersExpiry = null;
 let activityAccess = null;
 let activity = null;
 let activityAction = null;
@@ -87,6 +90,9 @@ function resetReadAccess() {
   clearRules();
   rulesPanel.open = false;
   rulesPanel.hidden = true;
+  containersPanel.open = false;
+  containersPanel.hidden = true;
+  stopContainerRead();
   activityAccess = null;
   resetActivityActions();
   clearActivity();
@@ -127,7 +133,7 @@ async function findReadAccess(current) {
   const controller = new AbortController();
   accessDiscovery = controller;
   try {
-    const { operations, permissions } = await request(
+    const capabilities = await request(
       "firewall/capabilities",
       undefined,
       undefined,
@@ -135,9 +141,12 @@ async function findReadAccess(current) {
       controller.signal
     );
     if (accessDiscovery !== controller || session !== current || document.hidden) return;
+    const { operations, permissions } = capabilities;
     if (!Array.isArray(permissions) || !Array.isArray(operations)) return;
     accessChecked = true;
     showRulesAccess(current, permissions, operations);
+    containersPanel.hidden = !canReadContainers(capabilities);
+    if (window.location.hash === "#containers") followContainerLink();
     if (!permissions.includes("activity.read") || !operations.includes("activity")) return;
     activityAccess = {
       destinations: permissions.includes("destinations.read"),
@@ -158,6 +167,196 @@ async function findReadAccess(current) {
     if (accessDiscovery === controller) accessDiscovery = null;
   }
 }
+
+const containersUnavailable = "Container inventory is unavailable.";
+const containerMaxAge = 10_000;
+const containerRuntimes = new Map([
+  ["docker", "Docker"],
+  ["podman", "Podman"],
+]);
+const containerReasons = new Map([
+  ["container_stopped", "Container stopped"],
+  ["first_packet_unverified", "First packet protection unverified"],
+  ["missing_container", "Container missing"],
+  ["repair_binding", "Binding needs attention"],
+  ["runtime_offline", "Runtime unavailable"],
+  ["unbound", "Container has no binding"],
+]);
+
+function canReadContainers(capabilities) {
+  return (
+    Array.isArray(capabilities?.permissions) &&
+    capabilities.permissions.includes("policy.read") &&
+    Array.isArray(capabilities.operations) &&
+    capabilities.operations.includes("workloads")
+  );
+}
+
+function containerCoverage(coverage, reason) {
+  if (coverage === "offline" && reason !== "first_packet_unverified") return "Offline";
+  if (coverage === "unsupported" && (reason === "first_packet_unverified" || reason === "unbound"))
+    return "Unsupported";
+  return null;
+}
+
+function projectContainer(row) {
+  const { display_name: name, target, owner_uid: owner, instance, reason, coverage } = row;
+  const id = target.id;
+  const runtime = containerRuntimes.get(row.runtime);
+  const status = containerCoverage(coverage, reason);
+  const description = containerReasons.get(reason);
+  if (
+    typeof id !== "string" ||
+    id.length !== 64 ||
+    /[^0-9a-f]/u.test(id) ||
+    !runtime ||
+    !status ||
+    !description ||
+    !Number.isInteger(owner) ||
+    owner < 0 ||
+    owner >= 0xffffffff ||
+    typeof instance !== "string" ||
+    !instance ||
+    instance.length > 128 ||
+    /[^A-Za-z0-9_.-]/u.test(instance) ||
+    typeof name !== "string" ||
+    /\p{Cc}/u.test(name) ||
+    new TextEncoder().encode(name).length > 256
+  )
+    return null;
+  return { id, name, runtime, instance, owner, status, description };
+}
+
+function projectContainers(snapshot, capabilities) {
+  const revision = snapshot?.inventory_revision;
+  const stamp = rulesStamp(snapshot);
+  if (
+    typeof revision !== "string" ||
+    revision.length !== 101 ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/u.test(revision) ||
+    revision !== capabilities.revisions?.inventory_revision ||
+    !stamp ||
+    stamp !== rulesStamp(capabilities.revisions) ||
+    !Array.isArray(capabilities.workload_kinds) ||
+    !capabilities.workload_kinds.includes("container") ||
+    !Array.isArray(snapshot.workloads)
+  )
+    return null;
+  const rows = new Map();
+  for (const row of snapshot.workloads) {
+    if (row?.target?.kind === "application") continue;
+    if (row?.target?.kind !== "container") return null;
+    const container = projectContainer(row);
+    if (!container || rows.has(container.id)) return null;
+    rows.set(container.id, container);
+  }
+  return [...rows.values()];
+}
+
+function containersOpen() {
+  return !document.hidden && !containersPanel.hidden && containersPanel.open;
+}
+
+function clearContainers(message = "") {
+  clearTimeout(containersExpiry);
+  containersExpiry = null;
+  byId("container-entries").replaceChildren();
+  byId("containers-message").textContent = message;
+}
+
+function stopContainerRead() {
+  clearTimeout(containersLoad?.timer);
+  containersLoad?.controller.abort();
+  clearContainers();
+}
+
+function renderContainers(containers, remaining) {
+  if (!containers || remaining <= 0) {
+    clearContainers(containersUnavailable);
+    return;
+  }
+  const rows = containers.map((container) => {
+    const row = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = container.name || "Unnamed Container";
+    row.append(title);
+    for (const text of [
+      `${container.runtime} · ${container.instance} · UID ${container.owner}`,
+      `${container.status} · ${container.description}`,
+      `Workload ID ${container.id}`,
+    ]) {
+      const details = document.createElement("span");
+      details.className = "rule-details";
+      details.textContent = text;
+      row.append(details);
+    }
+    return row;
+  });
+  byId("container-entries").replaceChildren(...rows);
+  byId("containers-message").textContent = rows.length ? "" : "No containers discovered.";
+  clearTimeout(containersExpiry);
+  containersExpiry = setTimeout(() => clearContainers(containersUnavailable), remaining);
+}
+
+async function refreshContainers() {
+  // An aborted request occupies the slot until it settles, including across hide and reopen.
+  if (!session || !containersOpen() || containersLoad) return;
+  const current = session;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const deadline = performance.now() + containerMaxAge;
+  const active = () => !signal.aborted && session === current && containersOpen();
+  const timer = setTimeout(() => {
+    if (active()) clearContainers(containersUnavailable);
+    controller.abort();
+  }, containerMaxAge);
+  containersLoad = { controller, timer };
+  try {
+    const snapshot = await request("firewall/workloads", undefined, undefined, true, signal);
+    if (!active()) return;
+    const capabilities = await request("firewall/capabilities", undefined, undefined, true, signal);
+    if (!active()) return;
+    if (!canReadContainers(capabilities)) {
+      containersPanel.hidden = true;
+      containersPanel.open = false;
+      clearContainers();
+      return;
+    }
+    const confirmed = await request("auth/session", undefined, undefined, false, signal);
+    if (!active()) return;
+    if (!sameSession(current, confirmed)) {
+      view(null, sessionEnded);
+      return;
+    }
+    renderContainers(projectContainers(snapshot, capabilities), deadline - performance.now());
+  } catch (error) {
+    if (!active()) return;
+    if (connectionEnded(error)) view(null, sessionEnded);
+    else clearContainers(containersUnavailable);
+  } finally {
+    clearTimeout(timer);
+    containersLoad = null;
+  }
+}
+
+function followContainerLink() {
+  if (window.location.hash !== "#containers") {
+    containersPanel.open = false;
+    stopContainerRead();
+  } else if (session && !document.hidden && !containersPanel.hidden) {
+    containersPanel.open = true;
+    containersPanel.scrollIntoView();
+    void refreshContainers();
+  }
+}
+
+containersPanel.addEventListener("toggle", () => {
+  if (containersOpen()) {
+    byId("containers-message").textContent = "Loading container inventory…";
+    void refreshContainers();
+  } else stopContainerRead();
+});
+window.addEventListener("hashchange", followContainerLink);
 
 const ruleModes = {
   allow: "Allow Everything",
@@ -1684,6 +1883,7 @@ async function refresh(manual = false) {
     byId("message").textContent = "";
     void findReadAccess(current);
     pollActivity();
+    void refreshContainers();
     refreshRules(current, status, manual);
   } catch (error) {
     if (refreshing !== controller) return;
