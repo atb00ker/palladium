@@ -41,6 +41,46 @@ python3 interface.py slirp4netns
 
 The rootless pasta trial explicitly selects the test link `pdroute`. Repeat with `python3 measure.py pasta --network pasta` to check automatic selection. The slirp4netns trial enables IPv6. The pod case uses Podman's native infra process with separate cgroup parents.
 
+### Rootless Podman With Precreated Namespaces
+
+Use an offline disposable QEMU guest with no network adapter or default
+route. The selected ordinary `/home` account needs a running systemd user
+manager, subordinate IDs, stock Debian pasta, Podman with crun, and the
+pinned image in its rootless store. The fixture creates its own isolated
+receiver and test link.
+
+Build the locked `guest` test driver and `egress.o` by following the
+[shared guard instructions](../../../docs/container-guard.md#reproduce-the-isolated-test).
+Copy this research directory and [container-guard.py](../../tests/container-guard.py)
+into the guest, preserving their paths. From the copied repository root in
+that guest, install the exact driver and guard object and run the fixture.
+
+```sh
+sudo install -D -m755 driver /usr/lib/palladium/driver
+sudo install -D -m644 egress.o /usr/lib/palladium/egress.o
+sudo install -d -m755 /run/pd131
+sudo install -d -m700 /sys/fs/bpf/palladium
+sudo python3 -B scripts/research/container-firewall/rootless-precreated.py \
+  --disposable-guest --owner "$(id -un)"
+```
+
+The fixture uses a laboratory crun wrapper to observe the stopped init
+during OCI create. It bypasses Palladium's production admission broker.
+The stock guard driver verifies the policy and holds the empty parent
+admission across create and first send. The fixture checks the supplied
+namespace in the OCI spec and on the stopped init, then verifies the
+effective egress program on that init's exact cgroup. It supervises pasta
+separately with TCP and UDP port forwarding disabled in both directions.
+
+The guard and isolated receiver count opposite first sends for two
+same-owner siblings on IPv4 and IPv6 TCP and UDP. The denied destinations
+must see zero arrivals. Each launch must leave the other sibling's counts
+unchanged, and ordinary host traffic must stay outside both guards.
+Debian 13 with Podman 5.4.2 and stock pasta passed this topology using the
+same guard driver. The experiment establishes the topology and guard
+behavior. Production admission for supplied namespaces requires separate
+identity and lifecycle verification.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
