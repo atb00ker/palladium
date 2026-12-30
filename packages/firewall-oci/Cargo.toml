@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+reservation-probe = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
 serde_json.workspace = true

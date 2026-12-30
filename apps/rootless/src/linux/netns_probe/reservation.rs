@@ -221,7 +221,11 @@ impl<'a> Reservation<'a> {
         Ok(())
     }
 
-    fn bind(self, subject: Subject<'a>, broker: Generation) -> Result<BoundReservation<'a>, Error> {
+    pub(super) fn bind(
+        self,
+        subject: Subject<'a>,
+        broker: Generation,
+    ) -> Result<BoundReservation<'a>, Error> {
         if subject.plan.engine != Engine::Podman
             || subject.plan.owner_uid != self.owner_uid
             || subject.plan.nonce != self.nonce
@@ -241,9 +245,9 @@ impl<'a> Reservation<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Subject<'a> {
-    plan: &'a Plan,
-    instance: &'a str,
+pub(super) struct Subject<'a> {
+    pub(super) plan: &'a Plan,
+    pub(super) instance: &'a str,
 }
 
 impl<'a> Subject<'a> {
@@ -274,13 +278,21 @@ enum BrokerStatus {
     Stale,
 }
 
-struct BoundReservation<'a> {
-    reservation: Reservation<'a>,
+pub(super) struct BoundReservation<'a> {
+    pub(super) reservation: Reservation<'a>,
     subject: Subject<'a>,
     broker: Generation,
 }
 
 impl BoundReservation<'_> {
+    pub(super) fn check(&self, subject: Subject<'_>, broker: Generation) {
+        assert_eq!(
+            self.broker_status(Some(self.reservation.supervisor), subject, broker)
+                .unwrap(),
+            BrokerStatus::Current
+        );
+    }
+
     fn broker_status(
         &self,
         supervisor: Option<&Supervisor<'_>>,
