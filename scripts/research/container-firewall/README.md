@@ -167,8 +167,21 @@ after preflight. It checks every thread is stopped before a second live
 same-owner listener receives the same container ID. Both the foreign
 callback and the delayed request must fail before OCI create.
 
+For `--case transport`, use a fresh guest with stock pasta, iproute2 and
+nftables. The guest driver creates the isolated `pdroute` link and supervises
+a foreground pasta process with port forwarding disabled. The driver uses
+the stock Debian pasta profile's supported `--netns /proc/<init>/ns/net`
+operand. It pins the guarded stopped init and checks both host and keeper
+views against the retained reservation before and after helper setup.
+The probe pins the mapped helper and checks its executable, namespaces,
+parent, driver cgroup and cgroup namespace, and TAP descriptor. The
+driver repeats the stopped-init checks and verifies IPv4 and IPv6 receiver
+routes in the held namespace. It reaps pasta and requires the TAP and routes
+to disappear. The probe checks the original pidfd for exit and rechecks the
+guarded stopped init. Guard and receiver counters must remain zero.
+
 The user manager owns the actual Podman scopes. Their identities corroborate
-the caller under the trusted-owner model. Neither case sends an OCI start,
+the caller under the trusted-owner model. None of these cases sends an OCI start,
 publishes ordinary permits or grants the installed broker a new network
 mode. Discard each guest after the trial, including on failure.
 

@@ -1,5 +1,6 @@
 //! One isolated, disposable QEMU transaction. No ordinary ticket or start path.
 mod origin;
+mod transport;
 
 use std::io::{Read, Write, stdin, stdout};
 use std::os::unix::net::UnixStream;
@@ -105,7 +106,15 @@ fn callback(broker: &Broker, wire: &UnixStream, plan: &Plan) -> (Channel, Peer, 
     (channel, peer, bundle, origin)
 }
 
-fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, negative: bool) {
+#[derive(PartialEq, Eq)]
+enum Trial {
+    Init,
+    Foreign,
+    Transport,
+}
+
+fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, trial: Trial) {
+    let negative = trial == Trial::Foreign;
     let selected = select(&reservation, views);
     assert_eq!(selected.foreign.is_some(), negative);
     let uid = request.uid;
@@ -225,41 +234,42 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
     (&wire).take(4097).read_to_end(&mut response).unwrap();
     assert!(response.len() <= 4096 && response.ends_with(b"\r\n\r\n"));
     assert!(response.starts_with(b"HTTP/1.1 204 No Content\r\n"));
-    check(&wire);
-    origin.retained(request, views, &api);
-    let group = format!(
-        "/user.slice/user-{uid}.slice/user@{uid}.service/{}/libpod-{id}.scope/container",
-        plan.slice()
-    );
-    assert_eq!(init.text("cgroup"), format!("0::{group}\n"));
-    let status = init.text("status");
-    let parent = status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .unwrap();
-    assert_eq!(parent.trim(), origin.parent.to_string());
-    init.check();
-    origin.retained(request, views, &api);
-    let pidfile = format!("/run/user/{uid}/containers/overlay-containers/{id}/userdata/conmon.pid");
-    let file = open_owner_path(views.keeper, &pidfile);
-    assert!(file.metadata().unwrap().is_file());
-    let recorded = String::from_utf8(read(&file, 32).unwrap()).unwrap();
-    assert_eq!(recorded.trim(), origin.parent.to_string());
-    verify_child();
-    writeln!(
-        stdout().lock(),
-        "PALLADIUM_INIT {} {}",
-        state.pid,
-        origin.parent
-    )
-    .unwrap();
+    let retained = || {
+        check(&wire);
+        origin.retained(request, views, &api);
+        let group = format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/{}/libpod-{id}.scope/container",
+            plan.slice()
+        );
+        assert_eq!(init.text("cgroup"), format!("0::{group}\n"));
+        let status = init.text("status");
+        let parent = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap();
+        assert_eq!(parent.trim(), origin.parent.to_string());
+        init.check();
+        origin.retained(request, views, &api);
+        let pidfile =
+            format!("/run/user/{uid}/containers/overlay-containers/{id}/userdata/conmon.pid");
+        let file = open_owner_path(views.keeper, &pidfile);
+        assert!(file.metadata().unwrap().is_file());
+        let recorded = String::from_utf8(read(&file, 32).unwrap()).unwrap();
+        assert_eq!(recorded.trim(), origin.parent.to_string());
+        verify_child();
+    };
+    retained();
+    announce(&format!("PALLADIUM_INIT {} {}", state.pid, origin.parent));
+    if trial == Trial::Transport {
+        transport::observe(request, views, plan.nonce, retained);
+    }
 }
 
 #[test]
 #[ignore = "requires a disposable QEMU guest with a dedicated direct Podman API and installed wrapper"]
 fn guarded_podman_init() {
     present(MountMode::HostSlave, |request, reservation, views| {
-        once(request, reservation, views, false)
+        once(request, reservation, views, Trial::Init)
     });
 }
 
@@ -267,6 +277,14 @@ fn guarded_podman_init() {
 #[ignore = "requires two same-owner direct Podman APIs in a disposable guest"]
 fn refuses_foreign_init() {
     present(MountMode::HostSlave, |request, reservation, views| {
-        once(request, reservation, views, true)
+        once(request, reservation, views, Trial::Foreign)
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable QEMU guest with supervised stock pasta and an isolated receiver"]
+fn stopped_transport() {
+    present(MountMode::HostSlave, |request, reservation, views| {
+        once(request, reservation, views, Trial::Transport)
     });
 }

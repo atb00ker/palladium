@@ -121,6 +121,7 @@ class Subject:
     installed: tuple
     assignment: Path
     target: str
+    keeper: int
 
     def verify(self):
         check(not any(os.path.lexists(self.assignment.with_suffix(ext)) for ext in (".armed", ".created")),
@@ -152,7 +153,7 @@ def prepare(stack, owner, keeper, path, network):
     pause.private_json(stack, assignment, plan)
     run(owners.WRAPPER, "install", str(uid), cid)
     mounted = base.process_view(owner, keeper) / str(path)[1:]
-    return Subject(cid, nonce, group, mounted, network, base.verify_program(group, nonce), assignment, target)
+    return Subject(cid, nonce, group, mounted, network, base.verify_program(group, nonce), assignment, target, keeper)
 
 
 def request(wire, cid, method, operation, status):
@@ -171,6 +172,10 @@ def positive(owner, witness, selected, subject, selection):
     check(witness.returncode == 0, "Installed wrapper init failed")
     matched, = re.findall(rb"PALLADIUM_INIT (\d+) (\d+)", output)
     init, parent = map(int, matched)
+    confirm_init(owner, selected, subject, init, parent)
+
+
+def confirm_init(owner, selected, subject, init, parent):
     cid = subject.container
     with selected.connect() as wire:
         remote = json.loads(request(wire, cid, "GET", "json", 200).read(2 * 1024 * 1024))
@@ -190,14 +195,55 @@ def positive(owner, witness, selected, subject, selection):
     print("PASS guarded stopped init and matching local and remote conmon", flush=True)
 
 
-def negative(witness, selected, foreign, subject, selection):
-    def marker(name):
-        check(pause.announcement(witness, name) == b"", "Unexpected fixture handshake")
-        print(name.decode(), flush=True)
+def marker(witness, name):
+    check(pause.announcement(witness, name) == b"", "Unexpected fixture handshake")
+    print(name.decode(), flush=True)
 
+
+def transport(owner, witness, selected, subject, selection, retained):
+    def report(line):
+        witness.stdin.write(line + b"\n")
+        witness.stdin.flush()
+
+    def routes(expected):
+        # Enter the retained network only, keeping the trusted host mount view.
+        check(identity(handle) == subject.network and identity(subject.mounted) == subject.network,
+              "Reserved network changed")
+        links = json.loads(run("nsenter", f"--net={handle}", "--", "ip", "-j", "link", "show"))
+        actual = {link["ifname"] for link in links if link["ifname"] != "lo"}
+        check(actual == ({expected} if expected else set()) and base.receiver_routes(handle) == {expected},
+              "Unexpected TAP or receiver routes")
+        check(all(owners.counters(side) == [0] * 8 for side in (0, 1)), "Unexpected receiver traffic")
+        subject.verify()
+
+    handle = Path(f"/proc/{os.getpid()}/fd/{retained}")
+    report(json.dumps(selection).encode())
+    init, parent = map(int, pause.announcement(witness, b"PALLADIUM_INIT ").split())
+    confirm_init(owner, selected, subject, init, parent)
+    routes(None)
+    with ExitStack() as stack:
+        tap = "pdt" + subject.nonce[:12]
+        helper = base.pasta(stack, owner, subject, init, pinned_init=True)
+        report(str(helper.pid).encode())
+        marker(witness, b"PALLADIUM_TAP_HELD")
+        routes(tap)
+        base.check_init(owner, subject, init)
+        check(helper.poll() is None, "Supervised helper exited during verification")
+        report(b"ROUTES_VERIFIED")
+        marker(witness, b"PALLADIUM_REAP")
+        check(helper.poll() is None, "Supervised helper exited before the removal trial")
+    routes(None)
+    output, _ = witness.communicate(input=b"REAPED\n", timeout=35)
+    print(output.decode(errors="replace"), end="", flush=True)
+    check(witness.returncode == 0 and b"PALLADIUM_HELPER_GONE" in output, "Original helper identity survived exit")
+    confirm_init(owner, selected, subject, init, parent)
+    print("PASS supervised pasta TAP and dual-stack routes removed, guarded init still stopped", flush=True)
+
+
+def negative(witness, selected, foreign, subject, selection):
     witness.stdin.write(json.dumps(dict(selection, foreign=foreign.pid)).encode() + b"\n")
     witness.stdin.flush()
-    marker(b"PALLADIUM_FREEZE")
+    marker(witness, b"PALLADIUM_FREEZE")
     selected.verify()
     signal.pidfd_send_signal(selected.pidfd, signal.SIGSTOP)
     try:
@@ -207,11 +253,11 @@ def negative(witness, selected, foreign, subject, selection):
             time.sleep(0.025)
         witness.stdin.write(b"FROZEN\n")
         witness.stdin.flush()
-        marker(b"PALLADIUM_PENDING")
+        marker(witness, b"PALLADIUM_PENDING")
         with foreign.connect() as wire:
             check(selected.stopped(), "Listener resumed before foreign request")
             request(wire, subject.container, "POST", "init", 500)
-            marker(b"PALLADIUM_FOREIGN_REFUSED")
+            marker(witness, b"PALLADIUM_FOREIGN_REFUSED")
         check(selected.stopped() and not base.members(subject.network), "Unexpected resume or init")
         subject.verify()
     finally:
@@ -223,11 +269,13 @@ def negative(witness, selected, foreign, subject, selection):
     print("PASS same-ID foreign callback and delayed selected init refused", flush=True)
 
 
-def trial(owner, other, refuse):
+def trial(owner, other, case):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    test = "refuses_foreign_init" if refuse else "guarded_podman_init"
+    test = {"init": "guarded_podman_init", "foreign": "refuses_foreign_init", "transport": "stopped_transport"}[case]
     with ExitStack() as stack, ExitStack() as probes:
+        if case == "transport":
+            owners.setup_receiver(stack)
         keeper = pause.keeper(stack, owner)
         selected = Listener(stack, owner, owners.runtime_socket(owner))
         witness, evidence, path = pause.reserve(stack, probes, owner, keeper, TEST + test)
@@ -248,11 +296,13 @@ def trial(owner, other, refuse):
         subject.verify()
         selection = {"instance": pause.INSTANCE, "container": subject.container,
                      "target": subject.target, "listener": selected.pid}
-        if refuse:
+        if case == "foreign":
             negative(witness, selected, foreign, subject, selection)
             pause.verify_stopped(podman, subject.container, path)
             run(pause.INVENTORY, "--verify-rootless-stopped-binding", "podman", str(owner.pw_uid),
                 pause.INSTANCE, subject.target, subject.container)
+        elif case == "transport":
+            transport(owner, witness, selected, subject, selection, retained)
         else:
             positive(owner, witness, selected, subject, selection)
         selected.verify()
@@ -273,7 +323,7 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    parser.add_argument("--case", choices=("init", "foreign"), required=True)
+    parser.add_argument("--case", choices=("init", "foreign", "transport"), required=True)
     args = parser.parse_args()
     os.environ["PATH"] = "/usr/sbin:/usr/bin"
     os.chdir("/")
@@ -299,7 +349,7 @@ def main():
     check(owners.podman(owner, "--version") == "podman version 5.4.2"
           and owners.podman(owner, "image", "inspect", "--format={{.Id}}", base.IMAGE) == base.IMAGE,
           "Requires stock Podman and pinned image")
-    trial(owner, other, args.case == "foreign")
+    trial(owner, other, args.case)
 
 
 if __name__ == "__main__":

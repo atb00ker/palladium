@@ -80,9 +80,39 @@ struct Presented<'a> {
 }
 
 impl Presented<'_> {
+    #[track_caller]
     fn verify(&self, reservation: &Reservation<'_>) {
         self.verify_view(reservation);
-        assert!(members(file_id(self.network)).unwrap().is_empty());
+        let network = file_id(self.network);
+        let unexpected = members(network).unwrap();
+        // Only on refusal, report a bounded follow-up observation. The task
+        // can exit or change namespace between the two observations.
+        let mut sample = Vec::new();
+        for (pid, tid) in unexpected.iter().take(4) {
+            let task = format!("/proc/{pid}/task/{tid}");
+            let identity = |entry| {
+                std::fs::metadata(format!("{task}/{entry}"))
+                    .ok()
+                    .map(|m| peer::identity(&m))
+            };
+            let binary = identity("exe");
+            let role = [
+                "/usr/bin/podman",
+                "/usr/bin/conmon",
+                "/usr/bin/crun",
+                crate::linux::WRAPPER,
+            ]
+            .into_iter()
+            .find(|path| peer::trusted(path).is_ok_and(|m| Some(peer::identity(&m)) == binary));
+            let still_present = identity("ns/net") == Some(network);
+            sample.push(format!(
+                "pid={pid} tid={tid} exe={binary:?} role={role:?} still_present={still_present}"
+            ));
+        }
+        assert!(
+            unexpected.is_empty(),
+            "Expected an empty reserved namespace, found {sample:?}"
+        );
     }
 
     fn verify_view(&self, reservation: &Reservation<'_>) {
