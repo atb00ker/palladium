@@ -13,8 +13,10 @@ let accessChecked = false;
 let rulesLoad = null;
 let visibleRulesStamp = null;
 let visibleRuleStatus = null;
+let visibleRulesHavePendingChanges = false;
 let applicationTargets = null;
 let canManageRules = false;
+let canSwitchFirewall = false;
 let canExportRules = false;
 let canImportRules = false;
 let importDraft = null;
@@ -75,6 +77,7 @@ function resetReadAccess() {
   accessDiscovery = null;
   accessChecked = false;
   canManageRules = false;
+  canSwitchFirewall = false;
   canExportRules = false;
   canImportRules = false;
   byId("export-rules").hidden = true;
@@ -100,15 +103,15 @@ function showRulesAccess(current, permissions, operations) {
     operations.includes("status")
   );
   const canWrite =
-    !rulesPanel.hidden &&
-    current.role === "administrator" &&
-    permissions.includes("policy.manage") &&
-    permissions.includes("destinations.read");
+    !rulesPanel.hidden && current.role === "administrator" && permissions.includes("policy.manage");
+  const canWriteRules = canWrite && permissions.includes("destinations.read");
+  canSwitchFirewall =
+    canWrite && ["switch", "confirm", "rollback"].every((op) => operations.includes(op));
   canManageRules =
-    canWrite &&
+    canWriteRules &&
     ["validate", "apply", "remove", "confirm", "rollback"].every((op) => operations.includes(op));
   canImportRules =
-    canWrite &&
+    canWriteRules &&
     ["export", "validate_replace", "replace", "confirm", "rollback"].every((op) =>
       operations.includes(op)
     );
@@ -193,6 +196,15 @@ function ruleIdle(status) {
   return ruleStatusValid(status) && status.pending === undefined && status.reason === undefined;
 }
 
+function firewallSwitchReady(status) {
+  return (
+    canSwitchFirewall &&
+    ruleIdle(status) &&
+    visibleRulesStamp === rulesStamp(status) &&
+    !visibleRulesHavePendingChanges
+  );
+}
+
 function pendingRule(pending) {
   if (
     typeof pending?.revision !== "string" ||
@@ -211,8 +223,9 @@ function pendingRule(pending) {
 function ownedRuleTrial(status) {
   if (
     !ruleStatusValid(status) ||
-    !(canManageRules || canImportRules) ||
-    ruleReceipt?.session !== session
+    ruleReceipt?.session !== session ||
+    !canFinishRuleTrial() ||
+    (ruleReceipt.on !== undefined && status.on !== ruleReceipt.on)
   )
     return null;
   const pending = pendingRule(status.pending);
@@ -223,7 +236,15 @@ function ownedRuleTrial(status) {
     : null;
 }
 
-function renderRuleTrial(status) {
+function renderRuleControls(status) {
+  const button = byId("switch-firewall");
+  button.hidden = !firewallSwitchReady(status);
+  button.disabled = Boolean(ruleAction);
+  button.textContent = button.hidden
+    ? ""
+    : status.on
+      ? "Try Turning Firewall Off"
+      : "Try Turning Firewall On";
   const owned = ownedRuleTrial(status);
   const deadline = byId("rules-deadline");
   const busy = Boolean(status && !ruleIdle(status));
@@ -301,7 +322,7 @@ function savedApplicationTargets(snapshot, status) {
 
 function renderRules(snapshot, status) {
   const rows = [];
-  const canEdit = ruleIdle(status) && !snapshot.rules.some((entry) => entry?.pending === true);
+  const canEdit = ruleIdle(status) && !visibleRulesHavePendingChanges;
   applicationTargets =
     canEdit && (canManageRules || canImportRules)
       ? savedApplicationTargets(snapshot, status)
@@ -332,12 +353,13 @@ function clearRules(message = "") {
   rulesLoad = null;
   visibleRulesStamp = null;
   visibleRuleStatus = null;
+  visibleRulesHavePendingChanges = false;
   applicationTargets = null;
   byId("add-rule").hidden = true;
   byId("import-rules").hidden = true;
   closeRuleEditor();
   closeRulesImport();
-  renderRuleTrial(null);
+  renderRuleControls(null);
   byId("rules-entries").replaceChildren();
   byId("rules-message").textContent = message;
 }
@@ -387,6 +409,7 @@ async function loadRules(current, status, manual, load) {
       return;
     }
     visibleRulesStamp = stamp;
+    visibleRulesHavePendingChanges = snapshot.rules.some((entry) => entry?.pending === true);
     updateRuleStatus(status);
     renderRules(snapshot, status);
   } catch (error) {
@@ -837,7 +860,7 @@ function tryRulesImport() {
     "replace",
     draft.preview,
     (status) => importCurrent(draft, status),
-    (result, current, before) => acknowledgeRuleTrial(result, current, before, true)
+    (result, current, before) => acknowledgeRuleTrial(result, current, before, { imported: true })
   );
 }
 
@@ -879,7 +902,7 @@ function updateRuleStatus(status) {
     byId("rule-notice").textContent =
       "The previous trial is no longer available here. Review the current rules.";
   }
-  renderRuleTrial(status);
+  renderRuleControls(status);
 }
 
 function closeRuleEditor() {
@@ -1016,10 +1039,17 @@ function reconcileRules(message) {
   void refresh(true);
 }
 
+function canFinishRuleTrial() {
+  if (!ruleReceipt) return false;
+  if (ruleReceipt.on !== undefined) return canSwitchFirewall;
+  return ruleReceipt.imported ? canImportRules : canManageRules;
+}
+
 function ruleActionAllowed(op) {
-  const needsImport = op === "validate_replace" || op === "replace";
-  const finishesTrial = op === "confirm" || op === "rollback";
-  return needsImport ? canImportRules : canManageRules || (finishesTrial && canImportRules);
+  if (op === "switch") return canSwitchFirewall;
+  if (op === "validate_replace" || op === "replace") return canImportRules;
+  if (op === "confirm" || op === "rollback") return canFinishRuleTrial();
+  return canManageRules;
 }
 
 async function runRuleAction(op, fields, allows, accept) {
@@ -1030,7 +1060,7 @@ async function runRuleAction(op, fields, allows, accept) {
   const active = () => ruleAction === action && session === current && rulesOpen();
   ruleAction = action;
   updateRuleButtons();
-  renderRuleTrial(visibleRuleStatus);
+  renderRuleControls(visibleRuleStatus);
   try {
     const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
     if (!active()) return;
@@ -1058,7 +1088,7 @@ async function runRuleAction(op, fields, allows, accept) {
     if (ruleAction === action) {
       ruleAction = null;
       updateRuleButtons();
-      renderRuleTrial(visibleRuleStatus);
+      renderRuleControls(visibleRuleStatus);
     }
   }
 }
@@ -1075,6 +1105,19 @@ function handleRuleError(error) {
   } else {
     reconcileRules("The request could not be completed. Review the current firewall rules.");
   }
+}
+
+function switchFirewall() {
+  const before = visibleRuleStatus;
+  if (!firewallSwitchReady(before) || ruleDraft || importDraft) return;
+  const stamp = visibleRulesStamp;
+  const on = !before.on;
+  void runRuleAction(
+    "switch",
+    { on, expected_revision: before.rules_revision },
+    (status) => visibleRulesStamp === stamp && firewallSwitchReady(status) && status.on === !on,
+    (result, current, status) => acknowledgeRuleTrial(result, current, status, { on })
+  );
 }
 
 function ruleDraftFields(draft, op) {
@@ -1124,34 +1167,46 @@ function editRule(op) {
         : "The firewall did not approve this rule.";
       return;
     }
-    acknowledgeRuleTrial(result, current, before, false);
+    acknowledgeRuleTrial(result, current, before);
   });
 }
 
-function acknowledgeRuleTrial(result, current, before, imported) {
+function acknowledgeRuleTrial(result, current, before, change = {}) {
   const pending = pendingRule(result?.pending);
   if (
     !rulesStamp(result) ||
     !pending ||
     result.rules_revision !== before.rules_revision ||
-    result.status_revision === before.status_revision
+    result.status_revision === before.status_revision ||
+    (change.on !== undefined && pending.revision !== result.status_revision)
   ) {
     reconcileRules("Could not verify whether a trial started. Review the current firewall rules.");
     return;
   }
   ruleReceipt = {
+    ...change,
     session: current,
     revision: pending.revision,
     deadline: pending.deadline,
-    imported,
   };
   reconcileRules("");
+}
+
+function resolvedRuleMessage(op, { imported, on }) {
+  const kept = op === "confirm";
+  if (on !== undefined) {
+    if (!kept) return "Firewall trial rolled back.";
+    return on ? "Firewall turned on." : "Firewall turned off.";
+  }
+  if (imported)
+    return kept ? "Application rules imported." : "Application rules import rolled back.";
+  return kept ? "Application rule saved." : "Application rule trial rolled back.";
 }
 
 function finishRule(op) {
   const pending = ownedRuleTrial(visibleRuleStatus);
   if (!pending || (op === "confirm" && !pending.confirmable)) return;
-  const imported = ruleReceipt.imported;
+  const message = resolvedRuleMessage(op, ruleReceipt);
   const allows = (status) => {
     const latest = ownedRuleTrial(status);
     return latest?.revision === pending.revision && (op === "rollback" || latest.confirmable);
@@ -1171,15 +1226,7 @@ function finishRule(op) {
         return;
       }
       ruleReceipt = null;
-      reconcileRules(
-        op === "confirm"
-          ? imported
-            ? "Application rules imported."
-            : "Application rule saved."
-          : imported
-            ? "Application rules import rolled back."
-            : "Application rule trial rolled back."
-      );
+      reconcileRules(message);
     }
   );
 }
@@ -1187,6 +1234,7 @@ function finishRule(op) {
 byId("rule-mode").addEventListener("change", reviewRuleInput);
 byId("rule-application").addEventListener("input", reviewRuleInput);
 byId("add-rule").addEventListener("click", addApplicationRule);
+byId("switch-firewall").addEventListener("click", switchFirewall);
 byId("rule-sites").addEventListener("input", reviewRuleInput);
 byId("rule-form").addEventListener("submit", (event) => {
   event.preventDefault();
