@@ -47,6 +47,18 @@ fn reject_sockets(proc: &str) -> Result<(), Error> {
 }
 
 impl Expected<'_> {
+    /// Check only the current init's privilege fields. The caller must pin
+    /// the task and verify its placement and incarnation separately.
+    pub fn verify_init_privileges(&self, pid: u32) -> Result<(), Error> {
+        if !self.valid()
+            || pid <= 1
+            || !unprivileged(&fs::read_to_string(format!("/proc/{pid}/status"))?)
+        {
+            return Err(Error::Placement);
+        }
+        Ok(())
+    }
+
     /// Check the created process before OCI start. Compare the returned
     /// PID, proc inode and cgroup inode at both ends of a split launch.
     pub fn placement(&self, state: &Value) -> Result<[u64; 3], Error> {

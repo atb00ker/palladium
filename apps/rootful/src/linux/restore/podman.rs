@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
-pub(crate) use crate::linux::restore::podman::launch::{callback, labelled, recover, start};
+pub(crate) use crate::linux::restore::podman::launch::{
+    callback, labelled, recover, report, start,
+};
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};

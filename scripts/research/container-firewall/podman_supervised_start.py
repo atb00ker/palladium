@@ -173,6 +173,7 @@ def main():
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)
     program = pinned(parent, nonce)
+    run(ADAPTER, "podman-observe-init", subject, refused=True)
     run(ADAPTER, "arm", subject, refused=True)
     run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
     check(not os.path.lexists(attempt) and not os.path.lexists(result)
@@ -185,6 +186,9 @@ def main():
     owner = wait_result(unit, result)
     receipt = verify_records(subject, boot, owner, attempt, result)
     original = (digest(attempt), digest(result))
+    observed = run(ADAPTER, "podman-observe-init", subject)
+    check(observed.startswith("init_guard_observed "), "Expected a positive live init snapshot")
+    check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
     run(ADAPTER, "arm", subject, refused=True)
     run(ADAPTER, "podman-install-guard", boot, subject, refused=True)
     run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
@@ -192,7 +196,7 @@ def main():
           "Duplicate requests changed the records or guard")
     verify_records(subject, boot, owner, attempt, result)
     verify_child(subject, parent, receipt, program)
-    print("PASS supervised Podman first start, matching receipts, effective child guard and direct refusals")
+    print("PASS supervised Podman first start, matching receipts, live init observation, effective child guard and direct refusals")
 
 
 if __name__ == "__main__":

@@ -76,6 +76,10 @@ fn controller(id: &str) -> Result<File, Error> {
 }
 
 fn service(id: &str, pid: u32) -> Result<String, Error> {
+    properties(id, pid, &service_output(id, "")?)
+}
+
+fn service_output(id: &str, extra: &str) -> Result<String, Error> {
     let result = runtime::command("/usr/bin/timeout")
         .args([
             "--kill-after=1",
@@ -83,7 +87,7 @@ fn service(id: &str, pid: u32) -> Result<String, Error> {
             "/usr/bin/systemctl",
             "show",
             "--all",
-            "--property=ActiveState,ControlPID,MainPID,Delegate,Type,RemainAfterExit,Restart,ControlGroup,InvocationID",
+            &format!("--property=ActiveState,ControlPID,MainPID,Delegate,Type,RemainAfterExit,Restart,ControlGroup,InvocationID{extra}"),
             "--",
             &format!("palladium-podman-{id}.service"),
         ])
@@ -93,11 +97,28 @@ fn service(id: &str, pid: u32) -> Result<String, Error> {
     if !result.status.success() || result.stdout.len() > 1024 {
         return Err(Error::Approval);
     }
-    properties(
-        id,
-        pid,
-        std::str::from_utf8(&result.stdout).map_err(|_| Error::Approval)?,
-    )
+    String::from_utf8(result.stdout).map_err(|_| Error::Approval)
+}
+
+fn exited(id: &str, pid: u32, text: &str) -> Result<String, Error> {
+    let expected = [
+        "SubState=exited",
+        "Result=success",
+        "ExecMainStatus=0",
+        &format!("ExecMainPID={pid}"),
+    ];
+    let other: Vec<_> = text
+        .lines()
+        .filter(|line| !expected.contains(line))
+        .collect();
+    if text.lines().count() != other.len() + expected.len()
+        || !expected
+            .iter()
+            .all(|field| text.lines().any(|line| line == *field))
+    {
+        return Err(Error::Approval);
+    }
+    properties(id, 0, &other.join("\n"))
 }
 
 fn valid_invocation(value: &str) -> bool {
@@ -179,7 +200,7 @@ impl Process {
     }
 }
 
-fn pin(pid: u32) -> Result<OwnedFd, Error> {
+pub(super) fn pin(pid: u32) -> Result<OwnedFd, Error> {
     let pid = i32::try_from(pid)
         .ok()
         .and_then(Pid::from_raw)
@@ -187,7 +208,7 @@ fn pin(pid: u32) -> Result<OwnedFd, Error> {
     Ok(pidfd_open(pid, PidfdFlags::empty()).map_err(std::io::Error::from)?)
 }
 
-fn alive(handle: &OwnedFd) -> Result<(), Error> {
+pub(super) fn alive(handle: &OwnedFd) -> Result<(), Error> {
     if poll(
         &mut [PollFd::new(handle, PollFlags::IN)],
         Some(&Timespec {
@@ -217,6 +238,17 @@ impl Controller {
             && self.owner.directory.1 != 0
             && self.group.1 != 0
             && valid_invocation(&self.invocation)
+    }
+
+    pub(super) fn completed(&self, id: &str, monitor: Process) -> Result<(), Error> {
+        let text = service_output(id, ",ExecMainPID,ExecMainStatus,Result,SubState")?;
+        if exited(id, self.owner.pid, &text)? != self.invocation
+            || store::identity(&controller(id)?)? != self.group
+        {
+            return Err(Error::Approval);
+        }
+        monitor.verify(id, CONMON)?;
+        check_members(id, &[monitor.pid])
     }
 
     pub(super) fn claim(id: &str) -> Result<(Self, File), Error> {
@@ -317,6 +349,26 @@ mod tests {
         members("20\n10\n40\n30\n", &[10, 20, 30, 40]).unwrap();
         for changed in ["20\n10\n40\n30\n50\n", "10\n20\n30\n", "10\n20\n30\n30\n"] {
             assert!(members(changed, &[10, 20, 30, 40]).is_err());
+        }
+    }
+
+    #[test]
+    fn exited_service_must_have_a_successful_matching_main_process() {
+        let text = format!(
+            "Delegate=no\nActiveState=active\nControlPID=0\nType=exec\nMainPID=0\nRemainAfterExit=yes\nRestart=no\nControlGroup={}\nInvocationID={}\nSubState=exited\nResult=success\nExecMainStatus=0\nExecMainPID=55\n",
+            scope("id"),
+            "a".repeat(32)
+        );
+        assert_eq!(exited("id", 55, &text).unwrap(), "a".repeat(32));
+        for change in [
+            text.replace("SubState=exited", "SubState=running"),
+            text.replace("MainPID=0", "MainPID=55"),
+            text.replace("ExecMainPID=55", "ExecMainPID=56"),
+            text.replace("Result=success", "Result=signal"),
+            text.replace("ExecMainStatus=0", "ExecMainStatus=1"),
+            text.replace("Result=success", "SubState=exited"),
+        ] {
+            assert!(exited("id", 55, &change).is_err());
         }
     }
 

@@ -220,6 +220,16 @@ Require both phase receipts, successful supervisor exit and the supervisor's new
 
 Require refusal for a stale boot, wrong unit, delegated or occupied cgroup, changed approval, previously started subject, copied flag from another service, repeated phase or lost controller. Verify that an unrelated callback leaves the legitimate phase records unchanged. Interrupt fresh fixtures before and after each runtime phase. Keep any published attempt, guard and receipts even on success. A timeout, missing result or failure can leave a running workload. Inhibit starts and reconcile the subject and guard independently. Neither exit status nor any record permits a retry, reset or retirement. The Docker status command does not interpret Podman attempts.
 
+### Observe a running Podman init
+
+After the supervised service exits successfully, run `palladium-rootful podman-observe-init <full-id>` as root. This experimental snapshot covers the enrolled init from a completed **current-boot v2** attempt. It reads the existing records under nonblocking locks and uses local Podman and its API. Socket activation may start the API service. It never acquires the marker lease, publishes a receipt, changes guards or requests a workload transition.
+
+Exit zero and `init_guard_observed` mean the supervisor result, phase records and current approval matched. The adapter checks the successful service invocation, surviving conmon, live init, image, assigned network name, OCI bundle, privilege fields, process and cgroup identities and network namespace. It checks the parent's direct program and frozen policy and compares the effective egress program on the init's actual child cgroup with that pin. The same program ID must be observed twice.
+
+A nonzero exit means protection was unverified. A busy restore lock reports `busy`. Record or approval failures report `records_unverified`, service or process mismatches report `init_unverified`, and guard inspection failures report `guard_unverified`. Keep starts inhibited and have the trusted operator reconcile the workload. Preserve records and pins.
+
+The observation samples current state. It cannot prove uninterrupted protection, packet delivery, the status of other processes or existing sockets, or a fresh inventory binding for a running deployment. It grants no lifecycle authority and does not change public inventory status.
+
 ## Recover an Empty Podman Guard After Reboot
 
 Use `palladium-rootful podman-recover-guard <current-boot-id> <full-id>` only for an unresolved, interrupted first start in a disposable guest. The command can install one empty guard. The original attempt stays in place and all starts remain inhibited. Reconciliation, cancellation, launch retries and guard retirement are outside this command.

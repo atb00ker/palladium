@@ -165,6 +165,26 @@ impl Client {
         })
     }
 
+    // A completed result is historical evidence only. Its lease has ended.
+    // Return no capability and never take the supervisor's marker lock.
+    pub(super) fn completed(
+        &self,
+        file: &File,
+        bytes: &[u8],
+        plan: &Plan,
+        current: Approval,
+    ) -> Result<Controller, Error> {
+        let attempt: Attempt = decode(bytes)?;
+        attempt.validate(plan)?;
+        if attempt.boot != boot_id()?
+            || attempt.approval != current
+            || Self::new(file, &attempt, self.child)? != *self
+        {
+            return Err(Error::Approval);
+        }
+        Ok(attempt.controller)
+    }
+
     pub(super) fn check(&self, staged: &Assignment, label: &str) -> Result<Attempt, Error> {
         let id = &staged.plan.container_id;
         let directory = IntentStore::directory()?;
@@ -345,6 +365,58 @@ pub(super) mod tests {
         attempt.deadline = store::WINDOW_SECONDS;
         attempt.checksum = attempt.checksum().unwrap();
         encode(&attempt).unwrap()
+    }
+
+    #[test]
+    fn completed_evidence_binds_current_boot_marker_and_both_approvals() {
+        let root = TestDirectory::new();
+        let directory = root.protected();
+        let plan = crate::linux::fixture(Engine::Podman);
+        let boot = boot_id().unwrap();
+        let bytes = fixture_record(&plan, &File::open(&root.0).unwrap(), &boot);
+        directory.publish("attempt", &bytes, || Ok(())).unwrap();
+        let file = directory.private("attempt", OFlags::RDONLY).unwrap();
+        let attempt: Attempt = decode(&bytes).unwrap();
+        let client = Client::new(&file, &attempt, attempt.controller.owner).unwrap();
+        client
+            .completed(&file, &bytes, &plan, attempt.approval)
+            .unwrap();
+        for changed in [
+            Approval {
+                persistent: [9; 32],
+                ..attempt.approval
+            },
+            Approval {
+                live: [9; 32],
+                ..attempt.approval
+            },
+        ] {
+            assert!(client.completed(&file, &bytes, &plan, changed).is_err());
+        }
+        let mut previous = boot.clone();
+        previous.replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
+        let prior = fixture_record(&plan, &file, &previous);
+        let old: Attempt = decode(&prior).unwrap();
+        let old_client = Client::new(&file, &old, old.controller.owner).unwrap();
+        assert!(
+            old_client
+                .completed(&file, &prior, &plan, old.approval)
+                .is_err()
+        );
+        let mut forged = client;
+        forged.digest[0] ^= 1;
+        assert!(
+            forged
+                .completed(&file, &bytes, &plan, attempt.approval)
+                .is_err()
+        );
+        directory.publish("replacement", &bytes, || Ok(())).unwrap();
+        let replacement = directory.private("replacement", OFlags::RDONLY).unwrap();
+        assert!(
+            client
+                .completed(&replacement, &bytes, &plan, attempt.approval)
+                .is_err()
+        );
     }
 
     #[test]

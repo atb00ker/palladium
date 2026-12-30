@@ -16,6 +16,8 @@ use crate::linux::store::Assignment;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
+    #[error("{0} Running init protection unverified. Keep starts inhibited.")]
+    Observation(&'static str),
     #[error("Unsupported rootful runtime operation.")]
     Operation,
     #[error("The host assignment or one-use start approval is missing or stale.")]
@@ -115,6 +117,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
     }
     if args.len() == 2 {
         match args[0].as_str() {
+            "podman-observe-init" => return restore::podman::report(id),
             "attempt-status" => return restore::status::report(id),
             "stage-restore" => return restore::stage(id),
             "podman-snapshot" => return restore::podman::snapshot(id),

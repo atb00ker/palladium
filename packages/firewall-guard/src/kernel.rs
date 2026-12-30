@@ -112,6 +112,39 @@ pub(crate) fn verify_hooks(hooks: &Value, mut expected: Vec<u64>) -> Result<(), 
     Ok(())
 }
 
+// Effective queries include inherited hooks and may omit attach_flags.
+// Check the direct parent flags separately with verify_hooks.
+fn effective_egress(hooks: &Value, expected: u64) -> Result<(), Error> {
+    let mut found = false;
+    for hook in hooks.as_array().ok_or(Error::Mismatch)? {
+        let kind = hook["attach_type"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(Error::Mismatch)?;
+        let id = hook["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .ok_or(Error::Mismatch)?;
+        if kind == EGRESS {
+            if found || id != expected {
+                return Err(Error::Mismatch);
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_effective(child: &File, expected: u64) -> Result<(), Error> {
+    effective_egress(
+        &run(Some(child), &["cgroup", "show", CGROUP, "effective"])?,
+        expected,
+    )
+}
+
 pub(crate) fn hooks(group: &File) -> Result<Value, Error> {
     run(Some(group), &["cgroup", "show", CGROUP])
 }
@@ -181,9 +214,14 @@ impl Pins {
     }
 
     pub(crate) fn verify(&self, group: &File, policy: &Policy) -> Result<(), Error> {
+        self.verified_id(group, policy).map(|_| ())
+    }
+
+    pub(crate) fn verified_id(&self, group: &File, policy: &Policy) -> Result<u64, Error> {
         let program = self.program(policy)?;
         let id = program["id"].as_u64().ok_or(Error::Mismatch)?;
-        verify_hooks(&hooks(group)?, vec![id])
+        verify_hooks(&hooks(group)?, vec![id])?;
+        Ok(id)
     }
 
     pub(crate) fn detach(&self, group: &File) -> Result<(), Error> {
@@ -198,10 +236,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn effective_child_requires_one_matching_egress() {
+        let hook = json!({"id":4,"attach_type":EGRESS});
+        let ingress = json!({"id":9,"attach_type":"cgroup_inet_ingress"});
+        effective_egress(&json!([ingress, hook]), 4).unwrap();
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!([ingress]),
+            json!([hook, hook]),
+            json!([hook,{"id":7,"attach_type":EGRESS}]),
+            json!([hook,{"id":3}]),
+            json!([{"id":7,"attach_type":EGRESS}]),
+            json!([{"attach_type":EGRESS}]),
+        ] {
+            assert!(effective_egress(&bad, 4).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_detached_or_mismatched_program() {
         let program = json!({"id":4,"name":"pd_egress","type":"cgroup_skb","map_ids":[30,31]});
         let mut map = json!({"id":30,"type":"lpm_trie","bytes_key":24,"bytes_value":1,"frozen":1,"max_entries":258,"flags":129});
         let counts = json!({"id":31,"type":"array","max_entries":8,"name":"counts"});
+        assert!(verify_maps(&Value::Null, &map, &counts).is_err());
+        assert!(verify_maps(&program, &Value::Null, &counts).is_err());
+        assert!(verify_maps(&program, &map, &Value::Null).is_err());
         let hook = json!({"id":4,"attach_type":"cgroup_inet_egress","attach_flags":"multi"});
         verify_maps(&program, &map, &counts).unwrap();
         verify_hooks(&json!([hook]), vec![4]).unwrap();
