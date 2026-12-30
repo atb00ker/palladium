@@ -4,10 +4,10 @@ use std::os::unix::fs::MetadataExt;
 
 use rustix::fs::{Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with};
 
-use crate::linux::Error;
 use crate::linux::managed::{STATE, require};
 use crate::linux::peer::{identity, open};
 use crate::linux::store::read;
+use crate::linux::{Error, ROOT};
 
 fn entry(directory: &File, name: &str, flags: OFlags) -> Result<File, Error> {
     let mode = if flags.contains(OFlags::CREATE) {
@@ -32,6 +32,81 @@ fn directory() -> Result<File, Error> {
     Ok(file)
 }
 
+fn absent(dir: &File, name: &str) -> Result<(), Error> {
+    match entry(dir, name, OFlags::PATH) {
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::Approval),
+    }
+}
+
+fn protected(dir: &File, name: &str) -> Result<File, Error> {
+    let current = entry(dir, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let meta = current.metadata()?;
+    require(
+        meta.is_file()
+            && meta.uid() == dir.metadata()?.uid()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1,
+    )?;
+    Ok(current)
+}
+
+fn matches(dir: &File, name: &str, held: &File, bytes: &[u8]) -> Result<(), Error> {
+    let current = protected(dir, name)?;
+    require(
+        identity(&current.metadata()?) == identity(&held.metadata()?)
+            && read(&current, bytes.len() as u64)? == bytes,
+    )
+}
+
+// Even a failed write reserves this name. Never unlink or overwrite it.
+fn exclusive(dir: &File, name: &str, bytes: &[u8]) -> Result<File, Error> {
+    let mut file = entry(dir, name, OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    dir.sync_all()?;
+    matches(dir, name, &file, bytes)?;
+    Ok(file)
+}
+
+pub(super) struct Attempt {
+    dir: File,
+    name: String,
+}
+
+impl Attempt {
+    pub(super) fn name(uid: u32) -> String {
+        format!("{uid}.restore-attempt")
+    }
+
+    fn runtime() -> Result<File, Error> {
+        let dir = open(ROOT, OFlags::DIRECTORY | OFlags::RDONLY)?;
+        let meta = dir.metadata()?;
+        require(meta.uid() == 0 && meta.mode() & 0o022 == 0)?;
+        Ok(dir)
+    }
+
+    pub(super) fn fresh(uid: u32) -> Result<Self, Error> {
+        let dir = Self::runtime()?;
+        let name = Self::name(uid);
+        absent(&dir, &name)?;
+        Ok(Self { dir, name })
+    }
+
+    pub(super) fn persist(&self, bytes: &[u8]) -> Result<File, Error> {
+        exclusive(&self.dir, &self.name, bytes)
+    }
+
+    pub(super) fn verify(&self, held: &File, bytes: &[u8]) -> Result<(), Error> {
+        self.verify_at(&Self::runtime()?, held, bytes)
+    }
+
+    fn verify_at(&self, visible: &File, held: &File, bytes: &[u8]) -> Result<(), Error> {
+        require(identity(&visible.metadata()?) == identity(&self.dir.metadata()?))?;
+        matches(visible, &self.name, held, bytes)
+    }
+}
+
 pub(super) struct Barrier {
     dir: File,
     name: String,
@@ -39,34 +114,32 @@ pub(super) struct Barrier {
 }
 
 impl Barrier {
-    pub(super) fn fresh(uid: u32) -> Result<Self, Error> {
-        Self::reserve(directory()?, uid)
+    pub(super) fn open(uid: u32) -> Result<Self, Error> {
+        Self::at(directory()?, uid)
     }
 
-    fn reserve(dir: File, uid: u32) -> Result<Self, Error> {
+    fn at(dir: File, uid: u32) -> Result<Self, Error> {
         let name = format!("{uid}.inhibited");
         let pending = format!(".{name}.pending");
-        for path in [&name, &pending] {
-            match entry(&dir, path, OFlags::PATH) {
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(Error::Approval),
-            }
-        }
+        absent(&dir, &pending)?;
         Ok(Self { dir, name, pending })
     }
 
+    pub(super) fn fresh(&self) -> Result<(), Error> {
+        absent(&self.dir, &self.name)
+    }
+
+    pub(super) fn previous(&self) -> Result<(File, Vec<u8>), Error> {
+        // The serialized plan is bounded to 64 KiB before adding the fixed
+        // evidence, metadata and digest fields of the inhibited record.
+        let held = protected(&self.dir, &self.name)?;
+        let bytes = read(&held, 128 * 1024)?;
+        self.verify(&held, &bytes)?;
+        Ok((held, bytes))
+    }
+
     pub(super) fn persist(&self, bytes: &[u8]) -> Result<File, Error> {
-        // Leave an interrupted write in place. Neither a partial nor an unknown
-        // barrier is ever adopted, replaced, or cleaned up by this command.
-        let mut file = entry(
-            &self.dir,
-            &self.pending,
-            OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL,
-        )?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        self.dir.sync_all()?;
-        self.matches(&self.pending, &file, bytes)?;
+        let file = exclusive(&self.dir, &self.pending, bytes)?;
         renameat_with(
             &self.dir,
             self.pending.as_str(),
@@ -75,26 +148,14 @@ impl Barrier {
             RenameFlags::NOREPLACE,
         )?;
         self.dir.sync_all()?;
-        self.matches(&self.name, &file, bytes)?;
+        matches(&self.dir, &self.name, &file, bytes)?;
         Ok(file)
-    }
-
-    fn matches(&self, name: &str, held: &File, bytes: &[u8]) -> Result<(), Error> {
-        let current = entry(&self.dir, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
-        let meta = current.metadata()?;
-        require(
-            meta.is_file()
-                && meta.uid() == self.dir.metadata()?.uid()
-                && meta.mode() & 0o7777 == 0o600
-                && meta.nlink() == 1
-                && identity(&meta) == identity(&held.metadata()?)
-                && read(&current, bytes.len() as u64)? == bytes,
-        )
     }
 
     pub(super) fn verify(&self, held: &File, bytes: &[u8]) -> Result<(), Error> {
         require(identity(&directory()?.metadata()?) == identity(&self.dir.metadata()?))?;
-        self.matches(&self.name, held, bytes)
+        absent(&self.dir, &self.pending)?;
+        matches(&self.dir, &self.name, held, bytes)
     }
 }
 
@@ -104,10 +165,82 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn an_interrupted_attempt_blocks_install_again() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("pd-attempt-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let marker = Attempt {
+            dir: File::open(&dir).unwrap(),
+            name: Attempt::name(123),
+        };
+        let path = dir.join(&marker.name);
+        for bytes in [b"".as_slice(), b"partial"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(absent(&marker.dir, &marker.name).is_err());
+            assert!(marker.persist(b"changed").is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(&path).unwrap();
+        symlink("missing", &path).unwrap();
+        assert!(absent(&marker.dir, &marker.name).is_err());
+        assert!(marker.persist(b"new").is_err());
+        fs::remove_file(&path).unwrap();
+        let held = marker.persist(b"first").unwrap();
+        assert!(marker.persist(b"concurrent").is_err());
+        assert!(matches(&marker.dir, &marker.name, &held, b"changed").is_err());
+        let extra = dir.join("extra");
+        fs::hard_link(&path, &extra).unwrap();
+        assert!(matches(&marker.dir, &marker.name, &held, b"first").is_err());
+        fs::remove_file(extra).unwrap();
+        drop(held); // Interrupted after publication, before or during attachment.
+        assert!(marker.persist(b"retry").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attempt_requires_the_same_visible_directory_and_leaf() {
+        let sandbox = std::env::temp_dir().join(format!("pd-visible-{}", std::process::id()));
+        fs::create_dir(&sandbox).unwrap();
+        let dir = sandbox.join("run");
+        fs::create_dir(&dir).unwrap();
+        let marker = Attempt {
+            dir: File::open(&dir).unwrap(),
+            name: Attempt::name(123),
+        };
+        let held = marker.persist(b"original").unwrap();
+        let verify = || marker.verify_at(&File::open(&dir).unwrap(), &held, b"original");
+        verify().unwrap();
+        let old = sandbox.join("old");
+        fs::rename(&dir, &old).unwrap();
+        fs::create_dir(&dir).unwrap();
+        // Keep even the leaf inode and its single link. The parent still changed.
+        fs::rename(old.join(&marker.name), dir.join(&marker.name)).unwrap();
+        assert!(verify().is_err());
+        fs::rename(dir.join(&marker.name), old.join(&marker.name)).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::rename(&old, &dir).unwrap();
+        verify().unwrap();
+        fs::rename(dir.join(&marker.name), sandbox.join("original")).unwrap();
+        let replacement = marker.persist(b"original").unwrap();
+        assert!(verify().is_err());
+        assert!(
+            marker
+                .verify_at(&File::open(&dir).unwrap(), &replacement, b"original")
+                .is_ok()
+        );
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
     fn exclusive_persistence_never_adopts_an_interruption_or_a_replacement() {
         let dir = std::env::temp_dir().join(format!("palladium-barrier-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let reserve = || Barrier::reserve(File::open(&dir).unwrap(), 123);
+        let reserve = || {
+            let barrier = Barrier::at(File::open(&dir).unwrap(), 123)?;
+            barrier.fresh()?;
+            Ok::<_, Error>(barrier)
+        };
         let barrier = reserve().unwrap();
         fs::write(dir.join(&barrier.pending), b"partial").unwrap();
         assert!(reserve().is_err());
@@ -120,7 +253,7 @@ mod tests {
         assert_eq!(fs::read(dir.join(&barrier.name)).unwrap(), b"original");
         fs::remove_file(dir.join(&barrier.name)).unwrap();
         fs::write(dir.join(&barrier.name), b"original").unwrap();
-        assert!(barrier.matches(&barrier.name, &held, b"original").is_err());
+        assert!(matches(&barrier.dir, &barrier.name, &held, b"original").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

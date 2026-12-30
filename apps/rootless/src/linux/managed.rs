@@ -3,6 +3,7 @@
 mod barrier;
 mod docker;
 mod identity;
+mod restore;
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -12,13 +13,14 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::linux::managed::barrier::Barrier;
+use crate::linux::managed::barrier::{Attempt, Barrier};
 use crate::linux::managed::docker::Docker;
 use crate::linux::managed::identity::{Evidence, Ipam};
+use crate::linux::managed::restore::Prior;
 use crate::linux::peer::{Identity, identity, open, trusted};
 use crate::linux::store::{Plan, boot, private, read};
 use crate::linux::{Engine, broker, full_id, incarnation};
-use crate::linux::{Error, WRAPPER};
+use crate::linux::{Error, ROOT, WRAPPER};
 
 const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
 const PLANS: &str = "/etc/palladium/rootless-managed";
@@ -49,6 +51,7 @@ pub(super) fn require_manual_owner(uid: u32) -> Result<(), Error> {
         format!("{PLANS}/{uid}.json"),
         format!("{STATE}/{uid}.inhibited"),
         format!("{STATE}/.{uid}.inhibited.pending"),
+        format!("{ROOT}/{}", Attempt::name(uid)),
     ] {
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -206,82 +209,128 @@ struct Record<'a> {
     identity: Option<Evidence>,
 }
 
-pub(super) fn enroll(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
-    broker::host_root(uid)?;
-    require(full_id(id))?;
-    roots()?;
-    require_manual_wrapper()?;
-    let owner = incarnation::reserve_owner(uid)?;
-    let barrier = Barrier::fresh(uid)?;
-    let path = format!("{PLANS}/{uid}.json");
-    let source = private(&path)?;
-    source.try_lock().map_err(|_| Error::Approval)?;
-    let bytes = read(&source, 64 * 1024)?;
-    let approval = Approval::parse(&bytes)?;
-    let plan = &approval.plan;
-    require(
-        approval.instance == instance
-            && full_id(&approval.image_id)
-            && plan.engine == Engine::Docker,
-    )?;
-    plan.validate(uid, id)?;
-    let guard = plan.guard()?;
-    let inventory = private(INVENTORY)?;
-    let config = read(&inventory, 256 * 1024)?;
-    let group = parent(plan)?;
-    let gid = account(uid, &plan.home, &fs::read_to_string("/etc/passwd")?)?;
-    let (managed, digest) = executable(MANAGED)?;
-    let docker = Docker::pin(uid, &plan.home)?;
-    let check = || {
+impl Record<'_> {
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(self).map_err(|_| Error::Approval)
+    }
+}
+
+pub(super) enum Action {
+    Enroll,
+    Restore,
+}
+
+impl Action {
+    pub(super) fn install(self, uid: u32, id: &str, instance: &str) -> Result<(), Error> {
+        broker::host_root(uid)?;
+        require(full_id(id))?;
         roots()?;
-        incarnation::check_reserved(uid, &owner)?;
-        let current = private(&path)?;
-        let current_config = private(INVENTORY)?;
+        require_manual_wrapper()?;
+        let owner = incarnation::reserve_owner(uid)?;
+        let attempt = Attempt::fresh(uid)?;
+        let barrier = Barrier::open(uid)?;
+        let prior = match self {
+            Self::Enroll => {
+                barrier.fresh()?;
+                None
+            }
+            Self::Restore => Some(Prior::open(&barrier)?),
+        };
+        let path = format!("{PLANS}/{uid}.json");
+        let source = private(&path)?;
+        source.try_lock().map_err(|_| Error::Approval)?;
+        let bytes = read(&source, 64 * 1024)?;
+        let approval = Approval::parse(&bytes)?;
+        let plan = &approval.plan;
         require(
-            identity(&source.metadata()?) == identity(&current.metadata()?)
-                && read(&current, 64 * 1024)? == bytes
-                && identity(&inventory.metadata()?) == identity(&current_config.metadata()?)
-                && read(&current_config, 256 * 1024)? == config
-                && identity(&group.metadata()?) == identity(&parent(plan)?.metadata()?)
-                && account(uid, &plan.home, &fs::read_to_string("/etc/passwd")?)? == gid,
+            (prior.is_none() || approval.version == 2)
+                && approval.instance == instance
+                && full_id(&approval.image_id)
+                && plan.engine == Engine::Docker,
         )?;
         plan.validate(uid, id)?;
-        require_manual_wrapper()?;
-        require(executable(MANAGED)? == (managed, digest) && executable(WRAPPER)?.1 == digest)?;
-        docker.verify(uid, &plan.home, managed)
-    };
-    let observe = || {
-        check()?;
-        let snapshot = docker.observe(&approval, gid)?;
-        check()?;
-        Ok::<_, Error>(snapshot)
-    };
-    let snapshot = observe()?;
-    if approval.version == 2 {
-        require(snapshot.is_some() && observe()? == snapshot)?;
+        let guard = plan.guard()?;
+        let inventory = private(INVENTORY)?;
+        let config = read(&inventory, 256 * 1024)?;
+        let group = parent(plan)?;
+        let gid = account(uid, &plan.home, &fs::read_to_string("/etc/passwd")?)?;
+        let (managed, digest) = executable(MANAGED)?;
+        let docker = Docker::pin(uid, &plan.home)?;
+        let check = || {
+            roots()?;
+            incarnation::check_reserved(uid, &owner)?;
+            if let Some(prior) = &prior {
+                prior.check(&barrier)?;
+            }
+            let current = private(&path)?;
+            let current_config = private(INVENTORY)?;
+            require(
+                identity(&source.metadata()?) == identity(&current.metadata()?)
+                    && read(&current, 64 * 1024)? == bytes
+                    && identity(&inventory.metadata()?) == identity(&current_config.metadata()?)
+                    && read(&current_config, 256 * 1024)? == config
+                    && identity(&group.metadata()?) == identity(&parent(plan)?.metadata()?)
+                    && account(uid, &plan.home, &fs::read_to_string("/etc/passwd")?)? == gid,
+            )?;
+            plan.validate(uid, id)?;
+            require_manual_wrapper()?;
+            require(executable(MANAGED)? == (managed, digest) && executable(WRAPPER)?.1 == digest)?;
+            docker.verify(uid, &plan.home, managed)
+        };
+        let observe = || {
+            check()?;
+            let snapshot = docker.observe(&approval, gid)?;
+            check()?;
+            Ok::<_, Error>(snapshot)
+        };
+        let snapshot = observe()?;
+        if approval.version == 2 {
+            require(snapshot.is_some() && observe()? == snapshot)?;
+        }
+        let record = Record {
+            version: approval.version,
+            inhibited: true,
+            boot_id: boot()?,
+            approval: &approval,
+            owner_gid: gid,
+            wrapper: MANAGED,
+            wrapper_digest: digest,
+            inventory_digest: Sha256::digest(&config).into(),
+            parent: identity(&group.metadata()?),
+            identity: snapshot
+                .clone()
+                .map(|value| Evidence::new(plan.generation, &bytes, value)),
+        };
+        let (held, bytes) = match &prior {
+            Some(prior) => {
+                let bytes = prior.attempt(record)?;
+                let held = attempt.persist(&bytes)?;
+                attempt.verify(&held, &bytes)?;
+                (held, bytes)
+            }
+            None => {
+                let bytes = record.encode()?;
+                (barrier.persist(&bytes)?, bytes)
+            }
+        };
+        let verify = || match &prior {
+            Some(prior) => {
+                prior.check(&barrier)?;
+                attempt.verify(&held, &bytes)
+            }
+            None => barrier.verify(&held, &bytes),
+        };
+        if prior.is_some() {
+            check()?;
+        }
+        verify()?;
+        guard.install_pinned(&group)?;
+        // No permit is written. Keep the guard installed even on readback failure.
+        require(observe()? == snapshot)?;
+        let _empty = guard.admit()?;
+        require(identity(&group.metadata()?) == identity(&parent(plan)?.metadata()?))?;
+        verify()
     }
-    let record = serde_json::to_vec(&Record {
-        version: approval.version,
-        inhibited: true,
-        boot_id: boot()?,
-        approval: &approval,
-        owner_gid: gid,
-        wrapper: MANAGED,
-        wrapper_digest: digest,
-        inventory_digest: Sha256::digest(&config).into(),
-        parent: identity(&group.metadata()?),
-        identity: snapshot
-            .clone()
-            .map(|value| Evidence::new(plan.generation, &bytes, value)),
-    })
-    .map_err(|_| Error::Approval)?;
-    let held = barrier.persist(&record)?;
-    barrier.verify(&held, &record)?;
-    guard.install_pinned(&group)?;
-    // No permit is written. Keep the guard installed even on readback failure.
-    require(observe()? == snapshot)?;
-    let _empty = guard.admit()?;
-    barrier.verify(&held, &record)
 }
 
 #[cfg(test)]
