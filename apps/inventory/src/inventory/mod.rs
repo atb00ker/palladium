@@ -1,7 +1,9 @@
 //! Standalone Linux discovery. A binding identifies a policy target, never enforcement.
 
-mod config;
-mod endpoint;
+use palladium_firewall_inventory::{CONFIG, digest};
+pub(crate) use palladium_firewall_inventory::{
+    PodmanStopped, Scope, StoppedBinding, config, endpoint,
+};
 #[cfg(all(
     debug_assertions,
     any(
@@ -22,27 +24,16 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
 use tokio::task::JoinSet;
 
 pub(crate) use crate::inventory::config::Runtime;
 use crate::inventory::config::{Binding, Config, Instance, Slot};
-pub(crate) use crate::inventory::runtime::podman_stopped::PodmanStopped;
-use crate::inventory::verify::RunningBinding;
-pub(crate) use crate::inventory::verify::{Scope, StoppedBinding};
 
-const CONFIG: &str = "/etc/palladium/firewall-inventory.json";
+use crate::inventory::verify::RunningBinding;
+
 const PERIOD: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(3);
-
-fn digest(value: &impl Serialize) -> io::Result<String> {
-    use std::fmt::Write;
-    let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(serde_json::to_vec(value)?) {
-        let _ = write!(result, "{byte:02x}");
-    }
-    Ok(result)
-}
 
 struct Observation {
     id: String,
@@ -78,28 +69,38 @@ struct Report {
     workloads: Vec<Workload>,
 }
 
-impl Instance {
-    fn scope(&self) -> (Runtime, &str, u32, &Path) {
-        (self.runtime, &self.id, self.owner_uid, &self.socket)
-    }
+trait Reconcile {
+    fn workload(
+        &self,
+        key: impl Serialize,
+        name: &str,
+        incarnation: Option<String>,
+        reason: &'static str,
+    ) -> io::Result<Workload>;
+    fn reconcile(&self, observed: Option<&[Observation]>, epoch: u64) -> io::Result<Vec<Workload>>;
+    fn verifies_stopped(
+        &self,
+        target: &str,
+        container: &str,
+        rows: &[Observation],
+    ) -> io::Result<bool>;
+    fn verifies_binding(
+        &self,
+        target: &str,
+        container: &str,
+        rows: &[Observation],
+        matches: impl Fn(&Observation) -> bool,
+    ) -> io::Result<bool>;
+    fn live(
+        &self,
+        key: impl Serialize,
+        row: &Observation,
+        epoch: u64,
+        bound: bool,
+    ) -> io::Result<Workload>;
+}
 
-    fn same_configuration(&self, current: &Self) -> bool {
-        // The target hash uses the socket spelling, while Path equality normalizes it.
-        self == current && self.socket.as_os_str() == current.socket.as_os_str()
-    }
-
-    fn target_id(&self, key: impl Serialize) -> io::Result<String> {
-        let (runtime, instance, owner, socket) = self.scope();
-        digest(&(
-            "palladium.inventory.v1",
-            runtime,
-            instance,
-            owner,
-            socket,
-            key,
-        ))
-    }
-
+impl Reconcile for Instance {
     fn workload(
         &self,
         key: impl Serialize,
@@ -210,11 +211,10 @@ impl Instance {
     }
 }
 
-impl Binding {
-    fn target_key(&self) -> impl Serialize + '_ {
-        ("bound", &self.deployment, &self.compose)
-    }
-
+trait SlotMatch {
+    fn matches_slot(&self, row: &Observation, observations: &[Observation]) -> bool;
+}
+impl SlotMatch for Binding {
     fn matches_slot(&self, row: &Observation, observations: &[Observation]) -> bool {
         self.compose.as_ref().is_none_or(|slot| {
             row.slot.as_ref() == Some(slot)
@@ -434,11 +434,9 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
     let result = match mode {
         Mode::Once => runtime.block_on(inspect(false)),
         #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
-        Mode::VerifyPodmanProfile => runtime.block_on(runtime::podman_stopped::profile::verify()),
+        Mode::VerifyPodmanProfile => runtime.block_on(palladium_firewall_inventory::verify()),
         #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
-        Mode::PreflightPodmanProfile => {
-            runtime.block_on(runtime::podman_stopped::profile::preflight())
-        }
+        Mode::PreflightPodmanProfile => runtime.block_on(palladium_firewall_inventory::preflight()),
         Mode::InhibitedDocker => runtime.block_on(runtime::inhibited_docker::verify()),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run(Inventory::default())),
@@ -464,7 +462,7 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
             use fixture_exchange::socket::{Exchange, run};
             runtime.block_on(run(uid, Exchange::Resume))
         }
-        Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
+        Mode::VerifyStopped(binding) => runtime.block_on(verify::stopped(&binding)),
         Mode::VerifyRunningPodman => runtime.block_on(RunningBinding::verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };

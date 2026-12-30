@@ -4,8 +4,8 @@ use std::os::unix::net::UnixStream;
 use serde_json::json;
 use tempfile::NamedTempFile;
 
-use crate::inventory::config::Config;
-use crate::inventory::runtime::podman_stopped::profile::Check;
+use crate::config::Config;
+use crate::podman::profile::Check;
 
 use super::*;
 

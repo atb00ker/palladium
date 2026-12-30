@@ -8,19 +8,16 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-research-podman-stopped-profile = []
+research-podman-stopped-profile = ["palladium-firewall-inventory/research-podman-stopped-profile"]
 fixture-watcher-pause = []
 fixture-watcher-exchange = ["fixture-watcher-pause", "rustix/net"]
 fixture-watcher-resume = ["fixture-watcher-exchange"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+palladium-firewall-inventory = { path = "../../packages/firewall-inventory" }
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio = { version = "1.55.0", features = ["rt", "net", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

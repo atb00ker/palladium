@@ -14,19 +14,19 @@ use tokio::net::{UnixStream, unix::UCred};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::inventory::Scope;
-use crate::inventory::config::{Instance, open};
+use crate::Scope;
+use crate::config::{Instance, open};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(6);
 const HEADER_BYTES: usize = 32 * 1024;
 
-pub(super) type SocketIdentity = (u64, u64, i64, i64);
+pub type SocketIdentity = (u64, u64, i64, i64);
 
 pub(super) fn socket_identity(meta: &std::fs::Metadata) -> SocketIdentity {
     (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
 }
 
-pub(crate) struct Endpoint<'a> {
+pub struct Endpoint<'a> {
     instance: &'a Instance,
     socket: File,
 }
@@ -48,7 +48,7 @@ impl<'a> Endpoint<'a> {
         self.identity_for(Scope::Configured)
     }
 
-    pub(super) fn identity_for(&self, scope: Scope) -> io::Result<SocketIdentity> {
+    pub fn identity_for(&self, scope: Scope) -> io::Result<SocketIdentity> {
         let meta = self.socket.metadata()?;
         if scope != Scope::Configured && meta.mode() & 0o002 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -60,7 +60,7 @@ impl<'a> Endpoint<'a> {
         self.get_with_peer(path, limit, |_| Ok(())).await
     }
 
-    pub(super) async fn get_with_peer(
+    pub async fn get_with_peer(
         &self,
         path: &str,
         limit: usize,
@@ -84,13 +84,10 @@ impl<'a> Endpoint<'a> {
         .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    async fn request(
+    pub(crate) async fn connect_checked(
         &self,
-        path: &str,
-        limit: usize,
         check_peer: impl FnOnce(UCred) -> io::Result<()>,
-        check_headers: impl FnOnce(&hyper::HeaderMap) -> io::Result<()>,
-    ) -> io::Result<Bytes> {
+    ) -> io::Result<UnixStream> {
         // Connect through the pinned socket so a rename cannot redirect this snapshot.
         let stream =
             UnixStream::connect(format!("/proc/self/fd/{}", self.socket.as_raw_fd())).await?;
@@ -99,6 +96,17 @@ impl<'a> Endpoint<'a> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         check_peer(peer)?;
+        Ok(stream)
+    }
+
+    async fn request(
+        &self,
+        path: &str,
+        limit: usize,
+        check_peer: impl FnOnce(UCred) -> io::Result<()>,
+        check_headers: impl FnOnce(&hyper::HeaderMap) -> io::Result<()>,
+    ) -> io::Result<Bytes> {
+        let stream = self.connect_checked(check_peer).await?;
         let (mut client, connection) = http1::Builder::new()
             .max_buf_size(HEADER_BYTES)
             .max_headers(64)

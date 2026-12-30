@@ -1,0 +1,197 @@
+//! Only the opt-in controller can take a connection from a verified empty profile.
+//! The parent keeps the source descriptors and owner locks until final readback.
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use serde::Deserialize;
+use tokio::net::UnixStream;
+
+use crate::config::{Binding, Config, Instance, full_id, identifier};
+use crate::podman::profile::preflight::Approval;
+use crate::podman::profile::{Check, Session, Subject, require, token};
+use crate::podman::{Named, host_root};
+
+pub struct Ready<'a> {
+    session: Session<'a>,
+    defaults: Vec<String>,
+}
+
+pub struct Sent<'a>(Ready<'a>);
+
+impl Approval {
+    pub fn unbound(&self, bytes: &[u8]) -> io::Result<Instance> {
+        self.setup()
+            .select(Config::parse(bytes)?, &Check::Empty(self))
+    }
+
+    pub async fn prepare<'a>(
+        &'a self,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Ready<'a>> {
+        host_root()?;
+        self.check()?;
+        require(
+            instance.same_configuration(
+                &self
+                    .setup()
+                    .select(Config::read(Path::new(crate::CONFIG))?, &Check::Empty(self))?,
+            ),
+        )?;
+        let session = Session::pin(self.setup(), instance, source)?;
+        let defaults = session.empty(self).await?;
+        self.check()?;
+        Ok(Ready { session, defaults })
+    }
+}
+
+impl<'a> Ready<'a> {
+    pub fn check(&self) -> io::Result<()> {
+        self.session.check()
+    }
+
+    pub fn configuration(&self, held: &File) -> io::Result<()> {
+        let path = format!(
+            "/run/palladium-rootless/{}.podman.conf",
+            self.session.setup.uid
+        );
+        let visible = self
+            .session
+            .listener
+            .visible(Path::new(&path))?
+            .metadata()?;
+        let original = held.metadata()?;
+        require((visible.dev(), visible.ino()) == (original.dev(), original.ino()))
+    }
+
+    // Consume this session. There is deliberately no reconnect method on Sent.
+    pub async fn connect_once(self) -> io::Result<(Sent<'a>, UnixStream)> {
+        self.check()?;
+        let stream = self
+            .session
+            .endpoint
+            .connect_checked(|peer| self.session.listener.verify_peer(peer))
+            .await?;
+        self.check()?;
+        Ok((Sent(self), stream))
+    }
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    #[serde(rename = "Created")]
+    created: String,
+}
+
+impl Sent<'_> {
+    pub fn check(&self) -> io::Result<()> {
+        self.0.check()
+    }
+
+    pub fn configuration(&self, held: &File) -> io::Result<()> {
+        self.0.configuration(held)
+    }
+
+    pub async fn verify_stopped(
+        &self,
+        container: &str,
+        deployment: &str,
+        name: &str,
+        label: &str,
+    ) -> io::Result<(String, String)> {
+        require(full_id(container) && identifier(deployment) && identifier(name) && token(label))?;
+        let session = &self.0.session;
+        let setup = session.setup;
+        let expected = Binding {
+            deployment: deployment.into(),
+            container_id: container.into(),
+            compose: None,
+        };
+        // Compute the expected target without adding a binding to the inventory.
+        let target = session.instance.target_id(expected.target_key())?;
+        let subject = Subject {
+            uid: setup.uid,
+            gid: setup.gid,
+            pid: setup.pid,
+            socket: setup.socket,
+            parent: setup.parent,
+            instance: setup.instance.clone(),
+            target,
+            container: container.into(),
+            image_id: setup.image_id.clone(),
+            name: name.into(),
+            home: setup.home.clone(),
+            slice: setup.slice.clone(),
+            token: label.into(),
+        };
+        let sample = async || {
+            require(session.info(1).await? == self.0.defaults)?;
+            let bytes = session.stopped(&subject, &self.0.defaults).await?;
+            let Named(row): Named<Identity> = serde_json::from_slice(&bytes)?;
+            require(valid_created(&row.created))?;
+            io::Result::Ok(row.created)
+        };
+        let first = sample().await?;
+        require(sample().await? == first)?;
+        self.check()?;
+        Ok((subject.target, first))
+    }
+}
+
+// Podman returns an RFC3339 creation timestamp. Retain the exact bytes for
+// identity, without parsing into local time or rounding fractional seconds.
+fn valid_created(value: &str) -> bool {
+    let b = value.as_bytes();
+    if !(20..=35).contains(&b.len()) || !value.is_ascii() || value.starts_with("0001-") {
+        return false;
+    }
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let pair = |s: &[u8], min: u8, max: u8| {
+        digits(s) && (min..=max).contains(&((s[0] - b'0') * 10 + s[1] - b'0'))
+    };
+    if !digits(&b[..4])
+        || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::"
+        || !pair(&b[5..7], 1, 12)
+        || !pair(&b[8..10], 1, 31)
+        || !pair(&b[11..13], 0, 23)
+        || !pair(&b[14..16], 0, 59)
+        || !pair(&b[17..19], 0, 59)
+    {
+        return false;
+    }
+    let tail = &b[19..];
+    let fraction = if let Some(frac) = tail.strip_suffix(b"Z") {
+        frac
+    } else if tail.len() >= 6 {
+        let (frac, zone) = tail.split_at(tail.len() - 6);
+        if !matches!(zone[0], b'+' | b'-')
+            || zone[3] != b':'
+            || !pair(&zone[1..3], 0, 23)
+            || !pair(&zone[4..], 0, 59)
+        {
+            return false;
+        }
+        frac
+    } else {
+        return false;
+    };
+    fraction.is_empty()
+        || ((2..=10).contains(&fraction.len()) && fraction[0] == b'.' && digits(&fraction[1..]))
+}
+
+#[test]
+fn require_creation_identity_shape() {
+    assert!(valid_created("2026-03-04T23:12:34Z"));
+    assert!(valid_created("2026-03-04T23:12:34.012345678+00:00"));
+    for bad in [
+        "",
+        "0001-01-01T00:00:00Z",
+        "2026-03-04T24:12:34Z",
+        "2026-03-04T12:23:34.12",
+        "2026-03-04T12:23:34.Z",
+    ] {
+        assert!(!valid_created(bad));
+    }
+}

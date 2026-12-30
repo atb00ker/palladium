@@ -1,6 +1,7 @@
 //! Private stopped check for the local inhibited-enrollment command.
 //! The caller holds the daemon pidfd and socket across this entire observation.
 mod snapshot;
+use crate::inventory::Reconcile;
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;

@@ -2,8 +2,8 @@ use std::io;
 
 use serde_json::{Value, json};
 
-use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Setup, Subject, require};
-use crate::inventory::runtime::podman_stopped::{VERSION, verify_native_row};
+use crate::podman::profile::{MANAGED, Setup, Subject, require};
+use crate::podman::{VERSION, verify_native_row};
 
 const LABEL: &str = "org.palladium.fixture.inventory";
 const ZERO_START: &str = "0001-01-01T00:00:00Z";

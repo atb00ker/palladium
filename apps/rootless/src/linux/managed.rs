@@ -3,6 +3,8 @@
 mod barrier;
 mod docker;
 mod identity;
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+pub(super) mod podman;
 mod restore;
 
 use std::fs::{self, File};

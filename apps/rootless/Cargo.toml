@@ -7,7 +7,21 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+research-podman-create = [
+    "dep:palladium-firewall-inventory",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio",
+]
+
 [target.'cfg(target_os = "linux")'.dependencies]
+palladium-firewall-inventory = { path = "../../packages/firewall-inventory", features = ["research-podman-create"], optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+hyper = { version = "1.13.1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1.22", features = ["tokio"], optional = true }
+tokio = { version = "1.55.0", features = ["rt", "net", "time"], optional = true }
 palladium-firewall.workspace = true
 palladium-firewall-guard = { path = "../../packages/firewall-guard" }
 palladium-firewall-oci = { path = "../../packages/firewall-oci" }

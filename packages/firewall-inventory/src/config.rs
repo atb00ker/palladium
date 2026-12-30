@@ -13,21 +13,21 @@ const MAX_BINDINGS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Runtime {
+pub enum Runtime {
     Docker,
     Podman,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Config {
+pub struct Config {
     version: u8,
     pub instances: Vec<Instance>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Instance {
+pub struct Instance {
     pub id: String,
     pub runtime: Runtime,
     pub owner_uid: u32,
@@ -38,7 +38,7 @@ pub(crate) struct Instance {
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Binding {
+pub struct Binding {
     pub deployment: String,
     pub container_id: String,
     pub compose: Option<Slot>,
@@ -46,13 +46,13 @@ pub(crate) struct Binding {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Slot {
+pub struct Slot {
     pub project: String,
     pub service: String,
     pub replica: u32,
 }
 
-pub(crate) fn open(path: &Path, flags: OFlags) -> io::Result<File> {
+pub fn open(path: &Path, flags: OFlags) -> io::Result<File> {
     Ok(openat2(
         CWD,
         path,
@@ -63,14 +63,14 @@ pub(crate) fn open(path: &Path, flags: OFlags) -> io::Result<File> {
     .into())
 }
 
-pub(crate) fn full_id(id: &str) -> bool {
+pub fn full_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-pub(crate) fn identifier(name: &str) -> bool {
+pub fn identifier(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()

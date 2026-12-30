@@ -50,6 +50,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `packages/host` | The typed questions the window may ask, answered here or over D-Bus from the Flatpak | Shared by the window and the host service | `domain`, `native`, `tools` |
 | `packages/enforcement` | Tries each kind of rule against a real kernel | Runs only inside a test virtual machine | `domain`, `native` |
 | [`packages/firewall-guard`](container-guard.md) | Stages a frozen address policy on a dedicated Linux cgroup before launch | Keeps BPF access outside the daemon, inventory and client layers | `firewall`, Linux platform and serialization libraries |
+| `packages/firewall-inventory` | Checks local inventory identity and pinned runtime observations | Shares Linux socket and Podman profile checks without granting launch authority | Linux platform, serialization and local HTTP libraries |
 | `packages/firewall-oci` | Checks common OCI isolation and created process placement on Linux | Keeps process checks separate from engine control, policy and BPF attachment | Linux platform and serialization libraries |
 | `packages/firewall-windows` | Owns WFP filters, observes DNS and reads WFP Activity events | Isolates Windows filtering and event APIs | `firewall`, Windows APIs |
 | `packages/firewall-windows-control` | Runs the service entry point, protects its data directory and authenticates named-pipe callers | Isolates Windows control APIs from the daemon and desktop client | `firewall`, Windows APIs |
@@ -57,7 +58,8 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | `apps/helper` | Runs one privileged AppArmor request per start | Separate privilege | `native` |
 | `apps/host` | Answers the Flatpak as the normal user and ends when idle | Separate process outside the sandbox | `host` |
 | [`apps/rootful`](rootful-launch.md) | Checks a dedicated Docker or Podman OCI launch against a host assignment | Keeps engine inspection and start authority out of the service and inventory | `firewall`, `firewall-guard`, `firewall-oci`, Linux platform and serialization libraries |
-| `apps/inventory` | Local Docker and Podman inventory on Linux | Keeps runtime socket access and HTTP parsing outside the firewall service | Approved local transport and serialization libraries only |
+| [`apps/rootless`](container-rootless.md) | Checks delegated owner and OCI wrapper identity and holds protected host approvals | Keeps launch and inhibition decisions outside inventory | `firewall`, `firewall-guard`, `firewall-oci`, Linux platform and serialization libraries. The debug create fixture also uses `firewall-inventory` and local HTTP libraries |
+| `apps/inventory` | Local Docker and Podman inventory on Linux | Keeps runtime socket access and HTTP parsing outside the firewall service | `firewall-inventory`, Linux platform and serialization libraries |
 | `apps/ctl` | `palladiumctl`, the engine without a window | Separate program | `domain`, `native`, `tools` |
 | `apps/dca` | The Tauri window, its commands and the packages | Desktop shell | `assistant`, `domain`, `host`, `native` |
 | `apps/web` | Screens in React, including Practice Mode | Runs in the web view | Tauri commands only |

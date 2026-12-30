@@ -2633,6 +2633,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladium-firewall-inventory"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "palladium-firewall-oci"
 version = "0.1.0"
 dependencies = [
@@ -2731,13 +2746,10 @@ dependencies = [
 name = "palladium-inventory"
 version = "0.1.0"
 dependencies = [
- "http-body-util",
- "hyper",
- "hyper-util",
+ "palladium-firewall-inventory",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
 ]
@@ -2773,14 +2785,19 @@ dependencies = [
 name = "palladium-rootless"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "palladium-firewall",
  "palladium-firewall-guard",
+ "palladium-firewall-inventory",
  "palladium-firewall-oci",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

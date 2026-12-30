@@ -1,8 +1,10 @@
 //! Private stopped-profile observation. The caller retains the original listener,
 //! socket and parent descriptors. A match grants no admission or provenance.
+#[cfg(feature = "research-podman-create")]
+pub(crate) mod controller;
 mod fields;
 mod pins;
-mod preflight;
+pub(crate) mod preflight;
 #[cfg(test)]
 mod tests;
 
@@ -15,17 +17,15 @@ use hyper::HeaderMap;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 
-use crate::inventory::config::{Config, Instance, Runtime, full_id, identifier};
-use crate::inventory::endpoint::{Endpoint, SocketIdentity};
-use crate::inventory::runtime::podman_stopped::listener::Listener;
-use crate::inventory::runtime::podman_stopped::profile::pins::Pins;
-use crate::inventory::runtime::podman_stopped::profile::preflight::Approval;
-use crate::inventory::runtime::podman_stopped::{
-    NATIVE_LIST, Named, VERSION, binding_matches, host_root,
-};
-use crate::inventory::runtime::{MAX_INSPECT_BYTES, SNAPSHOT_LIMIT};
-use crate::inventory::verify::select;
-use crate::inventory::{CONFIG, Scope, StoppedBinding};
+use crate::config::{Config, Instance, Runtime, full_id, identifier};
+use crate::endpoint::{Endpoint, SocketIdentity};
+use crate::podman::listener::Listener;
+use crate::podman::profile::pins::Pins;
+use crate::podman::profile::preflight::Approval;
+use crate::podman::{NATIVE_LIST, Named, VERSION, binding_matches, host_root};
+use crate::select;
+use crate::{CONFIG, Scope, StoppedBinding};
+use crate::{MAX_INSPECT_BYTES, SNAPSHOT_LIMIT};
 
 const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
 const MAX_REQUEST: usize = 4096;
@@ -52,16 +52,16 @@ struct Subject {
 // Subject request for the stopped-profile verifier.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Setup {
-    uid: u32,
-    gid: u32,
-    pid: i32,
-    socket: SocketIdentity,
-    parent: [u64; 2],
-    instance: String,
-    image_id: String,
-    home: String,
-    slice: String,
+pub struct Setup {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: i32,
+    pub socket: SocketIdentity,
+    pub parent: [u64; 2],
+    pub instance: String,
+    pub image_id: String,
+    pub home: String,
+    pub slice: String,
 }
 
 enum Check<'a> {
@@ -193,60 +193,108 @@ impl Setup {
     }
 
     async fn observe(&self, probe: Check<'_>) -> io::Result<()> {
-        let pins = Pins::pin(self)?;
         let configured = || self.select(Config::read(Path::new(CONFIG))?, &probe);
         let approved = configured()?;
-        let listener = Listener::pin(self.uid, self.gid, self.pid)?;
-        let endpoint = Endpoint::pin(&approved)?;
-        let check = || {
-            if let Check::Empty(approval) = &probe {
-                approval.check()?;
-            }
-            pins.check(self, &listener)?;
-            require(
-                endpoint.identity_for(self.scope())? == self.socket
-                    && Endpoint::pin(&approved)?.identity_for(self.scope())? == self.socket,
-            )?;
-            listener.verify_socket(&approved.socket, self.socket)
+        let source = || match probe {
+            Check::Empty(approval) => approval.check(),
+            Check::Stopped(_) => Ok(()),
         };
-
-        let get = async |path: &str| {
-            check()?;
-            let body = endpoint
-                .get_checked(
-                    path,
-                    MAX_INSPECT_BYTES,
-                    |peer| listener.verify_peer(peer),
-                    headers,
-                )
-                .await?;
-            check()?;
-            io::Result::Ok(body)
-        };
-        let info = "/v5.4.2/libpod/info";
+        let session = Session::pin(self, &approved, &source)?;
         match probe {
             Check::Stopped(subject) => {
-                let defaults = fields::info(self, &get(info).await?, 1)?;
-                fields::list(subject, &get(NATIVE_LIST).await?)?;
-                let path = format!("/v5.4.2/libpod/containers/{}/json", subject.container);
-                fields::inspect(subject, &defaults, &get(&path).await?)?;
+                let defaults = session.info(1).await?;
+                session.stopped(subject, &defaults).await?;
             }
             Check::Empty(approval) => {
-                let defaults = fields::info(self, &get(info).await?, 0)?;
-                preflight::empty(&get(NATIVE_LIST).await?)?;
-                let path = format!("/v5.4.2/libpod/images/{}/json", self.image_id);
-                approval.image(&get(&path).await?)?;
-                approval.image(&get(&path).await?)?;
-                preflight::empty(&get(NATIVE_LIST).await?)?;
-                require(fields::info(self, &get(info).await?, 0)? == defaults)?;
+                session.empty(approval).await?;
             }
         }
         require(approved.same_configuration(&configured()?))?;
-        check()
+        session.check()
     }
 }
 
-pub(in crate::inventory) async fn verify() -> io::Result<()> {
+struct Session<'a> {
+    setup: &'a Setup,
+    instance: &'a Instance,
+    pins: Pins,
+    listener: Listener,
+    endpoint: Endpoint<'a>,
+    source: &'a dyn Fn() -> io::Result<()>,
+}
+
+impl<'a> Session<'a> {
+    fn pin(
+        setup: &'a Setup,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            setup,
+            instance,
+            source,
+            pins: Pins::pin(setup)?,
+            listener: Listener::pin(setup.uid, setup.gid, setup.pid)?,
+            endpoint: Endpoint::pin(instance)?,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        (self.source)()?;
+        self.pins.check(self.setup, &self.listener)?;
+        require(
+            self.endpoint.identity_for(self.setup.scope())? == self.setup.socket
+                && Endpoint::pin(self.instance)?.identity_for(self.setup.scope())?
+                    == self.setup.socket,
+        )?;
+        self.listener
+            .verify_socket(&self.instance.socket, self.setup.socket)
+    }
+
+    async fn get(&self, path: &str) -> io::Result<hyper::body::Bytes> {
+        self.check()?;
+        let body = self
+            .endpoint
+            .get_checked(
+                path,
+                MAX_INSPECT_BYTES,
+                |peer| self.listener.verify_peer(peer),
+                headers,
+            )
+            .await?;
+        self.check()?;
+        Ok(body)
+    }
+
+    async fn info(&self, count: u8) -> io::Result<Vec<String>> {
+        fields::info(self.setup, &self.get("/v5.4.2/libpod/info").await?, count)
+    }
+
+    async fn stopped(
+        &self,
+        subject: &Subject,
+        defaults: &[String],
+    ) -> io::Result<hyper::body::Bytes> {
+        fields::list(subject, &self.get(NATIVE_LIST).await?)?;
+        let path = format!("/v5.4.2/libpod/containers/{}/json", subject.container);
+        let bytes = self.get(&path).await?;
+        fields::inspect(subject, defaults, &bytes)?;
+        Ok(bytes)
+    }
+
+    async fn empty(&self, approval: &Approval) -> io::Result<Vec<String>> {
+        let defaults = self.info(0).await?;
+        preflight::empty(&self.get(NATIVE_LIST).await?)?;
+        let path = format!("/v5.4.2/libpod/images/{}/json", self.setup.image_id);
+        approval.image(&self.get(&path).await?)?;
+        approval.image(&self.get(&path).await?)?;
+        preflight::empty(&self.get(NATIVE_LIST).await?)?;
+        require(self.info(0).await? == defaults)?;
+        Ok(defaults)
+    }
+}
+
+pub async fn verify() -> io::Result<()> {
     host_root()?;
     let request = read_request(io::stdin())?;
     tokio::time::timeout(
@@ -257,7 +305,7 @@ pub(in crate::inventory) async fn verify() -> io::Result<()> {
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-pub(in crate::inventory) async fn preflight() -> io::Result<()> {
+pub async fn preflight() -> io::Result<()> {
     host_root()?;
     let approval = Approval::read(io::stdin())?;
     tokio::time::timeout(
