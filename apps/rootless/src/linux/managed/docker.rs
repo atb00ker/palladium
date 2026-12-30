@@ -1,19 +1,22 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fd::OwnedFd;
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat, openat2};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::Serialize;
 
-use crate::linux::Error;
 use crate::linux::broker::INVENTORY;
+use crate::linux::managed::identity::Ipam;
 use crate::linux::managed::{Approval, MANAGED, require};
 use crate::linux::peer::{Identity, identity, open, trusted};
 use crate::linux::store::read;
+use crate::linux::{Error, full_id};
 
 const DOCKER: &str = "/usr/sbin/dockerd";
 const KIT: &str = "/usr/bin/rootlesskit";
@@ -119,6 +122,13 @@ impl Process {
     }
 }
 
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    version: u8,
+    controller: u32,
+    ipam: &'a Ipam,
+}
+
 pub(super) struct Docker {
     daemon: Process,
     kit: Process,
@@ -197,7 +207,11 @@ impl Docker {
         self.daemon.live()
     }
 
-    pub(super) fn observe(&self, approval: &Approval, gid: u32) -> Result<(), Error> {
+    pub(super) fn observe(
+        &self,
+        approval: &Approval,
+        gid: u32,
+    ) -> Result<Option<(Identity, String)>, Error> {
         #[derive(Serialize)]
         struct Subject<'a> {
             uid: u32,
@@ -211,6 +225,8 @@ impl Docker {
             network: &'a str,
             home: &'a str,
             slice: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            snapshot: Option<Snapshot<'a>>,
         }
         let plan = &approval.plan;
         let bytes = serde_json::to_vec(&Subject {
@@ -225,35 +241,68 @@ impl Docker {
             network: &approval.network,
             home: &plan.home,
             slice: plan.slice(),
+            snapshot: approval.ipam.as_ref().map(|ipam| Snapshot {
+                version: approval.version,
+                controller: std::process::id(),
+                ipam,
+            }),
         })
         .map_err(|_| Error::Approval)?;
         require(
             bytes.len() <= 4096 && trusted(TIMEOUT)?.is_file() && trusted(INVENTORY)?.is_file(),
         )?;
-        let mut child = Command::new(TIMEOUT)
-            .env_clear()
-            .current_dir("/")
-            .args([
-                "--kill-after=1",
-                "18",
-                INVENTORY,
-                "--verify-inhibited-docker",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let sent = child
-            .stdin
-            .take()
-            .ok_or(Error::RecoveryBinding)?
-            .write_all(&bytes);
-        let status = child.wait()?;
-        if sent.is_err() || !status.success() {
-            return Err(Error::RecoveryBinding);
-        }
-        Ok(())
+        let reply = run_probe(&bytes, approval.ipam.is_some())?;
+        reply
+            .map(|digest| Ok((identity(&self.store.metadata()?), digest)))
+            .transpose()
     }
+}
+
+// V2 uses a private, prefilled socketpair on stdin. The request fits in one
+// bounded write before spawn. No socket path, inherited output or open writer.
+fn run_probe(bytes: &[u8], snapshot: bool) -> Result<Option<String>, Error> {
+    let (input, response) = if snapshot {
+        let (mut pair, peer) = UnixStream::pair()?;
+        pair.set_nonblocking(true)?;
+        pair.write_all(bytes)?;
+        pair.shutdown(Shutdown::Write)?;
+        (Stdio::from(OwnedFd::from(peer)), Some(pair))
+    } else {
+        (Stdio::piped(), None)
+    };
+    let mut child = Command::new(TIMEOUT)
+        .env_clear()
+        .current_dir("/")
+        .args([
+            "--kill-after=1",
+            "18",
+            INVENTORY,
+            "--verify-inhibited-docker",
+        ])
+        .stdin(input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let sent = child.stdin.take().map(|mut pipe| pipe.write_all(bytes));
+    let status = child.wait()?;
+    if !status.success() || !matches!((sent, &response), (Some(Ok(())), None) | (None, Some(_))) {
+        return Err(Error::RecoveryBinding);
+    }
+    response.map(read_digest).transpose()
+}
+
+fn read_digest(stream: UnixStream) -> Result<String, Error> {
+    // The verified process has exited. Require immediate EOF after the
+    // fixed-size digest, including when a descriptor outlives the process.
+    let mut digest = String::new();
+    stream
+        .take(65)
+        .read_to_string(&mut digest)
+        .map_err(|_| Error::RecoveryBinding)?;
+    if !full_id(&digest) {
+        return Err(Error::RecoveryBinding);
+    }
+    Ok(digest)
 }
 
 #[cfg(test)]
@@ -261,6 +310,46 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn snapshot_request_matches_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../inventory/tests/fixtures/docker-snapshot.json"
+        ))
+        .unwrap();
+        let ipam: Ipam = serde_json::from_value(fixture["ipam"].clone()).unwrap();
+        let request = Snapshot {
+            version: 2,
+            controller: 123,
+            ipam: &ipam,
+        };
+        assert_eq!(serde_json::to_value(request).unwrap(), fixture);
+    }
+
+    #[test]
+    fn accept_only_a_complete_digest_followed_by_eof() {
+        fn reply(bytes: &[u8], close: bool) -> Result<String, Error> {
+            let (pair, mut peer) = UnixStream::pair().unwrap();
+            pair.set_nonblocking(true).unwrap();
+            peer.write_all(bytes).unwrap();
+            if close {
+                peer.shutdown(Shutdown::Write).unwrap();
+            }
+            read_digest(pair)
+        }
+        let exact = "a".repeat(64);
+        assert_eq!(reply(exact.as_bytes(), true).unwrap(), exact);
+        assert!(reply(exact.as_bytes(), false).is_err());
+        for bytes in [
+            vec![],
+            vec![b'a'; 63],
+            vec![b'a'; 65],
+            vec![b'F'; 64],
+            vec![0xff; 64],
+        ] {
+            assert!(reply(&bytes, true).is_err());
+        }
+    }
 
     #[test]
     fn store_must_remain_the_same_directory_in_both_views() {

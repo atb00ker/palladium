@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "controller": 123,
+  "ipam": {
+    "ipv4_subnet": "192.0.2.128/25",
+    "ipv4_gateway": "192.0.2.161",
+    "ipv6_subnet": "2001:db8:40::/56",
+    "ipv6_gateway": "2001:db8:40::8"
+  }
+}
