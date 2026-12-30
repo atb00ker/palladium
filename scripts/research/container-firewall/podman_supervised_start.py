@@ -99,7 +99,18 @@ def prepare(nonce, parent):
     snapshot = run(ADAPTER, "podman-snapshot", subject)
     save(RESTORE / f"{subject}.podman", snapshot.encode() + b"\n")
     save(STAGED / f"{subject}.json", assignment.read_bytes())
-    return subject, target
+    return subject
+
+
+def staged_target(subject):
+    path = STAGED / f"{subject}.json"
+    private(path)
+    record = json.loads(path.read_bytes())
+    target = record["target"]
+    check(record["engine"] == "podman" and record["instance"] == INSTANCE and record["container_id"] == subject
+          and target["kind"] == "container" and re.fullmatch("[0-9a-f]{64}", target["id"]),
+          "Staged assignment does not match the enrolled Podman subject")
+    return target
 
 
 def pinned(parent, nonce):
@@ -265,7 +276,8 @@ def main():
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     nonce = secrets.token_hex(16)
     parent = f"palladium{nonce}.slice"
-    subject, target = prepare(nonce, parent)
+    subject = prepare(nonce, parent)
+    target = staged_target(subject) if pid is not None else None
     attempt = RESTORE / f"{subject}.attempt"
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)

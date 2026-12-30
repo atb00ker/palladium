@@ -482,10 +482,9 @@ launch, which is deliberately ineligible for recovery. Use its prerequisites
 and a fresh, writable QEMU overlay for each case. Keep external networking
 disconnected. Use the same binaries on both boots.
 
-1. In boot A call `require_guest()`, set umask `077` and generate a fresh
-   16-byte nonce in lowercase hex. Read the full ID and target from
-   `prepare(nonce, parent)` in `podman_supervised_start.py` with
-   `parent = f"palladium{nonce}.slice"`.
+1. In boot A call `require_guest()`, set umask `077`, generate a fresh
+   16-byte nonce in lowercase hex and call `prepare(nonce, parent)` from
+   `podman_supervised_start.py` with `parent = f"palladium{nonce}.slice"`.
    Install and verify the empty guard as in `main()`. Record the original
    boot ID, full ID, parent and approved file digests outside the service.
 2. From a separate guest observer watch the protected staging directory
