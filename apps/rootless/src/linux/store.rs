@@ -9,6 +9,7 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::linux::incarnation::Generation;
 use crate::linux::peer::{self, Identity, identity, open};
 use crate::linux::{Engine, Error, ROOT, full_id, owner};
 
@@ -165,14 +166,16 @@ pub(crate) struct Prepared {
 pub(crate) struct Ticket {
     assignment: [u8; 32],
     boot: String,
+    broker: Generation,
     deadline: u64,
     pub(crate) endpoint: Option<DockerEndpoint>,
     pub(crate) prepared: Option<Prepared>,
 }
 
 impl Ticket {
-    pub(crate) fn check(&self, assignment: &Assignment) -> Result<(), Error> {
-        if self.assignment != assignment.digest
+    pub(crate) fn check(&self, assignment: &Assignment, broker: Generation) -> Result<(), Error> {
+        if self.broker != broker
+            || self.assignment != assignment.digest
             || self.boot != boot()?
             || seconds()? >= self.deadline
             || self.endpoint != assignment.plan.endpoint()?
@@ -210,7 +213,7 @@ impl Assignment {
         })
     }
 
-    fn directory() -> Result<String, Error> {
+    pub(crate) fn directory() -> Result<String, Error> {
         let storage = format!("{ROOT}/assignments");
         let meta = open(&storage, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
         if meta.uid() != 0 || meta.mode() & 0o777 != 0o700 {
@@ -225,13 +228,14 @@ impl Assignment {
         verify_assignment(&current, &self.lock, self.digest)
     }
 
-    pub(crate) fn arm(&self) -> Result<(), Error> {
+    pub(crate) fn arm(&self, broker: Generation) -> Result<(), Error> {
         self.require_idle()?;
         self.save(
             "armed",
             &Ticket {
                 assignment: self.digest,
                 boot: boot()?,
+                broker,
                 deadline: seconds()?.checked_add(ARM_SECONDS).ok_or(Error::Approval)?,
                 endpoint: self.plan.endpoint()?,
                 prepared: None,
@@ -276,13 +280,13 @@ impl Assignment {
         Ok(())
     }
 
-    pub(crate) fn consume(&self, phase: &str) -> Result<Ticket, Error> {
+    pub(crate) fn consume(&self, phase: &str, broker: Generation) -> Result<Ticket, Error> {
         let path = self.phase(phase);
         let file = private(&path)?;
         fs::remove_file(path)?;
         let ticket: Ticket =
             serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
-        ticket.check(self)?;
+        ticket.check(self, broker)?;
         Ok(ticket)
     }
 }
@@ -301,6 +305,40 @@ fn verify_assignment(current: &File, lock: &File, digest: [u8; 32]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permits_require_the_current_broker_incarnation() {
+        let ticket = Ticket {
+            assignment: [1; 32],
+            boot: boot().unwrap(),
+            broker: [2; 16],
+            deadline: seconds().unwrap() + ARM_SECONDS,
+            endpoint: None,
+            prepared: None,
+        };
+        let mut json = serde_json::to_value(ticket).unwrap();
+        let updated: Ticket = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(updated.broker, [2; 16]);
+        json.as_object_mut().unwrap().remove("broker");
+        assert!(serde_json::from_value::<Ticket>(json).is_err());
+
+        let assignment = Assignment {
+            path: "/nonexistent-palladium-test-assignment".into(),
+            lock: File::open("/dev/null").unwrap(),
+            digest: [1; 32],
+            plan: serde_json::from_value(serde_json::json!({
+                "engine": "podman", "owner_uid": 1000, "home": "/home/fixture",
+                "target": {"kind": "container", "id": "a".repeat(64)},
+                "container_id": "b".repeat(64), "nonce": vec![3; 16], "generation": 1,
+                "rule": {"mode": "block", "sites": []},
+            }))
+            .unwrap(),
+        };
+        assert!(matches!(
+            updated.check(&assignment, [9; 16]),
+            Err(Error::Approval)
+        ));
+    }
 
     #[test]
     fn rejects_assignment_replaced_while_a_launch_holds_the_old_lock() {

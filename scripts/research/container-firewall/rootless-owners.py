@@ -1,10 +1,11 @@
-"""Verify two real rootless Podman stores and guards in the disposable guest."""
+"""Verify two real rootless stores and guards in the disposable guest."""
 
 import argparse
 import json
 import os
 import pwd
 import secrets
+import shutil
 import stat
 import subprocess
 import time
@@ -29,6 +30,13 @@ NAME = "pd137-shared"
 CONTROL = "pd137-unguarded-control"
 SECOND = "pd137owner"
 SECOND_UID = 1137
+DOCKER_UNIT = "pd137-owners-docker.service"
+DOCKER_RUNTIME = "pd137-gate"
+DOCKER_NETWORK = "pd137owners"
+DOCKER_STATE = "pd137-owners-rootlesskit"
+MISSING_APPROVAL = (
+    "Palladium admission: The host assignment or one-use approval is missing or stale."
+)
 
 
 def result(*args, data=None, stdin=None, timeout=60):
@@ -93,6 +101,36 @@ def podman(account, *args, **kwargs):
     return user_run(account, "podman", *args, **kwargs)
 
 
+def engine_command(account, engine):
+    if engine == "docker":
+        return user(
+            account, "docker", "--host", f"unix://{runtime_socket(account, engine)}"
+        )
+    return user(account, "podman")
+
+
+def engine_run(account, engine, *args, **kwargs):
+    return run(*engine_command(account, engine), *args, **kwargs)
+
+
+def require_unused_name(account, engine, name):
+    if engine == "docker":
+        names = engine_run(account, engine, "ps", "--all", "--format={{.Names}}")
+        unused = name not in names.splitlines()
+    else:
+        unused = (
+            result(
+                *engine_command(account, engine), "container", "exists", name
+            ).returncode
+            == 1
+        )
+    check(unused, f"Reserved fixture name already exists: {name}")
+
+
+def network(engine):
+    return DOCKER_NETWORK if engine == "docker" else default_network("pasta")
+
+
 def unit_account(account, *args):
     return user_run(account, "systemctl", "--user", *args)
 
@@ -105,8 +143,9 @@ def owned_socket(path, uid):
         return False
 
 
-def runtime_socket(account):
-    return Path(f"/run/user/{account.pw_uid}/podman/podman.sock")
+def runtime_socket(account, engine="podman"):
+    relative = "docker.sock" if engine == "docker" else "podman/podman.sock"
+    return Path(f"/run/user/{account.pw_uid}/{relative}")
 
 
 def mappings(path, account):
@@ -119,7 +158,35 @@ def mappings(path, account):
     ]
 
 
-def assert_isolated_owners(first, second):
+def assert_isolated_owners(first, second, engine):
+    for account in (first, second):
+        check_user_manager(account)
+    socket_ids = []
+    for account in (first, second):
+        sock = runtime_socket(account, engine)
+        wait_until(
+            lambda sock=sock, uid=account.pw_uid: owned_socket(sock, uid),
+            f"{engine} socket missing for {account.pw_uid}",
+        )
+        info = sock.stat()
+        socket_ids.append((info.st_dev, info.st_ino))
+        print("runtime", account.pw_uid, sock, socket_ids[-1], flush=True)
+    check(socket_ids[0] != socket_ids[1], "The runtime sockets must be distinct")
+
+
+def check_user_manager(account):
+    wait_until(
+        lambda: (
+            result(
+                *user(account, "systemctl", "--user", "is-system-running")
+            ).stdout.strip()
+            in {"running", "degraded"}
+        ),
+        f"user manager unavailable for UID {account.pw_uid}",
+    )
+
+
+def assert_isolated_mappings(first, second):
     for path in ("/etc/subuid", "/etc/subgid"):
         left, right = mappings(path, first), mappings(path, second)
         check(bool(left and right), f"Both accounts need subordinate IDs in {path}")
@@ -128,26 +195,6 @@ def assert_isolated_owners(first, second):
             f"Subordinate ID ranges overlap in {path}",
         )
         print(path, first.pw_uid, left, second.pw_uid, right, flush=True)
-    socket_ids = []
-    for account in (first, second):
-        wait_until(
-            lambda account=account: (
-                result(
-                    *user(account, "systemctl", "--user", "is-system-running")
-                ).stdout.strip()
-                in {"running", "degraded"}
-            ),
-            f"user manager unavailable for UID {account.pw_uid}",
-        )
-        sock = runtime_socket(account)
-        wait_until(
-            lambda sock=sock, uid=account.pw_uid: owned_socket(sock, uid),
-            f"Podman socket missing for {account.pw_uid}",
-        )
-        info = sock.stat()
-        socket_ids.append((info.st_dev, info.st_ino))
-        print("runtime", account.pw_uid, sock, socket_ids[-1], flush=True)
-    check(socket_ids[0] != socket_ids[1], "The runtime sockets must be distinct")
 
 
 def setup_receiver(stack):
@@ -212,10 +259,15 @@ def administer(action, account, container):
 def shutdown_broker(unit, endpoint):
     run("systemctl", "stop", unit)
     endpoint.unlink(missing_ok=True)
+    endpoint.with_suffix(".lock").unlink(missing_ok=True)
+
+
+def broker_unit(account):
+    return f"pd137-owners-broker-{account.pw_uid}.service"
 
 
 def setup_broker(stack, account):
-    unit = f"pd137-owners-broker-{account.pw_uid}.service"
+    unit = broker_unit(account)
     endpoint = ROOT / f"{account.pw_uid}.sock"
     run(
         "systemd-run",
@@ -267,6 +319,206 @@ def load_image(first, second):
     print("same pinned image over both runtime sockets", IMAGE, flush=True)
 
 
+def docker_info(account):
+    return json.loads(engine_run(account, "docker", "info", "--format={{json .}}"))
+
+
+def docker_state(account):
+    return Path(f"/run/user/{account.pw_uid}/{DOCKER_STATE}")
+
+
+def docker_data_root(account):
+    return Path(account.pw_dir) / ".local/share/docker"
+
+
+def create_docker_store(stack, account):
+    data_root = docker_data_root(account)
+    home = Path(account.pw_dir)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # Anchor root cleanup to the real parent. Create the leaf exclusively as
+    # the runtime owner so an existing Docker store cannot be adopted.
+    with ExitStack() as parents:
+        fd = os.open(home.parent, flags)
+        parents.callback(os.close, fd)
+        path = home.parent
+        for component in (home.name, ".local", "share"):
+            path /= component
+            try:
+                fd = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                check(path != home, f"Missing owner home: {home}")
+                user_run(account, "mkdir", "-m700", "--", str(path))
+                fd = os.open(component, flags, dir_fd=fd)
+            parents.callback(os.close, fd)
+            check(os.fstat(fd).st_uid == account.pw_uid, f"Unexpected owner: {path}")
+        user_run(account, "mkdir", "-m700", "--", str(data_root))
+        store = os.stat(data_root.name, dir_fd=fd, follow_symlinks=False)
+        check(
+            stat.S_ISDIR(store.st_mode) and store.st_uid == account.pw_uid,
+            f"Unexpected Docker store: {data_root}",
+        )
+        parent = os.dup(fd)
+    stack.callback(os.close, parent)
+    return data_root, parent, store
+
+
+def setup_docker(stack, account, daemon, archive, side):
+    # The verifier binds the conventional per-UID socket, exec and data paths.
+    # The fresh store, daemon config and RootlessKit state are fixture-owned.
+    runtime = Path(f"/run/user/{account.pw_uid}")
+    paths = {
+        runtime_socket(account, "docker"): stat.S_ISSOCK,
+        runtime / "docker": stat.S_ISDIR,
+        runtime / "docker.pid": stat.S_ISREG,
+        docker_state(account): stat.S_ISDIR,
+    }
+    for path in paths:
+        check(
+            not (path.exists() or path.is_symlink()),
+            f"Fixture path already exists: {path}",
+        )
+    home = Path(account.pw_dir)
+    directory = Path(
+        user_run(account, "mktemp", "-d", str(home / ".pd137-owners.XXXXXXXX"))
+    )
+    stack.callback(user_run, account, "rm", "-rf", "--", str(directory))
+    data_root, parent, store = create_docker_store(stack, account)
+
+    def cleanup():
+        state = unit_account(
+            account, "show", DOCKER_UNIT, "-p", "ActiveState", "--value"
+        )
+        if state not in {"inactive", ""}:
+            unit_account(account, "stop", DOCKER_UNIT)
+        current = os.stat(data_root.name, dir_fd=parent, follow_symlinks=False)
+        check(
+            stat.S_ISDIR(current.st_mode)
+            and current.st_uid == account.pw_uid
+            and os.path.samestat(store, current),
+            f"Refuse to remove a changed Docker store: {data_root}",
+        )
+        shutil.rmtree(data_root.name, dir_fd=parent)
+        for path, is_expected in paths.items():
+            try:
+                status = path.lstat()
+            except FileNotFoundError:
+                continue
+            check(
+                status.st_uid == account.pw_uid and is_expected(status.st_mode),
+                f"Unexpected leftover fixture path: {path}",
+            )
+            if stat.S_ISDIR(status.st_mode):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    stack.callback(cleanup)
+    config = directory / "daemon.json"
+    user_run(account, "tee", str(config), data="{}\n")
+    user_run(
+        account,
+        "systemd-run",
+        "--user",
+        f"--unit={DOCKER_UNIT}",
+        "--collect",
+        "--property=Delegate=yes",
+        "--setenv=PATH=/usr/bin:/usr/sbin:/usr/local/bin",
+        "--setenv=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns",
+        "--setenv=DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6",
+        f"--setenv=DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR={docker_state(account)}",
+        str(daemon),
+        f"--config-file={config}",
+        f"--host=unix://{runtime_socket(account, 'docker')}",
+        f"--exec-root={runtime / 'docker'}",
+        f"--pidfile={runtime / 'docker.pid'}",
+        f"--data-root={data_root}",
+        f"--add-runtime={DOCKER_RUNTIME}={WRAPPER}",
+        "--exec-opt=native.cgroupdriver=systemd",
+        "--experimental",
+        "--ip6tables=true",
+    )
+    sock = runtime_socket(account, "docker")
+    wait_until(
+        lambda: (
+            owned_socket(sock, account.pw_uid)
+            and result(*engine_command(account, "docker"), "info", timeout=5).returncode
+            == 0
+        ),
+        f"Rootless Docker did not become ready for UID {account.pw_uid}",
+    )
+    info = docker_info(account)
+    check(
+        info["CgroupDriver"] == "systemd"
+        and info["CgroupVersion"] == "2"
+        and "name=rootless" in info["SecurityOptions"]
+        and info["DockerRootDir"] == str(data_root)
+        and DOCKER_RUNTIME in info["Runtimes"],
+        f"Unexpected dedicated rootless Docker configuration for UID {account.pw_uid}",
+    )
+    with archive.open("rb") as source:
+        engine_run(account, "docker", "load", stdin=source, timeout=180)
+    image = engine_run(account, "docker", "image", "inspect", "--format={{.Id}}", IMAGE)
+    check(
+        image == f"sha256:{IMAGE}",
+        "Docker archive does not contain the ADR fixture image",
+    )
+    engine_run(
+        account,
+        "docker",
+        "network",
+        "create",
+        "--ipv6",
+        f"--subnet=172.{28 + side}.0.0/24",
+        f"--subnet=fdff:{28 + side}::/64",
+        DOCKER_NETWORK,
+    )
+    return info["ID"], info["DockerRootDir"]
+
+
+def docker_receiver_routes(account):
+    child = int((docker_state(account) / "child_pid").read_text())
+    check(child > 1, "Invalid RootlessKit child PID")
+    process = Path(f"/proc/{child}")
+    service_group = unit_account(
+        account, "show", DOCKER_UNIT, "-p", "ControlGroup", "--value"
+    )
+    groups = (process / "cgroup").read_text().splitlines()
+    check(
+        service_group.startswith(f"/user.slice/user-{account.pw_uid}.slice/")
+        and any(
+            line == f"0::{service_group}" or line.startswith(f"0::{service_group}/")
+            for line in groups
+        )
+        and process.stat().st_uid == account.pw_uid,
+        f"RootlessKit child is outside UID {account.pw_uid}'s temporary service",
+    )
+    namespace = (process / "ns/net").stat()
+    host = Path("/proc/self/ns/net").stat()
+    identity = namespace.st_dev, namespace.st_ino
+    check(
+        identity != (host.st_dev, host.st_ino),
+        "Refuse to change initial network namespace",
+    )
+    for address in ADDRESSES:
+        if ":" in address:
+            run(
+                "nsenter",
+                "-t",
+                str(child),
+                "-n",
+                "ip",
+                "-6",
+                "route",
+                "replace",
+                f"{address}/128",
+                "via",
+                "fd00::2",
+                "dev",
+                "tap0",
+            )
+    return identity
+
+
 def counters(side):
     items = json.loads(
         run("ip", "netns", "exec", NS, "nft", "-j", "list", "counters", "inet", TABLE)
@@ -290,11 +542,8 @@ def guard_counts(nonce):
     return [item["formatted"]["value"] for item in items]
 
 
-def create_assignment(stack, account, side):
-    check(
-        result(*user(account, "podman", "container", "exists", NAME)).returncode == 1,
-        "Reserved fixture name already exists",
-    )
+def create_assignment(stack, account, engine, side):
+    require_unused_name(account, engine, NAME)
     nonce = secrets.token_hex(16)
     unit = f"palladium{nonce}.slice"
     unit_account(account, "start", unit)
@@ -305,17 +554,22 @@ def create_assignment(stack, account, side):
         and group.endswith("/" + unit),
         f"Unexpected cgroup for UID {account.pw_uid}: {group}",
     )
-    container = podman(
+    runtime = (
+        (f"--runtime={DOCKER_RUNTIME}",)
+        if engine == "docker"
+        else (f"--runtime={WRAPPER}", "--cgroups=no-conmon")
+    )
+    container = engine_run(
         account,
+        engine,
         "create",
-        f"--runtime={WRAPPER}",
-        "--cgroups=no-conmon",
+        *runtime,
         "--pull=never",
         "--ipc=private",
         "--restart=no",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        f"--network={default_network('pasta')}",
+        f"--network={network(engine)}",
         f"--cgroup-parent={unit}",
         f"--name={NAME}",
         IMAGE,
@@ -326,7 +580,7 @@ def create_assignment(stack, account, side):
     )
     assignment = ROOT / "assignments" / f"{account.pw_uid}-{container}.json"
     record = {
-        "engine": "podman",
+        "engine": engine,
         "owner_uid": account.pw_uid,
         "home": account.pw_dir,
         "target": {"kind": "container", "id": container},
@@ -338,7 +592,7 @@ def create_assignment(stack, account, side):
     installed = False
 
     def cleanup():
-        podman(account, "rm", "-f", container)
+        engine_run(account, engine, "rm", "-f", container)
         if assignment.exists():
             administer("disarm", account, container)
             if installed:
@@ -368,15 +622,56 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
 """
     user_run(account, "python3", "-c", client, str(ROOT / f"{uid}.sock"))
     print(
-        "cross-owner broker promptly refused UID",
+        "broker closed the cross-owner probe without replying: peer UID",
         account.pw_uid,
-        "for owner",
+        "broker owner UID",
         uid,
         flush=True,
     )
 
 
-def reject_unarmed(instance, other):
+def broker_journal_boundary(account):
+    unit = broker_unit(account)
+    pid = int(run("systemctl", "show", unit, "-p", "MainPID", "--value"))
+    check(pid > 0, f"Broker service is unavailable for UID {account.pw_uid}")
+    run("journalctl", "--sync")
+    latest = json.loads(
+        run(
+            "journalctl",
+            "--boot",
+            "--no-pager",
+            "--lines=1",
+            "--output=json",
+            "--output-fields=__CURSOR",
+        )
+    )
+    cursor = latest.get("__CURSOR")
+    check(
+        isinstance(cursor, str) and bool(cursor),
+        "The current journal cursor is unavailable",
+    )
+    return unit, pid, cursor
+
+
+def fresh_approval_refusal(boundary):
+    unit, pid, cursor = boundary
+    lines = run(
+        "journalctl",
+        "--boot",
+        "--no-pager",
+        f"--after-cursor={cursor}",
+        "--output=json",
+        "--output-fields=MESSAGE",
+        f"_SYSTEMD_UNIT={unit}",
+        f"_PID={pid}",
+    )
+    return any(
+        json.loads(line).get("MESSAGE") == MISSING_APPROVAL
+        for line in lines.splitlines()
+    )
+
+
+def reject_unarmed(engine, instance, other):
     account, side, container, nonce = instance
     _, other_side, _, other_nonce = other
     before = (
@@ -385,7 +680,10 @@ def reject_unarmed(instance, other):
         guard_counts(nonce),
         guard_counts(other_nonce),
     )
-    command = result(*user(account, "podman", "start", "-a", container), timeout=45)
+    boundary = broker_journal_boundary(account) if engine == "docker" else None
+    command = result(
+        *engine_command(account, engine), "start", "-a", container, timeout=45
+    )
     after = (
         counters(side),
         counters(other_side),
@@ -396,6 +694,11 @@ def reject_unarmed(instance, other):
         command.returncode != 0 and not command.stdout.strip() and before == after,
         "A same-name unarmed container started while only the other owner was armed",
     )
+    if boundary is not None:
+        wait_until(
+            lambda: fresh_approval_refusal(boundary),
+            f"No fresh missing-approval diagnostic from {boundary[0]} for the refused start",
+        )
     print(
         "same-name unarmed launch refused for",
         account.pw_uid,
@@ -406,12 +709,12 @@ def reject_unarmed(instance, other):
     )
 
 
-def launch(instance, other):
+def launch(engine, instance, other):
     account, side, container, nonce = instance
     _, other_side, _, other_nonce = other
     before = counters(side), guard_counts(nonce)
     foreign = counters(other_side), guard_counts(other_nonce)
-    reply = json.loads(podman(account, "start", "-a", container))
+    reply = json.loads(engine_run(account, engine, "start", "-a", container))
     seen = delta(counters(side), before[0])
     counted = delta(guard_counts(nonce), before[1])
     check(
@@ -446,7 +749,7 @@ def launch(instance, other):
     )
 
 
-def unrelated(instances):
+def unrelated(engine, instances):
     before = [guard_counts(instance[3]) for instance in instances]
     for account, side, _, _ in instances:
         reply = json.loads(user_run(account, "python3", "-c", CLIENT, str(side)))
@@ -461,19 +764,16 @@ def unrelated(instances):
             flush=True,
         )
     account = instances[0][0]
-    check(
-        result(*user(account, "podman", "container", "exists", CONTROL)).returncode
-        == 1,
-        "Control name already exists",
-    )
+    require_unused_name(account, engine, CONTROL)
     reply = json.loads(
-        podman(
+        engine_run(
             account,
+            engine,
             "run",
             "--rm",
             "--pull=never",
             f"--name={CONTROL}",
-            f"--network={default_network('pasta')}",
+            f"--network={network(engine)}",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             IMAGE,
@@ -501,7 +801,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-guest", required=True, action="store_true")
     parser.add_argument(
-        "--owner", required=True, help="existing ordinary account with the ADR image"
+        "--owner",
+        required=True,
+        help="existing ordinary account (with the ADR image for Podman)",
     )
     parser.add_argument(
         "--wrapper", type=Path, required=True, help="built palladium-rootless binary"
@@ -509,7 +811,25 @@ def main():
     parser.add_argument(
         "--guard", type=Path, required=True, help="built shared egress.o"
     )
+    parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
+    parser.add_argument(
+        "--docker-image", type=Path, help="local Docker archive with the ADR image"
+    )
+    parser.add_argument(
+        "--dockerd-rootless",
+        type=Path,
+        help="path to the matching Moby rootless script",
+    )
     args = parser.parse_args()
+    engine = args.engine
+    if engine == "docker" and (
+        args.docker_image is None or args.dockerd_rootless is None
+    ):
+        parser.error("Docker requires --docker-image and --dockerd-rootless")
+    if engine == "podman" and (
+        args.docker_image is not None or args.dockerd_rootless is not None
+    ):
+        parser.error("Docker options require --engine docker")
     wrapper, guard = args.wrapper.resolve(), args.guard.resolve()
     check(
         wrapper.is_file() and guard.is_file(),
@@ -519,6 +839,12 @@ def main():
         os.geteuid() == 0 and run("systemd-detect-virt", "--vm") == "qemu",
         "Use the prepared disposable guest",
     )
+    if engine == "docker":
+        daemon, archive = args.dockerd_rootless.resolve(), args.docker_image.resolve()
+        check(
+            daemon.is_file() and os.access(daemon, os.X_OK) and archive.is_file(),
+            "The matching Docker rootless script and local image archive are required",
+        )
     # Both owners need to be able to enter the inherited working directory.
     os.chdir("/")
     first = pwd.getpwnam(args.owner)
@@ -526,16 +852,28 @@ def main():
         first.pw_uid != 0 and Path(first.pw_dir).parent == Path("/home"),
         "Select an ordinary /home account",
     )
-    check(
-        owned_socket(runtime_socket(first), first.pw_uid),
-        "The existing owner's Podman socket must be active",
-    )
-    versions = podman(
-        first, "info", "--format={{.Host.CgroupsVersion}} {{.Host.CgroupManager}}"
-    )
-    check(
-        versions == "v2 systemd", f"Unexpected runtime cgroup configuration: {versions}"
-    )
+    if engine == "podman":
+        check(
+            owned_socket(runtime_socket(first), first.pw_uid),
+            "The existing owner's Podman socket must be active",
+        )
+        versions = podman(
+            first, "info", "--format={{.Host.CgroupsVersion}} {{.Host.CgroupManager}}"
+        )
+        check(
+            versions == "v2 systemd",
+            f"Unexpected runtime cgroup configuration: {versions}",
+        )
+    else:
+        check_user_manager(first)
+        data_root = docker_data_root(first)
+        check(
+            not (data_root.exists() or data_root.is_symlink()),
+            f"Select a fresh Docker owner without an existing store: {data_root}",
+        )
+        for unit in ("docker.service", "docker.socket", DOCKER_UNIT):
+            state = unit_account(first, "show", unit, "-p", "ActiveState", "--value")
+            check(state in {"inactive", ""}, f"Fixture requires inactive {unit}")
     for candidate in (
         ("getent", "passwd", SECOND),
         ("getent", "passwd", str(SECOND_UID)),
@@ -554,10 +892,14 @@ def main():
         )
 
     def baseline():
-        workloads = sorted(
-            podman(
-                first, "ps", "--all", "--format={{.ID}} {{.Names}} {{.State}}"
-            ).splitlines()
+        workloads = (
+            sorted(
+                podman(
+                    first, "ps", "--all", "--format={{.ID}} {{.Names}} {{.State}}"
+                ).splitlines()
+            )
+            if engine == "podman"
+            else []
         )
         docker = unit_account(
             first, "show", "-p", "ActiveState", "--value", "docker.service"
@@ -570,7 +912,12 @@ def main():
         check(
             baseline() == before, "Existing Podman workloads or Docker service changed"
         )
-        print("Existing Podman workloads and Docker service preserved", flush=True)
+        print(
+            "Existing Podman workloads and Docker service preserved"
+            if engine == "podman"
+            else "Existing Docker service state preserved",
+            flush=True,
+        )
 
     with ExitStack() as stack:
         stack.callback(verify_baseline)
@@ -590,9 +937,11 @@ def main():
         stack.callback(run, "loginctl", "disable-linger", SECOND)
         run("systemctl", "start", f"user@{SECOND_UID}.service")
         stack.callback(run, "systemctl", "stop", f"user@{SECOND_UID}.service")
-        unit_account(second, "start", "podman.socket")
-        assert_isolated_owners(first, second)
-        load_image(first, second)
+        assert_isolated_mappings(first, second)
+        if engine == "podman":
+            unit_account(second, "start", "podman.socket")
+            assert_isolated_owners(first, second, engine)
+            load_image(first, second)
 
         library = Path(WRAPPER).parent
         if not library.exists():
@@ -615,17 +964,41 @@ def main():
         wrong_owner_connection(second, first.pw_uid)
         wrong_owner_connection(first, second.pw_uid)
 
-        left = create_assignment(stack, first, 0)
-        right = create_assignment(stack, second, 1)
-        unrelated((left, right))
+        if engine == "docker":
+            check_user_manager(second)
+            stores = [
+                setup_docker(stack, account, daemon, archive, side)
+                for side, account in enumerate((first, second))
+            ]
+            check(
+                all(left != right for left, right in zip(*stores, strict=True)),
+                "Docker engine IDs and data roots must be distinct",
+            )
+            assert_isolated_owners(first, second, engine)
+            namespaces = [
+                docker_receiver_routes(account) for account in (first, second)
+            ]
+            check(
+                namespaces[0] != namespaces[1],
+                "RootlessKit namespaces must be distinct",
+            )
+            print(
+                "independent Docker stores and RootlessKit namespaces",
+                stores,
+                namespaces,
+                flush=True,
+            )
+        left = create_assignment(stack, first, engine, 0)
+        right = create_assignment(stack, second, engine, 1)
+        unrelated(engine, (left, right))
         for instance, other in ((left, right), (right, left)):
             account, _, container, _ = instance
             administer("arm", account, container)
-            reject_unarmed(other, instance)
-            launch(instance, other)
+            reject_unarmed(engine, other, instance)
+            launch(engine, instance, other)
 
     print(
-        "PASS two distinct rootless Podman owners with opposite first-send dual-stack rules",
+        f"PASS two distinct rootless {engine} owners with opposite first-send dual-stack rules",
         flush=True,
     )
 
