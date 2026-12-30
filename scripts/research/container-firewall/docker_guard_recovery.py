@@ -1,4 +1,4 @@
-"""Exercise Docker guard-only recovery in a dedicated, disposable QEMU guest."""
+"""Exercise Docker supervised start or guard-only recovery in a dedicated, disposable QEMU guest."""
 
 import argparse
 import hashlib
@@ -101,7 +101,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def create(program):
+def create(program, *args):
     nonce = secrets.token_hex(16)
     name = f"pd138-{nonce}"
     unit = f"palladium{nonce}.slice"
@@ -109,7 +109,7 @@ def create(program):
     subject = docker(
         "create", "--pull=never", "--runtime=palladium", "--network=pd131",
         f"--name={name}", "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--restart=no", f"--cgroup-parent={unit}", IMAGE, program,
+        "--restart=no", f"--cgroup-parent={unit}", IMAGE, program, *args,
     )
     check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Docker ID")
     return {"id": subject, "nonce": nonce, "name": name}
@@ -132,6 +132,73 @@ def verify_record(subject, boot, assignment):
           "Attempt differs from approved subject")
 
 
+def enroll(case, rows):
+    subject = case["id"]
+    target, = [row["target"] for row in rows if row["display_name"] == case["name"]
+               and row["instance"] == INSTANCE and row["reason"] == "container_stopped"]
+    assignment = STAGED / f"{subject}.json"
+    save(assignment, {"engine": "docker", "instance": INSTANCE, "container_id": subject,
+                      "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(case["nonce"])),
+                      "network": "pd131", "generation": 1, "rule": {"mode": "block", "sites": []}})
+    for verb in ("install", "seal-restore", "enroll-restore"):
+        run(ADAPTER, verb, subject)
+    return assignment
+
+
+def pinned(case):
+    pins = PINS / case["nonce"]
+    unit = f"palladium{case['nonce']}.slice"
+    group = Path("/sys/fs/cgroup") / unit
+    hook, = json.loads(run("bpftool", "-j", "cgroup", "show", str(group)))
+    program, = [path for path in pins.iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
+    info = json.loads(run("bpftool", "-j", "prog", "show", "pinned", str(program)))
+    check(hook["attach_type"] == "cgroup_inet_egress" and hook["attach_flags"] == "multi"
+          and hook["id"] == info["id"] and info["name"] == "pd_egress",
+          "Missing expected parent attachment")
+    return group, info["id"]
+
+
+def verify_running(subject, state, group, program):
+    pid = state["Pid"]
+    child = group / f"docker-{subject}.scope"
+    check(state["Running"] is True and pid > 1, "Missing live Docker init")
+    proc = Path(f"/proc/{pid}")
+    expected = f"0::/{group.name}/{child.name}\n"
+    identity = proc.stat().st_ino, child.stat().st_ino
+    check((proc / "cgroup").read_text() == expected, "Unexpected init placement")
+    hooks = json.loads(run("bpftool", "-j", "cgroup", "show", str(child), "effective"))
+    check([entry["id"] for entry in hooks if entry["attach_type"] == "cgroup_inet_egress"] == [program],
+          "Unexpected effective egress on the live init")
+    check((proc / "cgroup").read_text() == expected
+          and identity == (proc.stat().st_ino, child.stat().st_ino), "Init placement changed")
+
+
+def supervised_start():
+    RESTORE.mkdir(mode=0o700)
+    cases = [create("/bin/true"), create("sleep", "180")]
+    save(CONFIG, inventory(cases))
+    rows = json.loads(run(INVENTORY))["workloads"]
+    for case, expected in zip(cases, ("exited", "running"), strict=True):
+        subject = case["id"]
+        enroll(case, rows)
+        group, program = pinned(case)
+        check(run(ADAPTER, "supervised-start", subject) == expected, "Unexpected launch outcome")
+        record, = json.loads(docker("inspect", "--type=container", subject))
+        state = record["State"]
+        check(record["Id"] == subject and state["Status"] == expected and not state["Error"]
+              and not state["StartedAt"].startswith("0001-"), "Unexpected Docker observation")
+        check(pinned(case) == (group, program), "Parent guard changed")
+        if expected == "running":
+            verify_running(subject, state, group, program)
+        else:
+            check(state["Running"] is False and state["Pid"] == state["ExitCode"] == 0
+                  and not state["FinishedAt"].startswith("0001-"), "Expected a clean exit")
+        check(not os.path.lexists(RESTORE / f"{subject}.attempt")
+              and not any(os.path.lexists(STAGED / f"{subject}.{phase}")
+                          for phase in ("armed", "created", "started")), "Unresolved launch")
+        print(f"PASS supervised Docker {expected} with original guard", flush=True)
+
+
 def prepare(boot):
     RESTORE.mkdir(mode=0o700)
     controlled = create("/bin/true")
@@ -141,14 +208,7 @@ def prepare(boot):
     rows = json.loads(run(INVENTORY))["workloads"]
     for case in cases:
         subject = case["id"]
-        target, = [row["target"] for row in rows if row["display_name"] == case["name"]
-                   and row["instance"] == INSTANCE and row["reason"] == "container_stopped"]
-        assignment = STAGED / f"{subject}.json"
-        save(assignment, {"engine": "docker", "instance": INSTANCE, "container_id": subject,
-                          "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(case["nonce"])),
-                          "network": "pd131", "generation": 1, "rule": {"mode": "block", "sites": []}})
-        for verb in ("install", "seal-restore", "enroll-restore"):
-            run(ADAPTER, verb, subject)
+        assignment = enroll(case, rows)
         seal = RESTORE / f"{subject}.json"
         marker = RESTORE / f"{subject}.attempt"
         if case is controlled:
@@ -196,14 +256,9 @@ def after_reboot(boot, state):
     check(not os.path.lexists(pins), "Refused operation installed pins")
     result = run(ADAPTER, "docker-recover-guard", boot, subject)
     check(result.startswith("guard_installed "), "Missing guard result")
-    group = Path("/sys/fs/cgroup") / unit
-    hook, = json.loads(run("bpftool", "-j", "cgroup", "show", str(group)))
-    program, = [path for path in pins.iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
-    pinned = json.loads(run("bpftool", "-j", "prog", "show", "pinned", str(program)))
-    check(hook["attach_type"] == "cgroup_inet_egress" and hook["attach_flags"] == "multi"
-          and hook["id"] == pinned["id"] and pinned["name"] == "pd_egress"
-          and "populated 0" in (group / "cgroup.events").read_text().splitlines(),
-          "Missing expected attachment on empty parent")
+    group, _ = pinned(controlled)
+    check("populated 0" in (group / "cgroup.events").read_text().splitlines(),
+          "Expected an empty parent")
     run(ADAPTER, "docker-recover-guard", boot, subject, refused=True)
     for verb in ("arm", "supervised-start", "stage-restore"):
         run(ADAPTER, verb, subject, refused=True)
@@ -241,15 +296,21 @@ def preflight(prepare, boot):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
-    parser.add_argument("step", choices=("prepare", "after-reboot"))
+    parser.add_argument("step", choices=("prepare", "after-reboot", "supervised-start"))
     args = parser.parse_args()
-    first = args.step == "prepare"
+    first = args.step != "after-reboot"
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     state = preflight(first, boot)
+    if args.step == "supervised-start":
+        check(not any((link / "device").exists() for link in Path("/sys/class/net").iterdir())
+              and all(not json.loads(run("ip", family, "-j", "route", "show", "default"))
+                      for family in ("-4", "-6")), "Use a guest without an adapter or default route")
     os.umask(0o077)
     for directory in (STAGED, PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
-    if first:
+    if args.step == "supervised-start":
+        supervised_start()
+    elif first:
         prepare(boot)
     else:
         after_reboot(boot, state)

@@ -1,5 +1,6 @@
 mod inventory;
 pub(super) mod lease;
+mod pidfd;
 pub(super) mod podman;
 mod record;
 pub(super) mod recovery;
