@@ -1,4 +1,5 @@
 //! Installed live handoff. Release State before each exchange with the worker.
+mod resume;
 mod trial;
 
 use std::fs;
@@ -37,12 +38,18 @@ enum Message {
         echo: Request,
         frame: Frame,
     },
+    Resumed {
+        echo: Request,
+        descriptor: i32,
+        frame: Frame,
+    },
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Outgoing<'a> {
     Release { request: &'a Request },
+    Resume { request: &'a Request },
 }
 
 fn send(connection: &Connection, value: &impl Serialize, deadline: Instant) -> io::Result<()> {
@@ -123,14 +130,14 @@ impl Probe {
             nonce: token(&new_token()?)?,
         };
         let mut exchange = LiveExchange::install(shared, &request, frame, deadline)?;
-        if matches!(self.mode, Mode::Trial | Mode::Acknowledgment) {
+        if matches!(self.mode, Mode::Trial | Mode::Acknowledgment | Mode::Resume) {
             recheck(&connection)?;
             exchange.stage(shared)?;
             recheck(&connection)?;
             self.lease.require_contention()?;
         }
-        let supervisor = (self.mode == Mode::Acknowledgment)
-            .then(|| Supervisor::contend(&request, deadline))
+        let supervisor = matches!(self.mode, Mode::Acknowledgment | Mode::Resume)
+            .then(|| Supervisor::contend(&request, self.mode, deadline))
             .transpose()?;
         if supervisor.is_some() {
             recheck(&connection)?;
@@ -162,10 +169,20 @@ impl Probe {
         fenced(&connection)?;
         let offline = exchange.install_offline(shared, &request, frame)?;
         fenced(&connection)?;
-        if let Some(writer) = &writer {
+        if let Some(current) = &writer {
             drop(exchange.check_offline(shared, &offline)?);
-            writer.acknowledge(&offline.report.revision)?;
+            let ack = current.acknowledge(&offline.report.revision)?;
             fenced(&connection)?;
+            if self.mode == Mode::Resume {
+                let writer = writer.ok_or_else(|| refused("missing resume supervisor"))?;
+                let released = writer.advance(ack, |expected| {
+                    self.check_generation(&worker, &connection, expected)?;
+                    let state = exchange.check_offline(shared, &offline)?;
+                    exchange.restored(&state)?;
+                    Ok(())
+                })?;
+                return exchange.resume(shared, &offline, self, worker, connection, released);
+            }
         }
         exchange.finish(shared, &offline)?;
         // The worker has no resume path. Close before dropping the exclusive FD.
@@ -420,6 +437,8 @@ impl LiveExchange {
 
 #[cfg(test)]
 mod tests {
+    mod resume;
+
     use super::*;
 
     use std::sync::Mutex;

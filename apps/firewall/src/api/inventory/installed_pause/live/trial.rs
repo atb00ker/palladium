@@ -139,7 +139,7 @@ impl Trial {
         remaining(self.deadline).map(|_| ())
     }
 
-    pub(super) fn verify_rollback<E: Enforcer>(&mut self, state: &mut State<E>) -> io::Result<()> {
+    pub(super) fn restored<E: Enforcer>(&self, state: &State<E>) -> io::Result<()> {
         let status = state.api_status();
         if state.fixture_has_pending_change()
             || status.get("reason").is_some()
@@ -155,6 +155,12 @@ impl Trial {
         {
             return Err(refused("offline expiry failed to restore confirmed State"));
         }
+        Ok(())
+    }
+
+    pub(super) fn verify_rollback<E: Enforcer>(&mut self, state: &mut State<E>) -> io::Result<()> {
+        self.restored(state)?;
+        let status = state.api_status();
         let confirm = Operation::Confirm {
             pending_revision: self.revision.clone(),
         };

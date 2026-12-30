@@ -65,13 +65,17 @@ impl Peer {
         Ok(())
     }
 
-    pub(super) fn exclusive(&self, descriptor: i32, lock: (u64, u64)) -> io::Result<()> {
+    pub(super) fn lock(&self, descriptor: i32, lock: (u64, u64), released: bool) -> io::Result<()> {
         self.check()?;
         let current = statat(&self.proc, format!("fd/{descriptor}"), AtFlags::empty())?;
         if descriptor < 3 || (current.st_dev, current.st_ino) != lock {
             return Err(refused("supervisor lock descriptor changed"));
         }
-        check_lock(self.pid, descriptor, lock)?;
+        if released {
+            check_unlocked(self.pid, descriptor, lock)?;
+        } else {
+            check_lock(self.pid, descriptor, lock)?;
+        }
         self.check()
     }
 }
@@ -80,17 +84,41 @@ impl Peer {
 pub(super) fn check_lock(pid: Pid, descriptor: i32, lock: (u64, u64)) -> io::Result<()> {
     let pid = pid.as_raw_nonzero().get();
     let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{descriptor}"))?;
-    verify_owner(&info, pid, lock)
+    verify_owner(&info, pid, lock, "WRITE")
 }
 
-fn verify_owner(info: &str, pid: i32, lock: (u64, u64)) -> io::Result<()> {
+pub(super) fn check_unlocked(pid: Pid, descriptor: i32, lock: (u64, u64)) -> io::Result<()> {
+    let pid = pid.as_raw_nonzero().get();
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{descriptor}"))?;
+    if info.lines().any(|line| line.starts_with("lock:"))
+        || !info.lines().any(|line| {
+            line.strip_prefix("ino:")
+                .is_some_and(|ino| ino.trim() == lock.1.to_string())
+        })
+    {
+        return Err(refused("could not verify supervisor unlock"));
+    }
+    Ok(())
+}
+
+pub(in crate::api::inventory::installed_pause) fn check_shared(
+    pid: Pid,
+    descriptor: i32,
+    lock: (u64, u64),
+) -> io::Result<()> {
+    let pid = pid.as_raw_nonzero().get();
+    let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{descriptor}"))?;
+    verify_owner(&info, pid, lock, "READ")
+}
+
+fn verify_owner(info: &str, pid: i32, lock: (u64, u64), kind: &str) -> io::Result<()> {
     let mut locks = info.lines().filter_map(|line| line.strip_prefix("lock:"));
     let key = format!("{:02x}:{:02x}:{}", major(lock.0), minor(lock.0), lock.1);
     let expected = [
         "1:",
         "FLOCK",
         "ADVISORY",
-        "WRITE",
+        kind,
         &pid.to_string(),
         &key,
         "0",
@@ -101,9 +129,7 @@ fn verify_owner(info: &str, pid: i32, lock: (u64, u64)) -> io::Result<()> {
         .is_some_and(|line| line.split_whitespace().eq(expected))
         || locks.next().is_some()
     {
-        return Err(refused(
-            "could not verify the exact exclusive supervisor lock",
-        ));
+        return Err(refused("could not verify the expected whole-file lock"));
     }
     Ok(())
 }
@@ -126,14 +152,20 @@ mod tests {
         assert!(check().is_err());
         flock(&file, FlockOperation::NonBlockingLockShared)?;
         assert!(check().is_err());
+        check_shared(getpid(), fd, lock)?;
+        assert!(check_unlocked(getpid(), fd, lock).is_err());
         flock(&file, FlockOperation::NonBlockingLockExclusive)?;
         check()?;
         let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))?;
-        assert!(verify_owner(&info, -1, lock).is_err());
+        assert!(verify_owner(&info, -1, lock, "WRITE").is_err());
+        assert!(check_shared(getpid(), fd, lock).is_err());
+        assert!(check_unlocked(getpid(), fd, lock).is_err());
         assert!(check_lock(getpid(), fd, (lock.0, lock.1 ^ 1)).is_err());
         assert!(check_lock(getpid(), file.reopen()?.as_raw_fd(), lock).is_err());
         flock(&file, FlockOperation::Unlock)?;
         assert!(check().is_err());
+        check_unlocked(getpid(), fd, lock)?;
+        assert!(check_shared(getpid(), fd, lock).is_err());
         Ok(())
     }
 }
