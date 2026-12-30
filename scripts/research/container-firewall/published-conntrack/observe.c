@@ -17,6 +17,9 @@
 #ifdef PD138_IPV6
 #define ADDRESS_FAMILY AF_INET6
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct6.bpf.o"
+#elif defined(PD138_TCP)
+#define ADDRESS_FAMILY AF_INET
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-tcp.bpf.o"
 #else
 #define ADDRESS_FAMILY AF_INET
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct.bpf.o"
@@ -46,6 +49,35 @@ static int dump_conntrack(const struct bpf_object *object)
     if (print_tuple(&record.original) || print_tuple(&record.reply))
         return -1;
     putchar('\n');
+    return 0;
+}
+
+static int print_event(__u32 hook, const struct event *event)
+{
+    char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
+#ifdef PD138_TCP
+    if (event->count > MAX_SEGMENTS) {
+        fprintf(stderr, "TCP observation overflow at hook %u\n", hook);
+        return -1;
+    }
+    for (__u32 index = 0; index < event->count; index++) {
+        const struct segment *segment = &event->segments[index];
+        if (!inet_ntop(AF_INET, &segment->source, source, sizeof(source)) ||
+            !inet_ntop(AF_INET, &segment->dest, dest, sizeof(dest)))
+            return -1;
+        printf("%u %u %" PRIu64 " %" PRIu64 " %u %s %u %s %u %u %u %u %u\n",
+               hook, index, (uint64_t)segment->time_ns, (uint64_t)segment->cookie,
+               segment->state, source, segment->source_port, dest, segment->dest_port,
+               segment->sequence, segment->ack, segment->flags, segment->payload);
+    }
+#else
+    if (!inet_ntop(ADDRESS_FAMILY, &event->source, source, sizeof(source)) ||
+        !inet_ntop(ADDRESS_FAMILY, &event->dest, dest, sizeof(dest)))
+        return -1;
+    printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %u %s %u\n",
+           hook, (uint64_t)event->count, (uint64_t)event->time_ns,
+           (uint64_t)event->cookie, source, event->source_port, dest, event->dest_port);
+#endif
     return 0;
 }
 
@@ -108,14 +140,9 @@ int main(int argc, char **argv)
     const struct bpf_map *map = bpf_object__find_map_by_name(object, "observations");
     for (__u32 i = 0; i < STAGES; i++) {
         struct event event;
-        char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
         if (!map || bpf_map__lookup_elem(map, &i, sizeof(i), &event, sizeof(event), 0) ||
-            !inet_ntop(ADDRESS_FAMILY, &event.source, source, sizeof(source)) ||
-            !inet_ntop(ADDRESS_FAMILY, &event.dest, dest, sizeof(dest)))
+            print_event(i, &event))
             goto out;
-        printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %u %s %u\n",
-               i, (uint64_t)event.count, (uint64_t)event.time_ns,
-               (uint64_t)event.cookie, source, event.source_port, dest, event.dest_port);
     }
     if (dump_conntrack(object))
         goto out;

@@ -91,13 +91,10 @@ def as_tuple(row):
     return source, int(source_port), dest, int(dest_port), int(family), int(protocol), int(direction)
 
 
-def verify(output, service, counts, allowed=True, *, family=4):
+def verify_conntrack(last, service, peer_port, family, protocol):
     client, published, address_family = ENDPOINTS[family]
-    packets, separator, last = output.rpartition("\nct ")
     fields = last.split()
-    require(separator and len(fields) == 21, "Missing the exact kernel conntrack record")
-    times, cookies, tuples = verify_packets(packets, service, counts, allowed, family)
-    peer_port = tuples[0][1]
+    require(len(fields) == 21, "Missing the exact kernel conntrack record")
     error, wrong_zone, read_failed, direction, zone, zone_dir, status = map(int, fields[:7])
     require((error, wrong_zone, read_failed, direction, zone, zone_dir) == (
         0, -errno.ENOENT, 0, REPLY, 0, ZONE_BOTH,
@@ -106,17 +103,33 @@ def verify(output, service, counts, allowed=True, *, family=4):
             f"Expected a confirmed destination NAT entry, found status {status:#x}")
     original = as_tuple(fields[7:14])
     reply = as_tuple(fields[14:])
-    require(original == (client, peer_port, published, PUBLISHED, address_family, socket.IPPROTO_UDP, ORIGINAL)
-            and reply == (service, SERVICE, client, peer_port, address_family, socket.IPPROTO_UDP, REPLY),
+    require(original == (client, peer_port, published, PUBLISHED, address_family, protocol, ORIGINAL)
+            and reply == (service, SERVICE, client, peer_port, address_family, protocol, REPLY),
             f"Conntrack did not report the exact original DNAT and reverse translated tuple: {original}, {reply}")
+    if protocol == socket.IPPROTO_TCP:
+        require(not status & ((1 << 1) | (1 << 2)), "The first SYN already has a reply or assurance")
     if family == 6:
         print(f"IPv6 UDP original {original}, reply {reply}", flush=True)
     print(f"PASS exact kernel DNAT entry in zone 0, reply-direction lookup, zone 1 miss, status {status:#x}", flush=True)
+
+
+def verify(output, service, counts, allowed=True, *, family=4):
+    packets, separator, last = output.rpartition("\nct ")
+    require(separator, "Missing the exact kernel conntrack record")
+    times, cookies, tuples = verify_packets(packets, service, counts, allowed, family)
+    verify_conntrack(last, service, tuples[0][1], family, socket.IPPROTO_UDP)
     return times, cookies, tuples
 
 
+def observer_path(family, tcp):
+    if tcp:
+        require(family == 4, "The TCP fixture requires IPv4")
+        return "/usr/lib/palladium/pd138-observe-tcp"
+    return LOADERS[family]
+
+
 @contextmanager
-def observe(fields, check=None, *, family=4):
+def observe(fields, check=None, *, family=4, tcp=False):
     container, nonce = fields["CONTAINER"], fields["NONCE"]
     pid = int(host("podman", "inspect", "--format", "{{.State.Pid}}", container))
     pidfd = os.pidfd_open(pid)
@@ -125,7 +138,7 @@ def observe(fields, check=None, *, family=4):
         parent, group, veth, service = checked
         guard = host("bpftool", "-j", "cgroup", "show", parent)
         observer = subprocess.Popen(
-            ["sudo", "-n", LOADERS[family], str(veth), group],
+            ["sudo", "-n", observer_path(family, tcp), str(veth), group],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
@@ -154,14 +167,14 @@ def observe(fields, check=None, *, family=4):
         os.close(pidfd)
 
 
-def guest_fixture(family=4):
+def guest_fixture(family=4, *, tcp=False):
     fixture_path = Path(__file__).resolve().parents[3] / "tests/rootful-published.py"
     fixture = runpy.run_path(str(fixture_path))
     fixture["measure"].check_guest()
     for version in ("-4", "-6"):
         require(not json.loads(command("ip", "-j", version, "route", "show", "table", "all", "default")),
                 "Disconnect external networking in the disposable guest")
-    loader = LOADERS[family]
+    loader = observer_path(family, tcp)
     for path in (loader, loader + ".bpf.o"):
         info = Path(path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,

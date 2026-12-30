@@ -49,6 +49,7 @@ struct {
     __type(value, struct event);
 } observations SEC(".maps");
 
+#ifndef PD138_TCP
 static __always_inline int read_udp(struct __sk_buff *skb, __u32 offset,
                                    packet_header *ip, struct udphdr *udp)
 {
@@ -81,6 +82,8 @@ static __always_inline void record(__u32 stage, const packet_header *ip,
     event->dest_port = bpf_ntohs(udp->dest);
     __sync_fetch_and_add(&event->count, 1);
 }
+
+#endif
 
 struct bpf_ct_opts {
     __s32 netns_id;
@@ -152,16 +155,16 @@ struct {
     BPF_CORE_READ_INTO(&(out)->direction, ct, tuplehash[index].tuple.dst.dir))
 
 static __always_inline void observe_conntrack(struct __sk_buff *skb,
-    const packet_header *ip, const struct udphdr *udp)
+    const packet_header *ip, __be16 source, __be16 dest, __u8 protocol)
 {
     /* The translated request's reverse tuple is the actual conntrack reply key. */
     struct bpf_sock_tuple reverse = {};
     __builtin_memcpy(&reverse.SOCK_TUPLE.saddr, &ip->daddr, sizeof(ip->daddr));
     __builtin_memcpy(&reverse.SOCK_TUPLE.daddr, &ip->saddr, sizeof(ip->saddr));
-    reverse.SOCK_TUPLE.sport = udp->dest;
-    reverse.SOCK_TUPLE.dport = udp->source;
+    reverse.SOCK_TUPLE.sport = dest;
+    reverse.SOCK_TUPLE.dport = source;
     struct bpf_ct_opts opts = {
-        .netns_id = -1, .l4proto = IPPROTO_UDP, .ct_zone_id = 0,
+        .netns_id = -1, .l4proto = protocol, .ct_zone_id = 0,
         .ct_zone_dir = (1 << IP_CT_DIR_ORIGINAL) | (1 << IP_CT_DIR_REPLY),
     };
     struct ct_observation record = {};
@@ -189,7 +192,9 @@ static __always_inline void observe_conntrack(struct __sk_buff *skb,
     bpf_map_update_elem(&conntrack_obs, &slot, &record, BPF_ANY);
 }
 
-
+#ifdef PD138_TCP
+#include "tcp.bpf.h"
+#else
 SEC("tcx/egress")
 int observe_veth(struct __sk_buff *skb)
 {
@@ -200,7 +205,7 @@ int observe_veth(struct __sk_buff *skb)
         eth.h_proto == bpf_htons(ETHER_TYPE) && read_udp(skb, sizeof(eth), &ip, &udp) &&
         is_peer(ip.saddr) && udp.dest == bpf_htons(SERVICE)) {
         record(HOST_VETH, &ip, &udp, 0);
-        observe_conntrack(skb, &ip, &udp);
+        observe_conntrack(skb, &ip, udp.source, udp.dest, IPPROTO_UDP);
     }
     return TCX_NEXT;
 }
@@ -228,5 +233,7 @@ int observe_send(struct __sk_buff *skb)
     }
     return 1;
 }
+
+#endif
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";
