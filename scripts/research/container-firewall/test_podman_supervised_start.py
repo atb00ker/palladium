@@ -6,7 +6,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -39,11 +39,13 @@ class SupervisedFixture(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "existing records", proof.require_guest)
 
     def test_no_provisioning_if_gate_fails(self):
-        with patch("sys.argv", ["fixture", "--disposable-guest"]), patch.object(
-            proof, "require_guest", side_effect=RuntimeError("refused")
-        ), patch.object(proof, "prepare") as prepare:
-            self.assertRaises(RuntimeError, proof.main)
-            prepare.assert_not_called()
+        for flags in ([], ["--guard-window", "--installed-status"]):
+            with patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch.object(
+                proof, "require_guest", side_effect=RuntimeError("refused")
+            ), patch.object(proof, "prepare") as prepare, patch.object(proof, "daemon_pid") as daemon:
+                self.assertRaises(RuntimeError, proof.main)
+                prepare.assert_not_called()
+                daemon.assert_not_called()
 
     def test_prepare_preserves_id_and_stages_exact_target(self):
         subject = "a" * 64
@@ -214,7 +216,9 @@ class EngineRestart(unittest.TestCase):
     saved = ({}, {}, {"confirmed": "policy"})
 
     def test_flag_requires_installed_status_and_excludes_inventory_restart(self):
-        for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"]):
+        for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"],
+                      ["--guard-window"], ["--guard-window", "--inventory-restart", "--installed-status"],
+                      ["--guard-window", "--engine-restart", "--installed-status"]):
             with self.subTest(flags=flags), patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch(
                 "sys.stderr"
             ), patch.object(proof, "require_guest") as guest:
@@ -369,3 +373,120 @@ class EngineRestart(unittest.TestCase):
                         call(8, [4, 23], args[1], 55, 50),
                     ])
                 cycle.assert_called_once_with(42, self.target, "watcher", ("rules", "status"), self.saved, 50, verify)
+
+
+class GuardWindow(unittest.TestCase):
+    def test_deadlines_close_even_after_a_late_positive(self):
+        for start, finish, end, calls in [(14, 29, 100, 2), (36, 36, 100, 1),
+                                           (31, 35, 100, 2), (15, 20, 20, 2)]:
+            with self.subTest(start=start, finish=finish, end=end):
+                self.check_deadline(start, finish, end, calls)
+
+    def check_deadline(self, start, finish, end, calls):
+        with patch.object(proof.time, "monotonic", return_value=10) as clock:
+            probe = Mock(return_value=True)
+            window = proof.ObservationWindow(end, probe)
+            self.assertIs(window.sample(), True)
+            clock.return_value = start
+
+            def delayed(limit):
+                self.assertEqual(limit, min(end, 35, start + 15))
+                clock.return_value = finish
+                return True
+
+            probe.side_effect = delayed
+            with self.assertRaisesRegex(RuntimeError, "exceeded its deadline"):
+                window.sample()
+            with self.assertRaisesRegex(RuntimeError, "already closed"):
+                window.sample()
+            self.assertEqual(probe.call_count, calls)
+
+    def test_guard_refusal_is_terminal_and_distinct_from_unknown_errors(self):
+        success = SimpleNamespace(returncode=0, stdout="init_guard_observed current", stderr="")
+        for message in ("guard_unverified", "records_unverified", "init_unverified", "busy", "other"):
+            failure = SimpleNamespace(returncode=1, stdout="", stderr=f"Palladium: {message} unverified")
+            with self.subTest(message=message), patch.object(proof.time, "monotonic", return_value=10), patch.object(
+                subprocess, "run", side_effect=[success, failure, success]
+            ) as run:
+                def probe(limit):
+                    return proof.observe_guard("subject", limit)
+
+                window = proof.ObservationWindow(100, probe)
+                self.assertTrue(window.sample())
+                if message == "guard_unverified":
+                    self.assertIs(window.sample(), False)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected private"):
+                        window.sample()
+                self.assertTrue(proof.ObservationWindow(100, probe).sample())
+                with self.assertRaisesRegex(RuntimeError, "already closed"):
+                    window.sample()
+                self.assertEqual(run.call_count, 3)
+
+    def test_receipt_identity_and_hook_checks_span_private_samples(self):
+        for drift in ("receipt", "incarnation", "pidfd", "program", "timeout", None):
+            with self.subTest(drift=drift):
+                self.check_sample(drift)
+
+    def check_sample(self, drift):
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            nonce = "ab" * 16
+            pin = root / nonce / ("a" * 64)
+            pin.parent.mkdir()
+            pin.touch()
+            inode = pin.stat().st_ino
+            subject = "c" * 64
+            assignment = {"nonce": list(bytes.fromhex(nonce)), "target": "target",
+                          "rule": {"mode": "block", "sites": []}}
+            evidence = ({"result": ([1, 2], "bytes")}, {"pin": [3, inode]})
+            receipt = {"process": [55, 12, 13], "monitor": {"pid": 56}}
+            stack.enter_context(patch.object(proof, "PINS", root))
+            stack.enter_context(patch.object(proof.time, "monotonic", return_value=10))
+            stack.enter_context(patch.object(proof.os, "pidfd_open", side_effect=[7, 8, 9], create=True))
+            close = stack.enter_context(patch.object(proof.os, "close"))
+            poll = stack.enter_context(patch.object(proof.select, "poll", create=True)).return_value
+            poll.poll.return_value = []
+
+            def mock(name, value=None):
+                return stack.enter_context(patch.object(proof, name, return_value=value))
+
+            mock("pin_endpoint", nullcontext((6, [1, 4])))
+            mock("identity", [1, 4])
+            mock("staged_assignment", assignment)
+            mock("policy_sample", ({}, {}, {"saved": "unchanged"}))
+            mock("verify_monitor")
+            child = mock("verify_child")
+            mock("verify_remote")
+            public = mock("public_sample", "baseline")
+            records = mock("launch_evidence", evidence)
+            program = mock("pinned", 91)
+            samples = []
+
+            def observe(current, limit):
+                self.assertEqual((current, limit), (subject, 25))
+                samples.append(pin.exists())
+                if drift == "receipt":
+                    records.return_value = ({"result": ([1, 8], "bytes")}, evidence[1])
+                if drift == "incarnation":
+                    public.return_value = "replacement"
+                if drift == "pidfd":
+                    poll.poll.return_value = [(7, 1)]
+                if drift == "program":
+                    program.return_value = 92
+                if drift == "timeout" and not pin.exists():
+                    raise subprocess.TimeoutExpired("observer", 10)
+                return pin.exists()
+
+            mock("observe_guard").side_effect = observe
+            args = (42, subject, "target", "baseline", 80, receipt, 91, evidence)
+            if drift:
+                error = subprocess.TimeoutExpired if drift == "timeout" else RuntimeError
+                self.assertRaises(error, proof.guard_window, *args)
+                self.assertEqual(samples, [True, True, False] if drift == "timeout" else [True])
+            else:
+                proof.guard_window(*args)
+                self.assertEqual(samples, [True, True, False, True])
+                self.assertEqual(child.call_count, 4)
+            self.assertEqual(pin.stat().st_ino, inode)
+            self.assertEqual(close.call_args_list, [call(9), call(8), call(7)])
