@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(
@@ -44,9 +45,8 @@ def driver(fields, step):
     ]
 
 
-def attempt(runtime, fields, phase):
-    side = fields["SIDE"]
-    nonce = fields["NONCE"]
+@contextmanager
+def admission(fields):
     with subprocess.Popen(
         driver(fields, "admit"),
         stdin=subprocess.PIPE,
@@ -58,14 +58,35 @@ def attempt(runtime, fields, phase):
                 break
         else:
             raise RuntimeError("Admission failed")
+        try:
+            yield gate
+        finally:
+            gate.communicate("DONE\n")
+        if gate.returncode:
+            raise RuntimeError("Admission ended during launch")
+
+
+def verify_arrivals(side, reply, arrivals):
+    for index, address in enumerate(measure.ADDRESSES):
+        counts = arrivals[index * 2 : index * 2 + 2]
+        if index % 2 == side:
+            if min(counts) < 1 or reply[address] != ["reply", "reply"]:
+                raise RuntimeError("Missing positive control")
+        elif counts != [0, 0] or reply[address] != ["timeout", 1]:
+            raise RuntimeError(
+                "Denied packet reached the receiver or failed for another reason"
+            )
+
+
+def attempt(runtime, fields, phase):
+    side = fields["SIDE"]
+    nonce = fields["NONCE"]
+    with admission(fields) as gate:
         before = hook_stats(nonce)
         sink = measure.sink_stats()
         if gate.poll() is not None:
             raise RuntimeError("Admission ended before launch")
         reply = json.loads(measure.run(*runtime, "start", "-a", fields["CONTAINER"]))
-        gate.communicate("DONE\n")
-        if gate.returncode:
-            raise RuntimeError("Admission ended during launch")
     measure.run(*driver(fields, "verify"))
     attempts = measure.delta(hook_stats(nonce), before)
     arrivals = measure.delta(measure.sink_stats(), sink)[8 * side : 8 * side + 8]
@@ -81,15 +102,7 @@ def attempt(runtime, fields, phase):
     )
     if min(attempts) < 1:
         raise RuntimeError("Missing allow or drop at the guard")
-    for index, address in enumerate(measure.ADDRESSES):
-        counts = arrivals[index * 2 : index * 2 + 2]
-        if index % 2 == side:
-            if min(counts) < 1 or reply[address] != ["reply", "reply"]:
-                raise RuntimeError("Missing positive control")
-        elif counts != [0, 0] or reply[address] != ["timeout", 1]:
-            raise RuntimeError(
-                "Denied packet reached the receiver or failed for another reason"
-            )
+    verify_arrivals(side, reply, arrivals)
 
 
 def measure_side(engine, side):
