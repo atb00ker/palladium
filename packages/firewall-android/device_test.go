@@ -198,7 +198,8 @@ func dnsServer(t *testing.T, answer netip.Addr) netip.AddrPort {
 	return netip.MustParseAddrPort(c.LocalAddr().String())
 }
 
-func resolve(t *testing.T, p *phone, server netip.AddrPort, name string) {
+func resolve(t *testing.T, p *phone, server netip.AddrPort, name string) dnsmessage.Message {
+	t.Helper()
 	conn, err := gonet.DialUDP(p.stack, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(server.Addr().As4()), Port: server.Port()}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -222,9 +223,15 @@ func resolve(t *testing.T, p *phone, server netip.AddrPort, name string) {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 1500)
-	if _, err := conn.Read(buf); err != nil {
+	n, err := conn.Read(buf)
+	if err != nil {
 		t.Fatalf("DNS answer: %v", err)
 	}
+	var reply dnsmessage.Message
+	if err := reply.Unpack(buf[:n]); err != nil {
+		t.Fatalf("parse DNS answer: %v", err)
+	}
+	return reply
 }
 
 func echoes(conn net.Conn) bool {
