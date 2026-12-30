@@ -179,6 +179,8 @@ In a disposable guest, a trusted administrator can use `palladium-rootful docker
 
 The command never releases an attempt, issues a permit or sends a Docker start or restart request. The adapter receives no Docker API request identifier in its OCI callbacks. A previously accepted request could reach the runtime during a later permit window. Before a separate explicit start could be safe, a lifecycle supervisor would need to control all launch paths, prove earlier requests cannot execute, verify the approved binding and empty guard again, and durably record reconciliation. A socket inode or a stopped snapshot cannot supply that proof.
 
+The [disposable Docker recovery fixture](../scripts/research/container-firewall/README.md#recover-an-empty-docker-guard-after-reboot) checks preservation of a real failed attempt across reboot. It exercises successful guard installation separately with a controlled interruption before a Docker request.
+
 ## Compare a Stopped Podman Store
 
 This read-only experiment compares a stopped rootful Podman subject against an independently approved observation. It requires a trusted local administrator who owns all starts and controls the API service, its mount namespace, the storage and the inventory. Keep starts inhibited. The service and adapter must see the same local overlay graph root at `/var/lib/containers/storage`. A copy or rollback of the store can preserve its anchor. A match cannot establish store continuity or authorize guard restoration, ticket issuance or startup. The commands never write a baseline or change a workload.
