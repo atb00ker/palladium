@@ -135,6 +135,17 @@ def adapter(verb, subject, expected):
             check(not result.stdout, "Unexpected install output")
 
 
+def unguarded(group, nonce):
+    result = subprocess.run(
+        ["bpftool", "-j", "cgroup", "show", str(group)], env=ENV, stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=30,
+    )
+    check(result.returncode == 0 and not result.stderr, "Unable to inspect parent attachments")
+    # Debian bpftool can produce no output for a successful empty query.
+    hooks = [] if result.stdout == b"" else json.loads(result.stdout)
+    return hooks == [] and not os.path.lexists(PINS / nonce)
+
+
 def exercise(engine, network, label, case, rows):
     subject, nonce = case["id"], case["nonce"]
     parent = f"palladium{nonce}.slice"
@@ -148,16 +159,14 @@ def exercise(engine, network, label, case, rows):
     views = list(inspect(engine, subject))
     check(all(view == views[0] for view in views), "Local and socket port views differ")
     expected = expectation(engine, label, *views[0])
-    check(not os.path.lexists(PINS / nonce) and not json.loads(run(
-        "bpftool", "-j", "cgroup", "show", str(group))), "Parent already guarded")
+    check(unguarded(group, nonce), "Parent already guarded")
     adapter("install", subject, expected)
     if engine == "podman":
         save(RESTORE / f"{subject}.assignment", {**assignment, "instance": INSTANCE})
         save(RESTORE / f"{subject}.lock", b"")
         adapter("podman-snapshot", subject, expected)
     if expected:
-        check(not os.path.lexists(PINS / nonce) and not json.loads(run(
-            "bpftool", "-j", "cgroup", "show", str(group))), "Refusal left a pin or attachment")
+        check(unguarded(group, nonce), "Refusal left a pin or attachment")
     else:
         podman.pinned(parent, nonce)
     check("populated 0" in (group / "cgroup.events").read_text().splitlines()
