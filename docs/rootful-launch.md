@@ -10,6 +10,25 @@ The test uses one approved bridge, an overlay image, no additional mounts or dev
 
 Only select this runtime explicitly on disposable managed containers. Keep the system's normal runtime as the default. The fixture uses no in-container helper. It exercises no existing deployments, published services or application firewall settings.
 
+## Stopped port checks
+
+For both engines the adapter requires exactly `HostConfig.PortBindings = {}`
+and a Boolean `HostConfig.PublishAllPorts = false`. Docker 26 can defer
+automatic publication until start and leave the stopped map empty. Podman
+5.4.2 showed assigned bindings in both local and socket inspection for the
+same [disposable publication test](../scripts/research/container-firewall/README.md#check-stopped-publication-refusals).
+Exposure alone is compatible with the empty map and false flag.
+
+If an otherwise matching stopped container requests publication, omit
+`--publish` and `--publish-all` when creating a new test subject.
+The refusal prints no addresses or ports. Missing or malformed publication
+fields and unfamiliar binding formats still fail the generic isolation check.
+
+Inhibit starts before an upgrade. Stop old controllers and reconcile
+outstanding approvals and runtime operations. Use one reviewed binary
+set throughout a trial. The stopped checks do not revoke earlier approvals
+or recheck a running workload.
+
 ## One explicit start without enrollment
 
 1. A trusted host supervisor creates an empty slice and a stopped container, then approves its full ID, image digest, engine, verified target, network, fresh parent nonce, policy generation and address rule. The fixture uses synthetic targets. It writes the [assignment](../scripts/tests/rootful-guard.py) to `/run/palladium-rootful/<id>.json` as root with mode `0600` under a root-only `0700` directory. This is transient test state. A production supervisor still needs independent confirmed storage and verified inventory binding.
