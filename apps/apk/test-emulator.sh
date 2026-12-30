@@ -6,6 +6,7 @@ pkg=io.github.atb00ker.palladium
 fixture=$pkg.fixture
 peer=$fixture.peer
 runner=androidx.test.runner.AndroidJUnitRunner
+site_endpoint=10.0.2.2
 
 [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]] || { echo 'A disposable emulator is required.' >&2; exit 1; }
 timeout 45 bash -c '
@@ -40,7 +41,7 @@ peer_uid=$(package_uid "$peer")
 
 # Only the VPN's re-originated fixture sockets can reach the loopback echo server.
 fixture_rule() {
-  adb shell iptables -w 5 -t nat "$1" OUTPUT -p tcp -m owner --uid-owner "$uid" -d "$2" --dport 8765 -j DNAT --to-destination 10.0.2.2:8765
+  adb shell iptables -w 5 -t nat "$1" OUTPUT -p tcp -m owner --uid-owner "$uid" -d "$2" --dport "${3:-8765}" -j DNAT --to-destination 10.0.2.2:8765
 }
 # This probe can echo only if the fixture itself uses an ordinary Android interface.
 # Rewriting traffic headed into a TUN would defeat the check.
@@ -52,6 +53,7 @@ cleanup() {
   fixture_rule -D 198.51.100.41 || true
   fixture_rule -D 198.51.100.42 || true
   fixture_rule -D 10.0.2.222 || true
+  fixture_rule -D "$site_endpoint" 443 || true
   bypass_probe_rule -D || true
 }
 python3 - <<'PY' &
@@ -98,6 +100,27 @@ run_probe appliesFirstRuleInBlockedOnlyOnExistingVpn || status=$?
 
 adb shell pm clear "$pkg"
 run_probe filtersRestartsAndRecoversFromVpnTakeover || status=$?
+
+# Both names use the emulator's host loopback. Only Palladium's re-originated
+# sockets go to the fixture echo port. The NAT counter measures new upstream flows.
+adb shell pm clear "$pkg"
+adb shell run-as "$pkg" mkdir -p no_backup/firewall
+adb shell -T "run-as $pkg tee no_backup/firewall/firewall.json > /dev/null" <<'JSON'
+{"version":2,"apps":[{"app":"io.github.atb00ker.palladium.fixture","mode":"limit","sites":["allowed.example"]}]}
+JSON
+fixture_rule -A "$site_endpoint" 443
+run_probe filtersVisibleNamesAtOneAddress || status=$?
+if ! site_flows=$(adb shell iptables -w 5 -t nat -nvxL OUTPUT | tr -d '\r' |
+  awk -v ip="$site_endpoint" '$3 == "DNAT" && ($9 == ip || $9 == ip "/32") && /dpt:443([[:space:]]|$)/ { count++; packets=$1 }
+    END { if (count != 1) exit 1; print packets }'); then
+  echo 'Could not read the upstream flow counter for the site probes.' >&2
+  status=1
+elif [[ "$site_flows" != 1 ]]; then
+  echo "Expected one upstream flow across the two site probes, found $site_flows." >&2
+  status=1
+else
+  echo 'Site probes opened exactly one upstream flow.'
+fi
 
 adb shell pm clear "$pkg"
 adb shell run-as "$pkg" mkdir -p no_backup/firewall
