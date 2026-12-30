@@ -96,6 +96,16 @@ and server port pairs in the configured cgroup. The service refreshes
 these allowances when the cgroups appear or change. Keep a working console
 session when testing remote access.
 
+To reproduce an unconfirmed trial in a disposable Debian QEMU guest with
+Palladium and OpenSSH installed, run the SSH recovery fixture as root.
+It uses private network and PID namespaces. The fixture checks that a
+trial interrupts an authenticated SSH session, blocks a new handshake,
+and restores access to the same endpoint after the rollback deadline.
+
+```sh
+sudo python3 scripts/tests/firewall-headless-ssh.py --disposable-guest /usr/bin/palladium-firewalld
+```
+
 Android applies rules to traffic captured by its VPN. Connections that stay
 outside the VPN can fall outside Android enforcement. Windows activation
 is tracked in [#133](https://github.com/atb00ker/palladium/issues/133).
