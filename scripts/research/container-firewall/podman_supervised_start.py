@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from docker_guard_recovery import (
-    ADAPTER, CONFIG, INVENTORY, PINS, RESTORE, STAGED, check, digest, private, run, save,
+    ADAPTER, CONFIG, ENV, INVENTORY, PINS, RESTORE, STAGED, check, digest, private, run, save,
 )
 from measure import IMAGE
 
@@ -196,7 +196,26 @@ def main():
           "Duplicate requests changed the records or guard")
     verify_records(subject, boot, owner, attempt, result)
     verify_child(subject, parent, receipt, program)
-    print("PASS supervised Podman first start, matching receipts, live init observation, effective child guard and direct refusals")
+
+    pin, = [path for path in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
+    unavailable = pin.with_name("unavailable")
+    # Keep the effective guard attached while its required observation evidence is missing.
+    pin.rename(unavailable)
+    try:
+        observation = subprocess.run(
+            [ADAPTER, "podman-observe-init", subject], env=ENV, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=180,
+        )
+        check(observation.returncode == 1 and not observation.stdout
+              and "guard_unverified" in observation.stderr,
+              "Missing guard pin did not produce an unverified observation")
+        verify_child(subject, parent, receipt, program)
+    finally:
+        unavailable.rename(pin)
+    check(run(ADAPTER, "podman-observe-init", subject).startswith("init_guard_observed ")
+          and original == (digest(attempt), digest(result)) and pinned(parent, nonce) == program,
+          "Observing the missing pin changed the guard or supervised records")
+    print("PASS supervised Podman first start, live init observation, missing pin refusal and effective guard")
 
 
 if __name__ == "__main__":
