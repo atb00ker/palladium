@@ -41,6 +41,26 @@ class PublicationFixture(unittest.TestCase):
             self.assertRaises(RuntimeError, proof.expectation, engine, "expose-only", {}, True, True)
             self.assertRaises(RuntimeError, proof.expectation, engine, "no-bind", {}, False, True)
 
+    def test_unguarded_requires_a_successful_empty_query_and_no_pin(self):
+        with patch.object(proof.os.path, "lexists", return_value=False) as pin, patch.object(
+            proof.subprocess, "run"
+        ) as run:
+            for output in (b"", b"[]\n"):
+                run.return_value = CompletedProcess([], 0, output, b"")
+                self.assertTrue(proof.unguarded("group", "nonce"))
+            pin.return_value = True
+            self.assertFalse(proof.unguarded("group", "nonce"))
+            pin.return_value = False
+            for output in (b'[{"id":1}]', b"null", b"false", b"{}"):
+                run.return_value = CompletedProcess([], 0, output, b"")
+                self.assertFalse(proof.unguarded("group", "nonce"))
+            for output in (b" ", b"invalid"):
+                run.return_value = CompletedProcess([], 0, output, b"")
+                self.assertRaises(ValueError, proof.unguarded, "group", "nonce")
+            for code, error in [(1, b""), (0, b"warning")]:
+                run.return_value = CompletedProcess([], code, b"", error)
+                self.assertRaises(RuntimeError, proof.unguarded, "group", "nonce")
+
     def test_refusal_requires_exact_error_and_unchanged_records(self):
         with patch.object(proof, "records", return_value={}) as records, patch.object(
             proof.subprocess, "run"
