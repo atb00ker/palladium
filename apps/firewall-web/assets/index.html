@@ -27,6 +27,19 @@
       </div>
       <button id="disable" type="button" class="danger" hidden>Disable Web Access</button>
     </section>
+    <details id="rules" hidden>
+      <summary id="rules-summary">Application Rules</summary>
+      <p id="rules-message" role="status"></p>
+      <p id="rule-notice" role="status"></p>
+      <div id="rules-trial" hidden>
+        <p><span id="rules-trial-message"></span> <time id="rules-deadline"></time></p>
+        <div id="rules-trial-actions" class="toolbar" hidden>
+          <button id="rollback-rule" type="button">Roll Back</button>
+          <button id="confirm-rule" type="button">Keep Change</button>
+        </div>
+      </div>
+      <ul id="rules-entries" aria-label="Application Rules"></ul>
+    </details>
     <details id="activity" hidden>
       <summary>Activity</summary>
       <form id="activity-filters">
@@ -53,6 +66,28 @@
       </div>
       <p id="activity-action-message" role="status" aria-live="polite"></p>
     </details>
+    <dialog id="rule-editor" aria-labelledby="rule-editor-heading">
+      <h2 id="rule-editor-heading">Edit Application Rule</h2>
+      <p id="rule-target"></p>
+      <form id="rule-form" autocomplete="off">
+        <label for="rule-mode">Access</label>
+        <select id="rule-mode">
+          <option value="allow">Allow Everything</option>
+          <option value="block">Block Everything</option>
+          <option value="limit">Only These Sites</option>
+          <option value="except">Everything Except These Sites</option>
+        </select>
+        <label id="rule-sites-label" for="rule-sites">One Domain or CIDR per Line</label>
+        <textarea id="rule-sites" rows="4"></textarea>
+        <p id="rule-editor-message" role="status"></p>
+        <div class="toolbar">
+          <button id="cancel-rule" type="button" autofocus>Cancel</button>
+          <button id="preview-rule" type="submit">Preview</button>
+          <button id="apply-rule" type="button" disabled>Try Change</button>
+          <button id="remove-rule" type="button" class="danger">Try Removing Rule</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="activity-settings" aria-labelledby="activity-settings-heading">
       <h2 id="activity-settings-heading">Activity Settings</h2>
       <form id="activity-settings-form">

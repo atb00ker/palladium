@@ -6,10 +6,18 @@ let authVersion = 0;
 const authChannel =
   typeof BroadcastChannel === "function" ? new BroadcastChannel("palladium-firewall-auth") : null;
 const sessionEnded = "Connection ended. Sign in to reload firewall status.";
+const rulesPanel = byId("rules");
 const activityPanel = byId("activity");
+let accessDiscovery = null;
+let accessChecked = false;
+let rulesLoad = null;
+let visibleRulesStamp = null;
+let visibleRuleStatus = null;
+let canManageRules = false;
+let ruleDraft = null;
+let ruleAction = null;
+let ruleReceipt = null;
 let activityAccess = null;
-let activityDiscovery = null;
-let activityChecked = false;
 let activity = null;
 let activityAction = null;
 let clearGeneration = null;
@@ -32,11 +40,18 @@ async function request(path, data, csrf, refresh = false, signal) {
   return body;
 }
 
+function connectionEnded(error) {
+  return (
+    !error.status || [401, 403].includes(error.status) || error.message === "firewall_unavailable"
+  );
+}
+
 function view(current, message = "") {
   const changed = session !== current;
   if (changed || !current) {
     authVersion += 1;
-    suspendActivity();
+    ruleReceipt = null;
+    suspendReads();
     const shutdown = byId("shutdown");
     if (shutdown.open) shutdown.close();
   }
@@ -49,10 +64,16 @@ function view(current, message = "") {
   if (!current) byId("status").textContent = "Checking Firewall";
 }
 
-function resetActivityAccess() {
-  activityDiscovery?.abort();
-  activityDiscovery = null;
-  activityChecked = false;
+function resetReadAccess() {
+  accessDiscovery?.abort();
+  accessDiscovery = null;
+  accessChecked = false;
+  canManageRules = false;
+  abortRuleAction();
+  byId("rule-notice").textContent = "";
+  clearRules();
+  rulesPanel.open = false;
+  rulesPanel.hidden = true;
   activityAccess = null;
   resetActivityActions();
   clearActivity();
@@ -61,10 +82,20 @@ function resetActivityAccess() {
   byId("activity-filters").reset();
 }
 
-async function findActivity(current) {
-  if (activityChecked || activityDiscovery || document.hidden) return;
+function rulesManagementAllowed(current, permissions, operations) {
+  return (
+    !rulesPanel.hidden &&
+    current.role === "administrator" &&
+    permissions.includes("policy.manage") &&
+    permissions.includes("destinations.read") &&
+    ["validate", "apply", "remove", "confirm", "rollback"].every((op) => operations.includes(op))
+  );
+}
+
+async function findReadAccess(current) {
+  if (accessChecked || accessDiscovery || document.hidden) return;
   const controller = new AbortController();
-  activityDiscovery = controller;
+  accessDiscovery = controller;
   try {
     const { operations, permissions } = await request(
       "firewall/capabilities",
@@ -73,9 +104,16 @@ async function findActivity(current) {
       false,
       controller.signal
     );
-    if (activityDiscovery !== controller || session !== current) return;
+    if (accessDiscovery !== controller || session !== current || document.hidden) return;
     if (!Array.isArray(permissions) || !Array.isArray(operations)) return;
-    activityChecked = true;
+    accessChecked = true;
+    rulesPanel.hidden = !(
+      permissions.includes("policy.read") &&
+      permissions.includes("status.read") &&
+      operations.includes("rules") &&
+      operations.includes("status")
+    );
+    canManageRules = rulesManagementAllowed(current, permissions, operations);
     if (!permissions.includes("activity.read") || !operations.includes("activity")) return;
     activityAccess = {
       destinations: permissions.includes("destinations.read"),
@@ -93,9 +131,451 @@ async function findActivity(current) {
   } catch {
     // Retry discovery during the next authenticated status refresh.
   } finally {
-    if (activityDiscovery === controller) activityDiscovery = null;
+    if (accessDiscovery === controller) accessDiscovery = null;
   }
 }
+
+const ruleModes = {
+  allow: "Allow Everything",
+  block: "Block Everything",
+  limit: "Only These Sites",
+  except: "Everything Except These Sites",
+};
+
+function rulesStamp(snapshot) {
+  const revisions = [snapshot?.rules_revision, snapshot?.status_revision];
+  return revisions.every((revision) => typeof revision === "string" && revision)
+    ? JSON.stringify(revisions)
+    : null;
+}
+
+function ruleMode(mode, empty) {
+  if (mode === null) return empty;
+  return Object.hasOwn(ruleModes, mode) ? ruleModes[mode] : "Unavailable";
+}
+
+function effectiveRuleMode(entry, status) {
+  if (status.on === false || entry.coverage === "inactive") return "Inactive";
+  if (status.on !== true || status.enforcing !== true || entry.coverage !== "active") {
+    return "Unavailable";
+  }
+  return ruleMode(entry.effective_mode, "Inactive");
+}
+
+function ruleStatusValid(status) {
+  return (
+    rulesStamp(status) && typeof status.on === "boolean" && typeof status.enforcing === "boolean"
+  );
+}
+
+function ruleIdle(status) {
+  return ruleStatusValid(status) && status.pending === undefined && status.reason === undefined;
+}
+
+function pendingRule(pending) {
+  if (
+    typeof pending?.revision !== "string" ||
+    !pending.revision ||
+    typeof pending.effective !== "boolean" ||
+    typeof pending.deadline !== "string"
+  )
+    return null;
+  const deadline = new Date(pending.deadline);
+  return Number.isFinite(deadline.valueOf()) &&
+    deadline.toISOString().replace(".000Z", "Z") === pending.deadline
+    ? pending
+    : null;
+}
+
+function ownedRuleTrial(status) {
+  if (!ruleStatusValid(status) || !canManageRules || ruleReceipt?.session !== session) return null;
+  const pending = pendingRule(status.pending);
+  return pending?.revision === ruleReceipt.revision &&
+    pending.deadline === ruleReceipt.deadline &&
+    typeof pending.confirmable === "boolean"
+    ? pending
+    : null;
+}
+
+function renderRuleTrial(status) {
+  const owned = ownedRuleTrial(status);
+  const deadline = byId("rules-deadline");
+  const busy = Boolean(status && !ruleIdle(status));
+  byId("rules-trial").hidden = !busy;
+  byId("rules-trial-actions").hidden = !owned;
+  byId("confirm-rule").disabled = !owned?.confirmable || Boolean(ruleAction);
+  byId("rollback-rule").disabled = !owned || Boolean(ruleAction);
+  byId("rules-trial-message").textContent = owned
+    ? "Keep or roll back your trial. Firewall deadline:"
+    : "A firewall change is pending or being restored.";
+  deadline.dateTime = owned?.deadline || "";
+  deadline.textContent = owned ? owned.deadline.replace("T", " ").replace("Z", " UTC") : "";
+}
+
+function usesSites(mode) {
+  return mode === "limit" || mode === "except";
+}
+
+function editableRule(entry) {
+  return (
+    entry.pending === false &&
+    Object.hasOwn(ruleModes, entry.saved_mode) &&
+    Array.isArray(entry.sites) &&
+    entry.sites.every((site) => typeof site === "string" && site) &&
+    usesSites(entry.saved_mode) === Boolean(entry.sites.length)
+  );
+}
+
+function addRuleEditor(row, entry, status) {
+  if (!editableRule(entry)) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Edit Rule";
+  button.setAttribute("aria-label", `Edit Rule for ${entry.target.id}`);
+  const selected = {
+    id: entry.target.id,
+    mode: entry.saved_mode,
+    sites: entry.sites,
+    stamp: rulesStamp(status),
+    revision: status.rules_revision,
+  };
+  button.addEventListener("click", () => openRuleEditor(selected));
+  row.append(button);
+}
+
+function renderRules(snapshot, status) {
+  const rows = [];
+  const canEdit =
+    canManageRules && ruleIdle(status) && !snapshot.rules.some((entry) => entry?.pending === true);
+  for (const entry of snapshot.rules) {
+    const target = entry?.target;
+    if (target?.kind !== "application" || typeof target.id !== "string" || !target.id) continue;
+    const row = document.createElement("li");
+    const app = document.createElement("strong");
+    app.textContent = target.id;
+    const details = document.createElement("span");
+    details.className = "rule-details";
+    const saved = ruleMode(entry.saved_mode, "None");
+    const effective = effectiveRuleMode(entry, status);
+    details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
+    row.append(app, details);
+    if (canEdit) addRuleEditor(row, entry, status);
+    rows.push(row);
+  }
+  byId("rules-entries").replaceChildren(...rows);
+  byId("rules-message").textContent = rows.length ? "" : "No application rules.";
+}
+
+function clearRules(message = "") {
+  rulesLoad?.controller.abort();
+  rulesLoad = null;
+  visibleRulesStamp = null;
+  visibleRuleStatus = null;
+  closeRuleEditor();
+  renderRuleTrial(null);
+  byId("rules-entries").replaceChildren();
+  byId("rules-message").textContent = message;
+}
+
+function rulesOpen() {
+  return rulesPanel.open && !rulesPanel.hidden && !document.hidden;
+}
+
+function refreshRules(current, status, manual) {
+  if (!rulesOpen()) return;
+  const stamp = rulesStamp(status);
+  if (!ruleStatusValid(status)) {
+    clearRules("Could not verify the current application rules.");
+    return;
+  }
+  if (!manual && visibleRulesStamp === stamp) {
+    updateRuleStatus(status);
+    return;
+  }
+  if (rulesLoad?.stamp === stamp) return;
+  clearRules("Loading application rules…");
+  const load = { stamp, controller: new AbortController() };
+  rulesLoad = load;
+  void loadRules(current, status, manual, load);
+}
+
+async function loadRules(current, status, manual, load) {
+  const { stamp, controller } = load;
+  const currentLoad = () => rulesLoad === load && session === current && rulesOpen();
+  try {
+    const snapshot = await request(
+      "firewall/rules",
+      undefined,
+      undefined,
+      manual,
+      controller.signal
+    );
+    if (!currentLoad()) return;
+    if (rulesStamp(snapshot) !== stamp || !Array.isArray(snapshot.rules)) {
+      clearRules("Rules changed or could not be verified. Retrying…");
+      return;
+    }
+    const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
+    if (!currentLoad()) return;
+    if (!sameSession(current, confirmed)) {
+      view(null, sessionEnded);
+      return;
+    }
+    visibleRulesStamp = stamp;
+    updateRuleStatus(status);
+    renderRules(snapshot, status);
+  } catch (error) {
+    if (!currentLoad()) return;
+    if (connectionEnded(error)) {
+      view(null, sessionEnded);
+    } else {
+      clearRules("Could not load application rules. Retrying…");
+    }
+  } finally {
+    if (rulesLoad === load) rulesLoad = null;
+  }
+}
+
+rulesPanel.addEventListener("toggle", () => {
+  if (rulesOpen()) {
+    byId("rules-message").textContent = "Loading application rules…";
+    void refresh();
+  } else {
+    abortRuleAction();
+    clearRules();
+    byId("rule-notice").textContent = "";
+  }
+});
+
+function updateRuleStatus(status) {
+  visibleRuleStatus = status;
+  const pending = pendingRule(status.pending);
+  if (
+    ruleReceipt &&
+    (ruleIdle(status) ||
+      (pending &&
+        (pending.revision !== ruleReceipt.revision || pending.deadline !== ruleReceipt.deadline)))
+  ) {
+    ruleReceipt = null;
+    byId("rule-notice").textContent =
+      "The previous trial is no longer available here. Review the current rules.";
+  }
+  renderRuleTrial(status);
+}
+
+function closeRuleEditor() {
+  ruleDraft = null;
+  const editor = byId("rule-editor");
+  if (editor.open) editor.close();
+  byId("rule-form").reset();
+  byId("rule-target").textContent = "";
+  byId("rule-editor-message").textContent = "";
+  byId("apply-rule").disabled = true;
+}
+
+function abortRuleAction() {
+  ruleAction?.controller.abort();
+  ruleAction = null;
+}
+
+function reviewRuleInput() {
+  if (!ruleDraft) return;
+  ruleDraft.preview = null;
+  const sitesVisible = usesSites(byId("rule-mode").value);
+  byId("rule-sites-label").hidden = !sitesVisible;
+  byId("rule-sites").hidden = !sitesVisible;
+  byId("rule-sites").required = sitesVisible;
+  byId("rule-editor-message").textContent = "";
+  updateRuleButtons();
+}
+
+function openRuleEditor(selected) {
+  if (
+    !rulesOpen() ||
+    !canManageRules ||
+    ruleAction ||
+    ruleDraft ||
+    !ruleIdle(visibleRuleStatus) ||
+    selected.stamp !== visibleRulesStamp
+  )
+    return;
+  ruleDraft = { ...selected, preview: null };
+  byId("rule-target").textContent = selected.id;
+  byId("rule-mode").value = selected.mode;
+  byId("rule-sites").value = selected.sites.join("\n");
+  byId("rule-notice").textContent = "";
+  reviewRuleInput();
+  byId("rule-editor").showModal();
+}
+
+function readRuleInput() {
+  const mode = byId("rule-mode").value;
+  const sites = usesSites(mode)
+    ? byId("rule-sites")
+        .value.split("\n")
+        .map((site) => site.trim())
+        .filter(Boolean)
+    : [];
+  return { mode, sites };
+}
+
+function updateRuleButtons() {
+  for (const id of ["preview-rule", "remove-rule", "cancel-rule", "rule-mode", "rule-sites"]) {
+    byId(id).disabled = Boolean(ruleAction);
+  }
+  byId("apply-rule").disabled = Boolean(ruleAction) || !ruleDraft?.preview;
+}
+
+function reconcileRules(message) {
+  refreshing?.abort();
+  refreshing = null;
+  clearRules("Checking application rules…");
+  byId("rule-notice").textContent = message;
+  byId("rules-summary").focus();
+  void refresh(true);
+}
+
+async function runRuleAction(op, fields, allows, accept) {
+  if (!rulesOpen() || !canManageRules || !session || ruleAction) return;
+  const current = session;
+  const controller = new AbortController();
+  const action = { controller };
+  const active = () => ruleAction === action && session === current && rulesOpen();
+  ruleAction = action;
+  updateRuleButtons();
+  renderRuleTrial(visibleRuleStatus);
+  try {
+    const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
+    if (!active()) return;
+    if (!sameSession(current, confirmed)) {
+      view(null, sessionEnded);
+      return;
+    }
+    const status = await request("firewall/status", undefined, undefined, true, controller.signal);
+    if (!active()) return;
+    if (!allows(status)) {
+      reconcileRules("The firewall changed. Review the current rules before trying again.");
+      return;
+    }
+    const result = await request(
+      `firewall/${op}`,
+      { op, ...fields },
+      current.csrf,
+      true,
+      controller.signal
+    );
+    if (active()) accept(result, current, status);
+  } catch (error) {
+    if (active()) handleRuleError(error);
+  } finally {
+    if (ruleAction === action) {
+      ruleAction = null;
+      updateRuleButtons();
+      renderRuleTrial(visibleRuleStatus);
+    }
+  }
+}
+
+function handleRuleError(error) {
+  if (connectionEnded(error)) {
+    view(null, sessionEnded);
+  } else if (error.message === "invalid_request" && ruleDraft) {
+    ruleDraft.preview = null;
+    byId("rule-editor-message").textContent =
+      "The firewall rejected the rule. Check its access and destinations.";
+  } else {
+    reconcileRules("The request could not be completed. Review the current firewall rules.");
+  }
+}
+
+function editRule(op) {
+  const draft = ruleDraft;
+  if (!draft || !ruleIdle(visibleRuleStatus) || draft.stamp !== visibleRulesStamp) return;
+  const fields = {
+    target: { kind: "application", id: draft.id },
+    expected_revision: draft.revision,
+    expected_incarnation: null,
+  };
+  if (op !== "remove") fields.rule = readRuleInput();
+  const candidate = JSON.stringify(fields.rule);
+  if (op === "apply" && (!draft.preview || draft.preview !== candidate)) return;
+  if (op === "validate") draft.preview = null;
+  const allows = (status) =>
+    ruleDraft === draft && ruleIdle(status) && rulesStamp(status) === draft.stamp;
+  void runRuleAction(op, fields, allows, (result, current, before) => {
+    if (op === "validate") {
+      if (ruleDraft !== draft) return;
+      const validated =
+        result?.can_activate === true && JSON.stringify(readRuleInput()) === candidate;
+      draft.preview = validated ? candidate : null;
+      byId("rule-editor-message").textContent = validated
+        ? "The firewall can try this rule. Keep the trial before its deadline to save the change."
+        : "The firewall did not approve this rule.";
+      return;
+    }
+    const pending = pendingRule(result?.pending);
+    if (
+      !rulesStamp(result) ||
+      !pending ||
+      result.rules_revision !== before.rules_revision ||
+      result.status_revision === before.status_revision
+    ) {
+      reconcileRules(
+        "Could not verify whether a trial started. Review the current firewall rules."
+      );
+      return;
+    }
+    ruleReceipt = { session: current, revision: pending.revision, deadline: pending.deadline };
+    reconcileRules("");
+  });
+}
+
+function finishRule(op) {
+  const pending = ownedRuleTrial(visibleRuleStatus);
+  if (!pending || (op === "confirm" && !pending.confirmable)) return;
+  const allows = (status) => {
+    const latest = ownedRuleTrial(status);
+    return latest?.revision === pending.revision && (op === "rollback" || latest.confirmable);
+  };
+  void runRuleAction(
+    op,
+    { pending_revision: pending.revision },
+    allows,
+    (result, _current, before) => {
+      if (
+        !rulesStamp(result) ||
+        result.pending !== undefined ||
+        result.rules_revision === before.rules_revision ||
+        result.status_revision === before.status_revision
+      ) {
+        reconcileRules("Could not verify the trial outcome. Review the current firewall rules.");
+        return;
+      }
+      ruleReceipt = null;
+      reconcileRules(
+        op === "confirm" ? "Application rule saved." : "Application rule trial rolled back."
+      );
+    }
+  );
+}
+
+byId("rule-mode").addEventListener("change", reviewRuleInput);
+byId("rule-sites").addEventListener("input", reviewRuleInput);
+byId("rule-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  editRule("validate");
+});
+byId("rule-editor").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  if (!ruleAction) closeRuleEditor();
+});
+byId("cancel-rule").addEventListener("click", () => {
+  if (!ruleAction) closeRuleEditor();
+});
+byId("apply-rule").addEventListener("click", () => editRule("apply"));
+byId("remove-rule").addEventListener("click", () => editRule("remove"));
+byId("confirm-rule").addEventListener("click", () => finishRule("confirm"));
+byId("rollback-rule").addEventListener("click", () => finishRule("rollback"));
 
 const activityChanges = {
   network: "Network Changed",
@@ -288,11 +768,7 @@ function renderActivity(current, mode) {
 function handleActivityError(current, mode, error) {
   if (error.message === "cursor_reset" && mode !== "initial") {
     startActivity(current.filter, mode === "older");
-  } else if (
-    !error.status ||
-    [401, 403].includes(error.status) ||
-    error.message === "firewall_unavailable"
-  ) {
+  } else if (connectionEnded(error)) {
     view(null, sessionEnded);
   } else {
     clearActivity();
@@ -389,11 +865,7 @@ async function runActivityAction(button, path, data, complete) {
     if (activityAction === controller) complete(result);
   } catch (error) {
     if (activityAction !== controller) return;
-    if (
-      !error.status ||
-      [401, 403].includes(error.status) ||
-      error.message === "firewall_unavailable"
-    ) {
+    if (connectionEnded(error)) {
       view(null, sessionEnded);
       return;
     }
@@ -472,19 +944,22 @@ function pollActivity() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) suspendActivity();
+  if (document.hidden) suspendReads();
   else void refresh();
 });
 window.addEventListener("offline", () => {
   if (session) view(null, sessionEnded);
 });
-function suspendActivity() {
+function suspendReads() {
   refreshing?.abort();
   refreshing = null;
-  resetActivityAccess();
+  resetReadAccess();
 }
 
-window.addEventListener("pagehide", suspendActivity);
+window.addEventListener("pagehide", () => {
+  ruleReceipt = null;
+  suspendReads();
+});
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) void refresh();
 });
@@ -492,6 +967,7 @@ if (authChannel) authChannel.onmessage = () => view(null, sessionEnded);
 
 function showStatusError(error) {
   if (error.message === "stale_revision") {
+    if (rulesOpen()) clearRules("Rules changed. Retrying…");
     byId("status").textContent = "Checking Firewall";
     byId("message").textContent = "Firewall state changed. Refresh to try again.";
     return;
@@ -504,6 +980,10 @@ function showStatusError(error) {
   );
 }
 
+function sameSession(current, confirmed) {
+  return confirmed.csrf === current.csrf && confirmed.role === current.role;
+}
+
 async function refresh(manual = false) {
   if (!session || refreshing || document.hidden) return;
   const current = session;
@@ -512,7 +992,7 @@ async function refresh(manual = false) {
   try {
     const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
     if (refreshing !== controller) return;
-    if (confirmed.csrf !== current.csrf || confirmed.role !== current.role) {
+    if (!sameSession(current, confirmed)) {
       view(null, sessionEnded);
       return;
     }
@@ -527,8 +1007,9 @@ async function refresh(manual = false) {
     const statusText = status.enforcing ? "Firewall On" : "Enforcement Unavailable";
     byId("status").textContent = status.on ? statusText : "Firewall Off";
     byId("message").textContent = "";
-    void findActivity(current);
+    void findReadAccess(current);
     pollActivity();
+    refreshRules(current, status, manual);
   } catch (error) {
     if (refreshing !== controller) return;
     showStatusError(error);
