@@ -1628,6 +1628,64 @@ test("clears a hidden Add draft and ignores its delayed preview", async () => {
   assert.equal(ui.posts().length, 1);
 });
 
+test("keeps optional site-name help scoped to the current editor mode", async () => {
+  const ui = await ruleBrowser({
+    state: { status: rulesStatus },
+    api: (path) => assert.fail(path),
+  });
+  assert.match(
+    html,
+    /<details id="rule-sites-help"[^>]*>\s*<summary>How Site Rules Match<\/summary>/
+  );
+  assert.match(html, /A listed IP address or CIDR takes precedence over the visible TLS name/);
+  assert.match(
+    html,
+    /rule-sites-help-limit" hidden>When a TLS name is unavailable, this rule allows only listed IP/
+  );
+  assert.match(
+    html,
+    /rule-sites-help-except" hidden>When a TLS name is unavailable, this rule blocks only listed IP/
+  );
+
+  const help = ui.element("rule-sites-help");
+  const limit = ui.element("rule-sites-help-limit");
+  const except = ui.element("rule-sites-help-except");
+  const mode = ui.element("rule-mode");
+  const select = (value) => {
+    mode.value = value;
+    mode.emit("change");
+  };
+  ui.editor().emit("click");
+  assert.equal(mode.value, "limit");
+  assert.equal(help.hidden, false);
+  assert.ok(!help.open);
+  assert.equal(limit.hidden, false);
+  assert.equal(except.hidden, true);
+
+  help.open = true;
+  select("except");
+  assert.equal(help.open, true);
+  assert.equal(limit.hidden, true);
+  assert.equal(except.hidden, false);
+  for (const universal of ["allow", "block"]) {
+    select(universal);
+    assert.equal(help.hidden, true);
+    assert.equal(help.open, false);
+    assert.equal(limit.hidden, true);
+    assert.equal(except.hidden, true);
+    select("limit");
+    assert.equal(help.hidden, false);
+    assert.equal(help.open, false);
+    help.open = true;
+  }
+  assert.equal(ui.element("rule-sites").value, "saved-private.test");
+  ui.element("rule-editor").emit("cancel");
+  assert.equal(help.open, false);
+  ui.element("add-rule").emit("click");
+  assert.equal(help.hidden, true);
+  assert.equal(ui.posts().length, 0);
+});
+
 test("previews and tries the exact revised application rule, then confirms its own receipt", async () => {
   const state = { status: rulesStatus };
   const ui = await ruleBrowser({

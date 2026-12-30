@@ -124,6 +124,7 @@ button:disabled {
 }
 #activity summary,
 #containers > summary,
+#rule-sites-help > summary,
 #rules summary {
   cursor: pointer;
   font-weight: 650;
@@ -170,7 +171,8 @@ button:disabled {
 #rule-editor-message:empty {
   display: none;
 }
-#rules-trial-actions[hidden] {
+#rules-trial-actions[hidden],
+#rule-sites-help[hidden] {
   display: none;
 }
 .rule-details {
