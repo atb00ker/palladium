@@ -14,7 +14,7 @@
     "check:markdown": "markdownlint \"**/*.md\" \".claude/**/*.md\"",
     "check:markdown:fix": "markdownlint \"**/*.md\" \".claude/**/*.md\" --fix",
     "type-check": "pnpm -r --parallel type-check",
-    "test": "pnpm -r --if-present test",
+    "test": "node --test scripts/tests/firewall-web-activity.mjs && pnpm -r --if-present test",
     "boundaries": "node scripts/boundaries.mjs",
     "update": "pnpm up -r",
     "update-latest": "pnpm up -r --latest"
