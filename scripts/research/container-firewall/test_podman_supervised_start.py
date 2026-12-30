@@ -1,0 +1,69 @@
+"""Check supervised Podman fixture gates without a guest or root."""
+
+import json
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import podman_supervised_start as proof
+
+
+class SupervisedFixture(unittest.TestCase):
+    def test_requires_root_and_qemu_before_provisioning(self):
+        with patch.object(proof.os, "getuid", return_value=1000), patch.object(proof, "run") as run:
+            self.assertRaises(RuntimeError, proof.require_guest)
+            run.assert_not_called()
+        with patch.object(proof.os, "getuid", return_value=0), patch.object(
+            proof.os, "geteuid", return_value=0
+        ), patch.object(proof, "run", return_value="none") as run:
+            self.assertRaises(RuntimeError, proof.require_guest)
+            run.assert_called_once_with("systemd-detect-virt", "--vm")
+
+    def test_refuse_networked_guest_or_prior_records(self):
+        with patch.object(proof.os, "getuid", return_value=0), patch.object(
+            proof.os, "geteuid", return_value=0
+        ), patch.object(proof, "run", return_value="qemu"), patch.object(
+            proof, "private"
+        ), patch.object(Path, "iterdir", return_value=[]), patch.object(
+            proof.os, "listdir", return_value=["lo", "eth0"]
+        ) as devices, patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=0o40700, st_uid=0)):
+            self.assertRaisesRegex(RuntimeError, "loopback", proof.require_guest)
+            devices.return_value = ["lo"]
+            with patch.object(proof.os.path, "lexists", return_value=True):
+                self.assertRaisesRegex(RuntimeError, "existing records", proof.require_guest)
+
+    def test_no_provisioning_if_gate_fails(self):
+        with patch("sys.argv", ["fixture", "--disposable-guest"]), patch.object(
+            proof, "require_guest", side_effect=RuntimeError("refused")
+        ), patch.object(proof, "prepare") as prepare:
+            self.assertRaises(RuntimeError, proof.main)
+            prepare.assert_not_called()
+
+    def test_service_exit_without_result_is_not_success(self):
+        status = "MainPID=0\nExecMainPID=19\nExecMainStatus=0\nSubState=exited\nResult=success"
+        with patch.object(proof, "run", return_value=status) as run, patch.object(
+            Path, "is_file", return_value=False
+        ) as result:
+            self.assertRaises(RuntimeError, proof.wait_result, "unit", Path("result"))
+            result.return_value = True
+            self.assertEqual(proof.wait_result("unit", Path("result")), 19)
+            run.return_value = status.replace("ExecMainStatus=0", "ExecMainStatus=1")
+            self.assertRaises(RuntimeError, proof.wait_result, "unit", Path("result"))
+
+    def test_live_child_needs_exact_effective_egress(self):
+        record = [{"Id": "id", "State": {"Pid": 55, "Running": True}}]
+        child = "/sys/fs/cgroup/parent/libpod-id.scope/container"
+        args = ("id", "parent", {"process": [55, 42, 42]}, 91)
+        with patch.object(proof, "podman", return_value=json.dumps(record)), patch.object(
+            Path, "stat", return_value=SimpleNamespace(st_ino=42)
+        ), patch.object(Path, "read_text", return_value="0::/parent/libpod-id.scope/container\n"), patch.object(
+            proof, "run"
+        ) as run:
+            for ids in ([], [90], [91, 92], [91]):
+                run.return_value = json.dumps([{"attach_type": proof.EGRESS, "id": n} for n in ids])
+                if ids == [91]:
+                    proof.verify_child(*args)
+                    run.assert_called_with("bpftool", "-j", "cgroup", "show", child, "effective")
+                else:
+                    self.assertRaises(RuntimeError, proof.verify_child, *args)

@@ -1,6 +1,6 @@
 # Reproduce the container egress experiment
 
-Read [ADR 002](../../../docs/adr/002-container-enforcement.md) for the scope, packet paths and results. The traffic experiments use fixed destinations. Use a separate disposable guest for the Docker guard recovery test.
+Read [ADR 002](../../../docs/adr/002-container-enforcement.md) for the scope, packet paths and results. The traffic experiments use fixed destinations. Use separate disposable guests for Docker guard recovery and the supervised Podman start.
 
 ## Guest
 
@@ -166,6 +166,44 @@ runtime and bridge fields. Large inspection fields are fingerprinted in
 root-only fixture state. The state also records resource identities for
 cleanup. The comparison measures stability and replacement drift so a future
 restore design can evaluate these fields.
+
+## Verify One Supervised Podman Start
+
+This is an opt-in, one-shot experiment for the
+[supervised first start](../../../docs/rootful-launch.md#supervise-a-first-podman-start).
+Use a new Debian 13 QEMU guest with no NIC (`-nic none`), only loopback, and
+exclusive control of all starts. Skip the traffic trials. Stage this directory,
+the pinned image from the [guest instructions](#guest) in rootful Podman's
+local store, Podman 5.4.2 with Netavark, overlay, conmon, crun, systemd cgroups,
+bpftool, cgroup v2 and mounted bpffs. Install the matching
+[guard object](../../../docs/container-guard.md#reproduce-the-isolated-test),
+rootful runtime and inventory binaries at `/usr/lib/palladium/egress.o`,
+`/usr/lib/palladium/palladium-rootful` and `/usr/bin/palladium-inventory`.
+
+Require a root-owned `/etc/palladium` writable only by root. Start with no
+inventory, restore directory, storage anchor, containers, staging files or
+pins. From a root shell in the copied directory, opt in explicitly.
+
+```sh
+systemctl start podman.socket
+mkdir -m 700 /root/pd138-podman-proof
+python3 -B podman_supervised_start.py --disposable-guest
+```
+
+The fixture provisions test approvals for one new sleeping subject. It requires
+ordinary arming and direct supervisor calls to fail, then starts the dedicated
+system service once. It checks the main process exit, the persistent attempt,
+both phase receipts and the supervisor result. The supervisor verifies the
+parent guard. The fixture independently checks the live init's PID, proc inode
+and cgroup against the receipt and uses `bpftool` to verify that the child's
+only effective egress program matches the original pin. Repeated direct
+requests and guard installation must fail without changing the attempt or
+result. This test does not restart the controller or measure packet delivery.
+
+Require the final `PASS`. Discard the guest after either outcome. The test
+leaves the service, container, bridge, approvals, guard and attempt in place.
+Never reuse or repair the fixture records. To check the fixture logic offline,
+run `python3 -B -m unittest test_podman_supervised_start` without privileges.
 
 ## Recover an Empty Docker Guard After Reboot
 

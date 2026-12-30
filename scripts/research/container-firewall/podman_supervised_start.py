@@ -1,0 +1,202 @@
+"""Exercise one explicitly enrolled first start in a fresh, offline QEMU guest."""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+from docker_guard_recovery import (
+    ADAPTER, CONFIG, INVENTORY, PINS, RESTORE, STAGED, check, digest, private, run, save,
+)
+from measure import IMAGE
+
+LAB = Path("/root/pd138-podman-proof")
+ANCHOR = Path("/var/lib/containers/storage/.palladium")
+SOCKET = Path("/run/podman/podman.sock")
+CGROUP = Path("/sys/fs/cgroup")
+INSTANCE = "proof-supervised-podman"
+EGRESS = "cgroup_inet_egress"
+
+
+def podman(*args):
+    return run("/usr/bin/podman", "--remote=false", *args)
+
+
+def require_guest():
+    check(os.getuid() == os.geteuid() == 0, "Use a root shell in the disposable guest")
+    check(run("systemd-detect-virt", "--vm") == "qemu", "Expected a disposable QEMU guest")
+    private(LAB, directory=True)
+    check(not any(LAB.iterdir()) and os.listdir("/sys/class/net") == ["lo"],
+          "Require an empty opt-in directory and only loopback")
+    for path in (CONFIG.parent, ANCHOR.parent):
+        entry = path.lstat()
+        check(stat.S_ISDIR(entry.st_mode) and entry.st_uid == 0 and not entry.st_mode & 0o022,
+              "Unsafe configuration or graph root")
+    check(not any(os.path.lexists(path) for path in (CONFIG, RESTORE, ANCHOR)),
+          "Expected a fresh guest without existing records")
+    for path in (STAGED, PINS):
+        if os.path.lexists(path):
+            private(path, directory=True)
+            check(not any(path.iterdir()), "Expected unused boot-local directories")
+    for name in (ADAPTER, INVENTORY, "/usr/lib/palladium/egress.o", "/usr/sbin/bpftool"):
+        entry = Path(name).lstat()
+        check(stat.S_ISREG(entry.st_mode) and entry.st_uid == 0 and not entry.st_mode & 0o022,
+              "Unsafe or missing fixture binary or object")
+    check(run("stat", "-f", "-c", "%t", "/sys/fs/bpf") == "cafe4a11", "Mount bpffs first")
+    check(run("stat", "-f", "-c", "%t", str(CGROUP)) == "63677270", "Expected cgroup v2")
+    sock = SOCKET.lstat()
+    check(stat.S_ISSOCK(sock.st_mode) and sock.st_uid == 0 and not sock.st_mode & 2,
+          "Expected a local rootful Podman socket")
+    options = ("ps", "--all", "--quiet", "--no-trunc")
+    check(not podman(*options) and not run("/usr/bin/podman", "--remote", "--url",
+          f"unix://{SOCKET}", *options), "Expected an unused Podman engine")
+    info = json.loads(podman("info", "--format=json"))
+    check(info["version"]["Version"] == "5.4.2" and info["store"]["graphRoot"] == str(ANCHOR.parent)
+          and info["store"]["graphDriverName"] == "overlay" and info["host"]["networkBackend"] == "netavark"
+          and info["host"]["cgroupManager"] == "systemd", "Unexpected Podman setup")
+    podman("image", "exists", IMAGE)
+
+
+def prepare(nonce, parent):
+    for directory in (STAGED, PINS):
+        directory.mkdir(mode=0o700, exist_ok=True)
+    RESTORE.mkdir(mode=0o700)
+    ANCHOR.mkdir(mode=0o700)
+    save(ANCHOR / "store-id", secrets.token_bytes(32))
+    name = f"pd138-supervised-{nonce[:12]}"
+    run("systemctl", "start", parent)
+    podman("network", "create", "--driver=bridge", "--ipv6", name)
+    subject = podman(
+        "create", "--pull=never", f"--runtime={ADAPTER}", f"--network={name}", f"--name={name}",
+        "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no",
+        f"--cgroup-parent={parent}", "--cgroups=no-conmon", IMAGE, "/bin/sleep", "140",
+    )
+    check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Podman ID")
+    save(CONFIG, {"version": 1, "instances": [{"id": INSTANCE, "owner_uid": 0, "runtime": "podman",
+          "socket": str(SOCKET), "bindings": [{"deployment": name, "container_id": subject}]}]})
+    rows = json.loads(run(INVENTORY))["workloads"]
+    target, = [row["target"] for row in rows if row["instance"] == INSTANCE
+               and row["display_name"] == name and row["reason"] == "container_stopped"]
+    run(INVENTORY, "--verify-rootful-stopped-binding", "podman", INSTANCE, target["id"], subject)
+    # This fixture provisions approvals only for its own newly created test subject.
+    assignment = RESTORE / f"{subject}.assignment"
+    save(assignment, {"engine": "podman", "instance": INSTANCE, "container_id": subject,
+                      "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(nonce)),
+                      "network": name, "generation": 1, "rule": {"mode": "block", "sites": []}})
+    save(RESTORE / f"{subject}.lock", b"")
+    snapshot = run(ADAPTER, "podman-snapshot", subject)
+    save(RESTORE / f"{subject}.podman", snapshot.encode() + b"\n")
+    save(STAGED / f"{subject}.json", assignment.read_bytes())
+    return subject
+
+
+def pinned(parent, nonce):
+    hook, = json.loads(run("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
+    pin, = [item for item in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
+    program = json.loads(run("bpftool", "-j", "prog", "show", "pinned", str(pin)))
+    check(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi"
+          and hook["id"] == program["id"] and program["name"] == "pd_egress",
+          "Unexpected parent attachment or pinned program")
+    return program["id"]
+
+
+def wait_result(unit, path):
+    deadline = time.monotonic() + 150
+    while time.monotonic() < deadline:
+        status = dict(line.split("=", 1) for line in run(
+            "systemctl", "show", unit, "--property=MainPID,ExecMainPID,ExecMainStatus,SubState,Result"
+        ).splitlines())
+        if status["MainPID"] == "0" and status["ExecMainPID"] != "0":
+            check(status["Result"] == "success" and status["SubState"] == "exited"
+                  and status["ExecMainStatus"] == "0" and path.is_file(), "Missing verified completion")
+            return int(status["ExecMainPID"])
+        time.sleep(0.5)
+    raise RuntimeError("No supervisor result before deadline")
+
+
+def verify_records(subject, boot, owner, attempt, result):
+    private(attempt)
+    private(result)
+    record = json.loads(attempt.read_bytes())
+    receipt = json.loads(result.read_bytes())
+    client = receipt["client"]
+    check(record["version"] == 1 and record["boot"] == boot and record["id"] == subject
+          and record["instance"] == INSTANCE and record["controller"]["owner"]["pid"] == owner
+          and client["marker"] == [attempt.stat().st_dev, attempt.stat().st_ino]
+          and bytes(client["digest"]).hex() == digest(attempt), "Unrelated launch result")
+    for phase in ("client", "create", "created", "start", "started"):
+        path = STAGED / f"{subject}.podman-{phase}"
+        private(path)
+        expected = client if phase in ("client", "create") else receipt
+        check(json.loads(path.read_bytes()) == expected, "Unexpected phase record")
+    check(not os.path.lexists(STAGED / f"{subject}.podman-delete"), "Unexpected cleanup")
+    return receipt
+
+
+def verify_child(subject, parent, receipt, program):
+    child = CGROUP / parent / f"libpod-{subject}.scope/container"
+    record, = json.loads(podman("inspect", "--type=container", subject))
+    state = record["State"]
+    pid = state["Pid"]
+    proc = Path(f"/proc/{pid}")
+    check(record["Id"] == subject and state["Running"] is True and pid > 1
+          and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
+          "Unexpected running init")
+    expected = f"0::/{child.relative_to(CGROUP)}\n"
+    check((proc / "cgroup").read_text() == expected, "Incorrect init cgroup")
+    effective = json.loads(run("bpftool", "-j", "cgroup", "show", str(child), "effective"))
+    check([entry["id"] for entry in effective if entry["attach_type"] == EGRESS] == [program],
+          "Unexpected effective egress on the live init")
+    check((proc / "cgroup").read_text() == expected
+          and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
+          "Init placement changed during observation")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--disposable-guest", action="store_true", required=True)
+    parser.parse_args()
+    require_guest()
+    os.umask(0o077)
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    nonce = secrets.token_hex(16)
+    parent = f"palladium{nonce}.slice"
+    subject = prepare(nonce, parent)
+    attempt = RESTORE / f"{subject}.attempt"
+    result = RESTORE / f"{subject}.podman-result"
+    run(ADAPTER, "podman-install-guard", boot, subject)
+    program = pinned(parent, nonce)
+    run(ADAPTER, "arm", subject, refused=True)
+    run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
+    check(not os.path.lexists(attempt) and not os.path.lexists(result)
+          and set(STAGED.iterdir()) == {STAGED / f"{subject}.json"}
+          and "populated 0" in (CGROUP / parent / "cgroup.events").read_text().splitlines(),
+          "Direct request changed the stopped fixture")
+    unit = f"palladium-podman-{subject}.service"
+    run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
+        "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
+    owner = wait_result(unit, result)
+    receipt = verify_records(subject, boot, owner, attempt, result)
+    original = (digest(attempt), digest(result))
+    run(ADAPTER, "arm", subject, refused=True)
+    run(ADAPTER, "podman-install-guard", boot, subject, refused=True)
+    run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
+    check(original == (digest(attempt), digest(result)) and pinned(parent, nonce) == program,
+          "Duplicate requests changed the records or guard")
+    verify_records(subject, boot, owner, attempt, result)
+    verify_child(subject, parent, receipt, program)
+    print("PASS supervised Podman first start, matching receipts, effective child guard and direct refusals")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        raise SystemExit("Podman fixture prerequisites or evidence unavailable") from None
