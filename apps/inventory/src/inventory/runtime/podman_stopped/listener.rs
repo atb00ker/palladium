@@ -104,18 +104,23 @@ impl Listener {
     }
 
     pub(super) fn verify_peer(&self, peer: UCred) -> io::Result<()> {
-        if (peer.uid(), peer.gid(), peer.pid()) != (self.uid, self.gid, Some(self.pid)) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        verify_credentials(peer, self.uid, self.gid, self.pid)?;
         self.check()
     }
 
     pub(super) fn verify_socket(&self, path: &Path, expected: SocketIdentity) -> io::Result<()> {
+        if socket_identity(&self.visible(path)?.metadata()?) != expected {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.check()
+    }
+
+    pub(super) fn visible(&self, path: &Path) -> io::Result<File> {
         self.check()?;
         let relative = path
             .strip_prefix("/")
             .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let socket: File = openat2(
+        let file = openat2(
             &self.root,
             relative,
             OFlags::PATH | OFlags::CLOEXEC,
@@ -123,9 +128,29 @@ impl Listener {
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
         )?
         .into();
-        if socket_identity(&socket.metadata()?) != expected {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        self.check()
+        Ok(file)
     }
+}
+
+fn verify_credentials(peer: UCred, uid: u32, gid: u32, pid: i32) -> io::Result<()> {
+    if (peer.uid(), peer.gid(), peer.pid()) != (uid, gid, Some(pid)) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn require_all_three_listener_credentials() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (stream, _other) = tokio::net::UnixStream::pair().unwrap();
+    let peer = stream.peer_cred().unwrap();
+    let (uid, gid, pid) = (peer.uid(), peer.gid(), peer.pid().unwrap());
+    assert!(verify_credentials(peer, uid, gid, pid).is_ok());
+    assert!(verify_credentials(peer, uid ^ 1, gid, pid).is_err());
+    assert!(verify_credentials(peer, uid, gid ^ 1, pid).is_err());
+    assert!(verify_credentials(peer, uid, gid, pid ^ 1).is_err());
 }

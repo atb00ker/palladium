@@ -403,6 +403,8 @@ async fn inspect(watch: bool) -> io::Result<()> {
 
 pub(crate) enum Mode<'a> {
     InhibitedDocker,
+    #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
+    VerifyPodmanProfile,
     Once,
     Watch,
     Stream,
@@ -429,6 +431,8 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         .map_err(|_| "Cannot initialize inventory.")?;
     let result = match mode {
         Mode::Once => runtime.block_on(inspect(false)),
+        #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
+        Mode::VerifyPodmanProfile => runtime.block_on(runtime::podman_stopped::profile::verify()),
         Mode::InhibitedDocker => runtime.block_on(runtime::inhibited_docker::verify()),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run(Inventory::default())),

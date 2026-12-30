@@ -264,6 +264,19 @@ The test issued no OCI create or start and installed no guard or broker.
 The request records what the host asked Podman to create. Enrollment still
 needs durable inhibition, a protected inventory binding and guard checks.
 
+### Check the Stopped Podman Research Build
+
+The ordinary inventory build rejects `--verify-rootless-podman-profile`.
+Only a debug build with the research feature can select this status check.
+It compares the protected binding and pinned listener with the measured
+Linux amd64 fixture, including its label and `/bin/true` command.
+A match grants no permission to start a workload.
+
+```sh
+cargo test --locked --offline -p palladium-inventory stopped_profile_mode
+cargo test --locked --offline -p palladium-inventory --features research-podman-stopped-profile podman_stopped
+```
+
 ### Test watcher reads during a fixture pause
 
 On Linux with local Unix socket support, run this test from the repository root.

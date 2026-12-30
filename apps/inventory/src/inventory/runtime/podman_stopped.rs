@@ -1,6 +1,8 @@
 //! An operator diagnostic for one pinned Podman 5.4.2 service.
 
 mod listener;
+#[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
+pub(in crate::inventory) mod profile;
 #[cfg(test)]
 mod tests;
 
@@ -28,18 +30,23 @@ pub(crate) struct PodmanStopped<'a> {
     pub pid: i32,
 }
 
+fn host_root() -> io::Result<()> {
+    use rustix::process::{geteuid, getuid};
+
+    if !getuid().is_root()
+        || !geteuid().is_root()
+        || !fs::read_to_string("/proc/self/uid_map")?
+            .split_whitespace()
+            .eq(["0", "0", "4294967295"])
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 impl PodmanStopped<'_> {
     pub(crate) async fn diagnose(&self) -> io::Result<()> {
-        use rustix::process::{geteuid, getuid};
-
-        if !getuid().is_root()
-            || !geteuid().is_root()
-            || !fs::read_to_string("/proc/self/uid_map")?
-                .split_whitespace()
-                .eq(["0", "0", "4294967295"])
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        host_root()?;
         let binding = &self.binding;
         let configured = || binding.select(Config::read(Path::new(CONFIG))?);
         let approved = configured()?;
