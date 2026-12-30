@@ -28,6 +28,7 @@ let ruleAction = null;
 let ruleReceipt = null;
 let containersLoad = null;
 let containersExpiry = null;
+let containersStatusStamp = null;
 let activityAccess = null;
 let activity = null;
 let activityAction = null;
@@ -92,6 +93,7 @@ function resetReadAccess() {
   rulesPanel.hidden = true;
   containersPanel.open = false;
   containersPanel.hidden = true;
+  containersStatusStamp = null;
   stopContainerRead();
   activityAccess = null;
   resetActivityActions();
@@ -227,15 +229,14 @@ function projectContainer(row) {
   return { id, name, runtime, instance, owner, status, description };
 }
 
-function projectContainers(snapshot, capabilities) {
+function projectContainers(snapshot, capabilities, stamp) {
   const revision = snapshot?.inventory_revision;
-  const stamp = rulesStamp(snapshot);
   if (
     typeof revision !== "string" ||
     revision.length !== 101 ||
     !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/u.test(revision) ||
     revision !== capabilities.revisions?.inventory_revision ||
-    !stamp ||
+    stamp !== rulesStamp(snapshot) ||
     stamp !== rulesStamp(capabilities.revisions) ||
     !Array.isArray(capabilities.workload_kinds) ||
     !capabilities.workload_kinds.includes("container") ||
@@ -264,10 +265,18 @@ function clearContainers(message = "") {
   byId("containers-message").textContent = message;
 }
 
-function stopContainerRead() {
+function stopContainerRead(message) {
   clearTimeout(containersLoad?.timer);
   containersLoad?.controller.abort();
-  clearContainers();
+  clearContainers(message);
+}
+
+function updateContainerStatus(status) {
+  const stamp = rulesStamp(status);
+  if (stamp === containersStatusStamp) return;
+  containersStatusStamp = stamp;
+  if (containersOpen())
+    stopContainerRead(stamp ? "Loading container inventory…" : containersUnavailable);
 }
 
 function renderContainers(containers, remaining) {
@@ -300,7 +309,8 @@ function renderContainers(containers, remaining) {
 
 async function refreshContainers() {
   // An aborted request occupies the slot until it settles, including across hide and reopen.
-  if (!session || !containersOpen() || containersLoad) return;
+  const stamp = containersStatusStamp;
+  if (!session || !stamp || !containersOpen() || containersLoad) return;
   const current = session;
   const controller = new AbortController();
   const { signal } = controller;
@@ -328,7 +338,10 @@ async function refreshContainers() {
       view(null, sessionEnded);
       return;
     }
-    renderContainers(projectContainers(snapshot, capabilities), deadline - performance.now());
+    renderContainers(
+      projectContainers(snapshot, capabilities, stamp),
+      deadline - performance.now()
+    );
   } catch (error) {
     if (!active()) return;
     if (connectionEnded(error)) view(null, sessionEnded);
@@ -336,6 +349,7 @@ async function refreshContainers() {
   } finally {
     clearTimeout(timer);
     containersLoad = null;
+    if (containersStatusStamp !== stamp) void refreshContainers();
   }
 }
 
@@ -1842,6 +1856,7 @@ if (authChannel) authChannel.onmessage = () => view(null, sessionEnded);
 function showStatusError(error) {
   if (error.message === "stale_revision") {
     if (rulesOpen()) clearRules("Rules changed. Retrying…");
+    updateContainerStatus(null);
     byId("status").textContent = "Checking Firewall";
     byId("message").textContent = "Firewall state changed. Refresh to try again.";
     return;
@@ -1881,6 +1896,7 @@ async function refresh(manual = false) {
     const statusText = status.enforcing ? "Firewall On" : "Enforcement Unavailable";
     byId("status").textContent = status.on ? statusText : "Firewall Off";
     byId("message").textContent = "";
+    updateContainerStatus(status);
     void findReadAccess(current);
     pollActivity();
     void refreshContainers();
