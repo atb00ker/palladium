@@ -275,8 +275,8 @@ function updateContainerStatus(status) {
   const stamp = rulesStamp(status);
   if (stamp === containersStatusStamp) return;
   containersStatusStamp = stamp;
-  if (containersOpen())
-    stopContainerRead(stamp ? "Loading container inventory…" : containersUnavailable);
+  const message = stamp ? "Loading container inventory…" : containersUnavailable;
+  stopContainerRead(containersOpen() ? message : "");
 }
 
 function renderContainers(containers, remaining) {
@@ -1246,6 +1246,7 @@ function updateRuleButtons() {
 function reconcileRules(message) {
   refreshing?.abort();
   refreshing = null;
+  updateContainerStatus(null);
   clearRules("Checking application rules…");
   byId("rule-notice").textContent = message;
   byId("rules-summary").focus();
@@ -1283,6 +1284,7 @@ async function runRuleAction(op, fields, allows, accept) {
     }
     const status = await request("firewall/status", undefined, undefined, true, controller.signal);
     if (!active()) return;
+    if (rulesStamp(status) !== containersStatusStamp) updateContainerStatus(null);
     if (!allows(status)) {
       reconcileRules("The firewall changed. Review the current rules before trying again.");
       return;
