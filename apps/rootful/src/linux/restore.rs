@@ -1,5 +1,6 @@
 mod inventory;
 pub(super) mod lease;
+pub(super) mod podman;
 mod record;
 mod start;
 pub(super) mod status;
@@ -170,6 +171,15 @@ impl IntentStore {
             return Err(Error::Pending);
         }
         Ok(store)
+    }
+
+    fn existing(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
+        let lock = directory.private(&format!("{id}.lock"), OFlags::RDONLY)?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Error::Pending,
+            std::fs::TryLockError::Error(_) => Error::Restore,
+        })?;
+        Self::from_locked(directory, id, lock)
     }
 
     fn from_locked(directory: RestoreDirectory, id: &str, lock: File) -> Result<Self, Error> {

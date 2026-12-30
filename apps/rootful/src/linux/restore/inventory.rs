@@ -20,8 +20,7 @@ impl Plan {
     }
 
     fn inventory_command(&self) -> Result<Command, Error> {
-        if self.engine != Engine::Docker
-            || self.target.kind != WorkloadKind::Container
+        if self.target.kind != WorkloadKind::Container
             || !full_id(&self.target.id)
             || !full_id(&self.container_id)
         {
@@ -34,7 +33,10 @@ impl Plan {
                 "15",
                 "/usr/bin/palladium-inventory",
                 "--verify-rootful-stopped-binding",
-                "docker",
+                match self.engine {
+                    Engine::Docker => "docker",
+                    Engine::Podman => "podman",
+                },
                 self.instance()?,
                 &self.target.id,
                 &self.container_id,
@@ -82,6 +84,24 @@ mod tests {
             plan.instance = instance;
             assert!(plan.inventory_command().is_err());
         }
-        assert!(fixture(Engine::Podman).inventory_command().is_err());
+    }
+
+    #[test]
+    fn checks_exact_rootful_podman_binding() {
+        let mut plan = fixture(Engine::Podman);
+        plan.instance = Some("podman-main".into());
+        let command = plan.inventory_command().unwrap();
+        assert!(command.get_args().eq([
+            "--kill-after=1",
+            "15",
+            "/usr/bin/palladium-inventory",
+            "--verify-rootful-stopped-binding",
+            "podman",
+            "podman-main",
+            &plan.target.id,
+            &plan.container_id
+        ]));
+        plan.instance = None;
+        assert!(plan.inventory_command().is_err());
     }
 }

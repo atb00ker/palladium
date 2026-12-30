@@ -33,7 +33,7 @@ fn valid_boot(boot: &str) -> bool {
         })
 }
 
-fn boot_id() -> Result<String, Error> {
+pub(super) fn boot_id() -> Result<String, Error> {
     let source = store::open("/proc/sys/kernel/random/boot_id", OFlags::RDONLY)?;
     let bytes = store::read(&source, 37)?;
     let boot = std::str::from_utf8(&bytes)
