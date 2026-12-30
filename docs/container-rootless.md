@@ -273,6 +273,37 @@ The trusted supervisor must keep membership stable during admission.
 [podman-netns]: https://github.com/podman-container-tools/podman/blob/v5.4.2/vendor/github.com/containers/common/pkg/netns/netns_linux.go#L223-L257
 [go-thread-exit]: https://github.com/golang/go/blob/go1.24.4/src/runtime/proc.go#L1901-L1923
 
+### Namespace Construction Probe
+
+Build the ignored probe with `cargo test --locked -p palladium-rootless --no-run`.
+Copy the printed test executable to a disposable Debian QEMU guest with
+Podman and util-linux `lsns` that supports the `ONS` column. In the
+ordinary fixture owner's terminal, start a keeper and record its printed
+host PID. Keep that terminal open until the probe exits.
+
+```sh
+podman unshare unshare --mount --propagation private -- \
+  /usr/bin/sh -c 'printf "%s\n" "$$"; exec /usr/bin/cat'
+```
+
+As guest root, create `/run/palladium-rootless` with owner root and mode
+`0755` if it is absent. Create the root-owned regular file
+`/run/palladium-rootless/netns-diagnostic.json` with mode `0600`. Write a
+JSON object with the owner's numeric host `uid` and `gid` and the printed
+`keeper` PID. After running the copied test executable, remove the opt-in
+file and close the keeper's terminal.
+
+```sh
+./palladium-rootless-test --ignored --nocapture --exact \
+  linux::netns_probe::namespace_by_construction
+```
+
+The probe checks the creator's mapped credentials, host mount and cgroup
+placement and namespace membership. It compares the namespace owner
+reported by `lsns` to the pinned keeper user namespace, reaps the creator
+and verifies the retained network FD still names an empty namespace. This
+is a controlled construction test. It confers no admission authority.
+
 ## Two Docker Owners
 
 Use the same disposable QEMU guest before the single-owner or Podman fixture

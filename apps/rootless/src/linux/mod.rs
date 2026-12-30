@@ -1,6 +1,8 @@
 mod broker;
 mod incarnation;
 mod isolation;
+#[cfg(test)]
+mod netns_probe;
 mod peer;
 mod protocol;
 mod runtime;
