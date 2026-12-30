@@ -1,12 +1,11 @@
 //! A snapshot for administrators. No status authorizes a retry.
-use std::fs::File;
 use std::io::{self, Write};
 
 use rustix::fs::OFlags;
 
 use crate::linux::Error;
-use crate::linux::restore::record::{MAX_RECORD, Record};
-use crate::linux::restore::{IntentStore, endpoint, lease, require_no_tickets};
+use crate::linux::restore::record::Pending;
+use crate::linux::restore::{IntentStore, endpoint, require_no_tickets};
 use crate::linux::store::{self, RestoreDirectory};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,43 +58,6 @@ impl Status {
                 "quiescence_unproven The stopped subject, seal and empty guard match. An outstanding Docker start cannot be excluded."
             }
         }
-    }
-}
-
-struct Pending {
-    store: IntentStore,
-    file: File,
-    bytes: Vec<u8>,
-    record: Option<Record>,
-}
-
-impl Pending {
-    fn read(directory: RestoreDirectory, id: &str) -> Result<Option<Self>, Error> {
-        let marker = lease::marker(id);
-        if directory.absent(&marker)? {
-            return Ok(None);
-        }
-        let store = IntentStore::existing(directory, id)?;
-        // Never take the attempt lock. The callback checks that lock for liveness.
-        let file = store.completed(&marker)?;
-        let bytes = store::read(&file, MAX_RECORD)?;
-        // Nonce-only records are observable but can never prove a boot or an approval.
-        let record = if bytes.len() == 32 {
-            None
-        } else {
-            Some(Record::parse(id, &bytes)?)
-        };
-        Ok(Some(Self {
-            store,
-            file,
-            bytes,
-            record,
-        }))
-    }
-
-    fn recheck(&self, id: &str) -> Result<(), Error> {
-        self.store
-            .recheck(&lease::marker(id), &self.file, MAX_RECORD, &self.bytes)
     }
 }
 
@@ -207,8 +169,9 @@ pub(crate) fn report(id: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::restore::record::Record;
     use crate::linux::restore::tests::TestDirectory;
-    use crate::linux::restore::{Intent, Seal};
+    use crate::linux::restore::{Intent, Seal, lease};
     use crate::linux::{Engine, fixture};
     use std::fs;
     use std::os::unix::fs::symlink;

@@ -6,10 +6,11 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::linux::restore::{Intent, Seal, VERSION, inventory};
+use crate::linux::restore::{Intent, IntentStore, Seal, VERSION, inventory, lease};
+use crate::linux::store::RestoreDirectory;
 use crate::linux::{Engine, Error, Plan, full_id, store};
 
-pub(super) const MAX_RECORD: u64 = 4096;
+const MAX_RECORD: u64 = 4096;
 const RECORD_VERSION: u32 = 1;
 
 #[derive(Deserialize, Serialize)]
@@ -102,6 +103,54 @@ impl Record {
             return Err(Error::Approval);
         }
         Ok(record)
+    }
+}
+
+pub(super) struct Pending {
+    pub(super) store: IntentStore,
+    file: File,
+    bytes: Vec<u8>,
+    pub(super) record: Option<Record>,
+}
+
+impl Pending {
+    pub(super) fn read(directory: RestoreDirectory, id: &str) -> Result<Option<Self>, Error> {
+        let marker = lease::marker(id);
+        if directory.absent(&marker)? {
+            return Ok(None);
+        }
+        let store = IntentStore::existing(directory, id)?;
+        // Never take the attempt lock. The callback checks that lock for liveness.
+        let file = store.completed(&marker)?;
+        let bytes = store::read(&file, MAX_RECORD)?;
+        // Nonce-only records are observable but can never prove a boot or an approval.
+        let record = if bytes.len() == 32 {
+            None
+        } else {
+            Some(Record::parse(id, &bytes)?)
+        };
+        Ok(Some(Self {
+            store,
+            file,
+            bytes,
+            record,
+        }))
+    }
+
+    pub(super) fn prior(&self, boot: &str) -> Result<&Record, Error> {
+        let record = self.record.as_ref().ok_or(Error::Pending)?;
+        if boot_id()? != boot
+            || record.boot_id == boot
+            || serde_json::to_vec(record).map_err(|_| Error::Restore)? != self.bytes
+        {
+            return Err(Error::Pending);
+        }
+        Ok(record)
+    }
+
+    pub(super) fn recheck(&self, id: &str) -> Result<(), Error> {
+        self.store
+            .recheck(&lease::marker(id), &self.file, MAX_RECORD, &self.bytes)
     }
 }
 

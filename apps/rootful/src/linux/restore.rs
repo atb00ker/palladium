@@ -2,6 +2,8 @@ mod inventory;
 pub(super) mod lease;
 pub(super) mod podman;
 mod record;
+pub(super) mod recovery;
+mod staged;
 mod start;
 pub(super) mod status;
 
@@ -221,19 +223,25 @@ impl IntentStore {
     }
 
     fn check_seal(&self, plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Seal, Error> {
-        let file = self.completed(&self.seal)?;
-        let bytes = store::read(&file, MAX_INTENT)?;
-        let expected: Intent = serde_json::from_slice(&bytes).map_err(|_| Error::Restore)?;
-        if expected != Intent::new(plan, digest, expected.metadata)
-            || expected != Intent::current(plan, digest, socket)?
-        {
+        let seal = self.read_seal(plan, digest)?;
+        if seal.intent != Intent::current(plan, digest, socket)? {
             return Err(Error::Restore);
         }
-        self.recheck(&self.seal, &file, MAX_INTENT, &bytes)?;
+        seal.recheck(self)?;
+        Ok(seal)
+    }
+
+    fn read_seal(&self, plan: &Plan, digest: [u8; 32]) -> Result<Seal, Error> {
+        let file = self.completed(&self.seal)?;
+        let bytes = store::read(&file, MAX_INTENT)?;
+        let intent: Intent = serde_json::from_slice(&bytes).map_err(|_| Error::Restore)?;
+        if intent != Intent::new(plan, digest, intent.metadata) {
+            return Err(Error::Restore);
+        }
         Ok(Seal {
             file,
             bytes,
-            intent: expected,
+            intent,
         })
     }
 }
