@@ -25,9 +25,12 @@ use crate::state::{Enforcer, Shared};
 const EXE: &str = "/usr/local/libexec/palladium-firewalld-pause-state-tests";
 const TEST: &str = "api::inventory::installed_pause::installed_offline_pause_state";
 const LIVE_TEST: &str = "api::inventory::installed_pause::installed_live_pause_state";
+const TRIAL_TEST: &str = "api::inventory::installed_pause::installed_trial_rollback";
 const DROP_IN: &str = "/run/systemd/system/palladium-firewalld.service.d/pause-state-fixture.conf";
 const LIVE_DROP_IN: &str =
     "/run/systemd/system/palladium-firewalld.service.d/pause-live-state-fixture.conf";
+const TRIAL_DROP_IN: &str =
+    "/run/systemd/system/palladium-firewalld.service.d/pause-trial-state-fixture.conf";
 const BOOT: &str = "/proc/sys/kernel/random/boot_id";
 const OPT_IN: &str = "/run/palladium-watch-pause/state";
 static BOOTSTRAP: OnceLock<Mutex<Option<Probe>>> = OnceLock::new();
@@ -36,6 +39,7 @@ static BOOTSTRAP: OnceLock<Mutex<Option<Probe>>> = OnceLock::new();
 enum Mode {
     Offline,
     Live,
+    Trial,
 }
 
 fn refused(detail: &'static str) -> io::Error {
@@ -80,6 +84,7 @@ fn preflight(mode: Mode, deadline: Instant) -> io::Result<()> {
             (TEST, DROP_IN)
         }
         Mode::Live => (LIVE_TEST, LIVE_DROP_IN),
+        Mode::Trial => (TRIAL_TEST, TRIAL_DROP_IN),
     };
     let devices = fs::read_dir("/sys/class/net")?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -193,7 +198,7 @@ impl Probe {
                 "installed fixture lease or boot changed during startup",
             ));
         }
-        if self.mode == Mode::Live {
+        if matches!(self.mode, Mode::Live | Mode::Trial) {
             return self.verify_live(shared);
         }
         let mut connection = Connection::connect(deadline)?;
@@ -302,6 +307,29 @@ fn installed_live_pause_state() {
     writeln!(
         stdout().lock(),
         "PASS installed State accepted the live binding and invalidated it in the fresh offline view on the same worker"
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires a fresh installed firewalld research fixture and live stock Podman in a no-NIC QEMU guest"]
+fn installed_trial_rollback() {
+    let options = crate::daemon::Options::default();
+    let rules = options.firewall.rules;
+    let unused = || {
+        for path in [&rules, &rules.with_extension("good"), &options.socket] {
+            assert!(
+                fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            );
+        }
+    };
+    unused();
+    installed_probe(Mode::Trial);
+    unused();
+    writeln!(
+        stdout().lock(),
+        "PASS installed State rolled back the live container trial before its deadline on the same worker"
     )
     .unwrap();
 }

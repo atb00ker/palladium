@@ -512,6 +512,14 @@ impl<E: Enforcer> State<E> {
         self.pending.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_trial_deadline(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .filter(|pending| !pending.recovering)
+            .map(|pending| pending.deadline)
+    }
+
     fn rollback(&mut self) -> Result<(), String> {
         let Some(mut pending) = self.pending.take() else {
             return Ok(());

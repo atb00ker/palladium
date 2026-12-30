@@ -1,4 +1,6 @@
-//! Installed live handoff. State locks are held only while inspecting or installing a view.
+//! Installed live handoff. Release State before each exchange with the worker.
+mod trial;
+
 use std::fs;
 use std::io;
 use std::sync::Arc;
@@ -7,8 +9,11 @@ use std::time::Instant;
 use palladium_firewall::contract::v2::ErrorCode;
 use serde::{Deserialize, Serialize};
 
+use crate::api::inventory::installed_pause::live::trial::Trial;
 use crate::api::inventory::installed_pause::peer::Connection;
-use crate::api::inventory::installed_pause::{BOOT, Probe, invalid, refused, remaining, token};
+use crate::api::inventory::installed_pause::{
+    BOOT, Mode, Probe, invalid, refused, remaining, token,
+};
 use crate::api::inventory::tests::pause::wire::{Request, SourceSet};
 use crate::api::inventory::{
     Binding, Coverage, Endpoint, Frame, Inventory, Reason, Runtime, Stream, View, WATCH_DEADLINE,
@@ -117,6 +122,12 @@ impl Probe {
             nonce: token(&new_token()?)?,
         };
         let mut exchange = LiveExchange::install(shared, &request, frame, deadline)?;
+        if self.mode == Mode::Trial {
+            recheck(&connection)?;
+            exchange.stage(shared)?;
+            recheck(&connection)?;
+            self.lease.require_contention()?;
+        }
         release(&mut connection, &request, deadline)?;
         self.lease.acquire_after_release(deadline)?;
         recheck(&connection)?;
@@ -148,6 +159,7 @@ struct LiveExchange {
     stream: Stream,
     baseline: View,
     binding: Binding,
+    trial: Option<Trial>,
     deadline: Instant,
 }
 
@@ -232,8 +244,25 @@ impl LiveExchange {
             stream,
             baseline,
             binding,
+            trial: None,
             deadline,
         })
+    }
+
+    fn stage<E: Enforcer>(&mut self, shared: &Shared<E>) -> io::Result<()> {
+        let mut state = shared
+            .try_lock()
+            .map_err(|_| refused("installed State is unavailable"))?;
+        remaining(self.deadline)?;
+        if !state
+            .inventory
+            .snapshot()
+            .is_some_and(|view| same_fresh_view(&view, &self.baseline))
+        {
+            return Err(refused("live inventory changed before the trial"));
+        }
+        self.trial = Some(Trial::stage(&mut state, &self.binding)?);
+        remaining(self.deadline).map(|_| ())
     }
 
     fn install_offline<E: Enforcer>(
@@ -254,7 +283,9 @@ impl LiveExchange {
             .try_lock()
             .map_err(|_| refused("installed State is unavailable"))?;
         remaining(self.deadline)?;
-        if state.fixture_has_pending_change() {
+        if let Some(trial) = &self.trial {
+            trial.check(&state, &self.binding, true)?;
+        } else if state.fixture_has_pending_change() {
             return Err(refused("installed State has pending or recovering work"));
         }
         let offline = {
@@ -282,6 +313,9 @@ impl LiveExchange {
             offline
         };
         self.require_invalidated(&state.inventory, &offline)?;
+        if let Some(trial) = &self.trial {
+            trial.check(&state, &self.binding, false)?;
+        }
         // expire() may consult inventory. The Inventory lock is already released.
         state.expire();
         if state.fixture_has_pending_change() {
@@ -289,6 +323,10 @@ impl LiveExchange {
                 "installed State retained pending or recovering work",
             ));
         }
+        if let Some(trial) = &mut self.trial {
+            trial.verify_rollback(&mut state)?;
+        }
+        remaining(self.deadline)?;
         Ok(offline)
     }
 
@@ -430,6 +468,63 @@ mod tests {
         assert!(state.inventory.snapshot().is_none());
         assert_eq!(state.api_export(), saved);
         flush_test_activity(&state);
+    }
+
+    #[test]
+    fn rolls_back_owned_trial() {
+        for fail in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let shared = Arc::new(Mutex::new(open(temp.path())));
+            let saved = shared.try_lock().unwrap().api_export();
+            let request = request();
+            let mut exchange = LiveExchange::install(
+                &shared,
+                &request,
+                snapshot(true, "c", "a"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            exchange.stage(&shared).unwrap();
+            let trial = exchange.trial.take().unwrap();
+            assert!(
+                exchange
+                    .install_offline(&shared, &request, snapshot(false, "d", "a"))
+                    .is_err()
+            );
+            assert!(same_fresh_view(
+                &shared.try_lock().unwrap().inventory.snapshot().unwrap(),
+                &exchange.baseline
+            ));
+            exchange.trial = Some(trial);
+            if fail {
+                shared.try_lock().unwrap().enforcer.reject_apps = Some(0);
+            }
+            let result = exchange.install_offline(&shared, &request, snapshot(false, "d", "a"));
+            if fail {
+                assert!(result.is_err());
+                let mut state = shared.try_lock().unwrap();
+                assert!(state.fixture_has_pending_change());
+                let status = state.api_status();
+                assert_eq!(status["reason"], "policy_recovery_failed");
+                assert_eq!(status["pending"]["confirmable"], false);
+                assert_eq!(state.api_export(), saved);
+                state.enforcer.reject_apps = None;
+                state.expire();
+                exchange
+                    .trial
+                    .as_mut()
+                    .unwrap()
+                    .verify_rollback(&mut state)
+                    .unwrap();
+            } else {
+                exchange.finish(&shared, &result.unwrap()).unwrap();
+            }
+            let state = shared.try_lock().unwrap();
+            assert!(!state.fixture_has_pending_change());
+            assert_eq!(state.api_export(), saved);
+            assert!(!temp.path().join("firewall.json").exists());
+            flush_test_activity(&state);
+        }
     }
 
     #[test]
