@@ -1,0 +1,335 @@
+//! Only a dedicated system service may own a launch. The visible flag correlates
+//! calls but cannot identify either the supervisor or the detached conmon.
+use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
+use std::process::Stdio;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fd::OwnedFd;
+use rustix::fs::{OFlags, fstatfs};
+use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
+use serde::{Deserialize, Serialize};
+
+use crate::linux::runtime::{self, ADAPTER_RUNTIME};
+use crate::linux::{Error, store};
+
+pub(super) const PODMAN: &str = "/usr/bin/podman";
+pub(super) const CONMON: &str = "/usr/bin/conmon";
+pub(super) type Identity = (u64, u64);
+
+pub(super) fn trusted(path: &str) -> Result<Identity, Error> {
+    let file = store::open(path, OFlags::PATH)?;
+    let meta = file.metadata()?;
+    if meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 || !meta.is_file() {
+        return Err(Error::Approval);
+    }
+    Ok(store::identity(&file)?)
+}
+
+pub(super) fn identity(path: &str) -> Result<Identity, Error> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn scope(id: &str) -> String {
+    format!("/system.slice/palladium-podman-{id}.service")
+}
+
+fn members(text: &str, expected: &[u32]) -> Result<(), Error> {
+    if text.lines().count() != expected.len()
+        || !expected
+            .iter()
+            .all(|pid| text.lines().any(|line| line == pid.to_string()))
+    {
+        return Err(Error::Approval);
+    }
+    Ok(())
+}
+
+pub(super) fn check_members(id: &str, expected: &[u32]) -> Result<(), Error> {
+    let text = fs::read_to_string(format!("/sys/fs/cgroup{}/cgroup.procs", scope(id)))?;
+    members(&text, expected)
+}
+
+fn controller(id: &str) -> Result<File, Error> {
+    let path = format!("/sys/fs/cgroup{}", scope(id));
+    let group = store::open(&path, OFlags::RDONLY | OFlags::DIRECTORY)?;
+    if i128::from(fstatfs(&group).map_err(std::io::Error::from)?.f_type) != 0x63677270
+        || !fs::read_to_string(format!("{path}/cgroup.stat"))?
+            .lines()
+            .any(|line| line == "nr_descendants 0")
+    {
+        return Err(Error::Approval);
+    }
+    for file in [
+        "",
+        "/cgroup.procs",
+        "/cgroup.threads",
+        "/cgroup.subtree_control",
+    ] {
+        let meta = store::open(&format!("{path}{file}"), OFlags::PATH)?.metadata()?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(Error::Approval);
+        }
+    }
+    Ok(group)
+}
+
+fn service(id: &str, pid: u32) -> Result<String, Error> {
+    let result = runtime::command("/usr/bin/timeout")
+        .args([
+            "--kill-after=1",
+            "5",
+            "/usr/bin/systemctl",
+            "show",
+            "--all",
+            "--property=ActiveState,ControlPID,MainPID,Delegate,Type,RemainAfterExit,Restart,ControlGroup,InvocationID",
+            "--",
+            &format!("palladium-podman-{id}.service"),
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if !result.status.success() || result.stdout.len() > 1024 {
+        return Err(Error::Approval);
+    }
+    properties(
+        id,
+        pid,
+        std::str::from_utf8(&result.stdout).map_err(|_| Error::Approval)?,
+    )
+}
+
+fn properties(id: &str, pid: u32, text: &str) -> Result<String, Error> {
+    let invocation = text
+        .lines()
+        .find_map(|line| line.strip_prefix("InvocationID="))
+        .filter(|value| {
+            value.len() == 32
+                && !value.bytes().all(|byte| byte == b'0')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        })
+        .ok_or(Error::Approval)?;
+    let expected = [
+        "Type=exec",
+        "ActiveState=active",
+        "ControlPID=0",
+        "RemainAfterExit=yes",
+        "Restart=no",
+        "Delegate=no",
+        &format!("MainPID={pid}"),
+        &format!("ControlGroup={}", scope(id)),
+    ];
+    if text.lines().count() != expected.len() + 1
+        || !expected
+            .iter()
+            .all(|value| text.lines().any(|line| line == *value))
+    {
+        return Err(Error::Approval);
+    }
+    Ok(invocation.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Process {
+    pub(super) pid: u32,
+    directory: Identity,
+}
+
+impl Process {
+    pub(super) fn observe(pid: u32) -> Result<Self, Error> {
+        if pid <= 1 {
+            return Err(Error::Approval);
+        }
+        let proc = store::open(&format!("/proc/{pid}"), OFlags::PATH | OFlags::DIRECTORY)?;
+        if proc.metadata()?.uid() != 0 {
+            return Err(Error::Approval);
+        }
+        Ok(Self {
+            pid,
+            directory: store::identity(&proc)?,
+        })
+    }
+
+    fn verify(&self, id: &str, path: &str) -> Result<(), Error> {
+        let base = format!("/proc/{}", self.pid);
+        for namespace in ["user", "pid", "cgroup"] {
+            if identity(&format!("{base}/ns/{namespace}"))?
+                != identity(&format!("/proc/1/ns/{namespace}"))?
+            {
+                return Err(Error::Approval);
+            }
+        }
+        let status = fs::read_to_string(format!("{base}/status"))?;
+        if !status
+            .lines()
+            .any(|line| line.split_whitespace().eq(["Uid:", "0", "0", "0", "0"]))
+            || Self::observe(self.pid)? != *self
+            || identity(&format!("{base}/exe"))? != trusted(path)?
+            || fs::read_to_string(format!("{base}/cgroup"))? != format!("0::{}\n", scope(id))
+        {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+}
+
+fn pin(pid: u32) -> Result<OwnedFd, Error> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or(Error::Approval)?;
+    Ok(pidfd_open(pid, PidfdFlags::empty()).map_err(std::io::Error::from)?)
+}
+
+fn alive(handle: &OwnedFd) -> Result<(), Error> {
+    if poll(
+        &mut [PollFd::new(handle, PollFlags::IN)],
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    )
+    .map_err(std::io::Error::from)?
+        != 0
+    {
+        return Err(Error::Approval);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Controller {
+    pub(super) owner: Process,
+    group: Identity,
+    invocation: String,
+}
+
+impl Controller {
+    pub(super) fn claim(id: &str) -> Result<(Self, File), Error> {
+        let owner = Process::observe(std::process::id())?;
+        let group = controller(id)?;
+        let result = Self {
+            owner,
+            group: store::identity(&group)?,
+            invocation: service(id, owner.pid)?,
+        };
+        result.verify(id)?;
+        result.exclusive(id)?;
+        Ok((result, group))
+    }
+
+    pub(super) fn exclusive(&self, id: &str) -> Result<(), Error> {
+        check_members(id, &[self.owner.pid])
+    }
+
+    pub(super) fn verify(&self, id: &str) -> Result<(), Error> {
+        self.owner.verify(id, ADAPTER_RUNTIME)?;
+        if !fs::read_to_string("/proc/self/uid_map")?
+            .split_whitespace()
+            .eq(["0", "0", "4294967295"])
+            || service(id, self.owner.pid)? != self.invocation
+            || store::identity(&controller(id)?)? != self.group
+        {
+            return Err(Error::Approval);
+        }
+        Process::observe(std::process::id())?.verify(id, ADAPTER_RUNTIME)
+    }
+}
+
+pub(super) struct Origin {
+    supervisor: OwnedFd,
+    child: OwnedFd,
+    caller: OwnedFd,
+    pub(super) parent: Process,
+}
+
+impl Origin {
+    pub(super) fn pin(controller: &Controller, child: Process) -> Result<Self, Error> {
+        let parent = Process::observe(
+            getppid()
+                .ok_or(Error::Approval)?
+                .as_raw_nonzero()
+                .get()
+                .unsigned_abs(),
+        )?;
+        Ok(Self {
+            supervisor: pin(controller.owner.pid)?,
+            child: pin(child.pid)?,
+            caller: pin(parent.pid)?,
+            parent,
+        })
+    }
+
+    pub(super) fn verify(
+        &self,
+        id: &str,
+        owner: Process,
+        child: Process,
+        caller: &str,
+        monitor: Option<Process>,
+    ) -> Result<(), Error> {
+        if getppid().map(|pid| pid.as_raw_nonzero().get().unsigned_abs()) != Some(self.parent.pid)
+            || (caller == PODMAN && self.parent != child)
+        {
+            return Err(Error::Approval);
+        }
+        self.parent.verify(id, caller)?;
+        child.verify(id, PODMAN)?;
+        let status = fs::read_to_string(format!("/proc/{}/status", child.pid))?;
+        if !status
+            .lines()
+            .any(|line| line == format!("PPid:\t{}", owner.pid))
+        {
+            return Err(Error::Approval);
+        }
+        let mut expected = vec![owner.pid, child.pid, std::process::id()];
+        if let Some(process) = monitor {
+            process.verify(id, CONMON)?;
+            expected.push(process.pid);
+        }
+        check_members(id, &expected)?;
+        alive(&self.supervisor)?;
+        alive(&self.child)?;
+        alive(&self.caller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_service_members_fail_closed() {
+        members("20\n10\n40\n30\n", &[10, 20, 30, 40]).unwrap();
+        for changed in ["20\n10\n40\n30\n50\n", "10\n20\n30\n", "10\n20\n30\n30\n"] {
+            assert!(members(changed, &[10, 20, 30, 40]).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_scope_drift() {
+        let expected = format!(
+            "Delegate=no\nActiveState=active\nControlPID=0\nType=exec\nMainPID=55\nRemainAfterExit=yes\nRestart=no\nControlGroup={}\nInvocationID={}\n",
+            scope("id"),
+            "a".repeat(32)
+        );
+        properties("id", 55, &expected).unwrap();
+        for changed in [
+            expected.replace("ActiveState=active", "ActiveState=deactivating"),
+            expected.replace("ControlPID=0", "ControlPID=17"),
+            expected.replace("Delegate=no", "Delegate=yes"),
+            expected.replace("Type=exec", "Type=simple"),
+            expected.replace("MainPID=55", "MainPID=56"),
+            expected.replace("Restart=no", "Restart=always"),
+            expected.replace("RemainAfterExit=yes", "RemainAfterExit=no"),
+            expected.replace("system.slice", "user.slice"),
+        ] {
+            assert!(properties("id", 55, &changed).is_err());
+        }
+    }
+}

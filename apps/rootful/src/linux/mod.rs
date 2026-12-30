@@ -106,6 +106,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .ok_or(Error::Operation)?;
     if args.len() == 3 {
         match args[0].as_str() {
+            "podman-supervised-start" => return restore::podman::start(id, &args[1]),
             "podman-install-guard" => return restore::podman::install(id, &args[1]),
             "docker-recover-guard" => return restore::recovery::install(id, &args[1]),
             _ => {}
@@ -122,6 +123,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
     }
     let assignment = Assignment::open(id)?;
     let plan = &assignment.plan;
+    if restore::podman::labelled(&args) {
+        return restore::podman::callback(&assignment, &args);
+    }
     let guard = plan.guard()?;
     let operation = plan.operation(&args)?;
     if matches!(
