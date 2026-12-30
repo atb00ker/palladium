@@ -128,7 +128,7 @@ impl Broker {
     pub(crate) fn bind(uid: u32) -> Result<Self, Error> {
         let lock_path = lock_path(uid);
         let lock = lock_file(&lock_path, true)?;
-        Self::publish(uid, lock_path, lock)
+        Self::publish(uid, lock_path, lock, true)
     }
 
     #[cfg(test)]
@@ -145,18 +145,27 @@ impl Broker {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        // A newly created lock has no record and can never reclaim a socket.
-        Self::publish(uid, path, lock)
+        Self::publish(uid, path, lock, false)
     }
 
-    fn publish(uid: u32, lock_path: String, mut lock: File) -> Result<Self, Error> {
+    fn publish(
+        uid: u32,
+        lock_path: String,
+        mut lock: File,
+        allow_reclaim: bool,
+    ) -> Result<Self, Error> {
         lock.try_lock().map_err(|_| Error::Approval)?;
+        // A different broker could have won the lock after create_new.
+        if !allow_reclaim && lock.metadata()?.len() != 0 {
+            return Err(Error::Approval);
+        }
         let locked = identity(&lock.metadata()?);
         let recheck_lock = || require_identity(&lock_file(&lock_path, false)?, locked);
         recheck_lock()?;
 
         let path = protocol::path(uid);
         match socket_file(&path) {
+            Ok(_) if !allow_reclaim => return Err(Error::Approval),
             Ok(socket) => reclaim(&path, &Record::read(&lock)?, &socket, || {
                 recheck_lock()?;
                 socket_file(&path)

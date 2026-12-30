@@ -157,9 +157,24 @@ impl Listener {
     }
 
     pub(super) fn stopped(&self) {
-        let status = self.actor.process.text("status");
-        assert!(status.lines().any(|line| line.starts_with("State:\tT ")));
-        self.actor.process.check();
+        let process = &self.actor.process;
+        process.check();
+        let tasks = || {
+            let mut ids: Vec<u32> = std::fs::read_dir(format!("{}/task", process.path))
+                .unwrap()
+                .map(|task| task.unwrap().file_name().to_str().unwrap().parse().unwrap())
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let observed = tasks();
+        assert!(observed.contains(&self.pid));
+        for tid in &observed {
+            let status = process.text(&format!("task/{tid}/status"));
+            assert!(status.lines().any(|line| line.starts_with("State:\tT ")));
+        }
+        assert_eq!(tasks(), observed);
+        process.check();
     }
 }
 

@@ -1,0 +1,306 @@
+"""Verify one installed rootless Podman OCI create or a same-ID refusal in a fresh offline QEMU guest."""
+
+import argparse
+from contextlib import ExitStack
+from dataclasses import dataclass
+from functools import partial
+import http.client
+import importlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import select
+import signal
+import socket
+import stat
+import struct
+import time
+
+pause = importlib.import_module("rootless-pause")
+base = importlib.import_module("rootless-precreated")
+owners, check, run, identity = base.owners, pause.check, pause.command, base.identity
+ASSIGNMENTS = pause.ROOT / "assignments"
+TEST = "linux::netns_probe::present::init::"
+
+
+def pin(stack, path, flags=os.O_PATH):
+    fd = os.open(path, flags | os.O_CLOEXEC)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def inactive(owner):
+    for unit in ("podman.socket", "podman.service"):
+        check(owners.unit_account(owner, "show", unit, "-p", "ActiveState", "--value") == "inactive",
+              f"Requires an inactive user {unit}")
+
+
+class Listener:
+    """A directly bound API. Its actual user scope is evidence of placement only."""
+
+    def __init__(self, stack, owner, address):
+        self.address = address
+        self.uid, self.gid = owner.pw_uid, owner.pw_gid
+        runtime = Path(f"/run/user/{self.uid}")
+        directory = address.parent
+        directory.mkdir(mode=0o700)
+        parent = pin(stack, directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        check(os.fstat(parent).st_uid == 0, "Expected a new controller directory")
+        os.fchown(parent, self.uid, self.gid)
+        unit = f"pd137api{secrets.token_hex(8)}.service"
+        run("systemd-run", "--system", f"--unit={unit}", "--service-type=exec", "--property=Delegate=no",
+            "--property=UMask=0077", f"--property=User={self.uid}", f"--property=Group={self.gid}",
+            "/usr/bin/env", "-i", f"HOME={owner.pw_dir}", f"USER={owner.pw_name}", f"LOGNAME={owner.pw_name}",
+            "PATH=/usr/bin:/usr/sbin", f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+            "/usr/bin/podman", "system", "service", "--time=0", f"unix://{address}")
+        stack.callback(run, "systemctl", "--system", "stop", unit)
+        owners.wait_until(address.is_socket, "Podman did not bind the selected socket")
+        os.fchown(parent, 0, 0)
+        os.fchmod(parent, 0o700)
+        info = address.lstat()
+        check(stat.S_ISSOCK(info.st_mode) and info.st_uid == self.uid and info.st_nlink == 1
+              and not info.st_mode & 0o002, "Unexpected API socket")
+        self.ctime = info.st_ctime_ns
+        fields = run("systemctl", "--system", "show", unit, "--all", "-p", "MainPID,ActiveState,Delegate,PAMName")
+        details = dict(line.split("=", 1) for line in fields.splitlines())
+        check(details["ActiveState"] == "active" and details["Delegate"] == "no" and details["PAMName"] == "",
+              "Unexpected direct listener service")
+        self.pid = int(details["MainPID"])
+        check(self.pid > 1, "Missing listener PID")
+        self.pidfd = os.pidfd_open(self.pid)
+        stack.callback(os.close, self.pidfd)
+        self.process = base.PROC / str(self.pid)
+        self.scope = f"/user.slice/user-{self.uid}.slice/user@{self.uid}.service/user.slice/podman-{self.pid}.scope"
+        group = base.CGROUP / self.scope[1:]
+        self.files = {path: pin(stack, path) for path in (runtime, address, self.process, group, Path("/usr/bin/podman"))}
+        self.files[directory] = parent
+        self.group = identity(group)
+        with self.connect():
+            print("Direct Podman listener", self.pid, self.group, flush=True)
+
+    def verify(self):
+        for path, fd in self.files.items():
+            check(identity(path) == tuple(pause.identity(os.fstat(fd))), "A retained listener object changed")
+        check(stat.S_IMODE(pause.protected(self.address.parent, True).st_mode) == 0o700
+              and self.address.lstat().st_ctime_ns == self.ctime, "API socket or controller changed")
+        status = (self.process / "status").read_text().splitlines()
+        check(next(line for line in status if line.startswith("Uid:")).split()[1:] == [str(self.uid)] * 4
+              and identity(self.process / "exe") == identity(Path("/usr/bin/podman"))
+              and (self.process / "cgroup").read_text() == f"0::{self.scope}\n"
+              and not select.select([self.pidfd], [], [], 0)[0], "Listener process changed")
+
+    def connect(self):
+        self.verify()
+        wire = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        wire.settimeout(20)
+        wire.connect(f"/proc/self/fd/{self.files[self.address]}")
+        peer = struct.unpack("3i", wire.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        check(peer == (self.pid, self.uid, self.gid), "Wrong API peer credentials")
+        self.verify()
+        return wire
+
+    def stopped(self):
+        self.verify()
+        directory = self.process / "task"
+        tasks = set(directory.iterdir())
+        return (directory / str(self.pid) in tasks
+                and all(re.search(r"^State:\s+T ", (task / "status").read_text(), re.MULTILINE) for task in tasks)
+                and tasks == set(directory.iterdir()))
+
+
+@dataclass(frozen=True)
+class Subject:
+    container: str
+    nonce: str
+    group: Path
+    mounted: Path
+    network: tuple
+    installed: tuple
+    assignment: Path
+    target: str
+
+    def verify(self):
+        check(not any(os.path.lexists(self.assignment.with_suffix(ext)) for ext in (".armed", ".created")),
+              "Unexpected ordinary permit")
+        check(base.verify_program(self.group, self.nonce) == self.installed
+              and base.guest.hook_stats(self.nonce) == [0] * 8, "Unexpected guard change or traffic")
+
+
+def prepare(stack, owner, keeper, path, network):
+    uid, nonce = owner.pw_uid, path.parent.name
+    unit = f"palladium{nonce}.slice"
+    owners.unit_account(owner, "start", unit)
+    group = base.CGROUP / f"user.slice/user-{uid}.slice/user@{uid}.service" / unit
+    check(owners.unit_account(owner, "show", unit, "-p", "ControlGroup", "--value") == f"/{group.relative_to(base.CGROUP)}",
+          "Unexpected user slice")
+    name = f"pd137init{nonce}"
+    cid = owners.podman(owner, "create", "--pull=never", f"--name={name}", f"--runtime={owners.WRAPPER}",
+                        f"--network=ns:{path}", f"--cgroup-parent={unit}", "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges", "--ipc=private", "--restart=no",
+                        "--cgroups=no-conmon", base.IMAGE, "/bin/true")
+    check(re.fullmatch(r"[a-f0-9]{64}", cid), "Expected a new full container ID")
+    pause.verify_stopped(partial(owners.podman, owner), cid, path)
+    pause.inventory(stack, owner, cid)
+    target = pause.observed_target(name, uid)
+    assignment = ASSIGNMENTS / f"{uid}-{cid}.json"
+    plan = {"engine": "podman", "owner_uid": uid, "home": owner.pw_dir, "container_id": cid,
+            "target": {"kind": "container", "id": target}, "nonce": list(bytes.fromhex(nonce)),
+            "generation": 1, "rule": {"mode": "limit", "sites": ["10.211.0.0/24", "fdab::2"]}}
+    pause.private_json(stack, assignment, plan)
+    run(owners.WRAPPER, "install", str(uid), cid)
+    mounted = base.process_view(owner, keeper) / str(path)[1:]
+    return Subject(cid, nonce, group, mounted, network, base.verify_program(group, nonce), assignment, target)
+
+
+def request(wire, cid, method, operation, status):
+    resource = f"/v5.4.2/libpod/containers/{cid}/{operation}"
+    wire.sendall((f"{method} {resource} HTTP/1.1\r\nHost: localhost\r\n"
+                  "Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
+    reply = http.client.HTTPResponse(wire)
+    reply.begin()
+    check(reply.status == status, f"Unexpected {operation} response {reply.status}")
+    return reply
+
+
+def positive(owner, witness, selected, subject, selection):
+    output, _ = witness.communicate(input=json.dumps(selection).encode(), timeout=100)
+    print(output.decode(errors="replace"), end="", flush=True)
+    check(witness.returncode == 0, "Installed wrapper init failed")
+    matched, = re.findall(rb"PALLADIUM_INIT (\d+) (\d+)", output)
+    init, parent = map(int, matched)
+    cid = subject.container
+    with selected.connect() as wire:
+        remote = json.loads(request(wire, cid, "GET", "json", 200).read(2 * 1024 * 1024))
+    local, = json.loads(owners.podman(owner, "inspect", "--type", "container", cid))
+    base.check_init(owner, subject, init)
+    status = (base.PROC / str(init) / "status").read_text()
+    check(int(re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)[1]) == parent
+          and identity(base.PROC / str(parent) / "exe") == identity(Path("/usr/bin/conmon")), "Wrong init parent")
+    expected = f"/run/user/{owner.pw_uid}/containers/overlay-containers/{cid}/userdata/conmon.pid"
+    for row in (local, remote):
+        state = row["State"]
+        check(row["Id"] == cid and state["Status"] == "initialized" and state["Pid"] == init
+              and state["Running"] is False and state["ConmonPid"] == parent and row["ConmonPidFile"] == expected,
+              "Inspect did not confirm the stopped init and its conmon")
+    check(owners.user_run(owner, "/usr/bin/head", "-c", "32", "--", expected, timeout=4) == str(parent),
+          "Unexpected conmon pidfile")
+    print("PASS guarded stopped init and matching local and remote conmon", flush=True)
+
+
+def negative(witness, selected, foreign, subject, selection):
+    def marker(name):
+        check(pause.announcement(witness, name) == b"", "Unexpected fixture handshake")
+        print(name.decode(), flush=True)
+
+    witness.stdin.write(json.dumps(dict(selection, foreign=foreign.pid)).encode() + b"\n")
+    witness.stdin.flush()
+    marker(b"PALLADIUM_FREEZE")
+    selected.verify()
+    signal.pidfd_send_signal(selected.pidfd, signal.SIGSTOP)
+    try:
+        deadline = time.monotonic() + 8
+        while not selected.stopped():
+            check(time.monotonic() < deadline, "Not all listener tasks stopped")
+            time.sleep(0.025)
+        witness.stdin.write(b"FROZEN\n")
+        witness.stdin.flush()
+        marker(b"PALLADIUM_PENDING")
+        with foreign.connect() as wire:
+            check(selected.stopped(), "Listener resumed before foreign request")
+            request(wire, subject.container, "POST", "init", 500)
+            marker(b"PALLADIUM_FOREIGN_REFUSED")
+        check(selected.stopped() and not base.members(subject.network), "Unexpected resume or init")
+        subject.verify()
+    finally:
+        signal.pidfd_send_signal(selected.pidfd, signal.SIGCONT)
+    output, _ = witness.communicate(timeout=30)
+    print(output.decode(errors="replace"), end="", flush=True)
+    check(witness.returncode == 0 and b"PALLADIUM_LATE_REFUSED" in output and b"PALLADIUM_INIT " not in output
+          and not base.members(subject.network), "Delayed init did not fail cleanly")
+    print("PASS same-ID foreign callback and delayed selected init refused", flush=True)
+
+
+def trial(owner, other, refuse):
+    podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
+    before = unrelated("ps", "--all", "--quiet", "--no-trunc")
+    test = "refuses_foreign_init" if refuse else "guarded_podman_init"
+    with ExitStack() as stack, ExitStack() as probes:
+        keeper = pause.keeper(stack, owner)
+        selected = Listener(stack, owner, owners.runtime_socket(owner))
+        witness, evidence, path = pause.reserve(stack, probes, owner, keeper, TEST + test)
+        pause.same_views(podman, unrelated, path, evidence)
+        view = base.process_view(owner, selected.pid)
+        network = tuple(evidence["network"])
+        retained = pin(stack, view / str(path)[1:])
+        check(tuple(pause.identity(os.fstat(retained))) == network
+              and list(identity(view.parent / "ns/mnt")) == evidence["mount"]
+              and list(identity(view.parent / "ns/user")) == evidence["user"], "API and pause views differ")
+        # A failed proof leaves the assignment and guard for inspection in this disposable guest.
+        records = ExitStack()
+        subject = prepare(records, owner, keeper, path, network)
+        foreign = Listener(stack, owner, Path("/run") / f"pd137api-{subject.nonce}" / "podman.sock")
+        check(foreign.group != selected.group and foreign.pid != selected.pid, "Listener identities collided")
+        inactive(owner)
+        pause.verify_stopped(podman, subject.container, path)
+        subject.verify()
+        selection = {"instance": pause.INSTANCE, "container": subject.container,
+                     "target": subject.target, "listener": selected.pid}
+        if refuse:
+            negative(witness, selected, foreign, subject, selection)
+            pause.verify_stopped(podman, subject.container, path)
+            run(pause.INVENTORY, "--verify-rootless-stopped-binding", "podman", str(owner.pw_uid),
+                pause.INSTANCE, subject.target, subject.container)
+        else:
+            positive(owner, witness, selected, subject, selection)
+        selected.verify()
+        foreign.verify()
+        pause.same_views(podman, unrelated, path, evidence)
+        inactive(owner)
+        subject.verify()
+        check(before == unrelated("ps", "--all", "--quiet", "--no-trunc"), "Unrelated inventory changed")
+        podman("rm", "-f", subject.container)
+        run(owners.WRAPPER, "retire", str(owner.pw_uid), subject.container)
+        records.close()
+        owners.unit_account(owner, "stop", f"palladium{subject.nonce}.slice")
+    print("PASS no ordinary tickets or egress and unchanged unrelated inventory", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--other-owner", required=True)
+    parser.add_argument("--case", choices=("init", "foreign"), required=True)
+    args = parser.parse_args()
+    os.environ["PATH"] = "/usr/sbin:/usr/bin"
+    os.chdir("/")
+    pause.offline_guest()
+    owner, other = (pwd.getpwnam(name) for name in (args.owner, args.other_owner))
+    pause.fresh_guest(owner, other)
+    check(owner.pw_gid > 0 and not any((link / "device").exists() for link in Path("/sys/class/net").iterdir())
+          and all(not json.loads(run("ip", family, "-j", "route", "show", "default")) for family in ("-4", "-6")),
+          "Requires an offline guest with no adapter or default route")
+    for item in (owners.WRAPPER, owners.GUARD, "/usr/bin/podman", "/usr/bin/conmon", "/usr/bin/env"):
+        pause.protected(Path(item), False)
+    pause.protected(Path("/run/pd131"), True)
+    for store in (ASSIGNMENTS, owners.PIN_ROOT):
+        check(stat.S_IMODE(pause.protected(store, True).st_mode) == 0o700 and not any(store.iterdir()),
+              "Expected an empty private guard store")
+    owners.check_user_manager(owner)
+    inactive(owner)
+    runtime = owners.runtime_socket(owner).parent.parent
+    check(stat.S_ISDIR(runtime.lstat().st_mode) and runtime.lstat().st_uid == owner.pw_uid
+          and not os.path.lexists(runtime / "podman")
+          and all(not os.path.lexists(pause.ROOT / f"{owner.pw_uid}.{suffix}") for suffix in ("sock", "lock")),
+          "Requires a fresh Podman runtime path and absent broker socket and lock")
+    check(owners.podman(owner, "--version") == "podman version 5.4.2"
+          and owners.podman(owner, "image", "inspect", "--format={{.Id}}", base.IMAGE) == base.IMAGE,
+          "Requires stock Podman and pinned image")
+    trial(owner, other, args.case == "foreign")
+
+
+if __name__ == "__main__":
+    main()
