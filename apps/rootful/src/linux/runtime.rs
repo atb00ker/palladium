@@ -11,6 +11,7 @@ pub(crate) enum Operation {
     SealRestore,
     EnrollRestore,
     RestoreGuard,
+    SupervisedStart,
     Arm,
     Cancel,
     Retire,
@@ -126,6 +127,9 @@ impl Plan {
         if options == ["restore-guard"] {
             return Ok(Operation::RestoreGuard);
         }
+        if options == ["supervised-start"] {
+            return Ok(Operation::SupervisedStart);
+        }
         if options == ["arm"] {
             return Ok(Operation::Arm);
         }
@@ -185,6 +189,7 @@ mod tests {
             ("seal-restore", Operation::SealRestore),
             ("enroll-restore", Operation::EnrollRestore),
             ("restore-guard", Operation::RestoreGuard),
+            ("supervised-start", Operation::SupervisedStart),
         ] {
             let id = plan.container_id.as_str();
             let args = |words: &[&str]| {

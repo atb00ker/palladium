@@ -9,6 +9,7 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::linux::restore::lease::Lease;
 use crate::linux::{Error, Plan, full_id};
 
 pub(super) const ROOT: &str = "/run/palladium-rootful";
@@ -113,6 +114,18 @@ impl RestoreDirectory {
         }
     }
 
+    pub(super) fn sync(&self) -> Result<(), Error> {
+        self.recheck()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
+        self.recheck()?;
+        rustix::fs::unlinkat(&self.file, name, AtFlags::empty()).map_err(io::Error::from)?;
+        self.sync()
+    }
+
     pub(super) fn publish(
         &self,
         name: &str,
@@ -176,6 +189,8 @@ pub(crate) struct Ticket {
     assignment: [u8; 32],
     socket: [u64; 2],
     deadline: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lease: Option<Lease>,
     pub(crate) config: Option<[u8; 32]>,
     pub(crate) process: Option<[u64; 3]>,
 }
@@ -183,6 +198,7 @@ pub(crate) struct Ticket {
 impl Ticket {
     pub(crate) fn check(&self, current: &Assignment) -> Result<(), Error> {
         current.recheck()?;
+        current.authorize(self.lease)?;
         if self.assignment != current.digest
             || self.socket != current.plan.engine.endpoint()?.identity()
             || seconds()? >= self.deadline
@@ -215,6 +231,14 @@ impl Assignment {
             return Err(Error::Approval);
         }
         Ok(())
+    }
+
+    pub(super) fn release(self) -> Plan {
+        self.plan
+    }
+
+    pub(super) fn identity(&self) -> io::Result<(u64, u64)> {
+        identity(&self.lock)
     }
 
     pub(crate) fn digest(&self) -> [u8; 32] {
@@ -253,7 +277,7 @@ impl Assignment {
     }
 
     pub(crate) fn require_idle(&self) -> Result<(), Error> {
-        for phase in ["armed", "created"] {
+        for phase in ["armed", "created", "started"] {
             match fs::symlink_metadata(self.path(phase)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return Err(Error::Approval),
@@ -262,13 +286,15 @@ impl Assignment {
         Ok(())
     }
 
-    pub(crate) fn arm(&self, socket: [u64; 2]) -> Result<(), Error> {
+    pub(crate) fn arm(&self, socket: [u64; 2], lease: Option<Lease>) -> Result<(), Error> {
+        self.authorize(lease)?;
         self.require_idle()?;
         self.save(
             "armed",
             &Ticket {
                 assignment: self.digest,
                 socket,
+                lease,
                 deadline: seconds()? + WINDOW_SECONDS,
                 config: None,
                 process: None,
@@ -295,5 +321,21 @@ impl Assignment {
             serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
         ticket.check(self)?;
         Ok(ticket)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_permit_encoding_remains_unchanged() {
+        let old = serde_json::json!({
+            "assignment":vec![1; 32], "socket":[7, 9], "deadline":120,
+            "config":null, "process":null
+        });
+        let ticket: Ticket = serde_json::from_value(old.clone()).unwrap();
+        assert!(ticket.lease.is_none());
+        assert_eq!(serde_json::to_value(ticket).unwrap(), old);
     }
 }

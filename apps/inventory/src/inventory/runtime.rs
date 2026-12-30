@@ -7,7 +7,7 @@ use tokio::time::timeout;
 
 use crate::inventory::config::{Instance, Runtime, Slot, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
-use crate::inventory::{Observation, digest};
+use crate::inventory::{Observation, Scope, digest};
 
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(12);
 const MAX_CONTAINERS: usize = 512;
@@ -188,21 +188,34 @@ pub(crate) async fn changed(
 }
 
 pub(crate) async fn snapshot(instance: &Instance) -> io::Result<Snapshot> {
-    timeout(SNAPSHOT_LIMIT, collect(instance))
+    snapshot_in(instance, Scope::Configured).await
+}
+
+pub(super) async fn snapshot_in(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
+    timeout(SNAPSHOT_LIMIT, collect(instance, scope))
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-async fn collect(instance: &Instance) -> io::Result<Snapshot> {
+async fn collect(instance: &Instance, scope: Scope) -> io::Result<Snapshot> {
     let endpoint = Endpoint::pin(instance)?;
-    let socket = endpoint.identity()?;
+    let socket = endpoint.identity_for(scope)?;
     let version: Version =
         serde_json::from_slice(&endpoint.get("/version", MAX_VERSION_BYTES).await?)?;
     let engine = match instance.runtime {
         Runtime::Docker => "Engine",
         Runtime::Podman => "Podman Engine",
     };
-    if !version.components.iter().any(|part| part.name == engine) {
+    let mut engines = version
+        .components
+        .iter()
+        .map(|part| part.name.as_str())
+        .filter(|name| matches!(*name, "Engine" | "Podman Engine"));
+    let matches_engine = match scope {
+        Scope::Configured => engines.any(|name| name == engine),
+        Scope::Rootful(expected) => expected == instance.runtime && engines.eq([engine]),
+    };
+    if !matches_engine {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let base = api(instance.runtime);
@@ -225,7 +238,7 @@ async fn collect(instance: &Instance) -> io::Result<Snapshot> {
         row.stamp = digest(&(socket, row.stamp))?;
         rows.push(row);
     }
-    if Endpoint::pin(instance)?.identity()? != socket {
+    if Endpoint::pin(instance)?.identity_for(scope)? != socket {
         return Err(io::ErrorKind::NotConnected.into());
     }
     Ok(Snapshot { socket, rows })

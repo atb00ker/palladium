@@ -28,6 +28,10 @@ pub(crate) enum Error {
     Isolation,
     #[error("The initial process is outside its approved placement.")]
     Placement,
+    #[error(
+        "Unresolved supervised start. Inhibit starts, stop the managed workload and reconcile its guard and records."
+    )]
+    Pending,
     #[error("The local runtime operation failed.")]
     Runtime,
     #[error("A required local resource is unavailable.")]
@@ -99,13 +103,23 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .last()
         .filter(|id| full_id(id))
         .ok_or(Error::Operation)?;
+    if args.len() == 2 && args[0] == "attempt-status" {
+        return restore::status::report(id);
+    }
     if args.len() == 2 && args[0] == "stage-restore" {
         return restore::stage(id);
     }
     let assignment = Assignment::open(id)?;
     let plan = &assignment.plan;
     let guard = plan.guard()?;
-    match plan.operation(&args)? {
+    let operation = plan.operation(&args)?;
+    if matches!(
+        operation,
+        Operation::Install | Operation::Arm | Operation::Cancel | Operation::Retire
+    ) {
+        assignment.require_no_attempt()?;
+    }
+    match operation {
         Operation::Install => {
             plan.inspect()?;
             guard.install()?;
@@ -113,10 +127,11 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         Operation::SealRestore => assignment.seal_restore(&guard)?,
         Operation::EnrollRestore => assignment.enroll_restore()?,
         Operation::RestoreGuard => assignment.restore_guard(&guard)?,
+        Operation::SupervisedStart => assignment.supervised_start(&guard)?,
         Operation::Arm => {
             let socket = plan.inspect()?;
             let _reservation = guard.admit()?;
-            assignment.arm(socket)?;
+            assignment.arm(socket, None)?;
         }
         Operation::Cancel => {
             let _reservation = guard.admit()?;
@@ -168,7 +183,14 @@ impl Assignment {
         }
         guard.verify()?;
         ticket.check(self)?;
-        Err(plan.engine.runtime().args(args).exec().into())
+        if ticket.lease.is_none() {
+            return Err(plan.engine.runtime().args(args).exec().into());
+        }
+        if !plan.engine.runtime().args(args).status()?.success() {
+            return Err(Error::Runtime);
+        }
+        ticket.check(self)?;
+        self.save("started", &ticket)
     }
 }
 

@@ -1,3 +1,7 @@
+pub(super) mod lease;
+mod start;
+pub(super) mod status;
+
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
@@ -142,22 +146,33 @@ struct IntentStore {
 }
 
 impl IntentStore {
-    fn new(id: &str) -> Result<Self, Error> {
+    fn directory() -> Result<RestoreDirectory, Error> {
         let parent = store::open(CONFIG, OFlags::RDONLY | OFlags::DIRECTORY)?.metadata()?;
         if parent.uid() != 0 || parent.mode() & 0o022 != 0 {
             return Err(Error::Restore);
         }
-        let directory = RestoreDirectory::open(DIRECTORY)?;
-        Self::lock(directory, id)
+        RestoreDirectory::open(DIRECTORY)
+    }
+
+    fn new(id: &str) -> Result<Self, Error> {
+        Self::lock(Self::directory()?, id)
     }
 
     fn lock(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
         let lock_name = format!("{id}.lock");
         let lock = directory.private(&lock_name, OFlags::CREATE | OFlags::RDWR)?;
         lock.try_lock().map_err(|_| Error::Restore)?;
+        let store = Self::from_locked(directory, id, lock)?;
+        if !store.directory.absent(&lease::marker(id))? {
+            return Err(Error::Pending);
+        }
+        Ok(store)
+    }
+
+    fn from_locked(directory: RestoreDirectory, id: &str, lock: File) -> Result<Self, Error> {
         let store = Self {
             directory,
-            lock_name,
+            lock_name: format!("{id}.lock"),
             lock,
             seal: format!("{id}.json"),
             assignment: format!("{id}.assignment"),
@@ -274,7 +289,7 @@ impl Assignment {
 }
 
 fn require_no_tickets(directory: &RestoreDirectory, id: &str) -> Result<(), Error> {
-    for phase in ["armed", "created"] {
+    for phase in ["armed", "created", "started"] {
         if !directory.absent(&format!("{id}.{phase}"))? {
             return Err(Error::Restore);
         }
@@ -340,10 +355,10 @@ mod tests {
     use super::*;
     use crate::linux::fixture;
 
-    struct TestDirectory(PathBuf);
+    pub(super) struct TestDirectory(pub(super) PathBuf);
 
     impl TestDirectory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "palladium-restore-{}-{}",
@@ -354,7 +369,7 @@ mod tests {
             Self(path)
         }
 
-        fn protected(&self) -> RestoreDirectory {
+        pub(super) fn protected(&self) -> RestoreDirectory {
             RestoreDirectory::open(self.0.to_str().unwrap()).unwrap()
         }
     }
