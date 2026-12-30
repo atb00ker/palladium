@@ -19,6 +19,7 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
     };
     Ok(match args {
         [] => Mode::Once,
+        [arg] if arg == "--verify-inhibited-docker" => Mode::InhibitedDocker,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
         [arg] if arg == VERIFY_PODMAN_RUNNING => Mode::VerifyRunningPodman,
@@ -107,7 +108,7 @@ fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args
         .first()
-        .is_some_and(|arg| arg == DIAGNOSE_PODMAN_STOPPED)
+        .is_some_and(|arg| arg == DIAGNOSE_PODMAN_STOPPED || arg == "--verify-inhibited-docker")
     {
         let accepted = mode(&args).is_ok_and(|mode| inventory::run(mode).is_ok());
         std::process::exit(i32::from(!accepted));

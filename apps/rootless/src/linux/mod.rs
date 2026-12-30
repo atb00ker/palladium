@@ -1,6 +1,7 @@
 mod broker;
 mod incarnation;
 mod isolation;
+mod managed;
 #[cfg(test)]
 mod netns_probe;
 mod peer;
@@ -83,6 +84,9 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
+        ["enroll-inhibited", uid, id, instance] => {
+            managed::enroll(uid.parse().map_err(|_| Error::Operation)?, id, instance)
+        }
         ["recover", uid, id, instance] => {
             broker::recover(uid.parse().map_err(|_| Error::Operation)?, id, instance)
         }

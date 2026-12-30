@@ -240,6 +240,7 @@ impl Runtime<'_> {
         if phase == Phase::Cleanup {
             return Err(command.exec().into());
         }
+        crate::linux::managed::require_manual_wrapper()?;
         let channel = self.admission()?;
         if phase == Phase::Start {
             channel.send(&Frame::Start {

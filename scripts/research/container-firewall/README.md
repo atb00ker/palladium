@@ -230,6 +230,40 @@ the endpoint outcome and samples the pinned listener and reservation before
 the refresh and after that report. The initial result describes a cold
 watcher cycle. An unchanged later revision does not produce a watch report.
 
+### Interpret Stopped Rootless Podman Profiles
+
+On Debian 13 with stock Podman 5.4.2, separate offline guests used
+`podman create` with the pinned image and a managed wrapper. Two native
+inspections per guest matched the full ID, image, parent and wrapper path
+in `OCIRuntime`. The listener saw the same wrapper inode as the host.
+Compatibility inspect omitted `OCIRuntime`. The subjects remained in
+`created` state with PID zero and a zero start time. No guest issued an
+OCI create or start.
+
+Both `--cgroups=no-conmon` and the `--cgroups=enabled` control returned
+`HostConfig.Cgroups` set to `default`. [Native inspect](https://github.com/containers/podman/blob/v5.4.2/libpod/container_inspect.go#L525-L529)
+reports only the legacy `NoCgroups` flag. The arguments in
+`Config.CreateCommand` differed, but that field comes from
+[optional request metadata](https://github.com/containers/podman/blob/v5.4.2/pkg/specgen/specgen.go#L168-L174).
+Neither field proves `no-conmon`.
+
+With `--cap-drop=ALL`, native `HostConfig.CapDrop` listed all 11 defaults
+from this guest's `host.security.capabilities`. `EffectiveCaps` and
+`BoundingCaps` were null. With default capabilities, the drop list was
+empty and each array had 11 entries. Podman [compares the configured
+defaults with the OCI bounding set](https://github.com/containers/podman/blob/v5.4.2/libpod/container_inspect_linux.go#L139-L176).
+This comparison cannot establish a live process's capability sets.
+
+A separate offline test sent one native create request with
+[`cgroups_mode` set to `no-conmon`](https://github.com/containers/podman/blob/v5.4.2/pkg/specgen/generate/namespaces.go#L290-L296)
+to a trusted, pinned listener. The `201` receipt returned a full ID and no
+warnings. Two rounds of native list and inspect matched the ID, image and
+fixture label. Both inspections matched the parent and managed wrapper.
+The parent remained empty.
+The test issued no OCI create or start and installed no guard or broker.
+The request records what the host asked Podman to create. Enrollment still
+needs durable inhibition, a protected inventory binding and guard checks.
+
 ### Test watcher reads during a fixture pause
 
 On Linux with local Unix socket support, run this test from the repository root.

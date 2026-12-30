@@ -26,7 +26,7 @@ pub(crate) fn read(file: &File, max: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn private(path: &str) -> Result<File, Error> {
+pub(super) fn private(path: &str) -> Result<File, Error> {
     let file = open(path, OFlags::RDONLY | OFlags::NONBLOCK).map_err(|_| Error::Approval)?;
     let metadata = file.metadata()?;
     if metadata.uid() != 0
@@ -46,13 +46,13 @@ fn seconds() -> Result<u64, Error> {
         .ok_or(Error::Approval)
 }
 
-fn boot() -> Result<String, Error> {
+pub(super) fn boot() -> Result<String, Error> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .to_owned())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     pub(crate) engine: Engine,
@@ -87,7 +87,7 @@ impl Plan {
         Guard::slice(self.nonce)
     }
 
-    fn validate(&self, owner_uid: u32, id: &str) -> Result<(), Error> {
+    pub(super) fn validate(&self, owner_uid: u32, id: &str) -> Result<(), Error> {
         let home = Path::new(&self.home);
         if self.owner_uid != owner_uid
             || self.container_id != id
@@ -250,6 +250,7 @@ impl Assignment {
         let path = format!("{storage}/{uid}-{id}");
         let lock = private(&format!("{path}.json"))?;
         lock.try_lock().map_err(|_| Error::Approval)?;
+        crate::linux::managed::require_manual_owner(uid)?;
         let bytes = read(&lock, MAX_ASSIGNMENT)?;
         let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
         plan.validate(uid, id)?;
@@ -271,6 +272,7 @@ impl Assignment {
     }
 
     pub(super) fn recheck(&self) -> Result<(), Error> {
+        crate::linux::managed::require_manual_owner(self.plan.owner_uid)?;
         Self::directory()?;
         let current = private(&self.phase("json"))?;
         verify_assignment(&current, &self.lock, self.digest)

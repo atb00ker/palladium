@@ -11,9 +11,9 @@ use crate::linux::protocol::{Channel, Frame, Reply, State};
 use crate::linux::store::{Assignment, Plan, Prepared};
 use crate::linux::{Engine, Error, ROOT, WRAPPER, owner};
 
-const INVENTORY: &str = "/usr/bin/palladium-inventory";
+pub(super) const INVENTORY: &str = "/usr/bin/palladium-inventory";
 
-fn host_root(uid: u32) -> Result<(), Error> {
+pub(super) fn host_root(uid: u32) -> Result<(), Error> {
     let uid_map = fs::read_to_string("/proc/self/uid_map")?;
     if !owner(uid)
         || !rustix::process::getuid().is_root()
