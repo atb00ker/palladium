@@ -251,6 +251,31 @@ The test requires a poll during the pause. It does not cover pauses missed
 between polls, delivery of the offline report to a consumer, or independent
 Podman clients. It grants no launch authority.
 
+### Test when the consumer could acknowledge a pause
+
+Run the separate consumer test without a watcher, engine or socket.
+
+```sh
+cargo test --locked --offline -p palladium-firewalld -- inventory::tests::pause
+```
+
+The test models a trusted producer in memory. It pairs a private request
+with a forced full v1 snapshot on the same connection. The request names a
+boot, owner UID, nonce, two Podman sources with one target each, and the last
+sequence the producer had already sent. This includes buffered frames.
+
+The daemon's stream must install the next snapshot with both sources offline
+and no selected incarnation. The test runs pending change expiration with a
+mock enforcer and checks the installed view again before returning the
+request and sequence. A failed rollback blocks acknowledgment. A binding
+for another owner stays current. Any remaining policy trial, including one
+for another owner, also blocks acknowledgment. A heartbeat, a buffered offline
+snapshot, a reconnect and a replay all fail the check.
+
+The producer metadata is an assumption. V1 carries no pause request or
+acknowledgment. The tests do not authenticate a controller, coordinate
+the installed watcher with the daemon or authorize a start.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

@@ -502,6 +502,8 @@ impl Inventory {
 
 #[cfg(test)]
 mod tests {
+    mod pause;
+
     use super::*;
 
     fn snapshot(sequence: u64) -> Frame {
