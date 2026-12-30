@@ -83,8 +83,8 @@ def private_json(stack, path, value):
         json.dump(value, output)
 
 
-def child(stack, *args):
-    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+def child(stack, *args, stderr=None):
+    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True)
 
     def cleanup():
         if not process.stdin.closed:

@@ -27,7 +27,7 @@ owners, check, run, identity = base.owners, pause.check, pause.command, base.ide
 ASSIGNMENTS = pause.ROOT / "assignments"
 TEST = "linux::netns_probe::present::init::"
 INVENTORY_TEST = "linux::netns_probe::present::stopped::observe_stopped_podman_inventory"
-INVENTORY_CASES = ("inventory-native", "inventory-compat", "inventory-diagnostic")
+INVENTORY_CASES = ("inventory-native", "inventory-compat", "inventory-diagnostic", "inventory-watch")
 NATIVE_BINDING_PROBE = Path("/usr/lib/palladium/native-stopped-binding-test")
 NATIVE_BINDING_TEST = "inventory::runtime::podman_stopped::stock_native_list_matches_protected_binding"
 
@@ -303,10 +303,14 @@ def verify_native_binding(owner, fd, cid, data):
     print("PASS native bytes matched the protected binding and mismatched ID was refused", flush=True)
 
 
-def diagnose_native_binding(selected, cid):
+def fixture_target(selected):
     values = ("palladium.inventory.v1", "podman", pause.INSTANCE, selected.uid,
               str(selected.address), ("bound", "reservation-proof", None))
-    target = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+def diagnose_native_binding(selected, cid):
+    target = fixture_target(selected)
     wrong_target = "b" * 64 if target == "a" * 64 else "a" * 64
     wrong_id = "b" * 64 if cid == "a" * 64 else "a" * 64
     with ExitStack() as stack:
@@ -323,6 +327,33 @@ def diagnose_native_binding(selected, cid):
             check(result.returncode == expected and not result.stdout and not result.stderr,
                   "Native diagnostic returned an unexpected status or output")
     print("PASS status-only diagnostic accepted the stopped binding and refused wrong credentials and binding", flush=True)
+
+
+def observe_watcher(selected, cid, name, sample):
+    with ExitStack() as stack:
+        pause.inventory(stack, pwd.getpwuid(selected.uid), cid)
+        with selected.connect():
+            check(not sample("before_watch_refresh"), "The selected listener was already in the reserved namespace")
+        watcher = pause.child(stack, pause.INVENTORY, "--watch", stderr=subprocess.DEVNULL)
+        raw = pause.announcement(watcher, b"")
+        watcher.terminate()
+        parked = sample("after_watch_report")
+        check(watcher.wait(timeout=5) == -signal.SIGTERM, "The ordinary inventory watcher did not stop cleanly")
+        with selected.connect():
+            pass
+
+    report = json.loads(raw)
+    endpoints = report["endpoints"]
+    check(set(endpoints) == {pause.INSTANCE}, "The watcher did not report the single configured endpoint")
+    status = endpoints[pause.INSTANCE]
+    row, = report["workloads"]
+    check(row["instance"] == pause.INSTANCE and row["runtime"] == "podman" and row["owner_uid"] == selected.uid
+          and row["target"] == {"kind": "container", "id": fixture_target(selected)} and row["incarnation"] is None,
+          "The watcher did not report the exact configured binding")
+    check((status, row["reason"], row["display_name"]) in (
+        ("online", "container_stopped", name), ("offline", "runtime_offline", "reservation-proof"),
+    ), "Unexpected watcher outcome for the stopped fixture")
+    print("PALLADIUM_INVENTORY_WATCH", status, row["reason"], "leader_parked", parked, flush=True)
 
 
 def observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case, verify_binding):
@@ -370,7 +401,9 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
         check(len(data) <= limit, "Inventory response exceeded the fixture limit")
         return json.loads(data), parked, data
 
-    if case == "inventory-diagnostic":
+    if case == "inventory-watch":
+        observe_watcher(selected, cid, name, sample)
+    elif case == "inventory-diagnostic":
         check(not sample("before_diagnostic"), "The selected listener was already in the reserved namespace")
         diagnose_native_binding(selected, cid)
         check(not sample("after_diagnostic"), "The diagnostic left the listener in the reserved namespace")
