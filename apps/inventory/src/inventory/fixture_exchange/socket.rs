@@ -24,6 +24,8 @@ use crate::inventory::{CONFIG, Inventory, Runtime};
 
 const OPT_IN: &str = "/run/palladium-watch-pause/exchange";
 const LIVE_OPT_IN: &str = "/run/palladium-watch-pause/exchange-live";
+#[cfg(feature = "fixture-watcher-resume")]
+const RESUME_OPT_IN: &str = "/run/palladium-watch-pause/exchange-resume";
 const DEADLINE: Duration = Duration::from_secs(30);
 const TERMINAL: &[u8] = b"done\n";
 
@@ -169,8 +171,12 @@ fn terminal(input: impl BufRead) -> io::Result<()> {
 
 #[derive(Clone, Copy)]
 pub(in crate::inventory) enum Exchange {
-    Offline { hold: bool },
+    Offline {
+        hold: bool,
+    },
     Live,
+    #[cfg(feature = "fixture-watcher-resume")]
+    Resume,
 }
 
 fn check_sources(config: &Config, owner: u32, mode: Exchange) -> io::Result<()> {
@@ -193,6 +199,29 @@ fn check_sources(config: &Config, owner: u32, mode: Exchange) -> io::Result<()> 
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
+    #[cfg(feature = "fixture-watcher-resume")]
+    if let Exchange::Resume = mode {
+        check_sources(config, owner, Exchange::Live)?;
+        let expected = format!("/run/user/{owner}/podman/podman.sock");
+        if config.instances[0].socket.as_os_str() != Path::new(&expected).as_os_str() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fixture-watcher-resume")]
+fn idle(fd: BorrowedFd<'_>, pidfd: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // At a phase boundary, pending bytes, EOF and peer exit all fail closed.
+    let mut peers = [
+        PollFd::new(&fd, PollFlags::IN),
+        PollFd::new(&pidfd, PollFlags::IN),
+    ];
+    if poll(&mut peers, Some(&Timespec::default()))? != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     Ok(())
 }
 
@@ -201,6 +230,8 @@ pub(in crate::inventory) async fn run(owner: u32, mode: Exchange) -> io::Result<
     let marker = match mode {
         Exchange::Offline { .. } => OPT_IN,
         Exchange::Live => LIVE_OPT_IN,
+        #[cfg(feature = "fixture-watcher-resume")]
+        Exchange::Resume => RESUME_OPT_IN,
     };
     opt_in(Path::new(marker))?;
     let stdin = io::stdin();
@@ -230,6 +261,29 @@ pub(in crate::inventory) async fn run(owner: u32, mode: Exchange) -> io::Result<
                     .live_exchange(&mut input, &channel, deadline)
                     .await?
             }
+            #[cfg(feature = "fixture-watcher-resume")]
+            Exchange::Resume => {
+                use rustix::process::{PidfdFlags, pidfd_open};
+
+                let pidfd = pidfd_open(channel.peer.pid, PidfdFlags::empty())?;
+                let boot = producer.boot.clone();
+                let check = || {
+                    idle(channel.fd, pidfd.as_fd())?;
+                    opt_in(Path::new(marker))?;
+                    if identifiers(Path::new("/proc/sys/kernel/random/boot_id"))? != boot {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    channel.remaining().map(|_| ())
+                };
+                let reader = producer
+                    .resume_exchange(&mut input, &channel, deadline, check)
+                    .await?;
+                channel.remaining()?;
+                terminal(&mut input)?;
+                channel.remaining()?;
+                drop(reader);
+                return Ok(());
+            }
         };
         if !matches!(mode, Exchange::Offline { hold: false }) {
             channel.remaining()?;
@@ -247,6 +301,39 @@ mod tests {
     use super::*;
 
     use std::os::unix::net::UnixStream;
+
+    #[cfg(feature = "fixture-watcher-resume")]
+    #[test]
+    fn resume_requires_the_dedicated_option_and_a_live_idle_peer() -> io::Result<()> {
+        use rustix::process::{PidfdFlags, getpid, pidfd_open};
+
+        let flag = "--stream-pause-resume-exchange-fixture";
+        assert!(matches!(
+            crate::mode(&[flag.into(), "1201".into()]),
+            Ok(crate::inventory::Mode::PauseResumeExchange(1201))
+        ));
+        for uid in ["0", "owner", "4294967295"] {
+            assert!(crate::mode(&[flag.into(), uid.into()]).is_err());
+        }
+        assert!(crate::mode(&[flag.into(), "1201".into(), "--hold-for-verifier".into()]).is_err());
+        let mut config = crate::inventory::tests::mock_config(
+            Path::new("/run/user/1201/podman/podman.sock"),
+            Runtime::Podman,
+        );
+        config.instances[0].owner_uid = 1201;
+        check_sources(&config, 1201, Exchange::Resume)?;
+        config.instances[0].socket = "/run/user/1201//podman/podman.sock".into();
+        assert!(check_sources(&config, 1201, Exchange::Resume).is_err());
+        let pidfd = pidfd_open(getpid(), PidfdFlags::empty())?;
+        let (mut client, mut worker) = UnixStream::pair()?;
+        idle(worker.as_fd(), pidfd.as_fd())?;
+        client.write_all(b"x")?;
+        assert!(idle(worker.as_fd(), pidfd.as_fd()).is_err());
+        worker.read_exact(&mut [0])?;
+        drop(client);
+        assert!(idle(worker.as_fd(), pidfd.as_fd()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn refuses_distinct_input_and_output_endpoints_before_peer_check() {

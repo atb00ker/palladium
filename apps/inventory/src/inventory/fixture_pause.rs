@@ -196,6 +196,34 @@ impl Pause {
         })
     }
 
+    #[cfg(feature = "fixture-watcher-resume")]
+    pub(super) fn resume_cycle(
+        &mut self,
+        owner: u32,
+        prior: &Held,
+        next: &Held,
+    ) -> io::Result<(File, Cycle)> {
+        if self.generation != Some(prior.generation)
+            || prior.generation.checked_add(1) != Some(next.generation)
+            || next.directory != prior.directory
+            || next.lock != prior.lock
+            || next.marker.0 != prior.marker.0
+            || next.marker == prior.marker
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (outer, current) = self.shared_fixture(owner)?;
+        if current != *next {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let cycle = self.cycle();
+        if cycle.blocked() || !cycle.changed || self.generation != Some(next.generation) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.recheck_shared_fixture(&outer, next)?;
+        Ok((outer, cycle))
+    }
+
     pub(super) fn cycle(&mut self) -> Cycle {
         let mut cycle = Cycle {
             owner: self.owner,

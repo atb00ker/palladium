@@ -36,6 +36,15 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
                 .ok_or("The live watcher exchange fixture requires a nonzero owner UID.")?;
             Mode::PauseLiveExchange(uid)
         }
+        #[cfg(all(feature = "fixture-watcher-resume", debug_assertions))]
+        [arg, uid] if arg == "--stream-pause-resume-exchange-fixture" => {
+            let uid = uid
+                .to_str()
+                .and_then(|uid| uid.parse().ok())
+                .filter(|uid| *uid != 0 && *uid != u32::MAX)
+                .ok_or(USAGE)?;
+            Mode::PauseResumeExchange(uid)
+        }
         #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
         [arg, uid, options @ ..] if arg == "--stream-pause-exchange-fixture" => {
             let uid = uid
