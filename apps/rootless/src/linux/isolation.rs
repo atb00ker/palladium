@@ -1,5 +1,6 @@
+mod membership;
+
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::OFlags;
@@ -202,7 +203,7 @@ impl Plan {
                 return Err(Error::Placement("Podman network namespace handle"));
             }
         }
-        require_dedicated_namespace(netns, state.pid, self.engine, self.owner_uid)?;
+        let executable = membership::verify(self, state.pid, netns, userns)?;
         let instant = Timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -221,55 +222,12 @@ impl Plan {
             bundle: state.bundle.clone(),
             config: digest,
             process,
+            executable,
             netns,
             mountns: peer.namespace("mnt")?,
             userns,
         })
     }
-}
-
-fn require_dedicated_namespace(
-    netns: peer::Identity,
-    init: u32,
-    engine: Engine,
-    uid: u32,
-) -> Result<(), Error> {
-    let helpers = ["/usr/bin/pasta", "/usr/bin/slirp4netns"];
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == init {
-            continue;
-        }
-        let process = entry.path();
-        let metadata = match fs::metadata(process.join("ns/net")) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if identity(&metadata) != netns {
-            continue;
-        }
-        // Only the selected rootless owner's known external forwarding helper may
-        // already be present. Another workload must have its own netns.
-        if engine != Engine::Podman || process.metadata()?.uid() != uid {
-            return Err(Error::Placement("network namespace member owner"));
-        }
-        let executable = identity(&fs::metadata(process.join("exe"))?);
-        if !helpers.iter().any(|path| {
-            peer::trusted(path)
-                .is_ok_and(|binary| binary.is_file() && identity(&binary) == executable)
-        }) {
-            return Err(Error::Placement("network namespace member executable"));
-        }
-    }
-    Ok(())
 }
 
 fn validate_mount(

@@ -259,10 +259,16 @@ Palladium can admit this network mode, it needs an owner-bound reservation
 and proof that the same namespace, helper, init and guard still match at
 both OCI phases.
 
-Review the coverage of the verifier's process-leader scan separately.
-It reads `/proc/<pid>/ns/net`. Threads in a process can belong to
-different network namespaces, so the review needs to consider the
-task-level namespace handles as well.
+Threads in one process can belong to different network namespaces.
+After OCI create and before start, the verifier checks each visible
+`/proc/<pid>/task/<tid>/ns/net`. Podman requires a single-threaded
+init. Docker's stopped init can have multiple threads. Each must share
+the leader's network and user namespaces, exact cgroup and pinned
+executable identity. The executable must also match across both checks.
+A separate Docker process cannot share the namespace.
+A missing task directory or leader entry blocks admission unless the
+verifier can confirm that the group exited. The scan is a snapshot.
+The trusted supervisor must keep membership stable during admission.
 
 [podman-netns]: https://github.com/podman-container-tools/podman/blob/v5.4.2/vendor/github.com/containers/common/pkg/netns/netns_linux.go#L223-L257
 [go-thread-exit]: https://github.com/golang/go/blob/go1.24.4/src/runtime/proc.go#L1901-L1923
