@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+fixture-watcher-pause = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1"] }

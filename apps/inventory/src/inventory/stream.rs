@@ -83,8 +83,7 @@ impl Stream {
     }
 }
 
-pub(crate) async fn run() -> io::Result<()> {
-    let mut inventory = Inventory::default();
+pub(crate) async fn run(mut inventory: Inventory) -> io::Result<()> {
     let mut stream = Stream::new();
     loop {
         let start = Instant::now();
