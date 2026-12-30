@@ -194,9 +194,8 @@ impl Assignment {
             return Err(Error::Runtime);
         }
         drop(admission);
-        ticket.process = Some(plan.placement(&bundle)?);
+        ticket.process = Some(plan.placement(&bundle, guard)?);
         ticket.config = Some(config);
-        guard.verify()?;
         ticket.check(self)?;
         self.save("created", &ticket)
     }
@@ -205,10 +204,9 @@ impl Assignment {
         let ticket = self.consume("created")?;
         let plan = &self.plan;
         let (bundle, hash) = plan.config()?;
-        if ticket.config != Some(hash) || ticket.process != Some(plan.placement(&bundle)?) {
+        if ticket.config != Some(hash) || ticket.process != Some(plan.placement(&bundle, guard)?) {
             return Err(Error::Placement);
         }
-        guard.verify()?;
         ticket.check(self)?;
         if ticket.lease.is_none() {
             return Err(plan.engine.runtime().args(args).exec().into());

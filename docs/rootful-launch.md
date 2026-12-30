@@ -20,6 +20,17 @@ Only select this runtime explicitly on disposable managed containers. Keep the s
 6. On the separate OCI start, the adapter consumes this second record. It verifies the same bundle, initial process, placement, guard, assignment, deadline and engine socket before delegating start. An extra start requires fresh approval. Pins remain across wrapper exit.
 7. For removal, the supervisor must inhibit starts, drain the workload and sockets and remove the container. Run `palladium-rootful retire <id>` before stopping the empty slice and removing its assignment. A failed or interrupted launch needs reconciliation by the trusted supervisor. Never remove a live guard to make a retry pass.
 
+Both the ordinary and supervised paths check the paused init after OCI create
+and again before OCI start. The adapter opens the exact root-owned child
+under the dedicated slice, `docker-<full-id>.scope` for Docker or
+`libpod-<full-id>.scope/container` for Podman. It requires the recorded
+cgroup inode and exactly one effective egress program matching the pinned
+parent guard. It verifies the parent attachment and frozen policy on both
+sides of that query and rechecks the process and placement. An extra
+inherited egress filter, a missing program or an unavailable effective
+query blocks launch. Preserve the guard and reconcile any interrupted
+attempt. These checks cover launch only.
+
 The launch mutex is the assignment file lock. The supervisor must serialize assignment changes and lifecycle operations with that lock. Treat missing records, an engine change, lost containment or a reboot as a reason to block launches and re-establish approved state. The adapter cannot stop a running workload by itself on loss of containment. Active policy replacement, service recovery, published replies, additional network topologies and full engine lifecycle coverage remain open.
 
 ## Experimental empty guard restore
@@ -208,7 +219,7 @@ Verify the expected attachment independently. Require refusal with a stale boot 
 
 ## Supervise a First Podman Start
 
-Use the [disposable QEMU fixture](../scripts/research/container-firewall/README.md#verify-one-supervised-podman-start) to exercise this opt-in, one-shot experiment. The supervisor checks the parent guard. The fixture independently checks the effective egress program on the running child. Use a new, never-started, long-running subject with `--cgroups=no-conmon`, the [fresh empty guard](#install-a-fresh-empty-podman-guard) above and a separate explicit decision to start it once. Keep all other starts, engine changes and upgrades inhibited. A trusted root operator must control systemd, the binaries, engine, API clients, storage, inventory and policy. A copied or rolled-back host store can preserve approved records. This experiment provides no recovery from rollback, concurrent administrators or loss of the guard.
+Use the [disposable QEMU fixture](../scripts/research/container-firewall/README.md#verify-one-supervised-podman-start) to exercise this opt-in, one-shot experiment. The runtime checks the parent guard and effective egress on the paused init. The fixture independently checks effective egress on the running child. Use a new, never-started, long-running subject with `--cgroups=no-conmon`, the [fresh empty guard](#install-a-fresh-empty-podman-guard) above and a separate explicit decision to start it once. Keep all other starts, engine changes and upgrades inhibited. A trusted root operator must control systemd, the binaries, engine, API clients, storage, inventory and policy. A copied or rolled-back host store can preserve approved records. This experiment provides no recovery from rollback, concurrent administrators or loss of the guard.
 
 Use a dedicated root system service named `palladium-podman-<full-id>.service` in `system.slice`. Set `Type=exec`, `Delegate=no`, `Restart=no` and `RemainAfterExit=yes`. Its sole command must run `/usr/lib/palladium/palladium-rootful podman-supervised-start <boot-id> <full-id>` directly. Use the current kernel boot ID and the exact enrolled subject. Do not configure other commands, delegation, activation or retries. The supervisor must initially be the only member of that service cgroup.
 
