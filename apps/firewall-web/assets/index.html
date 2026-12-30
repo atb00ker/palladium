@@ -27,6 +27,27 @@
       </div>
       <button id="disable" type="button" class="danger" hidden>Disable Web Access</button>
     </section>
+    <details id="activity" hidden>
+      <summary>Activity</summary>
+      <form id="activity-filters">
+        <label for="activity-kind">Show
+          <select id="activity-kind" name="kind">
+            <option value="">All Activity</option>
+            <option value="allowed">Allowed</option>
+            <option value="blocked">Blocked</option>
+            <option value="change">Changes</option>
+          </select>
+        </label>
+        <label for="activity-search" class="activity-search">Search Activity
+          <input id="activity-search" name="search" type="search" maxlength="256" autocomplete="off">
+        </label>
+        <button type="submit">Filter</button>
+        <button id="activity-refresh" type="button" aria-label="Refresh Activity">Refresh</button>
+      </form>
+      <p id="activity-message" role="status" aria-live="polite"></p>
+      <ol id="activity-entries" aria-label="Firewall Activity"></ol>
+      <button id="activity-older" type="button" hidden>Load Older</button>
+    </details>
     <dialog id="shutdown" aria-labelledby="shutdown-heading">
       <h2 id="shutdown-heading">Disable Web Access?</h2>
       <p>Firewall protection continues. Run <code>sudo palladium-firewall-web enable</code> on this machine to restore web access.</p>

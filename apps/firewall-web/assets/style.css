@@ -33,7 +33,8 @@ h2 {
   font-size: 1.2rem;
 }
 section,
-dialog {
+dialog,
+#activity {
   background: #fff;
   color: inherit;
   border: 1px solid #d6deed;
@@ -52,7 +53,8 @@ form {
   gap: 0.65rem;
 }
 button,
-input {
+input,
+select {
   font: inherit;
   color: inherit;
   background: transparent;
@@ -64,7 +66,9 @@ button {
   cursor: pointer;
 }
 button:focus-visible,
-input:focus-visible {
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
   outline: 3px solid #3276dd;
   outline-offset: 2px;
 }
@@ -84,17 +88,97 @@ button:disabled {
 #message:empty {
   display: none;
 }
+#activity-message {
+  margin: 0;
+}
+#activity-message:not(:empty) {
+  margin-top: 0.65rem;
+}
+#activity {
+  margin-top: 0.75rem;
+}
+#activity summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+#activity[open] summary {
+  margin-bottom: 0.75rem;
+}
+#activity-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  max-width: none;
+}
+#activity-filters label {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.9rem;
+}
+.activity-search {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.activity-search input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+#activity-entries {
+  margin: 0.75rem 0;
+  padding: 0;
+}
+#activity-entries li::marker {
+  color: transparent;
+}
+#activity-entries:empty {
+  margin: 0;
+}
+#activity-entries li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.15rem 1rem;
+  padding: 0.6rem 0;
+  border-bottom: 1px solid #d6deed;
+}
+.activity-title {
+  flex: 1 1 14rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.activity-meta,
+.activity-destination {
+  color: #485774;
+  font-size: 0.875rem;
+}
+.activity-destination {
+  display: block;
+}
+.activity-blocked {
+  color: #ab251c;
+}
 @media (prefers-color-scheme: dark) {
   :root {
     background: #121926;
     color: #e8edf7;
   }
   section,
-  dialog {
+  dialog,
+  #activity {
     background: #1c283b;
     border-color: #445775;
   }
-  .danger {
+  #activity-entries li {
+    border-color: #445775;
+  }
+  .activity-meta,
+  .activity-destination {
+    color: #b6c3d9;
+  }
+  .danger,
+  .activity-blocked {
     color: #ff9a91;
   }
 }
