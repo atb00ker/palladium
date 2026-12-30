@@ -118,6 +118,20 @@ Save the configuration at `/etc/palladium/firewall-web.json`. Restart
 origin exactly. Remote listeners require HTTPS. The default local HTTP
 listener is suitable for the local machine and an SSH tunnel.
 
+## Open Container Inventory
+
+Open the configured Palladium base URL with a trailing slash and the
+`#containers` fragment. For the HTTPS example above, the link is
+`https://firewall.example.test:8443/palladium/#containers`. Palladium
+opens Containers after its own sign-in when the session can read workloads.
+The view shows inventory, coverage and the reason a workload is offline
+or unsupported.
+
+Build the link from the administrator-configured URL. Use only the fixed
+fragment and omit query parameters, credentials and workload identifiers.
+For a link from another application, open it directly without an opener
+or referrer.
+
 ## API
 
 Requests start at the configured base path. To sign in, POST a JSON
