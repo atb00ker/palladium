@@ -49,7 +49,7 @@ def receiver():
                 stream.sendall(b"ok")
 
 
-def snapshot():
+def snapshot(hosts=HOSTS):
     data = json.loads(
         subprocess.check_output(
             [
@@ -66,15 +66,21 @@ def snapshot():
             ]
         )
     )
-    rows = [
-        e["counter"]["packets"]
-        for item in data["nftables"]
-        if "rule" in item
-        for e in item["rule"]["expr"]
-        if "counter" in e
-    ]
-    assert len(rows) == 4
-    return rows
+    counters = {}
+    for item in data["nftables"]:
+        if "rule" not in item:
+            continue
+        expressions = item["rule"]["expr"]
+        matches = {match["left"]["payload"]["field"]: match["right"]
+                   for expression in expressions if (match := expression.get("match"))
+                   and "payload" in match["left"]}
+        key = matches["daddr"], matches["dport"]
+        packets, = [expression["counter"]["packets"] for expression in expressions if "counter" in expression]
+        assert key not in counters
+        counters[key] = packets
+    keys = [(ip, port) for ip in hosts for port in PORTS]
+    assert counters.keys() == set(keys)
+    return [counters[key] for key in keys]
 
 
 def cookie(stream, kind):

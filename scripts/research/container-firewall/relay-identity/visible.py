@@ -17,11 +17,16 @@ identity = SimpleNamespace(**runpy.run_path("proof.py"))
 endpoint = SimpleNamespace(**runpy.run_path("firewall-net.py"))
 PORT = identity.PORTS[0]
 NAMES = ("alpha.test", "beta.test")
+MATRIX_HOSTS = (
+    "192.0.2.139", "192.0.2.140", "10.139.0.3", "10.139.0.4",
+    "2001:db8:139::2", "2001:db8:139::3", "fdab:139::3", "fdab:139::4",
+)
+PROBE = b"policy fixture\n"
 LIMIT = 8192
 ROOT = Path("tls-state")
 
 
-def receive():
+def receive(matrix=""):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(ROOT / "cert.pem", ROOT / "key.pem")
 
@@ -30,14 +35,20 @@ def receive():
 
     context.set_servername_callback(record_name)
     server = SimpleNamespace(context=context)
-    listeners = [identity.listener(ip, PORT) for ip in identity.HOSTS]
+    listeners = [identity.listener(ip, PORT) for ip in (MATRIX_HOSTS if matrix else identity.HOSTS)]
     print("ready", flush=True)
     while True:
         readable, _, _ = select.select(listeners, [], [])
         for listener in readable:
             stream, peer = listener.accept()
             with stream:
-                endpoint.TlsAnswer(stream, peer, server)
+                if matrix:
+                    stream.settimeout(3)
+                    with context.wrap_socket(stream, server_side=True) as channel:
+                        assert channel.recv(len(PROBE)) == PROBE
+                        channel.sendall(f"{channel.getsockname()[0]} {channel.fixture_name}\n".encode())
+                else:
+                    endpoint.TlsAnswer(stream, peer, server)
 
 
 def unprivileged(side):
@@ -55,7 +66,7 @@ def line(pipe):
     return pipe.readline().strip()
 
 
-def client(side, address, name, expected):
+def client(side, address, name, expected, phase, matrix):
     context = ssl.create_default_context(cafile=ROOT / "cert.pem")
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     channel = context.wrap_bio(incoming, outgoing, server_hostname=name)
@@ -69,13 +80,16 @@ def client(side, address, name, expected):
         except ssl.SSLWantReadError:
             pass
         hello = outgoing.read()
-        if side != "control":
+        if side != "control" and phase == "name":
             cut = hello.index(name.encode()) + 2 if name != address else 3
             transport.sendall(hello[:cut])
             print(cut, flush=True)
             assert line(sys.stdin) == "continue"
             hello = hello[cut:]
-        transport.sendall(hello)
+        if side != "control" and phase == "address":
+            assert line(sys.stdin) == "continue"
+        if phase != "address" or expected == "allow":
+            transport.sendall(hello)
         if expected == "deny":
             try:
                 assert transport.recv(1) == b""
@@ -92,17 +106,21 @@ def client(side, address, name, expected):
             else:
                 transport.sendall(outgoing.read())
                 break
-        observed = endpoint.read_tls(channel, incoming, transport)
-        assert observed == ((name if name != address else "address") + "\n").encode()
+        if matrix:
+            assert channel.write(PROBE) == len(PROBE)
+            transport.sendall(outgoing.read())
+        sni = name if name != address else "address"
+        answer = f"{address} {sni}\n" if matrix else f"{sni}\n"
+        assert endpoint.read_tls(channel, incoming, transport) == answer.encode()
 
 
-def classify(bound, data, deadline):
+def classify(bound, data, deadline, hosts, profile):
     side, address, port = bound
-    assert side in ("a", "b") and address in identity.HOSTS and port == PORT
+    assert side in ("a", "b") and address in hosts and port == PORT
     remaining = deadline - time.monotonic()
     assert remaining > 0 and len(data) <= LIMIT
     result = subprocess.check_output(
-        ["./decide", side, address], input=data, timeout=remaining
+        ["./decide", side, address, *([profile] if profile else [])], input=data, timeout=remaining
     )
     assert result in (b"allow\n", b"deny\n", b"waiting\n")
     return result.strip()
@@ -129,52 +147,63 @@ def forward(stream, bound, prefix):
                 (stream if sender is upstream else upstream).sendall(chunk)
 
 
-def inspect(stream, child, expected):
+def inspect(stream, child, expected, hosts, profile, phase, want):
     live = identity.live_client(stream)
     bound = identity.attest(stream)
     assert bound is not None
-    opened = int(line(child.stdout))
-    assert 0 < opened < LIMIT
-    deadline = time.monotonic() + 2
-    stream.settimeout(2)
-    data = stream.recv(opened, socket.MSG_WAITALL)
-    assert len(data) == opened and classify(bound, data, deadline) == b"waiting"
-    assert identity.snapshot() == expected, "SYN during incomplete hello"
-    child.stdin.write("continue\n")
-    child.stdin.flush()
-    decision = b"waiting"
-    while decision == b"waiting":
-        stream.settimeout(deadline - time.monotonic())
-        chunk = stream.recv(LIMIT - len(data))
-        assert chunk
-        data += chunk
-        decision = classify(bound, data, deadline)
+    data = b""
+    if phase == "name":
+        opened = int(line(child.stdout))
+        assert 0 < opened < LIMIT
+        deadline = time.monotonic() + 2
+        stream.settimeout(2)
+        data = stream.recv(opened, socket.MSG_WAITALL)
+        assert len(data) == opened and classify(bound, data, deadline, hosts, profile) == b"waiting"
+        assert identity.snapshot(hosts) == expected, "SYN during incomplete hello"
+        child.stdin.write("continue\n")
+        child.stdin.flush()
+        decision = b"waiting"
+        while decision == b"waiting":
+            stream.settimeout(deadline - time.monotonic())
+            chunk = stream.recv(LIMIT - len(data))
+            assert chunk
+            data += chunk
+            decision = classify(bound, data, deadline, hosts, profile)
+    else:
+        assert phase == "address"
+        deadline = time.monotonic() + 2
+        decision = classify(bound, b"", deadline, hosts, profile)
+    assert decision == want.encode(), "Unexpected verdict for the attested flow"
     assert time.monotonic() <= deadline
-    assert identity.snapshot() == expected, "SYN before name verdict"
+    assert identity.snapshot(hosts) == expected, "SYN before policy verdict"
     assert (identity.CG / bound[0]).stat().st_ino == live[1]
     assert identity.live_client(stream) == live
+    if phase == "address":
+        child.stdin.write("continue\n")
+        child.stdin.flush()
     if decision == b"allow":
         forward(stream, bound, data)
     return bound, decision.decode()
 
 
-def trial(server, side, index, name, want):
-    ip = identity.HOSTS[index]
-    expected = identity.snapshot()
-    command = [sys.executable, "-I", "-u", __file__, "client", side, ip, name, want]
+def trial(server, side, index, name, want, *, hosts=identity.HOSTS, profile=None, phase="name"):
+    ip = hosts[index]
+    expected = identity.snapshot(hosts)
+    matrix = "matrix" if hosts == MATRIX_HOSTS else ""
+    command = [sys.executable, "-I", "-u", __file__, "client", side, ip, name, want, phase, matrix]
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as child:
         if server is not None:
             stream, _ = server.accept()
             with stream:
-                bound, observed = inspect(stream, child, expected)
+                bound, observed = inspect(stream, child, expected, hosts, profile, phase, want)
                 assert bound == (side, ip, PORT) and observed == want
         assert child.wait(10) == 0
     if want == "allow":
         expected[2 * index] += 1
-    assert identity.snapshot() == expected
-    print(side, ip, name, want, expected)
+    assert identity.snapshot(hosts) == expected
+    print(side, ip, name, want, profile or "names", phase, expected)
 
 
 def missing_redirect(address):
@@ -192,13 +221,22 @@ def missing_redirect(address):
         raise AssertionError("ungated connection")
 
 
-def relay():
-    for _ in range(60):
-        if (ROOT / "receiver").read_text().startswith("ready"):
-            break
-        time.sleep(0.1)
-    else:
-        raise RuntimeError("no TLS receiver")
+def check_missing_redirect(ip, hosts):
+    before = identity.snapshot(hosts)
+    family = 6 if identity.family(ip) == socket.AF_INET6 else 4
+    subprocess.run(
+        [
+            "bpftool", "cgroup", "detach", identity.CG / "a",
+            f"cgroup_inet{family}_connect", "pinned", f"/sys/fs/bpf/pd139/program/pd139c{family}",
+        ],
+        check=True,
+    )
+    subprocess.run([sys.executable, "-I", __file__, "missing", ip], timeout=6, check=True)
+    assert identity.snapshot(hosts) == before
+    print("redirect missing, direct TCP denied", ip)
+
+
+def name_trials():
     assert identity.snapshot() == [0] * 4
     for i, ip in enumerate(identity.HOSTS):
         for name in (*NAMES, ip):
@@ -208,25 +246,42 @@ def relay():
                 trial(server, side, i, NAMES[1 - j], "deny")
                 trial(server, side, i, ip, "deny")
                 trial(server, side, i, NAMES[j], "allow")
-        before = identity.snapshot()
-        family = 6 if i else 4
-        subprocess.run(
-            [
-                "bpftool",
-                "cgroup",
-                "detach",
-                identity.CG / "a",
-                f"cgroup_inet{family}_connect",
-                "pinned",
-                f"/sys/fs/bpf/pd139/program/pd139c{family}",
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [sys.executable, "-I", __file__, "missing", ip], timeout=6, check=True
-        )
-        assert identity.snapshot() == before
-        print("redirect missing, direct TCP denied", ip)
+        check_missing_redirect(ip, identity.HOSTS)
+
+
+def matrix_trials():
+    assert identity.snapshot(MATRIX_HOSTS) == [0] * (2 * len(MATRIX_HOSTS))
+    for family, loop in enumerate(identity.LOCAL):
+        start = 4 * family
+        for i in range(start, start + 4):
+            trial(None, "control", i, MATRIX_HOSTS[i], "allow", hosts=MATRIX_HOSTS)
+        with identity.listener(loop, identity.RELAY) as server:
+            for i in (start, start + 2):
+                for side, want in (("a", "allow"), ("b", "deny")):
+                    for name in ("wrong.test", MATRIX_HOSTS[i]):
+                        trial(server, side, i, name, want, hosts=MATRIX_HOSTS, profile="precedence", phase="address")
+            for i in (start + 1, start + 3):
+                for side, listed, unmatched in (("a", "allow", "deny"), ("b", "deny", "allow")):
+                    for name, want in (("alpha.test", listed), ("wrong.test", unmatched), (MATRIX_HOSTS[i], unmatched)):
+                        trial(server, side, i, name, want, hosts=MATRIX_HOSTS, profile="precedence")
+            i = start + 2 * family
+            for side, want in (("a", "allow"), ("b", "deny")):
+                trial(server, side, i, MATRIX_HOSTS[i], want, hosts=MATRIX_HOSTS, profile="modes", phase="address")
+        check_missing_redirect(MATRIX_HOSTS[start], MATRIX_HOSTS)
+    assert identity.snapshot(MATRIX_HOSTS) == [4, 0, 4, 0, 3, 0, 4, 0, 3, 0, 4, 0, 4, 0, 4, 0]
+
+
+def relay(matrix=""):
+    for _ in range(60):
+        if (ROOT / "receiver").read_text().startswith("ready"):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("no TLS receiver")
+    if matrix:
+        matrix_trials()
+    else:
+        name_trials()
     assert (
         json.loads(
             subprocess.check_output(
@@ -235,7 +290,10 @@ def relay():
         )
         == []
     )
-    print("PASS dual-stack verified TLS, name decisions and missing redirects")
+    if matrix:
+        print("PASS dual-stack V2 address precedence, visible names and authenticated destination data")
+    else:
+        print("PASS dual-stack verified TLS, name decisions and missing redirects")
 
 
 if __name__ == "__main__":

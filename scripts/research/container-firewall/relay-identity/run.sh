@@ -5,10 +5,22 @@ cd /run/pd139
 test "$(id -u)" = 0
 test "$(systemd-detect-virt --vm)" = qemu
 test -d /run/pd131
-[[ $# == 0 || ( $# == 1 && $1 == --tls ) ]]
+[[ $# == 0 || ( $# == 1 && ( $1 == --tls || $1 == --tls-policy ) ) ]]
 mode=${1:-identity}
-if [[ $mode == --tls ]]; then
+if [[ $mode != identity ]]; then
     [[ ! -e tls-state && ! -L tls-state && -x decide ]]
+fi
+hosts=(192.0.2.139 2001:db8:139::2)
+matrix=()
+if [[ $mode == --tls-policy ]]; then
+    for path in /sys/class/net/*/device; do
+        test ! -e "$path"
+    done
+    test -z "$(ip -4 route show default)"
+    test -z "$(ip -6 route show default)"
+    hosts=(192.0.2.139 192.0.2.140 10.139.0.3 10.139.0.4
+           2001:db8:139::2 2001:db8:139::3 fdab:139::3 fdab:139::4)
+    matrix=(matrix)
 fi
 src=pd139src
 dst=pd139dst
@@ -30,7 +42,7 @@ cleanup() {
         done
         rmdir "$cg/$side" 2>/dev/null
     done
-    if [[ $mode == --tls ]]; then
+    if [[ $mode != identity ]]; then
         bpftool cgroup detach "$cg" egress pinned "$bp/program/gate" 2>/dev/null
         rm -f "$bp/program/gate" tls-state/{receiver,cert.pem,key.pem}
         rmdir tls-state 2>/dev/null
@@ -59,14 +71,27 @@ ip -n "$src" addr add 192.0.2.138/24 dev from139
 ip -n "$src" addr add 2001:db8:139::1/64 dev from139 nodad
 ip -n "$dst" addr add 192.0.2.139/24 dev to139
 ip -n "$dst" addr add 2001:db8:139::2/64 dev to139 nodad
-ip netns exec "$dst" nft -f - <<RULES
-create table inet pd139
-add chain inet pd139 input { type filter hook input priority -100; }
-add rule inet pd139 input ip daddr 192.0.2.139 tcp dport 28140 tcp flags & syn == syn counter
-add rule inet pd139 input ip daddr 192.0.2.139 tcp dport 28141 tcp flags & syn == syn counter
-add rule inet pd139 input ip6 daddr 2001:db8:139::2 tcp dport 28140 tcp flags & syn == syn counter
-add rule inet pd139 input ip6 daddr 2001:db8:139::2 tcp dport 28141 tcp flags & syn == syn counter
-RULES
+if [[ $mode == --tls-policy ]]; then
+    ip -n "$src" addr add 10.139.0.1/24 dev from139
+    ip -n "$src" addr add fdab:139::1/64 dev from139 nodad
+    for ip in 192.0.2.140 10.139.0.3 10.139.0.4; do
+        ip -n "$dst" addr add "$ip/24" dev to139
+    done
+    for ip in 2001:db8:139::3 fdab:139::3 fdab:139::4; do
+        ip -n "$dst" addr add "$ip/64" dev to139 nodad
+    done
+fi
+{
+    echo 'create table inet pd139'
+    echo 'add chain inet pd139 input { type filter hook input priority -100; }'
+    for ip in "${hosts[@]}"; do
+        family=ip
+        [[ $ip != *:* ]] || family=ip6
+        for port in 28140 28141; do
+            echo "add rule inet pd139 input $family daddr $ip tcp dport $port tcp flags & syn == syn counter"
+        done
+    done
+} | ip netns exec "$dst" nft -f -
 bpftool prog loadall connect.o "$bp/program" pinmaps "$bp/maps"
 for side in a b; do
     for family in 4 6; do
@@ -75,16 +100,23 @@ for side in a b; do
     echo "workload $side cgroup=$(stat -c %i "$cg/$side")"
     bpftool cgroup show "$cg/$side"
 done
-if [[ $mode == --tls ]]; then
+if [[ $mode != identity ]]; then
     mkdir -m700 tls-state
+    san='subjectAltName=DNS:alpha.test,DNS:beta.test'
+    if [[ $mode == --tls-policy ]]; then
+        san+=',DNS:wrong.test'
+    fi
+    for ip in "${hosts[@]}"; do
+        san+=",IP:$ip"
+    done
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=alpha.test' \
-        -addext 'subjectAltName=DNS:alpha.test,DNS:beta.test,IP:192.0.2.139,IP:2001:db8:139::2' \
+        -addext "$san" \
         -keyout tls-state/key.pem -out tls-state/cert.pem
     bpftool prog load gate.o "$bp/program/gate"
     bpftool cgroup attach "$cg" egress pinned "$bp/program/gate" multi
-    ip netns exec "$dst" python3 -I -u visible.py receiver > tls-state/receiver &
+    ip netns exec "$dst" python3 -I -u visible.py receiver "${matrix[@]}" > tls-state/receiver &
     receiver=$!
-    nsenter --net="/run/netns/$src" python3 -I -u visible.py relay
+    nsenter --net="/run/netns/$src" python3 -I -u visible.py relay "${matrix[@]}"
 else
     ip netns exec "$dst" python3 -I -u proof.py receiver > sink.log &
     receiver=$!
