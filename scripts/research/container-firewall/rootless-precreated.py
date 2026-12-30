@@ -11,6 +11,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
@@ -260,14 +261,32 @@ def has_tap(process, tap):
     return False
 
 
-def pasta(stack, account, subject, init):
+def pasta(stack, account, subject, init, *, pinned_init=False):
     owners.check(receiver_routes(subject.mounted) == {None},
                  "A receiver route existed before starting pasta")
-    tap = "pdt" + subject.work.parent.name[-8:]
+    if pinned_init:
+        # Debian's pasta profile explicitly supports a procfs network namespace.
+        # Only the probe's already guarded, stopped init can supply this PID.
+        tap = "pdt" + subject.nonce[:12]
+        pidfd = os.pidfd_open(init)
+        stack.callback(os.close, pidfd)
+        target = PROC / str(init) / "ns/net"
+        mapped = process_view(account, subject.keeper) / target.relative_to("/")
+
+        def verify_target():
+            check_init(account, subject, init)
+            owners.check(identity(target) == identity(mapped) == subject.network
+                         and not select.select([pidfd], [], [], 0)[0],
+                         "The pinned stopped init or mapped namespace changed")
+
+        verify_target()
+    else:
+        tap = "pdt" + subject.work.parent.name[-8:]
+        target = subject.path
     helper = subprocess.Popen((
         "nsenter", "--target", str(subject.keeper), "--user", "--mount", "--setuid", "0", "--setgid", "0", "--no-fork", "--",
         "env", "-i", f"HOME={account.pw_dir}", "PATH=/usr/bin:/usr/sbin",
-        "/usr/bin/pasta", "-f", "--netns-only", "--netns", str(subject.path),
+        "/usr/bin/pasta", "-f", "--netns-only", "--netns", str(target),
         "--config-net", "-i", owners.LINK, "-I", tap,
         "--outbound-if4", owners.LINK, "--outbound-if6", owners.LINK,
         "--no-map-gw", "--no-splice", "-t", "none", "-u", "none", "-T", "none", "-U", "none",
@@ -279,6 +298,8 @@ def pasta(stack, account, subject, init):
         return receiver_routes(subject.mounted) == {tap}
 
     owners.wait_until(ready, "All isolated receiver routes must use the exact pasta TAP")
+    if pinned_init:
+        verify_target()
     process_view(account, helper.pid)
     helper_process = PROC / str(helper.pid)
     programs = [Path("/usr/bin/pasta"), Path("/usr/bin/pasta.avx2")]
