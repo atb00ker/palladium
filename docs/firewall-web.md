@@ -64,6 +64,13 @@ available and verify the actual listener and service against the
 [management settings](firewall.md#management-and-network-maintenance)
 before trying a restrictive policy remotely.
 
+The helper-only packages built in [PR #188](https://github.com/atb00ker/palladium/pull/188)
+passed this startup sequence in separate offline Debian 13 and Fedora 44
+guests, with SELinux enforcing on Fedora. Fresh installs left both
+services off. After enabling the firewall and rebooting, enforcement
+resumed with Web access off. Enabling Web opened the loopback listener,
+and disabling Web left local enforcement active.
+
 ## HTTPS and a Base Path
 
 For an explicit HTTPS listener, install a certificate chain and its private
