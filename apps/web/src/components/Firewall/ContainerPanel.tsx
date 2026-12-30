@@ -143,8 +143,42 @@ export function ContainerInventory({ inventory }: { inventory: Inventory | null 
         </p>
       )}
       {inventory?.kind === "available" && inventory.containers.length > 0 && (
+        <ContainerList rows={inventory.containers} />
+      )}
+    </section>
+  );
+}
+
+function ContainerList({ rows }: { rows: ContainerRow[] }) {
+  const [query, setQuery] = useState("");
+  const search = query.trim().toLowerCase();
+  const matches = rows.filter((row) =>
+    [
+      row.display_name || "Unnamed Container",
+      row.runtime,
+      row.instance,
+      String(row.owner_uid),
+    ].some((value) => value.toLowerCase().includes(search))
+  );
+
+  return (
+    <div className="flex flex-col gap-2">
+      <input
+        type="search"
+        className="field w-full max-w-sm"
+        aria-label="Find a Container"
+        placeholder="Find a Container"
+        value={query}
+        maxLength={100}
+        onChange={(event) => setQuery(event.target.value)}
+      />
+      {matches.length === 0 ? (
+        <p className="hint" role="status">
+          No matching containers.
+        </p>
+      ) : (
         <ul className="row-list" aria-label="Discovered Containers">
-          {inventory.containers.map((row) => (
+          {matches.map((row) => (
             <li
               className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-3 py-2"
               key={row.id}
@@ -163,6 +197,6 @@ export function ContainerInventory({ inventory }: { inventory: Inventory | null 
           ))}
         </ul>
       )}
-    </section>
+    </div>
   );
 }
