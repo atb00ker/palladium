@@ -203,11 +203,14 @@ result. This test does not restart the controller or measure packet delivery.
 The [running-init observation](../../../docs/rootful-launch.md#observe-a-running-podman-init)
 must fail before the supervised start, then report `init_guard_observed` once
 the supervisor has exited successfully. The fixture checks that the original
-attempt and result digests survive observation. On separate disposable
-trials, require a nonzero result after init exit, with an unavailable pin or
-receipt, under a held restore lock and after a reboot. Require an unchanged
-marker and no new service, guard or launch records. Never detach a guard to
-produce a negative observation.
+attempt and result digests survive observation. It temporarily renames the
+program pin and verifies that the observation fails while the same guard
+remains effective on the child. After restoring the pin it checks that
+observation succeeds again. On separate disposable trials, require a
+nonzero result after init exit, with an unavailable receipt, under a held
+restore lock and after a reboot. Require an unchanged marker and no new
+service, guard or launch records. Never detach a guard to produce a
+negative observation.
 
 Require the final `PASS`. Discard the guest after either outcome. The test
 leaves the service, container, bridge, approvals, guard and attempt in place.
