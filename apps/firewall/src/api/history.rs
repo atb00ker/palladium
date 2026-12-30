@@ -30,6 +30,7 @@ struct Page {
     expires: Instant,
     mark: HistoryMark,
     rows: Vec<Value>,
+    recovered: bool,
 }
 
 #[derive(Debug)]
@@ -71,7 +72,15 @@ impl History {
             {
                 return Err(reset());
             }
-            return Ok(render(epoch, page.mark, &page.rows, id, offset, limit));
+            return Ok(render(
+                epoch,
+                page.mark,
+                &page.rows,
+                id,
+                offset,
+                limit,
+                page.recovered,
+            ));
         }
 
         let snapshot = activity
@@ -79,7 +88,11 @@ impl History {
             .map_err(unavailable)?;
         self.prune(Some(snapshot.history.mark), now, |_, _| true);
         let cursor = self.changes.open(&snapshot, &access, now)?;
-        let HistorySnapshot { mark, rows } = snapshot.history;
+        let HistorySnapshot {
+            mark,
+            rows,
+            recovered,
+        } = snapshot.history;
         let rows: Vec<_> = rows
             .iter()
             .map(|row| project(row, access.destinations))
@@ -91,7 +104,7 @@ impl History {
                 return Err(unavailable("Cannot allocate an Activity page.".into()));
             }
         }
-        let mut response = render(epoch, mark, &rows, &id, 0, limit);
+        let mut response = render(epoch, mark, &rows, &id, 0, limit, recovered);
         response.result["changes_cursor"] = json!(cursor);
         if !id.is_empty() {
             while self.rows + rows.len() > MAX_SNAPSHOT_ROWS {
@@ -117,6 +130,7 @@ impl History {
                     destinations: access.destinations,
                     mark,
                     rows,
+                    recovered,
                     expires: now + LIFETIME,
                 },
             );
@@ -240,6 +254,7 @@ fn render(
     id: &str,
     offset: usize,
     limit: usize,
+    recovered: bool,
 ) -> RenderedPage {
     let end = (offset + limit).min(rows.len());
     let older = (end < rows.len()).then(|| format!("{id}:{end}"));
@@ -248,6 +263,7 @@ fn render(
         result: json!({
             "generation": generation(epoch, mark.generation),
             "entries": &rows[offset..end],
+            "recovered": recovered,
             "older_cursor": older,
             "changes_cursor": null,
         }),
@@ -340,6 +356,7 @@ mod tests {
         let first = history
             .read(&activity, "epoch", access("one", false), None, Some(1))
             .unwrap();
+        assert_eq!(first.result["recovered"], false);
         let cursor = first.result["changes_cursor"].as_str().unwrap();
         let id = first.result["entries"][0]["id"].clone();
         assert_eq!(first.result["entries"][0]["count"], 1);
@@ -418,6 +435,7 @@ mod tests {
                 expires: now + LIFETIME,
                 mark,
                 rows: vec![project(&row(2), false), project(&row(1), false)],
+                recovered: true,
             },
         );
         history.rows = 2;
@@ -437,6 +455,7 @@ mod tests {
         let page = history
             .read(&activity, "epoch", access("one"), Some("page:1"), Some(1))
             .unwrap();
+        assert_eq!(page.result["recovered"], true);
         assert_eq!(page.result["entries"][0]["id"], "1");
         assert!(page.result["entries"][0].get("destination").is_none());
         assert!(page.result["entries"][0].get("domain").is_none());

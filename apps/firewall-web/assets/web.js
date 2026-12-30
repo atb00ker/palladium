@@ -1556,6 +1556,7 @@ function clearActivity() {
   activity?.controller.abort();
   activity = null;
   byId("activity-entries").replaceChildren();
+  byId("activity-recovery").hidden = true;
   byId("activity-message").textContent = "";
   byId("activity-refresh").disabled = false;
   byId("activity-older").removeAttribute("aria-disabled");
@@ -1604,6 +1605,7 @@ async function activityPage(current, mode) {
   if (mode === "initial") {
     current.generation = page.generation;
     current.cursor = current.access.changes ? page.changes_cursor : null;
+    byId("activity-recovery").hidden = page.recovered !== true;
   } else if (page.generation !== current.generation) {
     throw new Error("cursor_reset");
   }
