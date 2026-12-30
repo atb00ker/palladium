@@ -139,6 +139,65 @@ upgrade still need acceptance coverage before distribution or default
 activation. A host supervisor must own configuration, recovery and admission
 for every managed runtime.
 
+## Proposed Host Enrollment With Starts Inhibited
+
+This contract is **not implemented**. It applies only to a dedicated
+rootless runtime that an administrator explicitly places under host
+supervision. The manual broker commands above remain separate. Successful
+enrollment would leave one stopped container with a verified guard on its
+empty parent. It would issue no create or start permit and make no claim
+of active policy through the local API.
+
+The administrator and delegated owner must both be trusted. A separate
+root service would own the managed wrapper configuration and serialize
+enrollment, guard installation and recovery. The managed runtime must
+refuse starts from boot, even when the service or its state is missing.
+It must never fall back to manual admission. Reject enrollment if another launch
+path, automatic restart, exec or socket transfer remains possible. Keep
+the image, workload command and existing firewall and inventory service
+privileges unchanged.
+
+1. **Verify the stopped subject.** Lock the owner, then the assignment.
+   Require no outstanding permits or in-flight runtime operations.
+   Match the trusted account and home, engine, inventory instance, exact
+   socket, target and full container ID. Pin the live processes and check
+   their owners and executables. For Docker, verify the selected daemon and
+   RootlessKit. For Podman, verify the listener and owner namespace. A
+   socket path or display name alone cannot identify the runtime.
+2. **Persist the restart barrier.** Before installing a guard, exclusively
+   create a versioned record in root-only persistent storage. Bind the
+   verified subject and runtime configuration, fresh nonce and dedicated
+   parent, approved address or CIDR rule and nonzero policy generation.
+   Sync the record and its directory. An incomplete or unknown record
+   blocks enrollment. Never reconstruct approval from `/run` or old permits.
+3. **Check the guard while starts remain inhibited.** Acquire the guard
+   lock last. Verify the empty parent, install the guard and read back its
+   attachment and frozen policy. Recheck the assignment and stopped runtime
+   binding. A successful check leaves the barrier in place.
+
+The firewall daemon owns trial rollback. A private inventory pause must
+invalidate the old binding and roll back any affected trial before the
+daemon acknowledges it. Advancing the watcher generation and taking a
+fresh snapshot can establish a new inventory binding only. Neither step
+changes the confirmed policy generation, clears the barrier or prevents
+independent engine clients from making requests.
+
+The host supervisor owns containment and cleanup. On uncertainty, inhibit
+starts and preserve existing pins and records for inspection. If containment
+is lost, stop the affected workload through its trusted runtime. Verify that
+its processes have exited and its sockets have closed before retiring its
+guard. Reboot destroys cgroups and pins. Reacquire live identities and
+require explicit operator review before fresh enrollment.
+
+### Enrollment Acceptance Checks for Both Engines
+
+| Case | Required observation |
+| --- | --- |
+| Fresh enrollment | The exact empty parent has the approved guard. A start is refused and no packet arrives. |
+| Interrupted installation, broker restart or reboot | Starts stay inhibited without a live service, with a partial record and after service recovery. |
+| Changed owner, engine, helper, assignment or guard | Refuse reconciliation. Preserve unrelated owners, guards and traffic. |
+| Inventory pause and resume | The trial rolls back, the old binding stays stale and the fresh binding grants no launch. |
+
 ## Disposable Guest Proof
 
 Use the prepared [ADR 002 guest](../scripts/research/container-firewall/README.md).
