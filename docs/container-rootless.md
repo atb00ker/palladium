@@ -276,10 +276,11 @@ The trusted supervisor must keep membership stable during admission.
 ### Namespace Construction Probe
 
 Build the ignored probe with `cargo test --locked -p palladium-rootless --no-run`.
-Copy the printed test executable to a disposable Debian QEMU guest with
-Podman and util-linux `lsns` that supports the `ONS` column. In the
-ordinary fixture owner's terminal, start a keeper and record its printed
-host PID. Keep that terminal open until the probe exits.
+Copy the printed `palladium_rootless` test executable to a disposable
+Debian QEMU guest with Podman and util-linux `lsns` that supports the
+`ONS` column. In the ordinary fixture owner's terminal, start a keeper
+and record its printed host PID. Keep that terminal open until the probe
+exits.
 
 ```sh
 podman unshare unshare --mount --propagation private -- \
@@ -303,6 +304,32 @@ placement and namespace membership. It compares the namespace owner
 reported by `lsns` to the pinned keeper user namespace, reaps the creator
 and verifies the retained network FD still names an empty namespace. This
 is a controlled construction test. It confers no admission authority.
+
+### Namespace Presentation Probe
+
+Use the same keeper and root-private opt-in in the disposable QEMU guest.
+Copy the `netns-presenter` test executable printed by the Cargo build to
+`/usr/lib/palladium/netns-diagnostic-presenter` as guest root, with
+owner and group `root` and mode `0700`. Create a fresh regular placeholder
+owned by root with mode `0444` at
+`/run/palladium-rootless/netns/<uid>/diagnostic/net`. Its directories must
+be root-owned with no group or other write permission. Use the same
+numeric host UID as in the opt-in file.
+
+```sh
+./palladium-rootless-test --ignored --nocapture --exact \
+  linux::netns_probe::present::present_retained_namespace
+```
+
+The probe reaps the creator before handing the retained network FD to a
+single-threaded helper. The supervisor checks the mapped host IDs before
+the helper enters the pinned private mount namespace. It checks the IDs
+and exact bind operands again before allowing the mount. The helper
+executes no program in the owner mount view. The supervisor checks that
+the owner path still names the exact empty namespace after the helper
+exits and that the host placeholder is unchanged. Stop the keeper to drop
+the private mount before removing the unused placeholder, helper and
+opt-in file.
 
 ## Two Docker Owners
 

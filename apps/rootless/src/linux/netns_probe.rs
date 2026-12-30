@@ -1,5 +1,7 @@
 //! Disposable guest probe. No broker path consumes its result.
 
+mod present;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -129,15 +131,24 @@ impl Process {
             );
         }
     }
+
+    fn verify_empty_groups(&self) {
+        assert!(
+            self.text("status")
+                .lines()
+                .find_map(|line| line.strip_prefix("Groups:"))
+                .is_some_and(|groups| groups.trim().is_empty())
+        );
+    }
 }
 
 fn file_id(file: &File) -> Identity {
     identity(&file.metadata().unwrap())
 }
 
-struct Creator(Child);
+struct ProbeChild(Child);
 
-impl Creator {
+impl ProbeChild {
     fn wait_exec(&mut self, process: &Process) {
         let cat = identity(&peer::trusted(CAT).unwrap());
         let deadline = Instant::now() + WAIT;
@@ -163,16 +174,20 @@ impl Creator {
 
     fn reap(&mut self) {
         drop(self.0.stdin.take());
+        self.wait();
+    }
+
+    fn wait(&mut self) {
         let deadline = Instant::now() + WAIT;
         while self.0.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "Creator did not exit on EOF");
+            assert!(Instant::now() < deadline, "Probe child did not exit");
             thread::sleep(Duration::from_millis(20));
         }
         assert!(self.0.wait().unwrap().success());
     }
 }
 
-impl Drop for Creator {
+impl Drop for ProbeChild {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();
@@ -221,10 +236,15 @@ fn namespace_by_construction() {
     let host = Process::pin(std::process::id());
     let keeper = Process::pin(request.keeper);
     let user = keeper.ns("user");
+    construct(&request, &host, &keeper, &user);
+}
+
+fn construct(request: &Request, host: &Process, keeper: &Process, user: &File) -> File {
     let host_mount = file_id(&host.ns("mnt"));
     let host_network = file_id(&host.ns("net"));
-    keeper.verify_ids(&request);
-    assert_ne!(file_id(&user), file_id(&host.ns("user")));
+    keeper.verify_ids(request);
+    assert_eq!(file_id(user), file_id(&keeper.ns("user")));
+    assert_ne!(file_id(user), file_id(&host.ns("user")));
     assert_ne!(file_id(&keeper.ns("mnt")), host_mount);
     assert_eq!(file_id(&keeper.ns("net")), host_network);
 
@@ -233,7 +253,7 @@ fn namespace_by_construction() {
     }
     let namespace = format!("--user={}/fd/{}", host.path, user.as_raw_fd());
     keeper.check();
-    let mut creator = Creator(
+    let mut creator = ProbeChild(
         trusted_command("/usr/bin/nsenter")
             .args([
                 &namespace,
@@ -255,15 +275,9 @@ fn namespace_by_construction() {
     let pid = creator.0.id();
     let process = Process::pin(pid);
     creator.wait_exec(&process);
-    process.verify_ids(&request);
-    assert!(
-        process
-            .text("status")
-            .lines()
-            .find_map(|line| line.strip_prefix("Groups:"))
-            .is_some_and(|groups| groups.trim().is_empty())
-    );
-    assert_eq!(file_id(&process.ns("user")), file_id(&user));
+    process.verify_ids(request);
+    process.verify_empty_groups();
+    assert_eq!(file_id(&process.ns("user")), file_id(user));
     assert_eq!(file_id(&process.ns("mnt")), host_mount);
     assert_eq!(file_id(&process.ns("cgroup")), file_id(&host.ns("cgroup")));
     assert_eq!(process.text("cgroup"), host.text("cgroup"));
@@ -283,12 +297,26 @@ fn namespace_by_construction() {
     assert_ne!(net, host_network);
     assert_eq!(members(net).unwrap(), [(pid, pid)]);
 
-    // util-linux reads NS_GET_USERNS for ONS. Compare it while the
-    // exact creator and the original network FD are both still pinned.
+    verify_kernel_owner("net", pid, &network, user);
+    assert_eq!(file_id(&process.ns("net")), net);
+    assert_eq!(file_id(&process.ns("user")), file_id(user));
+    process.check();
+
+    creator.reap();
+    assert!(!process.alive());
+    assert!(members(net).unwrap().is_empty());
+    assert_eq!(file_id(&network), net);
+    assert_eq!(file_id(&keeper.ns("user")), file_id(user));
+    keeper.check();
+    network
+}
+
+fn verify_kernel_owner(kind: &str, pid: u32, namespace: &File, user: &File) {
+    // util-linux reads NS_GET_USERNS for ONS on the named live task.
     let observed = trusted_command("/usr/bin/lsns")
         .args([
             "--type",
-            "net",
+            kind,
             "--task",
             &pid.to_string(),
             "--noheadings",
@@ -298,7 +326,10 @@ fn namespace_by_construction() {
         ])
         .output()
         .unwrap();
-    let numbers = [net[1].to_string(), file_id(&user)[1].to_string()];
+    let numbers = [
+        file_id(namespace)[1].to_string(),
+        file_id(user)[1].to_string(),
+    ];
     assert!(observed.status.success());
     assert!(
         String::from_utf8(observed.stdout)
@@ -306,14 +337,4 @@ fn namespace_by_construction() {
             .split_whitespace()
             .eq(numbers)
     );
-    assert_eq!(file_id(&process.ns("net")), net);
-    assert_eq!(file_id(&process.ns("user")), file_id(&user));
-    process.check();
-
-    creator.reap();
-    assert!(!process.alive());
-    assert!(members(net).unwrap().is_empty());
-    assert_eq!(file_id(&network), net);
-    assert_eq!(file_id(&keeper.ns("user")), file_id(&user));
-    keeper.check();
 }
