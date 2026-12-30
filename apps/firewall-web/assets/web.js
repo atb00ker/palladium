@@ -1143,6 +1143,7 @@ function closeRuleEditor() {
   byId("rule-application").value = "";
   byId("rule-target").textContent = "";
   byId("rule-editor-message").textContent = "";
+  byId("rule-sites-help").open = false;
   byId("apply-rule").disabled = true;
 }
 
@@ -1154,10 +1155,16 @@ function abortRuleAction() {
 function reviewRuleInput() {
   if (!ruleDraft) return;
   ruleDraft.preview = null;
-  const sitesVisible = usesSites(byId("rule-mode").value);
+  const mode = byId("rule-mode").value;
+  const sitesVisible = usesSites(mode);
   byId("rule-sites-label").hidden = !sitesVisible;
   byId("rule-sites").hidden = !sitesVisible;
   byId("rule-sites").required = sitesVisible;
+  const help = byId("rule-sites-help");
+  help.hidden = !sitesVisible;
+  if (!sitesVisible) help.open = false;
+  byId("rule-sites-help-limit").hidden = mode !== "limit";
+  byId("rule-sites-help-except").hidden = mode !== "except";
   byId("rule-editor-message").textContent = "";
   updateRuleButtons();
 }

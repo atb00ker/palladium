@@ -108,8 +108,14 @@
           <option value="limit">Only These Sites</option>
           <option value="except">Everything Except These Sites</option>
         </select>
-        <label id="rule-sites-label" for="rule-sites">One Domain or CIDR per Line</label>
+        <label id="rule-sites-label" for="rule-sites">One Domain, IP Address or CIDR per Line</label>
         <textarea id="rule-sites" rows="4"></textarea>
+        <details id="rule-sites-help" class="rule-details" hidden>
+          <summary>How Site Rules Match</summary>
+          <p>A listed IP address or CIDR takes precedence over the visible TLS name.</p>
+          <p id="rule-sites-help-limit" hidden>When a TLS name is unavailable, this rule allows only listed IP addresses or ranges.</p>
+          <p id="rule-sites-help-except" hidden>When a TLS name is unavailable, this rule blocks only listed IP addresses or ranges.</p>
+        </details>
         <p id="rule-editor-message" role="status"></p>
         <div class="toolbar">
           <button id="cancel-rule" type="button" autofocus>Cancel</button>
