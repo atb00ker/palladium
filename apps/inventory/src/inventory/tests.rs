@@ -1,3 +1,4 @@
+mod installed_peer;
 mod quiesce;
 
 use std::io::{BufRead, BufReader};

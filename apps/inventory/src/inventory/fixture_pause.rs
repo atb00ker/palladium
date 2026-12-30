@@ -25,6 +25,16 @@ pub(super) struct Cycle {
     pub(super) changed: bool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Held {
+    directory: (u64, u64),
+    lock: (u64, u64),
+    marker: (u64, u64),
+    generation: u64,
+}
+
 impl Cycle {
     pub(super) fn includes(&self, instance: &Instance) -> bool {
         instance.runtime == Runtime::Podman && instance.owner_uid == self.owner
@@ -90,7 +100,7 @@ impl Pause {
         })
     }
 
-    fn read(&self) -> io::Result<(File, u64)> {
+    fn checked_lock(&self) -> io::Result<(File, File)> {
         let current = directory(&self.path, self.controller)?;
         if identity(&current)? != identity(&self.directory)? {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -99,14 +109,17 @@ impl Pause {
         if identity(&reader)? != identity(&self.lock)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        flock(&reader, FlockOperation::NonBlockingLockShared)?;
-        let marker = protected(
-            &current,
+        Ok((current, reader))
+    }
+
+    fn marker(&self, directory: &File) -> io::Result<(File, u64)> {
+        let mut marker = protected(
+            directory,
             &format!("{}.generation", self.owner),
             self.controller,
         )?;
         let mut text = String::new();
-        marker.take(22).read_to_string(&mut text)?;
+        (&mut marker).take(22).read_to_string(&mut text)?;
         let generation = text
             .strip_suffix('\n')
             .and_then(|value| value.parse::<u64>().ok())
@@ -116,7 +129,33 @@ impl Pause {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok((reader, generation))
+        Ok((marker, generation))
+    }
+
+    fn read(&self) -> io::Result<(File, u64)> {
+        let (directory, reader) = self.checked_lock()?;
+        flock(&reader, FlockOperation::NonBlockingLockShared)?;
+        Ok((reader, self.marker(&directory)?.1))
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(&self, owner: u32) -> io::Result<Held> {
+        if owner != self.owner {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (directory, reader) = self.checked_lock()?;
+        match flock(&reader, FlockOperation::NonBlockingLockShared) {
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(error) => return Err(error.into()),
+            Ok(()) => return Err(io::ErrorKind::PermissionDenied.into()),
+        }
+        let (marker, generation) = self.marker(&directory)?;
+        Ok(Held {
+            directory: identity(&directory)?,
+            lock: identity(&reader)?,
+            marker: identity(&marker)?,
+            generation,
+        })
     }
 
     pub(super) fn cycle(&mut self) -> Cycle {

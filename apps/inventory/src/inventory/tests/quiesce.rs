@@ -1,8 +1,12 @@
 //! Test-only reader coordination. Each slot has a private fixture lock
 //! and a fake Podman socket. Both peers use the test runner's real UID.
 use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::thread;
+use std::time::Instant;
 
-use super::*;
+use crate::inventory::tests::{inspect, mock_config, responses, row, runtime, serve_checked};
+use crate::inventory::{Inventory, Report, Runtime, Source, runtime as inventory_runtime};
 
 #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
 mod installed;
@@ -67,7 +71,7 @@ fn busy_slot_discards_warm_rows_and_forces_a_new_snapshot() {
     let source = inventory.sources.get_mut("selected").unwrap();
     source.last_snapshot = Some(Instant::now());
     source.since = 1;
-    source.snapshot = Some(runtime::Snapshot {
+    source.snapshot = Some(inventory_runtime::Snapshot {
         socket: (1, 2, 3, 4),
         rows: vec![row(inspect(&"a".repeat(64))), row(inspect(&"b".repeat(64)))],
     });

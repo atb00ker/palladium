@@ -1,10 +1,22 @@
 //! Consumer side only. A trusted producer is modeled by passing the private
 //! challenge and its forced snapshot together. V1 alone cannot attest a pause.
-use super::*;
-use crate::sessions::Principal;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use palladium_firewall::contract::v2::{self, ErrorCode};
+use palladium_firewall::rules::Mode;
+use serde_json::{Value, json};
+
+use crate::api::inventory::{
+    Binding, Coverage, Endpoint, Frame, Inventory, Reason, Report, Runtime, Stream, View,
+    WATCH_DEADLINE, Workload,
+};
+use crate::sessions::{Principal, new_token};
 use crate::state::tests::{Kernel, flush_test_activity, open};
 use crate::state::{Shared, lock};
-use palladium_firewall::rules::Mode;
+
+mod wire;
 
 const UID: u32 = 1201;
 const SLOTS: [(&str, &str); 2] = [("one", "a"), ("two", "b")];
@@ -33,30 +45,43 @@ impl Challenge {
     }
 
     fn offline(&self, report: &Report) -> bool {
-        let mut missing: BTreeMap<_, _> = self
+        let expected = self
             .slots
             .iter()
-            .map(|(slot, id)| (*slot, id.repeat(64)))
+            .map(|(slot, id)| (*slot, BTreeSet::from([id.repeat(64)])))
             .collect();
-        for row in &report.workloads {
-            if !(self.slots.iter().any(|(slot, _)| *slot == row.instance)
-                || (row.owner_uid == self.uid && row.runtime == Runtime::Podman))
-            {
-                continue;
-            }
-            if row.owner_uid != self.uid
-                || row.runtime != Runtime::Podman
-                || missing.remove(row.instance.as_str()).as_ref() != Some(&row.target.id)
-                || !matches!(report.endpoints.get(&row.instance), Some(Endpoint::Offline))
-                || !matches!(row.reason, Reason::RuntimeOffline)
-                || !matches!(row.coverage, Coverage::Offline)
-                || row.incarnation.is_some()
-            {
-                return false;
-            }
-        }
-        missing.is_empty()
+        exact_offline(report, self.uid, expected)
     }
+}
+
+fn exact_offline(
+    report: &Report,
+    owner: u32,
+    mut missing: BTreeMap<&str, BTreeSet<String>>,
+) -> bool {
+    if missing.is_empty()
+        || missing
+            .keys()
+            .any(|source| !matches!(report.endpoints.get(*source), Some(Endpoint::Offline)))
+    {
+        return false;
+    }
+    for row in &report.workloads {
+        let targets = missing.get_mut(row.instance.as_str());
+        if targets.is_none() && (row.owner_uid != owner || row.runtime != Runtime::Podman) {
+            continue;
+        }
+        if row.owner_uid != owner
+            || row.runtime != Runtime::Podman
+            || !matches!(row.reason, Reason::RuntimeOffline)
+            || !matches!(row.coverage, Coverage::Offline)
+            || row.incarnation.is_some()
+            || !targets.is_some_and(|targets| targets.remove(&row.target.id))
+        {
+            return false;
+        }
+    }
+    missing.values().all(BTreeSet::is_empty)
 }
 
 struct Delivery {
@@ -88,11 +113,16 @@ fn acknowledge(
     if sequence != request.emitted.checked_add(1)? || !request.offline(report) {
         return None;
     }
+    install_expire(shared, stream, frame)?;
+    Some((delivery.echo, sequence))
+}
+
+fn install_expire(shared: &Shared<Kernel>, stream: &mut Stream, frame: Frame) -> Option<View> {
     let mut state = lock(shared);
     let installed = {
         let mut current = state.inventory.lock();
         let previous = current.as_ref()?;
-        if !Arc::ptr_eq(&previous.watcher, &request.watcher)
+        if !Arc::ptr_eq(&previous.watcher, &stream.watcher)
             || !Arc::ptr_eq(&previous.report, stream.report.as_ref()?)
             || previous.seen.elapsed() > WATCH_DEADLINE
         {
@@ -110,13 +140,13 @@ fn acknowledge(
     let current = state.inventory.lock();
     let view = current.as_ref()?;
     if !Arc::ptr_eq(&view.report, &installed.report)
-        || !Arc::ptr_eq(&view.watcher, &request.watcher)
+        || !Arc::ptr_eq(&view.watcher, &installed.watcher)
         || view.seen != installed.seen
         || view.seen.elapsed() > WATCH_DEADLINE
     {
         return None;
     }
-    Some((delivery.echo, sequence))
+    Some(installed)
 }
 
 fn snapshot_frame(sequence: u64, reason: &str, revision: &str) -> Value {

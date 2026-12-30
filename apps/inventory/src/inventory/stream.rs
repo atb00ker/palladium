@@ -10,14 +10,25 @@ use crate::inventory::{Inventory, POLL, Report};
 
 // Concurrent sources can each spend 6s on hints and 12s collecting a snapshot.
 const CYCLE_LIMIT: Duration = Duration::from_secs(24);
-const FRAME_BYTES: usize = 1024 * 1024;
+pub(super) const FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
-struct Frame<'a> {
+pub(super) struct Frame<'a> {
     version: u8,
     sequence: u64,
     #[serde(flatten)]
     payload: Payload<'a>,
+}
+
+#[cfg(all(test, feature = "fixture-watcher-pause", debug_assertions))]
+impl<'a> Frame<'a> {
+    pub(super) fn snapshot(sequence: u64, report: &'a Report) -> Self {
+        Self {
+            version: 1,
+            sequence,
+            payload: Payload::Snapshot { report },
+        }
+    }
 }
 
 #[derive(Serialize)]
