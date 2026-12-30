@@ -92,6 +92,30 @@ struct Lifecycle {
 }
 
 #[derive(Deserialize)]
+struct RunningFlags {
+    #[serde(rename = "State")]
+    state: RunningLifecycle,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RunningLifecycle {
+    running: bool,
+    paused: bool,
+    dead: bool,
+    restarting: bool,
+}
+
+impl RunningFlags {
+    fn confirms_running(bytes: &[u8]) -> bool {
+        serde_json::from_slice::<Self>(bytes).is_ok_and(|flags| {
+            let state = flags.state;
+            state.running && !state.paused && !state.dead && !state.restarting
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct Host {
     #[serde(rename = "NetworkMode")]
     mode: String,
@@ -269,7 +293,8 @@ async fn collect(
         let data = endpoint.get(&path, MAX_INSPECT_BYTES).await?;
         let inspect: Inspection = serde_json::from_slice(&data)?;
         if running.is_some_and(|expected| {
-            expected.container == summary.id && !inspect.matches_running(expected)
+            expected.container == summary.id
+                && !(inspect.matches_running(expected) && RunningFlags::confirms_running(&data))
         }) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

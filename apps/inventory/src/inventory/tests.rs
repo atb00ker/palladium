@@ -670,6 +670,11 @@ fn running_preflight_checks_the_pinned_socket_and_exact_binding() {
         Some(("/State/Pid", json!(44))),
         Some(("/State/StartedAt", json!("2026-01-02T00:00:00Z"))),
         Some(("/State/Status", json!("exited"))),
+        Some(("/State/Running", json!(false))),
+        Some(("/State/Paused", json!(true))),
+        Some(("/State/Dead", json!(true))),
+        Some(("/State/Restarting", json!(true))),
+        Some(("/State/Restarting", Value::Null)),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("socket");
@@ -680,6 +685,10 @@ fn running_preflight_checks_the_pinned_socket_and_exact_binding() {
             .unwrap();
         let mut record = inspect(&id);
         record["Image"] = json!(format!("sha256:{image}"));
+        record["State"]["Running"] = json!(true);
+        for flag in ["Paused", "Dead", "Restarting"] {
+            record["State"][flag] = json!(false);
+        }
         let accepted = changed.is_none();
         if let Some((pointer, replacement)) = changed {
             *record.pointer_mut(pointer).unwrap() = replacement;
