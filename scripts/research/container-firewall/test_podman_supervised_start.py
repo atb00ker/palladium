@@ -6,7 +6,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -207,6 +207,127 @@ class SupervisedFixture(unittest.TestCase):
                 ])
 
 
+class ActivityWindow(unittest.TestCase):
+    def test_diagnostics_only_report_fixed_fields(self):
+        saved = ({"rules": []}, {"activity_sequence": "1"}, {"policy": {}})
+        changed = ({"rules": ["private"]}, {"activity_sequence": "2", "private": "secret"},
+                   {"policy": {"secret": "private"}})
+        with patch("builtins.print") as report:
+            self.assertFalse(proof.policy_matches(saved, changed, "after exit"))
+            self.assertEqual(report.call_args_list, [
+                call("Changed", "after exit", "rules", "rules", flush=True),
+                call("Changed", "after exit", "status", "activity_sequence", "other", flush=True),
+                call("Changed", "after exit", "export", "policy", flush=True),
+            ])
+
+    def test_only_one_generic_network_record_can_advance(self):
+        network = {"kind": "change", "change": "network", "id": "1", "count": 1, "first": 5, "last": 5}
+        initial = {"entries": [network]}
+        folded = {**network, "count": 2, "last": 6}
+        self.assertEqual(proof.network_delta({"entries": []}, initial), (1, network))
+        self.assertEqual(proof.network_delta(initial, {"entries": [folded]}), (1, folded))
+        self.assertEqual(proof.network_delta(initial, initial), (0, None))
+        for entries in ([], [folded, {**network, "id": "2"}], [folded, {"id": "2", "kind": "allowed"}],
+                        [{**folded, "target": "any"}], [{**folded, "destination": "any"}],
+                        [{**folded, "id": "2"}], [{**folded, "change": "rules"}],
+                        [{**folded, "count": 1}], [{**folded, "count": 4}], [{**folded, "first": 4}]):
+            with self.subTest(entries=entries):
+                self.assertRaises(RuntimeError, proof.network_delta, initial, {"entries": entries})
+
+    def test_every_advance_requires_one_matching_upsert_and_an_empty_tail(self):
+        row = {"kind": "change", "change": "network", "id": "1", "count": 2, "first": 5, "last": 6}
+        one = {"generation": "g", "changes_cursor": "next", "has_more": True, "upserts": [row], "deleted": []}
+        two = {**one, "changes_cursor": "end", "has_more": False}
+        tail = {**two, "upserts": []}
+        read = Mock(side_effect=[one, two, tail])
+        proof.check_journal(read, "g", "first", 2, row)
+        self.assertEqual(read.call_args_list, [call("first"), call("next"), call("end")])
+        for bad in ({"generation": "other"}, {"changes_cursor": "first"}, {"has_more": False},
+                    {"upserts": []}, {"deleted": ["2"]}, {"upserts": [row, row]},
+                    {"upserts": [{**row, "target": "any"}]}, {"upserts": [{**row, "count": 1}]}):
+            with self.subTest(bad=bad):
+                read = Mock(side_effect=[{**one, **bad}, two, tail])
+                self.assertRaises(RuntimeError, proof.check_journal, read, "g", "first", 2, row)
+        read = Mock(side_effect=[one, two, {**tail, "changes_cursor": "unexplained"}])
+        self.assertRaises(RuntimeError, proof.check_journal, read, "g", "first", 2, row)
+
+    def test_network_fold_requires_exact_scoped_and_status_sequence(self):
+        start = {"activity_generation": "g", "activity_sequence": "7"}
+        end = {**start, "activity_sequence": "8"}
+        saved = ({"rules": []}, start, {"containers": []})
+        network = {"kind": "change", "change": "network", "id": "1", "count": 1, "first": 5, "last": 5}
+        page = {"generation": "g", "entries": [network], "changes_cursor": "original", "older_cursor": None}
+        delta = {"generation": "g", "changes_cursor": "next", "has_more": False, "upserts": [network], "deleted": []}
+        for change in (None, "rules", "status", "export", "sequence", "scope"):
+            with self.subTest(change=change), patch.object(proof, "public_read") as read, patch("builtins.print"):
+                after = ({"rules": [{}]} if change == "rules" else saved[0],
+                         start if change == "sequence" else {**end, "on": True} if change == "status" else end,
+                         {"containers": [{}]} if change == "export" else saved[2])
+                caps = {"permissions": ["activity.read"], "revisions": start}
+                read.side_effect = [
+                    {"session": "reader"}, caps, {**page, "entries": []},
+                    {**page, "changes_cursor": "fresh"}, delta, {**delta, "upserts": []},
+                    {**caps, "revisions": start if change == "scope" else end}, {"closed": True},
+                ]
+                expected = self.assertRaises(RuntimeError) if change else nullcontext()
+                with patch.object(proof, "policy_sample", side_effect=[saved, after]), expected, proof.activity_window(
+                    42, 99, saved
+                ):
+                    pass
+                self.assertIn(call(42, "activity_changes", 99, session="reader", cursor="original", limit=1),
+                              read.call_args_list)
+
+    def test_scoped_projection_and_original_journal_cursor_across_exit(self):
+        capabilities = {"permissions": ["activity.read"],
+                        "revisions": {"activity_generation": "g", "activity_sequence": "7"}}
+        row = {"id": "1", "kind": "blocked", "target": {"kind": "application", "id": "test"}, "count": 1}
+        page = {"generation": "g", "entries": [row], "older_cursor": None, "recovered": False}
+        delta = {"generation": "g", "changes_cursor": "original", "has_more": False, "upserts": [], "deleted": []}
+        for change, initial, later, journal, final in (
+            (None, page, page, delta, capabilities),
+            ("scope", page, page, delta, {**capabilities, "permissions": ["activity.read", "destinations.read"]}),
+            ("redaction", {**page, "entries": [{**row, "domain": "private.test"}]}, page, delta, capabilities),
+            ("truncated", {**page, "older_cursor": "page"}, page, delta, capabilities),
+            ("generation", page, {**page, "generation": "other"}, delta, capabilities),
+            ("retained", page, {**page, "entries": [{**row, "count": 2}]}, delta, capabilities),
+            ("journal", page, page, {**delta, "upserts": [row]}, capabilities),
+            ("cursor", page, page, {**delta, "changes_cursor": "advanced"}, capabilities),
+            ("recovered", page, {**page, "recovered": True}, delta, capabilities),
+            ("sequence", page, page, delta,
+             {**capabilities, "revisions": {"activity_generation": "g", "activity_sequence": "8"}}),
+            ("interrupted", page, page, delta, capabilities),
+        ):
+            with self.subTest(change=change), patch.object(proof, "public_request") as ask:
+                replies = {"open_scoped_session": iter([{"session": "reader"}]),
+                           "capabilities": iter([capabilities, final]),
+                           "activity": iter([{**initial, "changes_cursor": "original"}, {**later, "changes_cursor": "fresh"}]),
+                           "activity_changes": iter([journal]), "close_session": iter([{"closed": True}])}
+
+                def reply(pid, operation, deadline, *, replies=replies, **fields):
+                    self.assertEqual(pid, 42)
+                    if operation == "open_scoped_session":
+                        self.assertEqual(fields, {"grants": ["activity.read"]})
+                    else:
+                        self.assertEqual(fields["session"], "reader")
+                    if operation == "activity_changes":
+                        self.assertEqual(fields["cursor"], "original")
+                    return {"ok": True, "result": next(replies[operation])}
+
+                ask.side_effect = reply
+                expected = self.assertRaises(RuntimeError) if change else nullcontext()
+                saved = ({}, capabilities["revisions"], {})
+                with patch.object(proof, "policy_sample", return_value=saved), expected, proof.activity_window(
+                    42, 99, saved
+                ):
+                    self.assertNotIn(change, ("redaction", "truncated"))
+                    self.assertEqual(ask.call_args.args[1], "activity")
+                    if change == "interrupted":
+                        raise RuntimeError("interrupted")
+                self.assertEqual(ask.call_args.args[1], "close_session")
+                if not change:
+                    self.assertTrue(all(not list(values) for values in replies.values()))
+
+
 class NaturalExit(unittest.TestCase):
     def test_requires_the_original_init_exit_and_preserves_receipts_and_guard(self):
         target = {"kind": "container", "id": "a" * 64}
@@ -217,25 +338,29 @@ class NaturalExit(unittest.TestCase):
         receipt = {"process": [55], "monitor": {"pid": 56}}
         started = "2026-12-30T00:00:00Z"
         refusal = SimpleNamespace(returncode=1, stdout="", stderr="Palladium: init_unverified observation failed")
-        for failure, message in (
+        for scenario, message in (
             ("timeout", "did not exit"), ("identity", "same supervised container"),
             ("observer", "private observation to refuse"), ("guard", "parent guard or records"),
-            ("receipts", "parent guard or records"), (None, ""),
+            ("receipts", "parent guard or records"), ("policy", "policy or status changed after exit"),
+            (None, ""), ("activity", ""),
         ):
-            with self.subTest(failure=failure), ExitStack() as stack:
+            with self.subTest(scenario=scenario), ExitStack() as stack:
                 def mock(name, **kwargs):
                     return stack.enter_context(patch.object(proof, name, **kwargs))
 
                 held, exited = Mock(), Mock()
                 held.poll.side_effect = [[], [(7, proof.select.POLLIN)]]
-                exited.poll.return_value = [] if failure == "timeout" else [(7, proof.select.POLLIN)]
+                exited.poll.return_value = [] if scenario == "timeout" else [(7, proof.select.POLLIN)]
                 stack.enter_context(patch.object(proof.select, "poll", side_effect=[held, exited]))
                 stack.enter_context(patch.object(proof.os, "pidfd_open", side_effect=[7, 8, 9], create=True))
                 close = stack.enter_context(patch.object(proof.os, "close"))
                 stack.enter_context(patch.object(Path, "read_text", return_value="populated 0\n"))
                 mock("pin_endpoint", return_value=nullcontext((6, [1, 2])))
                 mock("identity", return_value=[1, 2])
-                mock("policy_sample", return_value=({}, {}, {}))
+                policy = mock("policy_sample", return_value=({}, {}, {}))
+                if scenario == "policy":
+                    policy.side_effect = [({}, {}, {}), ({}, {"activity_sequence": "2"}, {})]
+                    stack.enter_context(patch("builtins.print"))
                 mock("remaining", return_value=10)
                 mock("staged_assignment", return_value={"rule": rule, "target": target, "nonce": [1] * 16})
                 mock("public_sample", side_effect=[initial, stopped, stopped])
@@ -244,19 +369,32 @@ class NaturalExit(unittest.TestCase):
                 mock("verify_child")
                 validate = mock("validate_block")
                 mock("observe_guard", return_value=True)
-                mock("observe_init", return_value=refusal if failure != "observer" else
+                mock("observe_init", return_value=refusal if scenario != "observer" else
                      SimpleNamespace(returncode=0, stdout="init_guard_observed ", stderr=""))
                 record = {"Id": subject, "State": {"Status": "exited", "Pid": 0, "Running": False,
                                                   "ExitCode": 0, "StartedAt": started}}
                 mock("podman", return_value=json.dumps([record]))
-                mock("remote_record", return_value={**record, "Id": "c" * 64} if failure == "identity" else record)
-                mock("pinned", side_effect=[91, 92 if failure == "guard" else 91])
-                mock("launch_evidence", side_effect=["original", "changed" if failure == "receipts" else "original"])
+                mock("remote_record", return_value={**record, "Id": "c" * 64} if scenario == "identity" else record)
+                mock("pinned", side_effect=[91, 92 if scenario == "guard" else 91])
+                mock("launch_evidence", side_effect=["original", "changed" if scenario == "receipts" else "original"])
                 args = (42, subject, target, initial, 50, receipt, 91)
-                if failure:
+                if message:
                     self.assertRaisesRegex(RuntimeError, message, proof.natural_exit, *args)
                 else:
-                    proof.natural_exit(*args)
+                    @contextmanager
+                    def observe(pid, deadline, saved, *, validate=validate):
+                        validate.assert_not_called()
+                        yield
+                        self.assertEqual(validate.call_count, 2)
+
+                    with patch.object(proof, "activity_window", side_effect=observe) as window:
+                        if scenario == "activity":
+                            proof.natural_exit(*args, check_activity=True)
+                            window.assert_called_once_with(42, 50, ({}, {}, {}))
+                            self.assertEqual(policy.call_count, 1)
+                        else:
+                            proof.natural_exit(*args)
+                            window.assert_not_called()
                     validate.assert_has_calls([
                         call(42, target, rule, "rules", "watcher:incarnation", 50),
                         call(42, target, rule, "rules", "watcher:incarnation", 50, error="stale_target"),
@@ -277,7 +415,8 @@ class EngineRestart(unittest.TestCase):
         for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"],
                       ["--guard-window"], ["--guard-window", "--inventory-restart", "--installed-status"],
                       ["--guard-window", "--engine-restart", "--installed-status"], ["--natural-exit"],
-                      ["--natural-exit", "--guard-window", "--installed-status"]):
+                      ["--natural-exit", "--guard-window", "--installed-status"],
+                      ["--check-activity", "--installed-status"], ["--check-activity", "--natural-exit"]):
             with self.subTest(flags=flags), patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch(
                 "sys.stderr"
             ), patch.object(proof, "require_guest") as guest:
