@@ -45,7 +45,7 @@ class PublicationFixture(unittest.TestCase):
         with patch.object(proof.os.path, "lexists", return_value=False) as pin, patch.object(
             proof.subprocess, "run"
         ) as run:
-            for output in (b"", b"[]\n"):
+            for output in (b"", b"\n", b"[]\n"):
                 run.return_value = CompletedProcess([], 0, output, b"")
                 self.assertTrue(proof.unguarded("group", "nonce"))
             pin.return_value = True
@@ -54,9 +54,8 @@ class PublicationFixture(unittest.TestCase):
             for output in (b'[{"id":1}]', b"null", b"false", b"{}"):
                 run.return_value = CompletedProcess([], 0, output, b"")
                 self.assertFalse(proof.unguarded("group", "nonce"))
-            for output in (b" ", b"invalid"):
-                run.return_value = CompletedProcess([], 0, output, b"")
-                self.assertRaises(ValueError, proof.unguarded, "group", "nonce")
+            run.return_value = CompletedProcess([], 0, b"invalid", b"")
+            self.assertRaises(ValueError, proof.unguarded, "group", "nonce")
             for code, error in [(1, b""), (0, b"warning")]:
                 run.return_value = CompletedProcess([], code, b"", error)
                 self.assertRaises(RuntimeError, proof.unguarded, "group", "nonce")

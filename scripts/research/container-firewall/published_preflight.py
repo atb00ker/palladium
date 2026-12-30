@@ -141,8 +141,8 @@ def unguarded(group, nonce):
         capture_output=True, timeout=30,
     )
     check(result.returncode == 0 and not result.stderr, "Unable to inspect parent attachments")
-    # Debian bpftool can produce no output for a successful empty query.
-    hooks = [] if result.stdout == b"" else json.loads(result.stdout)
+    # Debian bpftool can return a blank line for a successful empty query.
+    hooks = [] if not result.stdout.strip() else json.loads(result.stdout)
     return hooks == [] and not os.path.lexists(PINS / nonce)
 
 
