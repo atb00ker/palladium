@@ -73,4 +73,31 @@ The disposable Debian guest completed six authenticated controls and four allowe
 
 The experiment uses fixed policies and serial admissions. It measures the visible name supplied by the client. It cannot establish the identity of a later request on a reused connection. The loopback gate is specific to this fixture and cannot carry general UDP traffic. The experiment establishes no QUIC behavior and makes no protocol changes. It does not activate container rules or modify an engine, an image or the system trust store.
 
-Production still requires the launch and recovery guarantees in [ADR 002](../../../../docs/adr/002-container-enforcement.md), one-shot consumption under concurrency, timeouts and saturation, trusted listener ownership and failure handling, policy changes on established flows, and actual engine and routing tests. Explicit IP and CIDR precedence, all four modes, ECH, private DNS and unknown-name decisions across transports remain separate acceptance checks.
+Production still requires the launch and recovery guarantees in [ADR 002](../../../../docs/adr/002-container-enforcement.md), one-shot consumption under concurrency, timeouts and saturation, trusted listener ownership and failure handling, policy changes on established flows, and actual engine and routing tests. ECH, private DNS and unknown-name decisions across transports remain separate acceptance checks.
+
+## Explicit addresses and visible names
+
+In a fresh disposable QEMU guest with no network adapter or default route,
+use the same staged files and run `sudo bash /run/pd139/run.sh --tls-policy`.
+The source and receiver communicate over the fixture veth. The connect hooks,
+cookie attestation and parent egress gate are the same as in `--tls`.
+
+The two attested cgroups use opposite V2 rules, Only These Sites and
+Everything Except These Sites, with the same `alpha.test` entry. Each
+documentation address pair contains an exact listed IP. Each private
+pair contains the final address inside a CIDR and the next address outside
+it. The reader evaluates the two families and uses the V2 LAN scope for
+the private addresses. Wrong-name and no-SNI attempts at listed addresses
+must receive the address verdict before the client releases TLS bytes.
+At adjacent unlisted destinations, matching names, wrong names and no SNI
+must wait for the rest of the ClientHello. Separate fixed Allow and Block
+trials classify before TLS bytes as well.
+
+Every decision is bracketed by receiver SYN counters keyed by destination
+and port. Each permitted trial completes verified TLS, sends a fixture
+payload and receives the server's actual local address and observed name.
+Each refused trial adds zero receiver SYNs. Expect eight direct controls,
+22 permitted relays, 22 refused relays and zero receiver SYNs on port 28141.
+The variant covers serial TLS
+connections from disposable cgroups. Container, production routing and
+other transport coverage are outside this fixture.
