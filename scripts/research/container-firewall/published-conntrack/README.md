@@ -142,5 +142,43 @@ and cannot establish a trusted kernel link from a request socket to an
 accepted child. It does not test active opens, tuple reuse, simultaneous
 opens, SYN cookies or TCP Fast Open.
 
+## Correlate Kernel TCP Requests
+
+Use a fresh disposable QEMU guest with **no network adapter**. This optional
+variant adds two guest-wide function entry hooks to the IPv4 TCP trial.
+Keep the same offline setup and copied fixture files. Build a separate
+artifact pair with both options in the observation directory.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -DPD138_TCP -DPD138_PROVENANCE -target bpf -mcpu=v3 \
+  -I/usr/include/x86_64-linux-gnu -c observe.bpf.c -o pd138-observe-provenance.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DPD138_TCP -DPD138_PROVENANCE \
+  observe.c -lbpf -o pd138-observe-provenance
+sudo install -o root -g root -m755 pd138-observe-provenance /usr/lib/palladium/pd138-observe-provenance
+sudo install -o root -g root -m644 pd138-observe-provenance.bpf.o /usr/lib/palladium/pd138-observe-provenance.bpf.o
+```
+
+From the copied repository root, run the opt-in trial.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/handshake.py --disposable-offline-guest --kernel-provenance
+```
+
+The trace hooks need the first SYN from the workload cgroup before
+recording anything. They match its listener cookie, translated tuple
+and client sequence number. The ephemeral map holds at most 16 samples
+of timestamps, socket cookies, initial sequence numbers and event types.
+It stores no kernel addresses or packet data.
+
+Each attempted SYN-ACK must match a normal `tcp_make_synack` call.
+The permitted case requires one `inet_csk_complete_hashdance` call
+with `own_req` true between the third ACK and accept. On the tested
+Debian kernel this hook receives the listener, child and request before
+queue insertion. The child cookie must match the accepted socket and
+the echo. The excluded case requires zero matching handoffs. Function
+entry observes an attempt. The later accept and echo show what completed. Correlating fields across calls cannot establish request
+object identity across reuse. These observations grant no permission.
+
 Discard the guest after either result. A timeout or a missing observation
 leaves this configuration unverified.

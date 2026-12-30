@@ -17,6 +17,9 @@
 #ifdef PD138_IPV6
 #define ADDRESS_FAMILY AF_INET6
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct6.bpf.o"
+#elif defined(PD138_PROVENANCE)
+#define ADDRESS_FAMILY AF_INET
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-provenance.bpf.o"
 #elif defined(PD138_TCP)
 #define ADDRESS_FAMILY AF_INET
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-tcp.bpf.o"
@@ -81,10 +84,37 @@ static int print_event(__u32 hook, const struct event *event)
     return 0;
 }
 
+#ifdef PD138_PROVENANCE
+static int dump_requests(const struct bpf_object *object)
+{
+    const struct bpf_map *map = bpf_object__find_map_by_name(object, "requests");
+    __u32 slot = 0;
+    struct request_log log;
+    if (!map || bpf_map__lookup_elem(map, &slot, sizeof(slot), &log, sizeof(log), 0) ||
+        log.count > MAX_SEGMENTS) {
+        fprintf(stderr, "Unreadable or overflowing listener request observations\n");
+        return -1;
+    }
+    for (__u32 index = 0; index < log.count; index++) {
+        const struct request_sample *sample = &log.samples[index];
+        printf("request %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
+               sample->handoff, sample->kind, (uint64_t)sample->time_ns, (uint64_t)sample->listener,
+               (uint64_t)sample->child, sample->client_isn, sample->server_isn);
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     char *end;
-    struct bpf_link *links[3] = {0};
+    const char *names[] = {
+        "observe_veth", "observe_recv", "observe_send",
+#ifdef PD138_PROVENANCE
+        "trace_synack", "trace_handoff",
+#endif
+    };
+    struct bpf_link *links[sizeof(names) / sizeof(*names)] = {0};
     int result = 1;
 
     if (argc != 3 || getuid() || geteuid())
@@ -112,13 +142,21 @@ int main(int argc, char **argv)
         fprintf(stderr, "Could not load the passive TCX and cgroup observer\n");
         goto out;
     }
-    const char *names[] = {"observe_veth", "observe_recv", "observe_send"};
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
         struct bpf_program *program = bpf_object__find_program_by_name(object, names[i]);
         if (!program)
             goto out;
-        links[i] = i == 0 ? bpf_program__attach_tcx(program, ifindex, NULL) :
-                            bpf_program__attach_cgroup(program, group);
+        __u32 expected = i == 0 ? BPF_LINK_TYPE_TCX : BPF_LINK_TYPE_CGROUP;
+#ifdef PD138_PROVENANCE
+        if (i >= 3) {
+            expected = BPF_LINK_TYPE_TRACING;
+            links[i] = bpf_program__attach_trace(program);
+        } else
+#endif
+        {
+            links[i] = i == 0 ? bpf_program__attach_tcx(program, ifindex, NULL) :
+                                bpf_program__attach_cgroup(program, group);
+        }
         if (!links[i]) {
             perror(names[i]);
             goto out;
@@ -126,7 +164,8 @@ int main(int argc, char **argv)
         struct bpf_link_info info = {0};
         __u32 size = sizeof(info);
         if (bpf_link_get_info_by_fd(bpf_link__fd(links[i]), &info, &size) ||
-            info.type != (i == 0 ? BPF_LINK_TYPE_TCX : BPF_LINK_TYPE_CGROUP)) {
+            info.type != expected ||
+            (expected == BPF_LINK_TYPE_TRACING && info.tracing.attach_type != BPF_TRACE_FENTRY)) {
             fprintf(stderr, "Expected an ephemeral BPF link for %s\n", names[i]);
             goto out;
         }
@@ -146,6 +185,10 @@ int main(int argc, char **argv)
     }
     if (dump_conntrack(object))
         goto out;
+#ifdef PD138_PROVENANCE
+    if (dump_requests(object))
+        goto out;
+#endif
     result = 0;
 out:
     for (size_t i = 0; i < sizeof(links) / sizeof(*links); i++)
