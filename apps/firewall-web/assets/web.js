@@ -13,6 +13,7 @@ let accessChecked = false;
 let rulesLoad = null;
 let visibleRulesStamp = null;
 let visibleRuleStatus = null;
+let applicationTargets = null;
 let canManageRules = false;
 let ruleDraft = null;
 let ruleAction = null;
@@ -219,6 +220,7 @@ function usesSites(mode) {
 function editableRule(entry) {
   return (
     entry.pending === false &&
+    typeof entry.saved_mode === "string" &&
     Object.hasOwn(ruleModes, entry.saved_mode) &&
     Array.isArray(entry.sites) &&
     entry.sites.every((site) => typeof site === "string" && site) &&
@@ -243,10 +245,37 @@ function addRuleEditor(row, entry, status) {
   row.append(button);
 }
 
+function savedPolicyVersion(snapshot) {
+  const version = snapshot?.saved_policy_version;
+  return (version === 1 || version === 2) && snapshot.policy_version === version ? version : null;
+}
+
+function savedApplicationTargets(snapshot, status) {
+  const version = savedPolicyVersion(snapshot);
+  if (!version || savedPolicyVersion(status) !== version) return null;
+  const ids = new Set();
+  for (const entry of snapshot.rules) {
+    const target = entry?.target;
+    if (target?.kind === "container") continue;
+    if (
+      target?.kind !== "application" ||
+      !validApplicationId(target.id) ||
+      !editableRule(entry) ||
+      ids.has(target.id)
+    )
+      return null;
+    ids.add(target.id);
+  }
+  // The Linux daemon uses exact application IDs for saved rules in both policy versions.
+  return { version, ids };
+}
+
 function renderRules(snapshot, status) {
   const rows = [];
   const canEdit =
     canManageRules && ruleIdle(status) && !snapshot.rules.some((entry) => entry?.pending === true);
+  applicationTargets = canEdit ? savedApplicationTargets(snapshot, status) : null;
+  byId("add-rule").hidden = !applicationTargets;
   for (const entry of snapshot.rules) {
     const target = entry?.target;
     if (target?.kind !== "application" || typeof target.id !== "string" || !target.id) continue;
@@ -271,6 +300,8 @@ function clearRules(message = "") {
   rulesLoad = null;
   visibleRulesStamp = null;
   visibleRuleStatus = null;
+  applicationTargets = null;
+  byId("add-rule").hidden = true;
   closeRuleEditor();
   renderRuleTrial(null);
   byId("rules-entries").replaceChildren();
@@ -349,6 +380,10 @@ rulesPanel.addEventListener("toggle", () => {
 
 function updateRuleStatus(status) {
   visibleRuleStatus = status;
+  byId("add-rule").hidden =
+    !applicationTargets ||
+    !ruleIdle(status) ||
+    applicationTargets.version !== savedPolicyVersion(status);
   const pending = pendingRule(status.pending);
   if (
     ruleReceipt &&
@@ -368,6 +403,7 @@ function closeRuleEditor() {
   const editor = byId("rule-editor");
   if (editor.open) editor.close();
   byId("rule-form").reset();
+  byId("rule-application").value = "";
   byId("rule-target").textContent = "";
   byId("rule-editor-message").textContent = "";
   byId("apply-rule").disabled = true;
@@ -399,13 +435,61 @@ function openRuleEditor(selected) {
     selected.stamp !== visibleRulesStamp
   )
     return;
+  const adding = selected.id === null;
   ruleDraft = { ...selected, preview: null };
-  byId("rule-target").textContent = selected.id;
+  byId("rule-editor-heading").textContent = adding
+    ? "Add Application Rule"
+    : "Edit Application Rule";
+  byId("rule-target").textContent = selected.id ?? "";
+  byId("rule-target").hidden = adding;
+  byId("rule-application-fields").hidden = !adding;
+  byId("rule-application").required = adding;
+  byId("remove-rule").hidden = adding;
   byId("rule-mode").value = selected.mode;
   byId("rule-sites").value = selected.sites.join("\n");
   byId("rule-notice").textContent = "";
   reviewRuleInput();
   byId("rule-editor").showModal();
+  if (adding) byId("rule-application").focus();
+}
+
+function validApplicationId(id) {
+  if (
+    typeof id !== "string" ||
+    !id ||
+    /\p{Cc}/u.test(id) ||
+    new TextEncoder().encode(id).length > 255
+  )
+    return false;
+  if (id.startsWith("/"))
+    return !id.endsWith("/") && !id.split("/").some((part) => part === "." || part === "..");
+  return /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(id);
+}
+
+function addApplicationRule() {
+  if (!applicationTargets || savedPolicyVersion(visibleRuleStatus) !== applicationTargets.version)
+    return;
+  openRuleEditor({
+    id: null,
+    mode: "",
+    sites: [],
+    stamp: visibleRulesStamp,
+    revision: visibleRuleStatus.rules_revision,
+    targets: applicationTargets,
+  });
+}
+
+function draftApplication(draft) {
+  return draft.id ?? byId("rule-application").value;
+}
+
+function newTargetAllowed(draft, id, status) {
+  return (
+    draft.targets === applicationTargets &&
+    savedPolicyVersion(status) === draft.targets.version &&
+    validApplicationId(id) &&
+    !draft.targets.ids.has(id)
+  );
 }
 
 function readRuleInput() {
@@ -420,7 +504,14 @@ function readRuleInput() {
 }
 
 function updateRuleButtons() {
-  for (const id of ["preview-rule", "remove-rule", "cancel-rule", "rule-mode", "rule-sites"]) {
+  for (const id of [
+    "preview-rule",
+    "remove-rule",
+    "cancel-rule",
+    "rule-application",
+    "rule-mode",
+    "rule-sites",
+  ]) {
     byId(id).disabled = Boolean(ruleAction);
   }
   byId("apply-rule").disabled = Boolean(ruleAction) || !ruleDraft?.preview;
@@ -488,25 +579,47 @@ function handleRuleError(error) {
   }
 }
 
-function editRule(op) {
-  const draft = ruleDraft;
-  if (!draft || !ruleIdle(visibleRuleStatus) || draft.stamp !== visibleRulesStamp) return;
+function ruleDraftFields(draft, op) {
+  const id = draftApplication(draft);
+  if (draft.targets && (op === "remove" || !newTargetAllowed(draft, id, visibleRuleStatus))) {
+    if (op !== "remove") {
+      byId("rule-editor-message").textContent = draft.targets.ids.has(id)
+        ? "This application already has a rule. Open its Edit Rule button."
+        : "Enter the exact desktop ID or absolute executable path.";
+    }
+    return null;
+  }
   const fields = {
-    target: { kind: "application", id: draft.id },
+    target: { kind: "application", id },
     expected_revision: draft.revision,
     expected_incarnation: null,
   };
-  if (op !== "remove") fields.rule = readRuleInput();
-  const candidate = JSON.stringify(fields.rule);
+  if (op !== "remove") {
+    fields.rule = readRuleInput();
+    if (!Object.hasOwn(ruleModes, fields.rule.mode)) return null;
+  }
+  return fields;
+}
+
+function editRule(op) {
+  const draft = ruleDraft;
+  if (!draft || !ruleIdle(visibleRuleStatus) || draft.stamp !== visibleRulesStamp) return;
+  const fields = ruleDraftFields(draft, op);
+  if (!fields) return;
+  const candidate = JSON.stringify([fields.target.id, fields.rule]);
   if (op === "apply" && (!draft.preview || draft.preview !== candidate)) return;
   if (op === "validate") draft.preview = null;
   const allows = (status) =>
-    ruleDraft === draft && ruleIdle(status) && rulesStamp(status) === draft.stamp;
+    ruleDraft === draft &&
+    ruleIdle(status) &&
+    rulesStamp(status) === draft.stamp &&
+    (!draft.targets || newTargetAllowed(draft, fields.target.id, status));
   void runRuleAction(op, fields, allows, (result, current, before) => {
     if (op === "validate") {
       if (ruleDraft !== draft) return;
       const validated =
-        result?.can_activate === true && JSON.stringify(readRuleInput()) === candidate;
+        result?.can_activate === true &&
+        JSON.stringify([draftApplication(draft), readRuleInput()]) === candidate;
       draft.preview = validated ? candidate : null;
       byId("rule-editor-message").textContent = validated
         ? "The firewall can try this rule. Keep the trial before its deadline to save the change."
@@ -560,6 +673,8 @@ function finishRule(op) {
 }
 
 byId("rule-mode").addEventListener("change", reviewRuleInput);
+byId("rule-application").addEventListener("input", reviewRuleInput);
+byId("add-rule").addEventListener("click", addApplicationRule);
 byId("rule-sites").addEventListener("input", reviewRuleInput);
 byId("rule-form").addEventListener("submit", (event) => {
   event.preventDefault();

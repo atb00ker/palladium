@@ -159,6 +159,8 @@ const rulesAccess = {
 const rulesStatus = {
   rules_revision: "rules:1",
   status_revision: "status:1",
+  policy_version: 1,
+  saved_policy_version: 1,
   on: true,
   enforcing: true,
 };
@@ -171,6 +173,8 @@ const trial = { revision: "pending:original", deadline: "2032-01-02T03:04:05Z", 
 const rulesPage = (id, fields = {}, stamp = rulesStatus) => ({
   rules_revision: stamp.rules_revision,
   status_revision: stamp.status_revision,
+  policy_version: stamp.policy_version,
+  saved_policy_version: stamp.saved_policy_version,
   rules: [
     {
       target: { kind: "application", id },
@@ -194,7 +198,7 @@ async function ruleBrowser({ api, state, capabilities = ruleAdmin, role = "admin
     status: () => state.status,
     api: (path, body) =>
       path === "firewall/rules"
-        ? rulesPage(ruleTarget.id, { pending: false, ...state.row }, state.status)
+        ? (state.page ?? rulesPage(ruleTarget.id, { pending: false, ...state.row }, state.status))
         : api(path, body),
   });
   await setImmediate();
@@ -208,6 +212,191 @@ async function ruleBrowser({ api, state, capabilities = ruleAdmin, role = "admin
     posts: () => ui.requests.filter((item) => item.options.method === "POST"),
   };
 }
+
+test("previews and tries the exact new application ID on both supported policy versions", async () => {
+  for (const [version, id] of [
+    [1, "org.mozilla.Firefox"],
+    [2, "/opt/bin/browser with spaces"],
+  ]) {
+    const state = {
+      status: { ...rulesStatus, policy_version: version, saved_policy_version: version },
+    };
+    const ui = await ruleBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/validate") return { can_activate: true };
+        assert.equal(path, "firewall/apply");
+        state.status = {
+          ...state.status,
+          status_revision: "status:trial",
+          pending: { ...trial, confirmable: true },
+        };
+        return { ...state.status, pending: trial };
+      },
+    });
+    assert.equal(ui.element("add-rule").hidden, false);
+    ui.element("add-rule").emit("click");
+    assert.equal(ui.element("rule-application").focused, true);
+    assert.equal(ui.element("remove-rule").hidden, true);
+    ui.element("remove-rule").emit("click");
+    ui.element("rule-application").value = id;
+    ui.element("rule-mode").value = "block";
+    ui.element("rule-form").emit("submit");
+    await setImmediate();
+    ui.element("rule-application").value = "another-app";
+    ui.element("apply-rule").emit("click");
+    assert.equal(ui.posts().length, 1);
+    ui.element("rule-application").value = id;
+    ui.element("apply-rule").emit("click");
+    await setImmediate();
+    const fields = {
+      target: { kind: "application", id },
+      expected_revision: "rules:1",
+      expected_incarnation: null,
+      rule: { mode: "block", sites: [] },
+    };
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body),
+      [
+        { op: "validate", ...fields },
+        { op: "apply", ...fields },
+      ]
+    );
+    assert.equal(ui.element("rules-trial-actions").hidden, false);
+  }
+});
+
+test("refuses an exact saved ID and withholds Add without a complete known snapshot", async () => {
+  const state = { status: rulesStatus };
+  const ui = await ruleBrowser({ state, api: (path) => assert.fail(path) });
+  ui.element("add-rule").emit("click");
+  ui.element("rule-application").value = ruleTarget.id;
+  ui.element("rule-mode").value = "block";
+  ui.element("rule-form").emit("submit");
+  assert.match(ui.element("rule-editor-message").textContent, /already has a rule/);
+  assert.equal(ui.posts().length, 0);
+  ui.element("cancel-rule").emit("click");
+  assert.equal(ui.element("rule-application").value, "");
+  assert.equal(ui.element("rule-editor").open, false);
+  assert.ok(ui.editor());
+
+  const known = rulesPage(ruleTarget.id, { pending: false });
+  for (const page of [
+    { ...known, saved_policy_version: 2 },
+    { ...known, rules: [...known.rules, known.rules[0]] },
+    { ...known, rules: [...known.rules, { saved_mode: "allow" }] },
+  ]) {
+    const invalid = await ruleBrowser({
+      state: { status: rulesStatus, page },
+      api: (path) => assert.fail(path),
+    });
+    assert.equal(invalid.element("add-rule").hidden, true);
+  }
+  const future = { ...rulesStatus, policy_version: 3, saved_policy_version: 3 };
+  const unsupported = await ruleBrowser({
+    state: { status: future },
+    api: (path) => assert.fail(path),
+  });
+  assert.equal(unsupported.element("add-rule").hidden, true);
+});
+
+test("enables Add only when every saved application has a complete writer projection", async () => {
+  const known = rulesPage(ruleTarget.id, { pending: false });
+  const extra = (saved_mode, sites) => ({
+    target: { kind: "application", id: "second.browser" },
+    saved_mode,
+    pending: false,
+    sites,
+  });
+  for (const [label, entry, allowed] of [
+    ["Allow with empty sites", extra("allow", []), true],
+    ["Block with empty sites", extra("block", []), true],
+    ["Allow with missing sites", extra("allow", undefined), false],
+    ["Limit with redacted sites", extra("limit", null), false],
+    ["array-coerced mode", extra(["allow"], []), false],
+  ]) {
+    const ui = await ruleBrowser({
+      state: { status: rulesStatus, page: { ...known, rules: [...known.rules, entry] } },
+      api: (path) => assert.fail(path),
+    });
+    assert.equal(ui.element("add-rule").hidden, !allowed, label);
+    assert.ok(ui.editor(), label);
+    const second = ui.element("rules-entries").children.at(-1);
+    assert.equal(
+      second.children.some((child) => child.text === "Edit Rule"),
+      allowed,
+      label
+    );
+  }
+});
+
+test("will not apply a new ID created elsewhere after preview", async () => {
+  for (const late of [false, true]) {
+    const state = { status: rulesStatus };
+    const id = "new.browser";
+    const concurrentSave = () => {
+      state.status = {
+        ...rulesStatus,
+        rules_revision: "rules:other",
+        status_revision: "status:other",
+      };
+      state.page = rulesPage(id, { pending: false }, state.status);
+    };
+    const ui = await ruleBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/validate") return { can_activate: true };
+        assert.equal(path, "firewall/apply");
+        concurrentSave();
+        return { http: 409, error: { code: "stale_revision" } };
+      },
+    });
+    ui.element("add-rule").emit("click");
+    ui.element("rule-application").value = id;
+    ui.element("rule-mode").value = "allow";
+    ui.element("rule-form").emit("submit");
+    await setImmediate();
+    if (!late) concurrentSave();
+    ui.element("apply-rule").emit("click");
+    await setImmediate();
+    ui.tick();
+    await setImmediate();
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body.op),
+      late ? ["validate", "apply"] : ["validate"]
+    );
+    assert.match(ui.element("rules-entries").text, /new\.browser.*Saved: Only These Sites/);
+    assert.equal(ui.element("rule-editor").open, false);
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+  }
+});
+
+test("clears a hidden Add draft and ignores its delayed preview", async () => {
+  let finish;
+  const ui = await ruleBrowser({
+    state: { status: rulesStatus },
+    api(path) {
+      assert.equal(path, "firewall/validate");
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  });
+  ui.element("add-rule").emit("click");
+  ui.element("rule-application").value = "private.new-app";
+  ui.element("rule-mode").value = "allow";
+  ui.element("rule-form").emit("submit");
+  await setImmediate();
+  ui.document.hidden = true;
+  ui.document.emit("visibilitychange");
+  assert.equal(ui.posts()[0].options.signal.aborted, true);
+  finish({ can_activate: true });
+  await setImmediate();
+  assert.equal(ui.element("rule-editor").open, false);
+  assert.equal(ui.element("rule-application").value, "");
+  assert.equal(ui.element("apply-rule").disabled, true);
+  assert.equal(ui.posts().length, 1);
+});
 
 test("previews and tries the exact revised application rule, then confirms its own receipt", async () => {
   const state = { status: rulesStatus };

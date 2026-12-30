@@ -138,8 +138,13 @@ button:disabled {
   padding: 0.4rem 0;
 }
 #rule-target,
+#rule-application-help,
 #rule-editor-message {
   overflow-wrap: anywhere;
+}
+#rule-application {
+  box-sizing: border-box;
+  width: 100%;
 }
 #rule-notice:empty,
 #rule-editor-message:empty {
