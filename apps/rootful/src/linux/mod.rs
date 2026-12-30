@@ -104,8 +104,12 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .last()
         .filter(|id| full_id(id))
         .ok_or(Error::Operation)?;
-    if args.len() == 3 && args[0] == "podman-install-guard" {
-        return restore::podman::install(id, &args[1]);
+    if args.len() == 3 {
+        match args[0].as_str() {
+            "podman-install-guard" => return restore::podman::install(id, &args[1]),
+            "docker-recover-guard" => return restore::recovery::install(id, &args[1]),
+            _ => {}
+        }
     }
     if args.len() == 2 {
         match args[0].as_str() {

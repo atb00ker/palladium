@@ -1,8 +1,7 @@
-use rustix::fs::OFlags;
-
+use crate::linux::restore::IntentStore;
 use crate::linux::restore::podman::{MAX_BASELINE, Source, anchors, sample};
 use crate::linux::restore::record::boot_id;
-use crate::linux::restore::{IntentStore, require_no_tickets};
+use crate::linux::restore::staged::Staged;
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Error, Plan};
 
@@ -16,38 +15,25 @@ impl Source<'_> {
         admit: impl FnOnce() -> Result<T, Error>,
     ) -> Result<(), Error> {
         let id = &self.plan.container_id;
-        let name = format!("{id}.json");
-        let staged = transient.private(&name, OFlags::RDONLY)?;
-        staged.try_lock().map_err(|_| Error::Approval)?;
+        let staged = Staged::lock(transient, id, boot, &self.bytes)?;
         let approval = format!("{id}.podman");
         let baseline = self.store.completed(&approval)?;
         let approved = store::read(&baseline, MAX_BASELINE)?;
-        let recheck = || {
-            let current = transient.private(&name, OFlags::RDONLY)?;
-            if boot_id()? != boot
-                || !transient.absent(&format!(".{name}.pending"))?
-                || store::identity(&current)? != store::identity(&staged)?
-                || store::read(&current, store::MAX_ASSIGNMENT)? != self.bytes
-            {
-                return Err(Error::Approval);
-            }
-            require_no_tickets(transient, id)?;
-            self.store
-                .recheck(&approval, &baseline, MAX_BASELINE, &approved)?;
-            self.recheck()
-        };
-        recheck()?;
-        if self.snapshot(&inspect)? != approved {
-            return Err(Error::Restore);
-        }
-        recheck()?;
-        attach()?;
-        // Never retire after a partial installation or failed observation.
-        if self.snapshot(inspect)? != approved {
-            return Err(Error::Restore);
-        }
-        let _admission = admit()?;
-        recheck()
+        staged.install(
+            || {
+                self.store
+                    .recheck(&approval, &baseline, MAX_BASELINE, &approved)?;
+                self.recheck()
+            },
+            || {
+                if self.snapshot(&inspect)? != approved {
+                    return Err(Error::Restore);
+                }
+                Ok(())
+            },
+            attach,
+            admit,
+        )
     }
 }
 
@@ -78,6 +64,8 @@ pub(crate) fn install(id: &str, boot: &str) -> Result<(), Error> {
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    use rustix::fs::OFlags;
 
     use super::*;
     use crate::linux::restore::podman::tests::assignment;

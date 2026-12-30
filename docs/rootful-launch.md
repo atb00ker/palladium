@@ -148,7 +148,7 @@ The supervisor holds the per-container restore lock and an exclusive lock on a n
 
 After Docker returns successfully, the supervisor requires that receipt, a changed start time and a verified guard. It reports `running` only after matching the init PID, process inode, cgroup path and cgroup inode. It reports `exited` for a clean, finished exit with no live PID. If the init disappears during placement observation, the supervisor can inspect the same start once more for a clean exit. It never retries the start. The result describes that observation only.
 
-An interrupted or uncertain launch can leave a durable attempt marker and boot-local tickets. The marker blocks subsequent launches and restore commands, including after reboot. A timeout does not stop Docker or the workload. Inhibit all starts and have the trusted administrator stop and drain that exact subject, resolve outstanding engine requests, inspect the guard and reconcile the records before any further use. Preserve existing pins. Discard disposable fixtures after failure. The command supplies no continuous monitoring, automatic stop on guard loss or automatic recovery. Changes to Docker metadata can invalidate a previously accepted v1 seal.
+An interrupted or uncertain launch can leave a durable attempt marker and boot-local tickets. The marker blocks subsequent launches and ordinary restore commands, including after reboot. A timeout does not stop Docker or the workload. Inhibit all starts and have the trusted administrator stop and drain that exact subject, resolve outstanding engine requests, inspect the guard and reconcile the records before any further use. Preserve existing pins. Discard disposable fixtures after failure. The command supplies no continuous monitoring, automatic stop on guard loss or automatic recovery. Changes to Docker metadata can invalidate a previously accepted v1 seal.
 
 ### Inspect a blocked attempt
 
@@ -166,7 +166,18 @@ As root, run `palladium-rootful attempt-status <full-id>` to inspect one supervi
 
 The command checks existing files under nonblocking locks. It never acquires the attempt lock used to prove supervisor liveness. It creates no records, consumes no tickets, changes no pins and issues no lifecycle command. It stops at the first missing prerequisite. It cannot detect every concurrent change.
 
-Status can still observe a nonce-only marker and any outstanding phase file. A legacy marker cannot validate a lease. Neither a changed boot ID nor a stopped observation rules out queued work on the current boot. All unresolved markers continue to inhibit starts, staging and guard restoration. Explicit recovery still requires independent proof that starts are inhibited and queued requests cannot run. A recovery operation must hold the restore lock while rechecking the exact stopped binding, enrollment and seal, ruling out all outstanding tickets, restoring and verifying an empty guard, and durably recording reconciliation before it can release the marker. Starting would remain a separate explicit operation.
+Status can still observe a nonce-only marker and any outstanding phase file. A legacy marker cannot validate a lease. Neither a changed boot ID nor a stopped observation rules out queued work on the current boot.
+
+### Recover Only the Empty Docker Guard
+
+In a disposable guest, a trusted administrator can use `palladium-rootful docker-recover-guard <boot-id> <full-id>` to install a fresh empty guard after a real reboot. The attempt remains unresolved. Keep all starts inhibited. Never change an attempt to qualify for recovery.
+
+1. Independently confirm the reboot and the exact stopped subject. Require the original versioned attempt, seal and enrollment in the protected restore directory. A missing, malformed, nonce-only or current-boot attempt blocks this command. A changed Docker configuration or bridge can also invalidate the original seal.
+2. Prepare bpffs, the guard object and the dedicated empty systemd slice as in the [empty guard experiment](#experimental-empty-guard-restore). Refuse existing pins, an existing attachment, an occupied slice, pending files or outstanding launch records. Ordinary `stage-restore` stays blocked. As root, manually stage the exact approved assignment bytes as `/run/palladium-rootful/<full-id>.json` with mode `0600` under the protected `0700` directory. Refuse an occupied path.
+3. Supply the current boot ID from `/proc/sys/kernel/random/boot_id` and the full Docker ID. The command locks the existing restore lock and the staged file. It checks the original attempt, assignment and seal and takes fresh stopped inventory and Docker observations before and after installation. It verifies the empty attachment and policy before printing `guard_installed`. On failure, leave any pins in place for reconciliation.
+4. Verify the empty guard independently. Require an unchanged attempt file, a stopped subject, no armed permit, create record or start receipt, and refusal of ordinary launch and restore commands. Repeating the guard installation must fail.
+
+The command never releases an attempt, issues a permit or sends a Docker start or restart request. The adapter receives no Docker API request identifier in its OCI callbacks. A previously accepted request could reach the runtime during a later permit window. Before a separate explicit start could be safe, a lifecycle supervisor would need to control all launch paths, prove earlier requests cannot execute, verify the approved binding and empty guard again, and durably record reconciliation. A socket inode or a stopped snapshot cannot supply that proof.
 
 ## Compare a Stopped Podman Store
 
