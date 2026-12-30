@@ -127,7 +127,29 @@ pub(crate) struct Broker {
 impl Broker {
     pub(crate) fn bind(uid: u32) -> Result<Self, Error> {
         let lock_path = lock_path(uid);
-        let mut lock = lock_file(&lock_path, true)?;
+        let lock = lock_file(&lock_path, true)?;
+        Self::publish(uid, lock_path, lock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fresh(uid: u32) -> Result<Self, Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !matches!(fs::symlink_metadata(protocol::path(uid)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(Error::Approval);
+        }
+        let path = lock_path(uid);
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        // A newly created lock has no record and can never reclaim a socket.
+        Self::publish(uid, path, lock)
+    }
+
+    fn publish(uid: u32, lock_path: String, mut lock: File) -> Result<Self, Error> {
         lock.try_lock().map_err(|_| Error::Approval)?;
         let locked = identity(&lock.metadata()?);
         let recheck_lock = || require_identity(&lock_file(&lock_path, false)?, locked);

@@ -59,7 +59,7 @@ impl Actor {
         }
     }
 
-    fn check(&self, request: &Request, views: &Presented<'_>, scope: &str) {
+    fn check(&self, request: &Request, views: &Presented<'_>) {
         let trusted = peer::trusted(self.path).unwrap();
         assert!(trusted.is_file());
         assert_eq!(file_id(&self.binary), peer::identity(&trusted));
@@ -71,12 +71,11 @@ impl Actor {
         process.verify_ids(request);
         assert_eq!(file_id(&process.ns("user")), file_id(views.user));
         assert_eq!(file_id(&process.ns("mnt")), file_id(views.mount));
-        assert_eq!(
-            process.text("cgroup"),
-            format!("0::{scope}\n"),
-            "foreign API scope"
-        );
         process.check();
+    }
+
+    fn in_scope(&self, scope: &str) -> bool {
+        self.process.text("cgroup") == format!("0::{scope}\n")
     }
 
     fn parent(&self) -> u32 {
@@ -142,7 +141,8 @@ impl Listener {
         assert_eq!(file_id(&private(&self.parent)), file_id(&self.directory));
         let current = socket(&format!("{}/podman.sock", self.parent), request.uid);
         assert_eq!(file_id(&current), file_id(&self.node));
-        self.actor.check(request, views, &self.scope);
+        self.actor.check(request, views);
+        assert!(self.actor.in_scope(&self.scope));
         let current = directory(&format!("/sys/fs/cgroup{}", self.scope));
         assert_eq!(file_id(&current), file_id(&self.group));
     }
@@ -154,6 +154,44 @@ impl Listener {
             store::read(&file, 128).unwrap(),
             format!("{}\n", self.pid).as_bytes()
         );
+    }
+
+    pub(super) fn stopped(&self) {
+        let status = self.actor.process.text("status");
+        assert!(status.lines().any(|line| line.starts_with("State:\tT ")));
+        self.actor.process.check();
+    }
+}
+
+pub(super) struct Foreign {
+    actor: Actor,
+    scope: String,
+    group: File,
+}
+
+impl Foreign {
+    pub(super) fn pin(uid: u32, pid: u32, api: &Listener) -> Self {
+        assert_ne!(pid, api.pid);
+        let scope = format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/user.slice/podman-{pid}.scope"
+        );
+        let group = directory(&format!("/sys/fs/cgroup{scope}"));
+        assert_ne!(file_id(&group), file_id(&api.group));
+        Self {
+            actor: Actor::pin(pid, PODMAN),
+            scope,
+            group,
+        }
+    }
+
+    pub(super) fn confirm(&self, request: &Request, views: &Presented<'_>, callback: &Callback) {
+        self.actor.check(request, views);
+        assert!(self.actor.in_scope(&self.scope));
+        assert_eq!(
+            file_id(&directory(&format!("/sys/fs/cgroup{}", self.scope))),
+            file_id(&self.group)
+        );
+        assert!(callback.wrapper.in_scope(&self.scope) && callback.conmon.in_scope(&self.scope));
     }
 }
 
@@ -178,15 +216,22 @@ impl Callback {
         }
     }
 
-    pub(super) fn check(&self, request: &Request, views: &Presented<'_>, listener: &Listener) {
-        self.conmon.check(request, views, &listener.scope);
-        self.wrapper.check(request, views, &listener.scope);
+    pub(super) fn matches(
+        &self,
+        request: &Request,
+        views: &Presented<'_>,
+        listener: &Listener,
+    ) -> bool {
+        self.conmon.check(request, views);
+        self.wrapper.check(request, views);
         assert_eq!(self.wrapper.parent(), self.parent);
         self.conmon.process.check();
+        self.conmon.in_scope(&listener.scope) && self.wrapper.in_scope(&listener.scope)
     }
 
     pub(super) fn retained(&self, request: &Request, views: &Presented<'_>, listener: &Listener) {
-        self.conmon.check(request, views, &listener.scope);
+        self.conmon.check(request, views);
+        assert!(self.conmon.in_scope(&listener.scope));
     }
 }
 
