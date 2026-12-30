@@ -230,6 +230,27 @@ the endpoint outcome and samples the pinned listener and reservation before
 the refresh and after that report. The initial result describes a cold
 watcher cycle. An unchanged later revision does not produce a watch report.
 
+### Test watcher reads during a fixture pause
+
+On Linux with local Unix socket support, run this test from the repository root.
+It uses only a temporary directory, fake Podman listeners and fixture locks.
+
+```sh
+cargo test --locked --offline -p palladium-inventory -- inventory::tests::quiesce
+```
+
+The test wraps the watcher's actual source refresh with a shared file lock.
+Before replying to each version, list, inspect and events request, the fake
+server checks that another reader can enter and an exclusive writer cannot.
+A poll during an exclusive pause must report the selected source offline and
+discard its cached rows. A separate slot must still refresh. After release,
+the selected slot must request a full snapshot and issue a new incarnation.
+
+Both slots use the test user's UID. The installed watcher takes no such lock.
+The test requires a poll during the pause. It does not cover pauses missed
+between polls, delivery of the offline report to a consumer, or independent
+Podman clients. It grants no launch authority.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
