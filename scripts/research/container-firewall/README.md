@@ -299,18 +299,59 @@ use their existing paths. A private lock held by the lab is evidence of
 reader suppression, with no v1 acknowledgment or launch authority. Require
 both `PASS` lines and discard the guest afterward.
 
+### Test the private pause producer framing
+
+The producer-side prototype runs in tests with bounded in-memory I/O, the
+real inventory refresh and a real fixture flock. Use the same optional
+debug feature as the installed reader test.
+
+```sh
+cargo test --locked --offline -p palladium-inventory --features fixture-watcher-pause \
+  inventory::fixture_exchange
+```
+
+One connection sends a private `ready` message containing a full v1 snapshot
+at sequence 1. After the baseline flush, it reads one newline-terminated
+challenge of at most 64 KiB. The challenge must match the boot, connection,
+selected nonzero UID, every configured Podman source and its explicit bound
+targets, exact directory, lock and generation evidence, and the flushed
+sequence. Its nonce must be nonzero. One matching challenge produces an
+`evidence` envelope with that echo and a full v1 snapshot at sequence 2, even
+when the report revision matches the baseline. The response line is bounded
+by the normal frame limit. The controller supplies a fresh nonce for each
+connection, and a second challenge gets no reply in this model.
+
+The caller retains the exclusive descriptor throughout. The producer
+distinguishes genuine flock contention from invalid evidence and checks both
+the contention and the exact offline shape around each refresh. The mock
+supplies boot and connection identities and a fixed configuration. An
+installed exchange still needs a separate opt-in socket mode with root peer
+checks, kernel-sourced identities, connection deadlines, a configuration
+recheck, and a controller that retains and independently verifies the
+exclusive descriptor through the consumer check.
+
 ### Test when the consumer could acknowledge a pause
 
-Run the separate consumer test without a watcher, engine or socket.
+Run the consumer tests without a watcher, engine or socket.
 
 ```sh
 cargo test --locked --offline -p palladium-firewalld -- inventory::tests::pause
 ```
 
-The test models a trusted producer in memory. It pairs a private request
-with a forced full v1 snapshot on the same connection. The request names a
-boot, owner UID, nonce, two Podman sources with one target each, and the last
-sequence the producer had already sent. This includes buffered frames.
+One test decodes the producer's shared wire fixture, whose host device and
+inode identifiers are normalized. It matches an independent test challenge
+against the evidence and installs the inner frame through `Stream::ingest`.
+The consumer takes the State lock before the Inventory lock, releases the
+Inventory lock for expiry, and checks that the installed view is still
+current and fresh. A stale or replaced baseline, a mismatched echo or an
+unrelated pending trial prevents an acknowledgment result. Ordinary v1
+decoding rejects the private envelopes.
+
+The separate rollback test models a trusted producer in memory. It pairs a
+private request with a forced full v1 snapshot on the same connection. The
+request names a boot, owner UID, nonce, two Podman sources with one target
+each, and the last sequence the producer had already sent. This includes
+buffered frames.
 
 The daemon's stream must install the next snapshot with both sources offline
 and no selected incarnation. The test runs pending change expiration with a
@@ -323,6 +364,77 @@ snapshot, a reconnect and a replay all fail the check.
 The producer metadata is an assumption. V1 carries no pause request or
 acknowledgment. The tests do not authenticate a controller, coordinate
 the installed watcher with the daemon or authorize a start.
+
+### Exercise the private transport on a connected socket pair
+
+The transport test holds an exclusive fixture lock while it reads the
+producer's private frames and sends the reverse challenge through the same
+credential-checked Unix socket. Both directions share one absolute deadline,
+including data already buffered before expiry. The tests cover a wrong peer,
+a busy lock, malformed or truncated framing, and a peer that stops reading or
+writing. Dropping the transport releases its lock.
+
+```sh
+cargo test --locked --offline -p palladium-firewalld -- \
+  inventory::tests::pause::wire::transport --include-ignored
+```
+
+This test uses an explicit expected PID and UID for its socket pair. The
+installed fixture still needs root-only peer selection, protected lock and
+generation binding, and a controller that retains the checked connection
+through the State gate. Socket activation can report the listening socket's
+credentials to the connector, so a peer PID alone does not identify the
+accepted inventory worker.
+
+### Observe listener and worker credentials on the installed socket
+
+Use a freshly booted disposable Debian QEMU guest with `-nic none`, the
+matching helper package. Leave the firewall daemon and inventory socket
+inactive. Build the ignored inventory test binary with:
+
+```sh
+cargo test --locked --offline -p palladium-inventory --no-run
+```
+
+Copy that test executable into the guest as
+`/usr/local/libexec/palladium-inventory-peer-tests`. From a root shell, stage
+an empty inventory and private opt-in before starting the packaged socket.
+
+```sh
+set -eu
+test "$(id -u)" -eq 0
+test "$(systemd-detect-virt --vm)" = qemu
+test "$(ls -A /sys/class/net)" = lo
+test -z "$(ip -4 route show default)"
+test -z "$(ip -6 route show default)"
+test "$(systemctl show -p ActiveState --value palladium-firewalld.service)" = inactive
+test "$(systemctl show -p ActiveState --value palladium-inventory.socket)" = inactive
+test ! -e /run/palladium-inventory-peer-fixture
+test ! -L /run/palladium-inventory-peer-fixture
+
+inventory=/etc/palladium/firewall-inventory.json
+test ! -L "$inventory"
+if test -e "$inventory"; then
+  test -f "$inventory"
+  test "$(stat -c '%u:%h' "$inventory")" = 0:1
+  saved=$(mktemp -d /root/palladium-peer-probe.XXXXXXXX)
+  mv -- "$inventory" "$saved/firewall-inventory.json"
+fi
+(umask 077; set -C; printf '%s\n' '{"version":1,"instances":[]}' > "$inventory")
+(umask 077; set -C; printf 'probe\n' > /run/palladium-inventory-peer-fixture)
+systemctl start palladium-inventory.socket
+/usr/local/libexec/palladium-inventory-peer-tests \
+  inventory::tests::installed_peer --include-ignored --nocapture
+```
+
+The probe enables `SO_PASSCRED` before connecting and reads kernel
+`SCM_CREDENTIALS` alongside the ordinary v1 frame. It expects PID 1 as the
+root listener peer and a distinct root frame sender matching the installed
+unit's `MainPID` and executable. The worker's stdin and stdout must share the
+accepted socket. Reconnect uses the same listener only after the first worker
+exits, and requires a new worker and accepted endpoint. This observes sender
+provenance in the disposable setup, without changing the stock unit or
+exercising a challenge or State gate. Discard the guest after the trial.
 
 ## Docker phase
 

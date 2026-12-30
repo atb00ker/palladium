@@ -2,6 +2,8 @@
 
 mod config;
 mod endpoint;
+#[cfg(all(test, feature = "fixture-watcher-pause", debug_assertions))]
+mod fixture_exchange;
 #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
 mod fixture_pause;
 mod runtime;

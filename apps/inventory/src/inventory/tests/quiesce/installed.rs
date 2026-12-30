@@ -1,9 +1,11 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::path::Path;
 
-use super::*;
 use crate::inventory::fixture_pause::Pause;
+use crate::inventory::tests::{mock_config, responses, runtime, serve_checked};
+use crate::inventory::{Inventory, Runtime};
 
 fn private_file(path: &Path) -> File {
     OpenOptions::new()
