@@ -1110,6 +1110,34 @@ network namespace, child cgroup, effective egress program, pins and launch
 records without changing them or issuing another start. Discard the guest
 after either outcome.
 
+### Check a stopped Podman replacement in installed Workloads
+
+Use a fresh disposable Debian 13 QEMU guest with no NIC, only loopback and
+empty IPv4 and IPv6 main routing tables. Install the matching helper package
+and stock Podman 5.4.2. Preload the [pinned image](#guest) into the rootful
+Podman store. Start with no existing containers, no
+`/etc/palladium/firewall-inventory.json` and no pending policy trial. Copy the research scripts into the guest and
+run from their directory in a root shell.
+
+```sh
+systemctl start podman.socket palladium-inventory.socket palladium-firewalld.service
+mkdir -m 700 /root/pd138-podman-replacement
+python3 -B podman_stopped_replacement.py --disposable-guest
+```
+
+The fixture creates a never-started container with `--network=none`, stages
+one binding to its exact full ID and reads the stopped target through the
+installed authorized v2 API. It removes only that verified fixture ID and
+creates another stopped container with the same name and image. The original
+binding file stays in place. With the same watcher and a fresh inventory
+revision, Workloads must show the old target as `offline` / `missing_container`
+and a distinct target as `offline` / `unbound`, both with null incarnations.
+Rules, Status, confirmed Export and the Activity generation and sequence must
+stay unchanged. The fixture makes only read requests to the daemon. Discard
+the guest after either outcome, including the remaining stopped container
+and staged binding. Check the fixture logic locally with
+`python3 -B -m unittest test_podman_stopped_replacement`.
+
 ## Check Podman Guard-Only Recovery Across Two Boots
 
 This is a test specification for a separate offline harness. The regular
