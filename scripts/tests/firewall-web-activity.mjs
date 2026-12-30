@@ -348,9 +348,10 @@ test("keeps a Workload ID disclosure open across revalidation of the same invent
   const ui = await containerBrowser({ state });
   const disclosure = ui.rows()[0].children.at(-1);
   disclosure.open = true;
-  ui.tick();
+  ui.element("containers").emit("toggle");
   await setImmediate();
   assert.equal(ui.workloadReads().length, 2);
+  assert.equal(ui.element("containers-message").textContent, "");
   assert.equal(ui.rows()[0].children.at(-1), disclosure);
   assert.equal(disclosure.open, true);
 
