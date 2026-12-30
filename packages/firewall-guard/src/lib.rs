@@ -192,6 +192,15 @@ impl Guard {
         self.init_egress(inode, Egress::Sole)
     }
 
+    /// Require the direct guard on the exact delegated Docker scope.
+    /// Other inherited egress filters can remain effective alongside it.
+    pub fn verify_rootless_docker(&self, inode: u64) -> Result<(), Error> {
+        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Docker) {
+            return Err(Error::InvalidIdentity);
+        }
+        self.init_egress(inode, Egress::Required).map(|_| ())
+    }
+
     /// Require the direct guard on a delegated Podman init. Ancestor filters
     /// can also be effective on the owner's cgroup hierarchy.
     pub fn verify_rootless_podman(&self, inode: u64) -> Result<(), Error> {
@@ -299,6 +308,24 @@ mod tests {
         for guard in [docker, redundant, rootless] {
             assert!(matches!(
                 guard.verify_podman_init(7),
+                Err(Error::InvalidIdentity)
+            ));
+        }
+    }
+
+    #[test]
+    fn delegated_docker_requires_a_direct_docker_guard_and_child_inode() {
+        let (mut binding, rule) = fixture();
+        let delegated = Guard::new(binding.clone(), &rule).unwrap();
+        let redundant = Guard::new_redundant(binding.clone(), &rule).unwrap();
+        binding.owner_uid = 0;
+        let rootful = Guard::new(binding.clone(), &rule).unwrap();
+        binding.owner_uid = 1000;
+        binding.engine = Engine::Podman;
+        let podman = Guard::new(binding, &rule).unwrap();
+        for (guard, inode) in [(podman, 7), (redundant, 7), (rootful, 7), (delegated, 0)] {
+            assert!(matches!(
+                guard.verify_rootless_docker(inode),
                 Err(Error::InvalidIdentity)
             ));
         }
