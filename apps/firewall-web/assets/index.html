@@ -47,7 +47,32 @@
       <p id="activity-message" role="status" aria-live="polite"></p>
       <ol id="activity-entries" aria-label="Firewall Activity"></ol>
       <button id="activity-older" type="button" hidden>Load Older</button>
+      <div id="activity-actions" hidden>
+        <button id="open-activity-settings" type="button" hidden>Activity Settings</button>
+        <button id="clear-activity" type="button" class="danger" hidden disabled>Clear Activity</button>
+      </div>
+      <p id="activity-action-message" role="status" aria-live="polite"></p>
     </details>
+    <dialog id="activity-settings" aria-labelledby="activity-settings-heading">
+      <h2 id="activity-settings-heading">Activity Settings</h2>
+      <form id="activity-settings-form">
+        <label for="activity-retention">Keep Activity for (days)</label>
+        <input id="activity-retention" type="number" min="1" max="30" step="1" required>
+        <label><input id="activity-allowed" type="checkbox"> Record Allowed Connections</label>
+        <div class="toolbar">
+          <button id="cancel-activity-settings" type="button" autofocus>Cancel</button>
+          <button id="save-activity-settings" type="submit">Save Settings</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="activity-clear" aria-labelledby="activity-clear-heading">
+      <h2 id="activity-clear-heading">Clear Firewall Activity?</h2>
+      <p>Delete the saved connection and change history on this device.</p>
+      <div class="toolbar">
+        <button id="cancel-activity-clear" type="button" autofocus>Cancel</button>
+        <button id="confirm-activity-clear" type="button" class="danger">Clear Activity</button>
+      </div>
+    </dialog>
     <dialog id="shutdown" aria-labelledby="shutdown-heading">
       <h2 id="shutdown-heading">Disable Web Access?</h2>
       <p>Firewall protection continues. Run <code>sudo palladium-firewall-web enable</code> on this machine to restore web access.</p>

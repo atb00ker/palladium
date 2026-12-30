@@ -11,6 +11,8 @@ let activityAccess = null;
 let activityDiscovery = null;
 let activityChecked = false;
 let activity = null;
+let activityAction = null;
+let clearGeneration = null;
 
 async function request(path, data, csrf, refresh = false, signal) {
   const options = { cache: "no-store", credentials: "same-origin", signal };
@@ -52,6 +54,7 @@ function resetActivityAccess() {
   activityDiscovery = null;
   activityChecked = false;
   activityAccess = null;
+  resetActivityActions();
   clearActivity();
   activityPanel.open = false;
   activityPanel.hidden = true;
@@ -77,7 +80,15 @@ async function findActivity(current) {
     activityAccess = {
       destinations: permissions.includes("destinations.read"),
       changes: operations.includes("activity_changes"),
+      settings:
+        permissions.includes("activity.manage") &&
+        operations.includes("activity_settings") &&
+        operations.includes("set_activity"),
+      clear: permissions.includes("activity.manage") && operations.includes("clear_activity"),
     };
+    byId("open-activity-settings").hidden = !activityAccess.settings;
+    byId("clear-activity").hidden = !activityAccess.clear;
+    byId("activity-actions").hidden = !activityAccess.settings && !activityAccess.clear;
     activityPanel.hidden = false;
   } catch {
     // Retry discovery during the next authenticated status refresh.
@@ -155,6 +166,7 @@ function clearActivity() {
   byId("activity-refresh").disabled = false;
   byId("activity-older").removeAttribute("aria-disabled");
   byId("activity-older").hidden = true;
+  byId("clear-activity").disabled = true;
 }
 
 function startActivity(filter = {}, olderExpired = false) {
@@ -270,6 +282,7 @@ function renderActivity(current, mode) {
     byId("activity-refresh").focus();
   }
   older.hidden = !current.older;
+  byId("clear-activity").disabled = Boolean(activityAction) || !current.generation;
 }
 
 function handleActivityError(current, mode, error) {
@@ -329,7 +342,10 @@ function activityFilter() {
 
 activityPanel.addEventListener("toggle", () => {
   if (activityPanel.open) startActivity(activityFilter());
-  else clearActivity();
+  else {
+    resetActivityActions();
+    clearActivity();
+  }
 });
 byId("activity-filters").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -344,6 +360,111 @@ byId("activity-older").addEventListener("click", () => {
   if (activity.busy) activity.loadOlder = true;
   else void loadActivity(activity, "older");
 });
+
+function resetActivityActions() {
+  activityAction?.abort();
+  activityAction = null;
+  clearGeneration = null;
+  byId("activity-action-message").textContent = "";
+  byId("open-activity-settings").disabled = false;
+  byId("clear-activity").disabled = !activity?.generation;
+  byId("save-activity-settings").disabled = false;
+  byId("confirm-activity-clear").disabled = false;
+  byId("activity-settings-form").reset();
+  for (const id of ["activity-settings", "activity-clear"]) {
+    if (byId(id).open) byId(id).close();
+  }
+}
+
+async function runActivityAction(button, path, data, complete) {
+  if (!session || activityAction || !activityPanel.open || document.hidden) return;
+  const controller = new AbortController();
+  activityAction = controller;
+  button.disabled = true;
+  byId("clear-activity").disabled = true;
+  const message = byId("activity-action-message");
+  message.textContent = "";
+  try {
+    const result = await request(`firewall/${path}`, data, session.csrf, true, controller.signal);
+    if (activityAction === controller) complete(result);
+  } catch (error) {
+    if (activityAction !== controller) return;
+    if (
+      !error.status ||
+      [401, 403].includes(error.status) ||
+      error.message === "firewall_unavailable"
+    ) {
+      view(null, sessionEnded);
+      return;
+    }
+    resetActivityActions();
+    if (error.message === "stale_revision") {
+      startActivity(activity?.filter || {});
+      message.textContent = "Activity changed. Review it before clearing again.";
+    } else {
+      message.textContent = "Could not complete the Activity request. Refresh before retrying.";
+    }
+  } finally {
+    if (activityAction === controller) {
+      activityAction = null;
+      button.disabled = false;
+      byId("clear-activity").disabled = !activity?.generation;
+    }
+  }
+}
+
+byId("open-activity-settings").addEventListener("click", (event) => {
+  if (!activityAccess?.settings) return;
+  void runActivityAction(event.currentTarget, "activity-settings", undefined, ({ settings }) => {
+    byId("activity-retention").value = settings.retention_days;
+    byId("activity-allowed").checked = settings.allowed;
+    byId("activity-settings").showModal();
+  });
+});
+byId("activity-settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!activityAccess?.settings || !byId("activity-settings").open) return;
+  const settings = {
+    retention_days: byId("activity-retention").valueAsNumber,
+    allowed: byId("activity-allowed").checked,
+  };
+  void runActivityAction(
+    byId("save-activity-settings"),
+    "activity-settings",
+    { op: "set_activity", settings },
+    () => {
+      byId("activity-settings").close();
+      startActivity(activity?.filter || {});
+      byId("activity-action-message").textContent = "Activity settings saved.";
+    }
+  );
+});
+byId("cancel-activity-settings").addEventListener("click", () => {
+  if (!activityAction) byId("activity-settings").close();
+});
+byId("clear-activity").addEventListener("click", () => {
+  if (activityAction || !activityAccess?.clear || !activity?.generation) return;
+  clearGeneration = activity.generation;
+  byId("activity-clear").showModal();
+});
+byId("confirm-activity-clear").addEventListener("click", (event) => {
+  if (!activityAccess?.clear || !clearGeneration || !byId("activity-clear").open) return;
+  const data = { op: "clear_activity", expected_generation: clearGeneration, confirm: true };
+  void runActivityAction(event.currentTarget, "clear-activity", data, () => {
+    clearGeneration = null;
+    byId("activity-clear").close();
+    startActivity(activity?.filter || {});
+    byId("activity-action-message").textContent = "Activity cleared.";
+  });
+});
+byId("cancel-activity-clear").addEventListener("click", () => {
+  if (!activityAction) byId("activity-clear").close();
+});
+for (const id of ["activity-settings", "activity-clear"]) {
+  byId(id).addEventListener("cancel", (event) => {
+    if (activityAction) event.preventDefault();
+  });
+}
 
 function pollActivity() {
   if (!document.hidden && activityPanel.open && activity?.cursor)

@@ -21,7 +21,7 @@ class Element {
   }
 
   emit(event, details = {}) {
-    this.listeners.get(event)?.({ preventDefault() {}, ...details });
+    this.listeners.get(event)?.({ preventDefault() {}, currentTarget: this, ...details });
   }
 
   append(...children) {
@@ -42,6 +42,18 @@ class Element {
 
   removeAttribute(name) {
     this.attributes.delete(name);
+  }
+
+  showModal() {
+    this.open = true;
+  }
+
+  close() {
+    this.open = false;
+  }
+
+  get valueAsNumber() {
+    return Number(this.value);
   }
 
   get text() {
@@ -80,6 +92,10 @@ function web({ capabilities = reader, role = "reader", api, auth, BroadcastChann
   element("activity-filters").reset = () => {
     element("activity-kind").value = "";
     element("activity-search").value = "";
+  };
+  element("activity-settings-form").reset = () => {
+    element("activity-retention").value = "";
+    element("activity-allowed").checked = false;
   };
   const document = Object.assign(new Element(), {
     getElementById: element,
@@ -365,4 +381,127 @@ test("hiding the page clears sensitive filters and discards an outstanding respo
   await setImmediate();
   assert.equal(ui.element("activity").hidden, false);
   assert.equal(ui.element("activity").open, false);
+});
+
+const activityManager = {
+  permissions: [...reader.permissions, "activity.manage"],
+  operations: [...reader.operations, "activity_settings", "set_activity", "clear_activity"],
+};
+
+test("uses advertised management operations to load and save Activity settings", async () => {
+  let settings = { retention_days: 7, allowed: true };
+  const ui = web({
+    capabilities: activityManager,
+    role: "administrator",
+    api(path, body) {
+      if (path === "firewall/activity-settings") {
+        if (body) settings = body.settings;
+        return { settings };
+      }
+      return page([]);
+    },
+  });
+  const readerUi = web({ api: () => page([]) });
+  await setImmediate();
+  ui.open();
+  readerUi.open();
+  await setImmediate();
+  assert.equal(ui.element("open-activity-settings").hidden, false);
+  assert.equal(readerUi.element("open-activity-settings").hidden, true);
+  assert.equal(readerUi.element("clear-activity").hidden, true);
+  readerUi.element("open-activity-settings").emit("click");
+  assert.ok(!readerUi.requests.some(({ path }) => path === "firewall/activity-settings"));
+
+  ui.element("open-activity-settings").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("activity-settings").open, true);
+  assert.equal(ui.element("activity-retention").value, 7);
+  assert.equal(ui.element("activity-allowed").checked, true);
+  ui.element("activity-retention").value = "14";
+  ui.element("activity-allowed").checked = false;
+  ui.element("activity-settings-form").emit("submit");
+  await setImmediate();
+  const saved = ui.requests.find(({ path, body }) => path === "firewall/activity-settings" && body);
+  assert.deepEqual(saved.body, {
+    op: "set_activity",
+    settings: { retention_days: 14, allowed: false },
+  });
+  assert.equal(saved.options.headers["X-Palladium-CSRF"], "test-csrf");
+  assert.equal(ui.element("activity-settings").open, false);
+  assert.equal(ui.element("activity-action-message").textContent, "Activity settings saved.");
+  assert.equal(ui.requests.filter(({ path }) => path === "firewall/activity").length, 2);
+});
+
+test("clears only the confirmed generation and refreshes instead of retrying a stale clear", async () => {
+  let current = generation;
+  let cleared = false;
+  const ui = web({
+    capabilities: activityManager,
+    api(path, body) {
+      if (path === "firewall/clear-activity") {
+        assert.equal(body.confirm, true);
+        if (body.expected_generation !== current)
+          return { http: 409, error: { code: "stale_revision" } };
+        cleared = true;
+        current = `${generation}:cleared`;
+        return { cleared, generation: current };
+      }
+      return { ...page(cleared ? [] : [connection("browser")]), generation: current };
+    },
+  });
+  await setImmediate();
+  ui.open();
+  await setImmediate();
+  const clear = ui.element("clear-activity");
+  assert.equal(clear.disabled, false);
+  clear.emit("click");
+  ui.element("cancel-activity-clear").emit("click");
+  assert.ok(!ui.requests.some(({ path }) => path === "firewall/clear-activity"));
+  clear.emit("click");
+  current = `${generation}:new`;
+  ui.element("activity-search").value = "é".repeat(129);
+  ui.element("confirm-activity-clear").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("activity-clear").open, false);
+  assert.match(ui.element("activity-action-message").textContent, /Activity changed/);
+  assert.equal(ui.requests.filter(({ path }) => path === "firewall/clear-activity").length, 1);
+  assert.match(ui.rows(), /browser/);
+  clear.emit("click");
+  ui.element("confirm-activity-clear").emit("click");
+  await setImmediate();
+  assert.equal(
+    ui.requests.filter(({ path }) => path === "firewall/clear-activity").at(-1).body
+      .expected_generation,
+    `${generation}:new`
+  );
+  assert.equal(ui.element("activity-action-message").textContent, "Activity cleared.");
+  assert.equal(ui.rows(), "");
+});
+
+test("suspension aborts an outstanding Activity settings request", async () => {
+  let reply;
+  const settings = new Promise((resolve) => {
+    reply = resolve;
+  });
+  const ui = web({
+    capabilities: activityManager,
+    api: (path) => (path === "firewall/activity-settings" ? settings : page([])),
+  });
+  await setImmediate();
+  ui.open();
+  await setImmediate();
+  ui.element("open-activity-settings").emit("click");
+  assert.equal(ui.element("clear-activity").disabled, true);
+  ui.element("clear-activity").emit("click");
+  assert.notEqual(ui.element("activity-clear").open, true);
+  ui.document.hidden = true;
+  ui.document.emit("visibilitychange");
+  assert.equal(
+    ui.requests.find(({ path }) => path === "firewall/activity-settings").options.signal.aborted,
+    true
+  );
+  reply({ settings: { retention_days: 30, allowed: true } });
+  await setImmediate();
+  assert.notEqual(ui.element("activity-settings").open, true);
+  assert.equal(ui.element("activity-retention").value, "");
 });
