@@ -737,9 +737,6 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *VersionedPolicy, now
 	if v2 {
 		conn.Path = policyPath(path, p.dst)
 	}
-	if v2 || path == Internet {
-		conn.Network = f.host.Network()
-	}
 	var rules []*App
 	if v2 {
 		// Packages sharing a UID cannot be independently attributed. Enforce
@@ -747,6 +744,11 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *VersionedPolicy, now
 		rules = policy.Policy().findAll(packages)
 	} else if rule := policy.Policy().findAny(packages); rule != nil {
 		rules = []*App{rule}
+	}
+	tracksNetwork := v2 || path == Internet
+	readNetworkEarly := tracksNetwork && (routes.Connected || !owned || len(rules) != 0)
+	if readNetworkEarly {
+		conn.Network = f.host.Network()
 	}
 	canInspect := p.proto == protoTCP && (path == Internet || (v2 && path != DNS))
 	skip := f.splitSkips(routes, packages)
@@ -773,7 +775,10 @@ func (f *Firewall) newFlow(p packet, routes Routes, policy *VersionedPolicy, now
 		return Forward, uid, owned, Entry{}, &sitePolicy{rules: pending, connection: conn, generation: generation, action: action, path: path}
 	}
 	var event Entry
-	if (v2 || path == Internet) && len(packages) != 0 && f.activity.recordsAllowed() {
+	if tracksNetwork && len(packages) != 0 && f.activity.recordsAllowed() {
+		if !readNetworkEarly {
+			conn.Network = f.host.Network()
+		}
 		event = Entry{Kind: ActivityAllowed, App: slices.Min(packages), Destination: p.dst, Network: conn.Network}
 		if len(rules) != 0 {
 			event.App = rules[0].App
