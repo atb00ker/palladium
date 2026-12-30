@@ -185,6 +185,29 @@ the caller under the trusted-owner model. None of these cases sends an OCI start
 publishes ordinary permits or grants the installed broker a new network
 mode. Discard each guest after the trial, including on failure.
 
+### Compare stopped rootless Podman inventory
+
+Use the installed rootless fixture setup above for `--case inventory-native`
+and `--case inventory-compat`, each in a separate fresh offline QEMU guest.
+The selected owner needs a working user manager, an empty container list and
+the exact pinned offline image used by the fixture. The second owner is the
+unchanged inventory control.
+
+The native arm sends the Podman 5.4.2 sync list GET with namespace and size
+inspection disabled. Sync can reconcile stored state and emit an event.
+The compatibility arm sends the version, list and full inspect GETs in
+order. Collect `PALLADIUM_INVENTORY_SAMPLE` and
+`PALLADIUM_INVENTORY_STATE` for both arms. The fixture samples the pinned
+listener and reservation before and after each request. It checks the exact
+stopped subject without sending init or start or creating a guard assignment.
+
+On Debian 13 with stock Podman 5.4.2, one fresh guest per arm reported the
+expected `created` state, PID zero and empty reservation at each sample.
+An earlier guarded launch fixture observed the same release's compatibility
+reads leave the pinned Podman leader in the reserved namespace and refused
+before init. The clean compatibility sample leaves that intermittent
+failure unresolved.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

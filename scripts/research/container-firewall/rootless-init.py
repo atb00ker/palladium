@@ -24,6 +24,8 @@ base = importlib.import_module("rootless-precreated")
 owners, check, run, identity = base.owners, pause.check, pause.command, base.identity
 ASSIGNMENTS = pause.ROOT / "assignments"
 TEST = "linux::netns_probe::present::init::"
+INVENTORY_TEST = "linux::netns_probe::present::stopped::observe_stopped_podman_inventory"
+INVENTORY_CASES = ("inventory-native", "inventory-compat")
 
 
 def pin(stack, path, flags=os.O_PATH):
@@ -157,12 +159,16 @@ def prepare(stack, owner, keeper, path, network):
 
 
 def request(wire, cid, method, operation, status):
-    resource = f"/v5.4.2/libpod/containers/{cid}/{operation}"
+    reply = api_request(wire, method, f"/v5.4.2/libpod/containers/{cid}/{operation}")
+    check(reply.status == status, f"Unexpected {operation} response {reply.status}")
+    return reply
+
+
+def api_request(wire, method, resource):
     wire.sendall((f"{method} {resource} HTTP/1.1\r\nHost: localhost\r\n"
                   "Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
     reply = http.client.HTTPResponse(wire)
     reply.begin()
-    check(reply.status == status, f"Unexpected {operation} response {reply.status}")
     return reply
 
 
@@ -269,16 +275,96 @@ def negative(witness, selected, foreign, subject, selection):
     print("PASS same-ID foreign callback and delayed selected init refused", flush=True)
 
 
+def observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case):
+    check(not podman("ps", "--all", "--quiet", "--no-trunc"), "Requires empty owner inventory")
+    token = path.parent.name
+    name = f"pd137inventory{token}"
+    label = "org.palladium.fixture.inventory"
+    cid = podman("create", "--pull=never", f"--name={name}", f"--label={label}={token}",
+                 f"--runtime={owners.WRAPPER}", f"--network=ns:{path}", "--cap-drop=ALL",
+                 "--security-opt=no-new-privileges", "--ipc=private", "--restart=no", base.IMAGE, "/bin/true")
+    check(re.fullmatch(r"[a-f0-9]{64}", cid), "Expected a stopped fixture container ID")
+    network = tuple(evidence["network"])
+    host = identity(Path("/proc/self/ns/net"))
+    ns = selected.process / "ns"
+    owner_path = selected.process / "root" / str(path)[1:]
+
+    def verify_view():
+        selected.verify()
+        check(list(identity(ns / "user")) == evidence["user"] and list(identity(ns / "mnt")) == evidence["mount"]
+              and tuple(pause.identity(os.fstat(retained))) == identity(owner_path) == network,
+              "Selected listener's namespace view changed")
+
+    def sample(stage):
+        verify_view()
+        leader = identity(ns / "net")
+        tasks = base.members(network)
+        check(identity(ns / "net") == leader, "Selected leader changed network namespace during sample")
+        verify_view()
+        print("PALLADIUM_INVENTORY_SAMPLE", case, stage, "pid", selected.pid, "net", leader,
+              "target", network, "members", len(tasks), sorted(tasks)[:4], flush=True)
+        parked = leader == network and tasks == {(selected.pid, selected.pid)}
+        check(parked or (leader == host and not tasks), "Unexpected reserved namespace members")
+        return parked
+
+    def get(resource, stage, first=False):
+        with selected.connect() as wire:
+            parked_before = sample("before" if first else f"before_{stage}")
+            if first:
+                check(not parked_before, "The selected listener was already in the reserved namespace")
+            limit = 2 * 1024 * 1024
+            reply = api_request(wire, "GET", resource)
+            check(reply.status == 200, f"Unexpected {resource} response {reply.status}")
+            data = reply.read(limit + 1)
+            parked = sample(f"after_{stage}")
+        check(len(data) <= limit, "Inventory response exceeded the fixture limit")
+        return json.loads(data), parked
+
+    if case == "inventory-native":
+        rows, parked = get("/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true",
+                           "sync_list", first=True)
+        row, = rows
+        state, pid = row.get("State"), row.get("Pid")
+        print("PALLADIUM_INVENTORY_STATE", case, repr(state), repr(pid), "fields", sorted(row), flush=True)
+        check(row["Id"] == cid and row["Names"] == [name] and row["Labels"][label] == token
+              and row["ImageID"].removeprefix("sha256:") == base.IMAGE and row["Pod"] == ""
+              and row["IsInfra"] is False and state == "created" and type(pid) is int and pid == 0,
+              "Native inventory did not confirm the exact stopped non-pod subject")
+        check(not parked, "Native inventory left the listener in the reserved namespace")
+    else:
+        get("/version", "version", first=True)
+        rows, _ = get("/v1.41/containers/json?all=1", "compat_list")
+        summary, = rows
+        check(summary["Id"] == cid, "Compatibility list did not return the exact subject")
+        row, _ = get(f"/v1.41/containers/{cid}/json", "compat_inspect")
+        state = row["State"]
+        print("PALLADIUM_INVENTORY_STATE", case, repr(state["Status"]), repr(state["Pid"]), flush=True)
+        check(row["Id"] == cid and row["Name"].removeprefix("/") == name and row["Config"]["Labels"][label] == token
+              and row["Image"].removeprefix("sha256:") == base.IMAGE
+              and row["HostConfig"]["NetworkMode"] == f"ns:{path}" and state["Status"] == "created"
+              and type(state["Pid"]) is int and state["Pid"] == 0 and state["Running"] is False,
+              "Compatibility inspect did not confirm the exact stopped subject")
+
+    pause.same_views(podman, unrelated, path, evidence)
+    pause.verify_stopped(podman, cid, path)
+    podman("rm", cid, timeout=15)
+    output, _ = witness.communicate(input=b"OBSERVED\n", timeout=10)
+    print(output.decode(errors="replace"), end="", flush=True)
+    check(witness.returncode == 0, "The reserved namespace changed during inventory observation")
+    print("PASS stopped Podman inventory observation", case, flush=True)
+
+
 def trial(owner, other, case):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    test = {"init": "guarded_podman_init", "foreign": "refuses_foreign_init", "transport": "stopped_transport"}[case]
+    init_cases = {"init": "guarded_podman_init", "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
+    test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
         if case == "transport":
             owners.setup_receiver(stack)
         keeper = pause.keeper(stack, owner)
         selected = Listener(stack, owner, owners.runtime_socket(owner))
-        witness, evidence, path = pause.reserve(stack, probes, owner, keeper, TEST + test)
+        witness, evidence, path = pause.reserve(stack, probes, owner, keeper, test)
         pause.same_views(podman, unrelated, path, evidence)
         view = base.process_view(owner, selected.pid)
         network = tuple(evidence["network"])
@@ -286,6 +372,11 @@ def trial(owner, other, case):
         check(tuple(pause.identity(os.fstat(retained))) == network
               and list(identity(view.parent / "ns/mnt")) == evidence["mount"]
               and list(identity(view.parent / "ns/user")) == evidence["user"], "API and pause views differ")
+        if case in INVENTORY_CASES:
+            observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case)
+            inactive(owner)
+            check(before == unrelated("ps", "--all", "--quiet", "--no-trunc"), "Unrelated inventory changed")
+            return
         # A failed proof leaves the assignment and guard for inspection in this disposable guest.
         records = ExitStack()
         subject = prepare(records, owner, keeper, path, network)
@@ -323,7 +414,7 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    parser.add_argument("--case", choices=("init", "foreign", "transport"), required=True)
+    parser.add_argument("--case", choices=("init", "foreign", "transport", *INVENTORY_CASES), required=True)
     args = parser.parse_args()
     os.environ["PATH"] = "/usr/sbin:/usr/bin"
     os.chdir("/")
