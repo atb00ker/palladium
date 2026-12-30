@@ -13,22 +13,25 @@ export const FIREWALL_VIEWS = {
 };
 
 type View = keyof typeof FIREWALL_VIEWS;
+type DesktopView = View | "Containers";
 
 export function FirewallPage({
   applications,
+  containers,
   windowsView,
   actions,
 }: {
   applications?: Map<string, string>;
+  containers?: ReactNode;
   windowsView?: View;
   actions?: (select: (app: string) => void) => ReactNode;
 }) {
   const { snapshot, isBusy } = useFirewall();
-  const [view, setView] = useState<View>("Applications");
+  const [view, setView] = useState<DesktopView>("Applications");
   const [selected, setSelected] = useState("");
   const [search, setSearch] = useState("");
   const isWindows = windowsView !== undefined;
-  const activeView = windowsView ?? view;
+  const activeView = windowsView ?? visibleView(view, Boolean(containers));
   const names = new Map(applications);
   const rules = snapshot?.rules ?? [];
   const modes = new Map(rules.map(({ app, mode }) => [app, mode]));
@@ -47,9 +50,13 @@ export function FirewallPage({
     <div className="page-body">
       <PageTitle page="Firewall" />
       <h1 className="font-semibold text-xl">Firewall</h1>
-      <FirewallStatus controls isWindows={isWindows} />
-      {!isWindows && <NetworkScope names={names} />}
-      <FirewallViews active={activeView} isWindows={isWindows} select={setView} />
+      <FirewallHeader
+        active={activeView}
+        hasContainers={Boolean(containers)}
+        isWindows={isWindows}
+        names={names}
+        select={setView}
+      />
       {activeView === "Applications" && (
         <>
           {actions?.((app) => {
@@ -123,25 +130,66 @@ export function FirewallPage({
           )}
         </>
       )}
+      {activeView === "Containers" && containers}
       {activeView === "Activity" && <ActivityPanel name={name} isWindows={isWindows} />}
     </div>
   );
 }
 
+function FirewallHeader({
+  active,
+  hasContainers,
+  isWindows,
+  names,
+  select,
+}: {
+  active: DesktopView;
+  hasContainers: boolean;
+  isWindows: boolean;
+  names: Map<string, string>;
+  select: (view: DesktopView) => void;
+}) {
+  const showContainers = hasContainers && !isWindows;
+  const views = (
+    <FirewallViews
+      active={active}
+      hasContainers={showContainers}
+      isWindows={isWindows}
+      select={select}
+    />
+  );
+  return (
+    <>
+      {showContainers && views}
+      {active !== "Containers" && (
+        <>
+          <FirewallStatus controls isWindows={isWindows} />
+          {!isWindows && <NetworkScope names={names} />}
+        </>
+      )}
+      {!showContainers && views}
+    </>
+  );
+}
+
 function FirewallViews({
   active,
+  hasContainers,
   isWindows,
   select,
 }: {
-  active: View;
+  active: DesktopView;
+  hasContainers: boolean;
   isWindows: boolean;
-  select: (view: View) => void;
+  select: (view: DesktopView) => void;
 }) {
+  const views: DesktopView[] = ["Applications", "Activity"];
+  if (hasContainers) views.splice(1, 0, "Containers");
   return (
     <nav aria-label="Firewall Views" className="flex gap-2 border-line border-b pb-2">
-      {(["Applications", "Activity"] as const).map((view) => {
+      {views.map((view) => {
         const className = `nav-link ${view === active ? "nav-link-active" : ""}`;
-        return isWindows ? (
+        return isWindows && view !== "Containers" ? (
           <Link
             key={view}
             to={FIREWALL_VIEWS[view]}
@@ -164,6 +212,10 @@ function FirewallViews({
       })}
     </nav>
   );
+}
+
+function visibleView(view: DesktopView, hasContainers: boolean): DesktopView {
+  return view === "Containers" && !hasContainers ? "Applications" : view;
 }
 
 function executableName(app: string) {
