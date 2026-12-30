@@ -31,7 +31,7 @@ fn key(network: Network) -> Key {
     bytes
 }
 
-fn bytes<const N: usize>(value: &Value) -> Result<[u8; N], Error> {
+pub(crate) fn bytes<const N: usize>(value: &Value) -> Result<[u8; N], Error> {
     let parts = value
         .as_array()
         .filter(|parts| parts.len() == N)

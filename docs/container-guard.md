@@ -57,3 +57,19 @@ The client on side 0 uses Only These Sites for `10.211.0.0/24` and `fdab::2`. Si
 The Debian 13 guest from ADR 002 passed 20 trials with this guard, two policies and two starts each on rootful Podman Netavark, rootless Podman pasta and slirp4netns, rootful Docker bridge and rootless Docker RootlessKit. The Docker helper required the two IPv6 routes from the fixture. The guard saw both allows and drops for each family and transport. The receiver saw one SYN and one datagram per allowed destination and zero denied arrivals. A prior build that dropped IPv6 neighbour discovery failed the Docker positive control.
 
 Two additional manual checks used disposable slices. A running sleep service prevented retirement and the guard remained verifiable until the service drained. Stopping and recreating an empty user slice under the same name changed its inode and both verification and admission failed. These checks cover one rootless owner and explicit starts under test control.
+
+## Experimental redundant guard
+
+A disposable supervisor can explicitly select `Guard::new_redundant` for a fresh parent. The mode attaches two multi egress hooks. The direct hook applies the same address rules as the original guard. The dispatcher enters a separate copy of the policy through a private, one-entry program array and drops the packet if the tail call fails. Each copy owns a separate frozen prefix map and counters. The guard checks both policy maps, the exact slot target, disjoint IDs within each object type and both hooks before any admission. The original constructor and pin format continue to serve the regular guard. The two profiles refuse to adopt each other's pins.
+
+The supervisor must inhibit starts and drain the workload and sockets before retirement. Retirement verifies the complete guard and detaches the dispatcher first. It verifies the remaining direct hook and rechecks that the parent is empty before detaching the direct hook. Keep a partially installed or retired parent inhibited and preserve its pins and any remaining protection for reconciliation. The experimental mode has no automatic activation or policy-change operation.
+
+Use the same QEMU guest as above. Build and install the extra dispatcher object alongside `egress.o`.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -target bpf -I/usr/include/x86_64-linux-gnu \
+  -c packages/firewall-guard/dispatcher.c -o dispatcher.o
+sudo install -m644 dispatcher.o /usr/lib/palladium/dispatcher.o
+```
+
+The ignored `redundant_host_guard` driver uses the existing `PD_GUARD_*` fixture inputs and requires the disposable QEMU guest marker. Run it explicitly with `driver --ignored --nocapture --exact redundant_host_guard` so the admission handshake reaches the test controller. It supports `install`, `admit`, `verify` and `retire`. Use `reject` after removing a hook or clearing or replacing the slot to require refusal of verification, admission and retirement. Use `reject-retire` while the intact guard's parent is occupied to require that retirement fails and verification still succeeds. The test controller must own all placement and deliberately faulted resources.

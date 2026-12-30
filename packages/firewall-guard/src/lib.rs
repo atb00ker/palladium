@@ -7,6 +7,7 @@
 mod group;
 mod kernel;
 mod policy;
+mod redundant;
 
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::group::Group;
 use crate::kernel::Pins;
 use crate::policy::Policy;
+use crate::redundant::Redundant;
 
 const ROOT: &str = "/sys/fs/bpf/palladium";
 
@@ -73,6 +75,7 @@ fn hex(bytes: &[u8]) -> String {
 pub struct Guard {
     binding: Binding,
     policy: Policy,
+    redundant: bool,
 }
 
 /// Hold this across a single trusted launch. The pin and attachment survive drop.
@@ -95,7 +98,15 @@ impl Guard {
         Ok(Self {
             binding,
             policy: Policy::compile(rule)?,
+            redundant: false,
         })
+    }
+
+    /// Opt in to the experimental direct and dispatched guard for a fresh parent.
+    pub fn new_redundant(binding: Binding, rule: &Rule) -> Result<Self, Error> {
+        let mut guard = Self::new(binding, rule)?;
+        guard.redundant = true;
+        Ok(guard)
     }
 
     pub fn slice(nonce: [u8; 16]) -> String {
@@ -105,7 +116,11 @@ impl Guard {
     fn pins(&self, inode: u64) -> Pins {
         let binding = &self.binding;
         let mut hash = Sha256::new();
-        hash.update(b"palladium.guard.v1");
+        hash.update(if self.redundant {
+            b"palladium.guard.v2"
+        } else {
+            b"palladium.guard.v1"
+        });
         hash.update([match binding.engine {
             Engine::Docker => 1,
             Engine::Podman => 2,
@@ -132,6 +147,9 @@ impl Guard {
         group.require_empty()?;
         kernel::require_unclaimed(&group.file)?;
         let pins = self.pins(group.inode);
+        if self.redundant {
+            return Redundant::new(&pins).install(&group, &self.policy);
+        }
         DirBuilder::new().mode(0o700).create(&pins.directory)?;
         pins.install(&group.file, &self.policy)?;
         group.recheck()?;
@@ -142,7 +160,11 @@ impl Guard {
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
         group::private_directory(&pins.directory)?;
-        pins.verify(&group.file, &self.policy)?;
+        if self.redundant {
+            Redundant::new(&pins).verify(&group, &self.policy)?;
+        } else {
+            pins.verify(&group.file, &self.policy)?;
+        }
         group.recheck()?;
         Ok((group, pins))
     }
@@ -161,6 +183,12 @@ impl Guard {
 
     /// The supervisor must first inhibit starts and drain all workload sockets.
     pub fn retire(&self) -> Result<(), Error> {
+        if self.redundant {
+            let group = Group::open(&self.binding)?;
+            let pins = self.pins(group.inode);
+            group::private_directory(&pins.directory)?;
+            return Redundant::new(&pins).retire(&group, &self.policy);
+        }
         let (group, pins) = self.verified()?;
         group.require_empty()?;
         pins.detach(&group.file)?;
@@ -237,6 +265,15 @@ mod tests {
                 Err(Error::InvalidIdentity)
             ));
         }
+    }
+
+    #[test]
+    fn redundant_mode_uses_the_same_exclusive_directory_and_a_separate_binding() {
+        let (binding, rule) = fixture();
+        let original = Guard::new(binding.clone(), &rule).unwrap().pins(12);
+        let redundant = Guard::new_redundant(binding, &rule).unwrap().pins(12);
+        assert_eq!(original.directory, redundant.directory);
+        assert_ne!(original.program, redundant.program);
     }
 
     #[test]

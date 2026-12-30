@@ -9,7 +9,7 @@ use crate::policy::Policy;
 
 // Inherit an already checked directory rather than resolving a second cgroup path.
 const CGROUP: &str = "/proc/self/fd/0";
-const EGRESS: &str = "cgroup_inet_egress";
+pub(crate) const EGRESS: &str = "cgroup_inet_egress";
 pub(crate) const OBJECT: &str = "/usr/lib/palladium/egress.o";
 
 fn tool() -> Command {
@@ -22,7 +22,7 @@ fn tool() -> Command {
     command
 }
 
-fn run(group: Option<&File>, args: &[&str]) -> Result<Value, Error> {
+pub(crate) fn run(group: Option<&File>, args: &[&str]) -> Result<Value, Error> {
     let mut command = tool();
     if let Some(directory) = group {
         command.stdin(directory.try_clone()?);
@@ -93,16 +93,44 @@ fn verify_maps(program: &Value, prefixes: &Value, counts: &Value) -> Result<(), 
     Ok(())
 }
 
-fn verify_hook(hooks: &Value, program: &Value) -> Result<(), Error> {
-    let [hook] = hooks.as_array().map(Vec::as_slice).ok_or(Error::Mismatch)? else {
-        return Err(Error::Mismatch);
-    };
-    if hook["id"] != program["id"]
-        || hook["attach_type"] != EGRESS
-        || hook["attach_flags"] != "multi"
-    {
+pub(crate) fn verify_hooks(hooks: &Value, mut expected: Vec<u64>) -> Result<(), Error> {
+    let hooks = hooks.as_array().ok_or(Error::Mismatch)?;
+    if hooks.len() != expected.len() {
         return Err(Error::Mismatch);
     }
+    for hook in hooks {
+        if hook["attach_type"] != EGRESS || hook["attach_flags"] != "multi" {
+            return Err(Error::Mismatch);
+        }
+        let id = hook["id"].as_u64().ok_or(Error::Mismatch)?;
+        let index = expected
+            .iter()
+            .position(|&expected| expected == id)
+            .ok_or(Error::Mismatch)?;
+        expected.swap_remove(index);
+    }
+    Ok(())
+}
+
+pub(crate) fn hooks(group: &File) -> Result<Value, Error> {
+    run(Some(group), &["cgroup", "show", CGROUP])
+}
+
+pub(crate) fn attach(group: &File, program: &str) -> Result<(), Error> {
+    run(
+        Some(group),
+        &[
+            "cgroup", "attach", CGROUP, EGRESS, "pinned", program, "multi",
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn detach(group: &File, program: &str) -> Result<(), Error> {
+    run(
+        Some(group),
+        &["cgroup", "detach", CGROUP, EGRESS, "pinned", program],
+    )?;
     Ok(())
 }
 
@@ -113,7 +141,7 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
-    fn program(&self, policy: &Policy) -> Result<Value, Error> {
+    pub(crate) fn program(&self, policy: &Policy) -> Result<Value, Error> {
         let program = run(None, &["prog", "show", "pinned", &self.program])?;
         let prefixes = run(None, &["map", "show", "pinned", &self.prefixes])?;
         let counts = run(
@@ -130,7 +158,7 @@ impl Pins {
         Ok(program)
     }
 
-    pub(crate) fn install(&self, group: &File, policy: &Policy) -> Result<(), Error> {
+    pub(crate) fn load(&self, policy: &Policy) -> Result<(), Error> {
         run(
             None,
             &[
@@ -142,34 +170,24 @@ impl Pins {
                 &self.directory,
             ],
         )?;
-        populate(policy.batch(&self.prefixes))?;
+        populate(policy.batch(&self.prefixes))
+    }
+
+    pub(crate) fn install(&self, group: &File, policy: &Policy) -> Result<(), Error> {
+        self.load(policy)?;
         self.program(policy)?;
-        run(
-            Some(group),
-            &[
-                "cgroup",
-                "attach",
-                CGROUP,
-                EGRESS,
-                "pinned",
-                &self.program,
-                "multi",
-            ],
-        )?;
+        attach(group, &self.program)?;
         self.verify(group, policy)
     }
 
     pub(crate) fn verify(&self, group: &File, policy: &Policy) -> Result<(), Error> {
         let program = self.program(policy)?;
-        let hooks = run(Some(group), &["cgroup", "show", CGROUP])?;
-        verify_hook(&hooks, &program)
+        let id = program["id"].as_u64().ok_or(Error::Mismatch)?;
+        verify_hooks(&hooks(group)?, vec![id])
     }
 
     pub(crate) fn detach(&self, group: &File) -> Result<(), Error> {
-        run(
-            Some(group),
-            &["cgroup", "detach", CGROUP, EGRESS, "pinned", &self.program],
-        )?;
+        detach(group, &self.program)?;
         require_unclaimed(group)
     }
 }
@@ -186,7 +204,7 @@ mod tests {
         let counts = json!({"id":31,"type":"array","max_entries":8,"name":"counts"});
         let hook = json!({"id":4,"attach_type":"cgroup_inet_egress","attach_flags":"multi"});
         verify_maps(&program, &map, &counts).unwrap();
-        verify_hook(&json!([hook]), &program).unwrap();
+        verify_hooks(&json!([hook]), vec![4]).unwrap();
         map["frozen"] = json!(0);
         assert!(verify_maps(&program, &map, &counts).is_err());
         map["frozen"] = json!(1);
@@ -198,7 +216,7 @@ mod tests {
             json!([{"id":5,"attach_type":"cgroup_inet_egress","attach_flags":"multi"}]),
             json!([{"id":4,"attach_type":"cgroup_inet_ingress","attach_flags":"multi"}]),
         ] {
-            assert!(verify_hook(&hooks, &program).is_err());
+            assert!(verify_hooks(&hooks, vec![4]).is_err());
         }
     }
 }
