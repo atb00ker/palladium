@@ -229,6 +229,10 @@ func resolve(t *testing.T, p *phone, server netip.AddrPort, name string) {
 
 func echoes(conn net.Conn) bool {
 	defer func() { _ = conn.Close() }()
+	return echoRoundTrip(conn)
+}
+
+func echoRoundTrip(conn net.Conn) bool {
 	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return false
 	}
@@ -365,6 +369,94 @@ func TestFirewallOnly(t *testing.T) {
 	if len(allowed) != 1 || allowed[0].Destination != netip.MustParseAddr("198.51.100.7") ||
 		allowed[0].Network != WiFi || allowed[0].Domain != "www.example.com" {
 		t.Errorf("Activity did not record the allowed domain, address, and network: %+v", allowed)
+	}
+}
+
+func TestActivitySettingsOnlyResetCaptureChanges(t *testing.T) {
+	server := echoServer(t)
+	for _, test := range []struct {
+		name        string
+		settings    ActivitySettings
+		blockedOnly bool
+		blockWrite  bool
+		wantError   bool
+		wantReset   bool
+	}{
+		{name: "unchanged", settings: ActivitySettings{RetentionDays: 7, Allowed: true}},
+		{name: "retention only", settings: ActivitySettings{RetentionDays: 3, Allowed: true}},
+		{name: "retention only in blocked mode", settings: ActivitySettings{RetentionDays: 3, Allowed: false}, blockedOnly: true},
+		{name: "invalid retention", settings: ActivitySettings{Allowed: false}, wantError: true},
+		{name: "failed write", settings: ActivitySettings{RetentionDays: 7, Allowed: false}, blockWrite: true, wantError: true},
+		{name: "disable allowed capture", settings: ActivitySettings{RetentionDays: 7, Allowed: false}, wantReset: true},
+		{name: "enable allowed capture", settings: ActivitySettings{RetentionDays: 7, Allowed: true}, blockedOnly: true, wantReset: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			host := &fakeHost{packages: map[int][]string{10050: {"org.example.browser"}}}
+			host.uid.Store(10050)
+			host.network.Store(WiFi)
+			dialer := &net.Dialer{}
+			fw, err := New(t.TempDir(), host, Options{
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, server.String())
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fw.Close()
+			if test.blockedOnly {
+				if err := fw.SetActivitySettings(ActivitySettings{RetentionDays: 7, Allowed: false}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.blockWrite {
+				if err := os.Mkdir(fw.activity.settingsPath(), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			phone := newPhone(t)
+			device := fw.Wrap(phone.tun)
+			defer func() { _ = device.Close() }()
+			conn, err := phone.dial(t, netip.MustParseAddrPort("198.51.100.1:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if !echoRoundTrip(conn) {
+				t.Fatal("the TCP relay did not echo before saving settings")
+			}
+
+			wantSettings := test.settings
+			if test.wantError {
+				wantSettings = fw.ActivityView(ActivityFilter{}).Settings
+			}
+			if err := fw.SetActivitySettings(test.settings); (err != nil) != test.wantError {
+				t.Fatalf("SetActivitySettings error = %v, want error %v", err, test.wantError)
+			}
+			if got := fw.ActivityView(ActivityFilter{}).Settings; got != wantSettings {
+				t.Fatalf("settings = %+v, want %+v", got, wantSettings)
+			}
+			if !test.wantError {
+				var saved ActivitySettings
+				if err := readActivityFile(fw.activity.settingsPath(), &saved); err != nil {
+					t.Fatal(err)
+				}
+				if saved != wantSettings {
+					t.Fatalf("saved settings = %+v, want %+v", saved, wantSettings)
+				}
+			}
+			if test.wantReset {
+				if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				var reply [1]byte
+				if _, err := conn.Read(reply[:]); !errors.Is(err, io.EOF) {
+					t.Fatalf("capture change left the relay open: read error %v", err)
+				}
+			} else if !echoRoundTrip(conn) {
+				t.Fatal("saving settings interrupted the existing TCP relay")
+			}
+		})
 	}
 }
 
