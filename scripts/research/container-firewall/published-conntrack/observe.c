@@ -14,11 +14,19 @@
 
 #include "events.h"
 
+#ifdef PD138_IPV6
+#define ADDRESS_FAMILY AF_INET6
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct6.bpf.o"
+#else
+#define ADDRESS_FAMILY AF_INET
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct.bpf.o"
+#endif
+
 static int print_tuple(const struct ct_tuple *tuple)
 {
-    char source[INET_ADDRSTRLEN], dest[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &tuple->source, source, sizeof(source)) ||
-        !inet_ntop(AF_INET, &tuple->dest, dest, sizeof(dest)))
+    char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
+    if (!inet_ntop(ADDRESS_FAMILY, &tuple->source, source, sizeof(source)) ||
+        !inet_ntop(ADDRESS_FAMILY, &tuple->dest, dest, sizeof(dest)))
         return -1;
     printf(" %s %u %s %u %u %u %u", source, ntohs(tuple->source_port),
            dest, ntohs(tuple->dest_port), tuple->family, tuple->protocol, tuple->direction);
@@ -29,8 +37,8 @@ static int dump_conntrack(const struct bpf_object *object)
 {
     struct ct_observation record;
     __u32 slot = 0;
-    int map = bpf_object__find_map_fd_by_name(object, "conntrack_obs");
-    if (bpf_map_lookup_elem(map, &slot, &record))
+    const struct bpf_map *map = bpf_object__find_map_by_name(object, "conntrack_obs");
+    if (!map || bpf_map__lookup_elem(map, &slot, sizeof(slot), &record, sizeof(record), 0))
         return -1;
     printf("ct %d %d %u %u %u %u %" PRIu64, record.lookup_error, record.other_zone_error,
            record.read_failed, record.lookup_direction, record.zone, record.zone_direction,
@@ -67,7 +75,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    struct bpf_object *object = bpf_object__open_file("/usr/lib/palladium/pd138-observe-ct.bpf.o", NULL);
+    struct bpf_object *object = bpf_object__open_file(OBSERVER_OBJECT, NULL);
     if (!object || bpf_object__load(object)) {
         fprintf(stderr, "Could not load the passive TCX and cgroup observer\n");
         goto out;
@@ -97,13 +105,13 @@ int main(int argc, char **argv)
     fflush(stdout);
     if (!fgets(request, sizeof(request), stdin) || strcmp(request, "READ\n"))
         goto out;
-    int map = bpf_object__find_map_fd_by_name(object, "observations");
+    const struct bpf_map *map = bpf_object__find_map_by_name(object, "observations");
     for (__u32 i = 0; i < STAGES; i++) {
         struct event event;
-        char source[INET_ADDRSTRLEN], dest[INET_ADDRSTRLEN];
-        if (bpf_map_lookup_elem(map, &i, &event) ||
-            !inet_ntop(AF_INET, &event.source, source, sizeof(source)) ||
-            !inet_ntop(AF_INET, &event.dest, dest, sizeof(dest)))
+        char source[INET6_ADDRSTRLEN], dest[INET6_ADDRSTRLEN];
+        if (!map || bpf_map__lookup_elem(map, &i, sizeof(i), &event, sizeof(event), 0) ||
+            !inet_ntop(ADDRESS_FAMILY, &event.source, source, sizeof(source)) ||
+            !inet_ntop(ADDRESS_FAMILY, &event.dest, dest, sizeof(dest)))
             goto out;
         printf("%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %u %s %u\n",
                i, (uint64_t)event.count, (uint64_t)event.time_ns,

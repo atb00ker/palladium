@@ -1,4 +1,4 @@
-"""Observe one IPv4 Podman publication using the existing disposable fixture."""
+"""Observe one Podman UDP publication using the existing disposable fixture."""
 
 import argparse
 import errno
@@ -13,12 +13,11 @@ import stat
 import subprocess
 
 
-LOADER = "/usr/lib/palladium/pd138-observe-ct"
-OBJECT = "/usr/lib/palladium/pd138-observe-ct.bpf.o"
+LOADERS = {4: "/usr/lib/palladium/pd138-observe-ct", 6: "/usr/lib/palladium/pd138-observe-ct6"}
 CLIENT = "10.211.0.2"
 SERVICE = 28152
 EXTRA = 28151
-HOST = "10.211.0.1"
+ENDPOINTS = {4: (CLIENT, "10.211.0.1", socket.AF_INET), 6: ("fdab::2", "fdab::1", socket.AF_INET6)}
 PUBLISHED = 28150
 ORIGINAL = 0
 REPLY = 1
@@ -40,7 +39,7 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def workload(container, nonce, pid):
+def workload(container, nonce, pid, family):
     cgroup, = host("cat", f"/proc/{pid}/cgroup").splitlines()
     parent = f"/palladium{nonce}.slice"
     scope = f"{parent}/libpod-{container}.scope"
@@ -53,12 +52,17 @@ def workload(container, nonce, pid):
     require(inner["linkinfo"]["info_kind"] == outer["linkinfo"]["info_kind"] == "veth"
             and outer["link_index"] == inner["ifindex"] and outer["master"] == net["network_interface"],
             "The selected link is not the exact host veth for this service")
-    [address] = json.loads(host(*enter, "-j", "-4", "addr", "show", "dev", "eth0"))
-    [ipv4] = [row["local"] for row in address["addr_info"] if row["family"] == "inet"]
-    return "/sys/fs/cgroup" + parent, "/sys/fs/cgroup" + cgroup[3:], outer["ifindex"], ipv4
+    [address] = json.loads(host(*enter, "-j", f"-{family}", "addr", "show", "dev", "eth0"))
+    if family == 6:
+        [service] = [row["local"] for row in address["addr_info"]
+                     if row["family"] == "inet6" and row["scope"] == "global"]
+    else:
+        [service] = [row["local"] for row in address["addr_info"] if row["family"] == "inet"]
+    return "/sys/fs/cgroup" + parent, "/sys/fs/cgroup" + cgroup[3:], outer["ifindex"], service
 
 
-def verify_packets(output, ipv4, counts, allowed):
+def verify_packets(output, service, counts, allowed, family):
+    client = ENDPOINTS[family][0]
     rows = [line.split() for line in output.splitlines()]
     require([int(row[0]) for row in rows] == list(range(4)) and all(int(row[1]) == 1 for row in rows),
             f"Expected one observation per hook and send tuple: {rows}")
@@ -70,11 +74,12 @@ def verify_packets(output, ipv4, counts, allowed):
             and cookies[1] > 0 and cookies[1] == cookies[2] == cookies[3],
             f"The receive and send events did not show an ordered common socket: {rows}")
     require(source_port != EXTRA and packets == [
-        (CLIENT, source_port, ipv4, SERVICE), (CLIENT, source_port, ipv4, SERVICE),
-        (ipv4, SERVICE, CLIENT, source_port), (ipv4, SERVICE, CLIENT, EXTRA),
+        (client, source_port, service, SERVICE), (client, source_port, service, SERVICE),
+        (service, SERVICE, client, source_port), (service, SERVICE, client, EXTRA),
     ], f"The independent send did not differ from the reverse translated tuple: {packets}")
     forwarded = int(allowed)
-    require(len(counts) == 14 and counts[2:5] == [1, forwarded, forwarded],
+    udp = counts[7:10] if family == 6 else counts[2:5]
+    require(len(counts) == 14 and udp == [1, forwarded, forwarded],
             f"The independent nftables observation did not match the installed policy: {counts}")
     print(f"Observed translated UDP request on exact host veth with socket cookie {cookies[1]} "
           f"on delivery and both sends, echo port {source_port}, independent port {EXTRA}", flush=True)
@@ -86,11 +91,12 @@ def as_tuple(row):
     return source, int(source_port), dest, int(dest_port), int(family), int(protocol), int(direction)
 
 
-def verify(output, ipv4, counts, allowed=True):
+def verify(output, service, counts, allowed=True, *, family=4):
+    client, published, address_family = ENDPOINTS[family]
     packets, separator, last = output.rpartition("\nct ")
     fields = last.split()
     require(separator and len(fields) == 21, "Missing the exact kernel conntrack record")
-    times, cookies, tuples = verify_packets(packets, ipv4, counts, allowed)
+    times, cookies, tuples = verify_packets(packets, service, counts, allowed, family)
     peer_port = tuples[0][1]
     error, wrong_zone, read_failed, direction, zone, zone_dir, status = map(int, fields[:7])
     require((error, wrong_zone, read_failed, direction, zone, zone_dir) == (
@@ -100,24 +106,26 @@ def verify(output, ipv4, counts, allowed=True):
             f"Expected a confirmed destination NAT entry, found status {status:#x}")
     original = as_tuple(fields[7:14])
     reply = as_tuple(fields[14:])
-    require(original == (CLIENT, peer_port, HOST, PUBLISHED, socket.AF_INET, socket.IPPROTO_UDP, ORIGINAL)
-            and reply == (ipv4, SERVICE, CLIENT, peer_port, socket.AF_INET, socket.IPPROTO_UDP, REPLY),
+    require(original == (client, peer_port, published, PUBLISHED, address_family, socket.IPPROTO_UDP, ORIGINAL)
+            and reply == (service, SERVICE, client, peer_port, address_family, socket.IPPROTO_UDP, REPLY),
             f"Conntrack did not report the exact original DNAT and reverse translated tuple: {original}, {reply}")
+    if family == 6:
+        print(f"IPv6 UDP original {original}, reply {reply}", flush=True)
     print(f"PASS exact kernel DNAT entry in zone 0, reply-direction lookup, zone 1 miss, status {status:#x}", flush=True)
     return times, cookies, tuples
 
 
 @contextmanager
-def observe(fields, check=verify):
+def observe(fields, check=None, *, family=4):
     container, nonce = fields["CONTAINER"], fields["NONCE"]
     pid = int(host("podman", "inspect", "--format", "{{.State.Pid}}", container))
     pidfd = os.pidfd_open(pid)
     try:
-        checked = workload(container, nonce, pid)
-        parent, group, veth, ipv4 = checked
+        checked = workload(container, nonce, pid, family)
+        parent, group, veth, service = checked
         guard = host("bpftool", "-j", "cgroup", "show", parent)
         observer = subprocess.Popen(
-            ["sudo", "-n", LOADER, str(veth), group],
+            ["sudo", "-n", LOADERS[family], str(veth), group],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
@@ -127,11 +135,14 @@ def observe(fields, check=verify):
             def finish(counts):
                 output, _ = observer.communicate(input="READ\n", timeout=10)
                 require(observer.returncode == 0, "Passive observer did not report all events")
-                require(not select.select([pidfd], [], [], 0)[0] and workload(container, nonce, pid) == checked,
+                require(not select.select([pidfd], [], [], 0)[0] and workload(container, nonce, pid, family) == checked,
                         "The workload or host veth changed during observation")
                 require(host("bpftool", "-j", "cgroup", "show", parent) == guard,
                         "The installed parent guard changed during observation")
-                check(output, ipv4, counts)
+                if check is None:
+                    verify(output, service, counts, family=family)
+                else:
+                    check(output, service, counts)
 
             yield finish
         finally:
@@ -143,14 +154,15 @@ def observe(fields, check=verify):
         os.close(pidfd)
 
 
-def guest_fixture():
+def guest_fixture(family=4):
     fixture_path = Path(__file__).resolve().parents[3] / "tests/rootful-published.py"
     fixture = runpy.run_path(str(fixture_path))
     fixture["measure"].check_guest()
-    for family in ("-4", "-6"):
-        require(not json.loads(command("ip", "-j", family, "route", "show", "table", "all", "default")),
+    for version in ("-4", "-6"):
+        require(not json.loads(command("ip", "-j", version, "route", "show", "table", "all", "default")),
                 "Disconnect external networking in the disposable guest")
-    for path in (LOADER, OBJECT):
+    loader = LOADERS[family]
+    for path in (loader, loader + ".bpf.o"):
         info = Path(path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
                 f"Expected a protected root-owned test artifact: {path}")
@@ -160,9 +172,11 @@ def guest_fixture():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
-    parser.parse_args()
-    fixture = guest_fixture()
-    fixture["trial"]("podman", 0, phases=("first",), observer=observe)
+    parser.add_argument("--family", type=int, choices=(4, 6), default=4)
+    args = parser.parse_args()
+    fixture = guest_fixture(args.family)
+    fixture["trial"]("podman", 0, phases=("first",),
+                     observer=lambda fields: observe(fields, family=args.family))
     print("PASS unchanged published fixture and correlated passive kernel observations", flush=True)
 
 
