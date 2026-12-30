@@ -1,4 +1,7 @@
 //! Live handoff phases for the disposable worker and its tests.
+#[cfg(feature = "fixture-watcher-resume")]
+mod resume;
+
 use std::fs::File;
 #[cfg(feature = "fixture-watcher-exchange")]
 use std::io::Write;

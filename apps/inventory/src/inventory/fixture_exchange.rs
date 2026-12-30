@@ -52,6 +52,12 @@ enum Message<'a> {
     },
     #[cfg(feature = "fixture-watcher-exchange")]
     Released { echo: &'a Challenge },
+    #[cfg(feature = "fixture-watcher-resume")]
+    Resumed {
+        echo: &'a Challenge,
+        descriptor: i32,
+        frame: Frame<'a>,
+    },
     Evidence {
         echo: &'a Challenge,
         frame: Frame<'a>,

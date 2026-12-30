@@ -145,7 +145,7 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn mock_config(socket: &Path, kind: Runtime) -> Config {
+pub(super) fn mock_config(socket: &Path, kind: Runtime) -> Config {
     let mut config = config(entry());
     let instance = &mut config.instances[0];
     instance.socket = socket.to_owned();
@@ -158,7 +158,7 @@ fn serve(socket: &Path, replies: Vec<(String, String)>) -> thread::JoinHandle<()
     serve_checked(socket, replies, || {})
 }
 
-fn serve_checked(
+pub(super) fn serve_checked(
     socket: &Path,
     replies: Vec<(String, String)>,
     before_reply: impl Fn() + Send + 'static,
@@ -209,7 +209,7 @@ fn serve_checked(
     })
 }
 
-fn responses(kind: Runtime, id: &str) -> Vec<(String, String)> {
+pub(super) fn responses(kind: Runtime, id: &str) -> Vec<(String, String)> {
     let (version, engine) = match kind {
         Runtime::Docker => ("v1.44", "Engine"),
         Runtime::Podman => ("v1.41", "Podman Engine"),

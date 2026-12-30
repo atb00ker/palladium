@@ -754,6 +754,30 @@ checks pass. The child echoes the acknowledgment and holds the lease through
 worker disconnect. This fixture adds no external supervisor service, public
 writer, generation change, resume path or launch authority.
 
+### Exercise One Resumed Snapshot in Isolation
+
+Run the worker model as an unprivileged user with Unix socket support.
+
+```sh
+cargo test --locked --offline -p palladium-inventory --features fixture-watcher-resume resume
+cargo test --locked --offline -p palladium-inventory --features fixture-watcher-resume \
+  resumes_one_live_worker_with_two_cold_snapshots -- --ignored
+```
+
+The second check serves two identical mock Podman snapshots. Each runtime
+request requires a shared lease. The controller checks sequence 2 under its
+exclusive lease, replaces the generation marker and unlocks before sending
+a fresh resume challenge. The same worker must return a sequence 3 snapshot
+with the same target and a new inventory incarnation. It keeps its new
+shared lease until the terminal exchange.
+
+Only the separate debug feature enables
+`--stream-pause-resume-exchange-fixture UID`. It requires the private
+`exchange-resume` marker containing `probe` and a newline, the stock rootless
+Podman socket and one binding. The worker refuses EOF or `done` in place of
+the resume challenge. The model covers the reader side only. It cannot
+establish daemon rollback, a new network namespace or launch authority.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
