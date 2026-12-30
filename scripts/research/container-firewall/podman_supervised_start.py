@@ -10,6 +10,7 @@ import stat
 import struct
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from docker_guard_recovery import (
@@ -23,6 +24,9 @@ SOCKET = Path("/run/podman/podman.sock")
 FIREWALL_SOCKET = Path("/run/palladium/firewall.sock")
 FIREWALL_DAEMON = Path("/usr/bin/palladium-firewalld")
 INVENTORY_UNIT = "palladium-inventory.socket"
+PODMAN_SOCKET = "podman.socket"
+PODMAN_SERVICE = "podman.service"
+UNIT_TIMEOUT = 10
 CGROUP = Path("/sys/fs/cgroup")
 INSTANCE = "proof-supervised-podman"
 EGRESS = "cgroup_inet_egress"
@@ -31,8 +35,8 @@ PEER = struct.Struct("iII")
 MAX_REPLY = 1024 * 1024
 
 
-def podman(*args):
-    return run("/usr/bin/podman", "--remote=false", *args)
+def podman(*args, **kwargs):
+    return run("/usr/bin/podman", "--remote=false", *args, **kwargs)
 
 
 def require_guest():
@@ -178,9 +182,13 @@ def verify_monitor(unit, receipt):
           and (proc / "exe").samefile("/usr/bin/conmon"), "Unexpected surviving conmon")
 
 
-def verify_child(subject, parent, receipt, program):
+def verify_child(subject, parent, receipt, program, *, deadline=None):
+    if deadline is None:
+        inspect = podman("inspect", "--type=container", subject)
+    else:
+        inspect = podman("inspect", "--type=container", subject, timeout=min(10, remaining(deadline)))
     child = CGROUP / parent / f"libpod-{subject}.scope/container"
-    record, = json.loads(podman("inspect", "--type=container", subject))
+    record, = json.loads(inspect)
     state = record["State"]
     pid = state["Pid"]
     proc = Path(f"/proc/{pid}")
@@ -190,7 +198,8 @@ def verify_child(subject, parent, receipt, program):
     expected = f"0::/{child.relative_to(CGROUP)}\n"
     check((proc / "cgroup").read_text() == expected and identity(proc / "ns/net") == receipt["network"],
           "Incorrect init cgroup or network namespace")
-    effective = json.loads(run("bpftool", "-j", "cgroup", "show", str(child), "effective"))
+    command = ("bpftool", "-j", "cgroup", "show", str(child), "effective")
+    effective = json.loads(run(*command) if deadline is None else run(*command, timeout=min(10, remaining(deadline))))
     check([entry["id"] for entry in effective if entry["attach_type"] == EGRESS] == [program],
           "Unexpected effective egress on the live init")
     check((proc / "cgroup").read_text() == expected
@@ -213,7 +222,7 @@ def daemon_pid():
 
 def remaining(deadline):
     seconds = deadline - time.monotonic()
-    check(seconds > 0, "Inventory restart trial exceeded its deadline")
+    check(seconds > 0, "Restart trial exceeded its deadline")
     return seconds
 
 
@@ -236,12 +245,15 @@ def public_read(pid, operation, deadline=None):
     return reply["result"]
 
 
-def public_sample(pid, target, deadline=None):
+def public_sample(pid, target, deadline=None, *, watcher=None, offline=False):
     def revisions(result):
         return tuple(result.get(key) for key in REVISIONS)
 
     capabilities = public_read(pid, "capabilities", deadline)
     stamps = revisions(capabilities["revisions"])
+    if watcher is not None:
+        check(isinstance(stamps[0], str) and stamps[0].partition(":")[0] == watcher,
+              "Installed inventory watcher changed")
     if "container" not in capabilities["workload_kinds"] or not all(
         isinstance(item, str) and item for item in stamps
     ):
@@ -249,6 +261,11 @@ def public_sample(pid, target, deadline=None):
     workloads = public_read(pid, "workloads", deadline)
     rules = public_read(pid, "rules", deadline)
     later = public_read(pid, "capabilities", deadline)
+    if watcher is not None:
+        for report in (workloads, rules, later["revisions"]):
+            revision = report.get("inventory_revision")
+            check(isinstance(revision, str) and revision.partition(":")[0] == watcher,
+                  "Installed inventory watcher changed")
     if not (stamps == revisions(workloads) == revisions(rules) == revisions(later["revisions"])):
         return None
     selected = [row for row in workloads["workloads"] if row["target"] == target]
@@ -261,14 +278,17 @@ def public_sample(pid, target, deadline=None):
     check(not any(rule["target"] == target for rule in rules["rules"]),
           "Private enrollment unexpectedly appeared in public rules")
     if row["coverage"] == "offline" and row["incarnation"] is None:
+        if offline:
+            check(row["reason"] == "runtime_offline", "Expected the selected Podman endpoint to be offline")
+            return stamps, None
         return None
     incarnation = row["incarnation"]
     check(isinstance(incarnation, str), "Expected a live public incarnation")
-    watcher, _, stamp = incarnation.partition(":")
+    reported_watcher, _, stamp = incarnation.partition(":")
     check(row["coverage"] == "unsupported" and row["reason"] == "first_packet_unverified"
-          and watcher and watcher == stamps[0].partition(":")[0] and re.fullmatch("[0-9a-f]{64}", stamp),
+          and reported_watcher and reported_watcher == stamps[0].partition(":")[0] and re.fullmatch("[0-9a-f]{64}", stamp),
           "Expected unsupported coverage on the live enrolled public workload")
-    return stamps, incarnation
+    return None if offline else (stamps, incarnation)
 
 
 def wait_public_sample(pid, target):
@@ -351,15 +371,138 @@ def inventory_cycle(pid, subject, target, baseline, deadline, observe):
     remaining(deadline)
 
 
+def require_podman_units():
+    for unit in (PODMAN_SOCKET, PODMAN_SERVICE):
+        output = run("systemctl", "show", unit, "--all", "--property=LoadState,FragmentPath,DropInPaths,KillMode,Listen",
+                     timeout=UNIT_TIMEOUT)
+        props = dict(line.split("=", 1) for line in output.splitlines())
+        check(props["LoadState"] == "loaded" and not props["DropInPaths"]
+              and Path(props["FragmentPath"]).resolve() == Path("/usr/lib/systemd/system") / unit,
+              "Expected the stock Podman API units")
+        if unit == PODMAN_SOCKET:
+            check(props["Listen"] == f"{SOCKET} (Stream)", "Expected only the rootful Podman API listener")
+        else:
+            check(props["KillMode"] == "process", "Expected Podman API shutdown to spare other processes")
+    run("systemctl", "is-active", "--quiet", PODMAN_SOCKET, timeout=UNIT_TIMEOUT)
+
+
+@contextmanager
+def pin_endpoint():
+    # Keep the old socket inode allocated until the replacement has been verified.
+    descriptor = os.open(SOCKET, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        entry = os.fstat(descriptor)
+        check(stat.S_ISSOCK(entry.st_mode) and entry.st_uid == 0 and entry.st_nlink == 1
+              and not entry.st_mode & 0o002, "Unsafe rootful Podman API socket")
+        endpoint = [entry.st_dev, entry.st_ino]
+        check(identity(SOCKET) == endpoint, "Podman API endpoint changed while pinning")
+        yield descriptor, endpoint
+    finally:
+        os.close(descriptor)
+
+
+def verify_remote(descriptor, endpoint, subject, init, deadline):
+    url = f"unix:///proc/{os.getpid()}/fd/{descriptor}"
+    record, = json.loads(run("/usr/bin/podman", "--remote", "--url", url,
+                             "inspect", "--type=container", subject, timeout=min(10, remaining(deadline))))
+    state = record["State"]
+    check(record["Id"] == subject and state["Pid"] == init and state["Running"] is True,
+          "Remote Podman inspection did not find the original live init")
+    check(identity(SOCKET) == endpoint, "Podman API socket changed during inspection")
+
+
+def launch_evidence(nonce):
+    pin_directory = PINS / nonce
+    records = [CONFIG, ANCHOR / "store-id", *RESTORE.iterdir(), *STAGED.iterdir()]
+    return ({path: (identity(path), digest(path)) for path in records},
+            {path: identity(path) for path in [pin_directory, *pin_directory.iterdir()]})
+
+
+def policy_sample(pid, deadline):
+    rules = public_read(pid, "rules", deadline)
+    del rules["inventory_revision"]
+    return rules, public_read(pid, "status", deadline), public_read(pid, "export", deadline)
+
+
+def cycle_podman(pid, target, watcher, policy, saved, deadline, verify):
+    outage_deadline = min(deadline, time.monotonic() + 40)
+    try:
+        run("systemctl", "stop", PODMAN_SOCKET, PODMAN_SERVICE,
+            timeout=min(UNIT_TIMEOUT, remaining(outage_deadline)))
+        state = run("systemctl", "show", PODMAN_SOCKET, PODMAN_SERVICE, "--value", "--property=ActiveState",
+                    timeout=min(UNIT_TIMEOUT, remaining(outage_deadline)))
+        check(state.split() == ["inactive", "inactive"], "Expected both Podman API units to be inactive")
+        outage, _ = wait_inventory(
+            lambda: public_sample(pid, target, outage_deadline, watcher=watcher, offline=True), outage_deadline
+        )
+        check(outage[1:] == policy and policy_sample(pid, outage_deadline) == saved,
+              "Rules, status or confirmed policy changed during the Podman API outage")
+        verify(outage_deadline)
+    finally:
+        # Cleanup has its own budget even when the observation or stop command times out.
+        run("systemctl", "start", PODMAN_SOCKET, timeout=UNIT_TIMEOUT)
+
+
+def engine_cycle(pid, subject, target, baseline, deadline, init, verify):
+    assignment = staged_assignment(subject)
+    rule = assignment["rule"]
+    check(assignment["target"] == target and rule == {"mode": "block", "sites": []},
+          "Podman API restart requires the exact staged restrictive rule")
+    stamps, old = baseline
+    watcher = stamps[0].partition(":")[0]
+    policy = stamps[1:]
+    saved = policy_sample(pid, deadline)
+    check(public_sample(pid, target, deadline, watcher=watcher) == baseline,
+          "Public view changed before the Podman API restart")
+    validate_block(pid, target, rule, policy[0], old, deadline)
+    with pin_endpoint() as (descriptor, endpoint):
+        verify_remote(descriptor, endpoint, subject, init, deadline)
+        observation = run(ADAPTER, "podman-observe-init", subject, timeout=min(10, remaining(deadline)))
+        check(observation.startswith("init_guard_observed ") and identity(SOCKET) == endpoint,
+              "Expected positive observation through the original Podman API endpoint")
+        verify(deadline)
+        cycle_podman(pid, target, watcher, policy, saved, deadline, verify)
+        with pin_endpoint() as (replacement, current):
+            check(current != endpoint, "Podman API socket device and inode were reused")
+            verify_remote(replacement, current, subject, init, deadline)
+            verify(deadline)
+            restored, fresh = wait_inventory(
+                lambda: public_sample(pid, target, deadline, watcher=watcher), deadline
+            )
+            check(restored[1:] == policy and fresh != old,
+                  "Expected a fresh incarnation with stable rules and status")
+            validate_block(pid, target, rule, policy[0], old, deadline, error="stale_target")
+            validate_block(pid, target, rule, policy[0], fresh, deadline)
+            observation = subprocess.run(
+                [ADAPTER, "podman-observe-init", subject], env=ENV, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=min(10, remaining(deadline)),
+            )
+            check(observation.returncode == 1 and not observation.stdout
+                  and observation.stderr.startswith("Palladium: records_unverified "),
+                  "Expected records_unverified after the Podman API returned")
+            verify(deadline)
+            verify_remote(replacement, current, subject, init, deadline)
+            check(public_sample(pid, target, deadline, watcher=watcher) == (restored, fresh)
+                  and policy_sample(pid, deadline) == saved,
+                  "Public workload, rules, status or confirmed policy changed after the Podman API restart")
+    remaining(deadline)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
     parser.add_argument("--installed-status", action="store_true", help="compare installed public reads")
-    parser.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
+    restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     args = parser.parse_args()
     if args.inventory_restart and not args.installed_status:
         parser.error("--inventory-restart requires --installed-status")
+    if args.engine_restart and not args.installed_status:
+        parser.error("--engine-restart requires --installed-status")
     require_guest()
+    if args.engine_restart:
+        require_podman_units()
     pid = daemon_pid() if args.installed_status else None
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -400,6 +543,23 @@ def main():
           "Duplicate requests changed the records or guard")
     verify_records(subject, boot, owner, attempt, result)
     verify_child(subject, parent, receipt, program)
+
+    if args.engine_restart:
+        evidence = launch_evidence(nonce)
+
+        def verify(deadline):
+            def execute(*command):
+                return run(*command, timeout=min(10, remaining(deadline)))
+
+            verify_monitor(unit, receipt)
+            verify_child(subject, parent, receipt, program, deadline=deadline)
+            check(pinned(parent, nonce, execute=execute) == program and launch_evidence(nonce) == evidence,
+                  "Podman API restart changed private evidence or the original guard")
+
+        engine_cycle(pid, subject, target, public, inventory_deadline, receipt["process"][0], verify)
+        print("PASS Podman API replacement kept the watcher and guarded init, renewed public identity,"
+              " and refused private observation")
+        return
 
     pin, = [path for path in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", path.name)]
     unavailable = pin.with_name("unavailable")
