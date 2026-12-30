@@ -208,6 +208,14 @@ reads leave the pinned Podman leader in the reserved namespace and refused
 before init. The clean compatibility sample leaves that intermittent
 failure unresolved.
 
+To also compare the exact native response with the protected stopped
+binding, install the matching `palladium-inventory` **test executable** as
+root at `/usr/lib/palladium/native-stopped-binding-test` with mode `0700`.
+Run the native arm with `--native-stopped-test-sha256` and its SHA-256 digest.
+The driver passes the response directly to that ignored test over stdin.
+The test checks the fixture configuration and the original response, then
+requires a refusal after changing the container ID in a copy of the row.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

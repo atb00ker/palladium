@@ -184,8 +184,8 @@ def reserve(stack, witness_stack, owner, pid, test):
     return witness, evidence, path
 
 
-def inventory(stack, owner, container):
-    private_json(stack, INVENTORY_FILE, {"version": 1, "instances": [{
+def inventory(stack, owner, container, path=INVENTORY_FILE):
+    private_json(stack, path, {"version": 1, "instances": [{
         "id": INSTANCE, "runtime": "podman", "owner_uid": owner.pw_uid,
         "socket": str(helpers["runtime_socket"](owner)),
         "bindings": [{"deployment": "reservation-proof", "container_id": container}],

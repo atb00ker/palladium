@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
+import hashlib
 import http.client
 import importlib
 import json
@@ -17,6 +18,7 @@ import signal
 import socket
 import stat
 import struct
+import subprocess
 import time
 
 pause = importlib.import_module("rootless-pause")
@@ -26,6 +28,8 @@ ASSIGNMENTS = pause.ROOT / "assignments"
 TEST = "linux::netns_probe::present::init::"
 INVENTORY_TEST = "linux::netns_probe::present::stopped::observe_stopped_podman_inventory"
 INVENTORY_CASES = ("inventory-native", "inventory-compat")
+NATIVE_BINDING_PROBE = Path("/usr/lib/palladium/native-stopped-binding-test")
+NATIVE_BINDING_TEST = "inventory::runtime::podman_stopped::stock_native_list_matches_protected_binding"
 
 
 def pin(stack, path, flags=os.O_PATH):
@@ -275,7 +279,31 @@ def negative(witness, selected, foreign, subject, selection):
     print("PASS same-ID foreign callback and delayed selected init refused", flush=True)
 
 
-def observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case):
+def pin_binding_probe(stack, expected_digest):
+    pause.protected(NATIVE_BINDING_PROBE.parent, True)
+    fd = pin(stack, NATIVE_BINDING_PROBE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    meta = os.fstat(fd)
+    check(stat.S_ISREG(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1
+          and stat.S_IMODE(meta.st_mode) == 0o700, "Expected the root-private inventory test executable")
+    with os.fdopen(os.dup(fd), "rb") as binary:
+        check(hashlib.file_digest(binary, "sha256").hexdigest() == expected_digest,
+              "Installed inventory test executable does not match the requested SHA256")
+    return fd
+
+
+def verify_native_binding(owner, fd, cid, data):
+    with ExitStack() as stack:
+        pause.inventory(stack, owner, cid, pause.ROOT / "native-stopped-binding.json")
+        result = subprocess.run((f"/proc/self/fd/{fd}", "--ignored", "--exact", NATIVE_BINDING_TEST),
+                                input=data, capture_output=True, pass_fds=(fd,), timeout=15,
+                                env={"PATH": "/usr/bin:/usr/sbin"})
+        success = f"test {NATIVE_BINDING_TEST} ... ok".encode()
+        check(result.returncode == 0 and success in result.stdout.splitlines(),
+              "The native response did not pass the exact stopped-binding test")
+    print("PASS native bytes matched the protected binding and mismatched ID was refused", flush=True)
+
+
+def observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case, verify_binding):
     check(not podman("ps", "--all", "--quiet", "--no-trunc"), "Requires empty owner inventory")
     token = path.parent.name
     name = f"pd137inventory{token}"
@@ -318,11 +346,11 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
             data = reply.read(limit + 1)
             parked = sample(f"after_{stage}")
         check(len(data) <= limit, "Inventory response exceeded the fixture limit")
-        return json.loads(data), parked
+        return json.loads(data), parked, data
 
     if case == "inventory-native":
-        rows, parked = get("/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true",
-                           "sync_list", first=True)
+        rows, parked, data = get("/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true",
+                                 "sync_list", first=True)
         row, = rows
         state, pid = row.get("State"), row.get("Pid")
         print("PALLADIUM_INVENTORY_STATE", case, repr(state), repr(pid), "fields", sorted(row), flush=True)
@@ -331,12 +359,14 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
               and row["IsInfra"] is False and state == "created" and type(pid) is int and pid == 0,
               "Native inventory did not confirm the exact stopped non-pod subject")
         check(not parked, "Native inventory left the listener in the reserved namespace")
+        if verify_binding is not None:
+            verify_binding(cid, data)
     else:
         get("/version", "version", first=True)
-        rows, _ = get("/v1.41/containers/json?all=1", "compat_list")
+        rows, _, _ = get("/v1.41/containers/json?all=1", "compat_list")
         summary, = rows
         check(summary["Id"] == cid, "Compatibility list did not return the exact subject")
-        row, _ = get(f"/v1.41/containers/{cid}/json", "compat_inspect")
+        row, _, _ = get(f"/v1.41/containers/{cid}/json", "compat_inspect")
         state = row["State"]
         print("PALLADIUM_INVENTORY_STATE", case, repr(state["Status"]), repr(state["Pid"]), flush=True)
         check(row["Id"] == cid and row["Name"].removeprefix("/") == name and row["Config"]["Labels"][label] == token
@@ -354,12 +384,15 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
     print("PASS stopped Podman inventory observation", case, flush=True)
 
 
-def trial(owner, other, case):
+def trial(owner, other, case, binding_digest=None):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
     init_cases = {"init": "guarded_podman_init", "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
     test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
+        verify_binding = None
+        if binding_digest is not None:
+            verify_binding = partial(verify_native_binding, owner, pin_binding_probe(stack, binding_digest))
         if case == "transport":
             owners.setup_receiver(stack)
         keeper = pause.keeper(stack, owner)
@@ -373,7 +406,7 @@ def trial(owner, other, case):
               and list(identity(view.parent / "ns/mnt")) == evidence["mount"]
               and list(identity(view.parent / "ns/user")) == evidence["user"], "API and pause views differ")
         if case in INVENTORY_CASES:
-            observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case)
+            observe_inventory(podman, unrelated, selected, witness, evidence, path, retained, case, verify_binding)
             inactive(owner)
             check(before == unrelated("ps", "--all", "--quiet", "--no-trunc"), "Unrelated inventory changed")
             return
@@ -415,7 +448,11 @@ def main():
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
     parser.add_argument("--case", choices=("init", "foreign", "transport", *INVENTORY_CASES), required=True)
+    parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
+    binding_digest = args.native_stopped_test_sha256
+    if binding_digest is not None and (args.case != "inventory-native" or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)):
+        parser.error("--native-stopped-test-sha256 requires --case inventory-native and a lowercase SHA256 digest")
     os.environ["PATH"] = "/usr/sbin:/usr/bin"
     os.chdir("/")
     pause.offline_guest()
@@ -440,7 +477,7 @@ def main():
     check(owners.podman(owner, "--version") == "podman version 5.4.2"
           and owners.podman(owner, "image", "inspect", "--format={{.Id}}", base.IMAGE) == base.IMAGE,
           "Requires stock Podman and pinned image")
-    trial(owner, other, args.case)
+    trial(owner, other, args.case, binding_digest)
 
 
 if __name__ == "__main__":
