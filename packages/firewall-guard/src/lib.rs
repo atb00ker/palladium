@@ -174,6 +174,31 @@ impl Guard {
         self.verified().map(|_| ())
     }
 
+    /// Snapshot of the direct rootful Podman guard and the effective egress
+    /// program on its fixed init cgroup. The caller verifies the live init.
+    pub fn verify_podman_init(&self, inode: u64) -> Result<u64, Error> {
+        if self.redundant
+            || self.binding.owner_uid != 0
+            || !matches!(self.binding.engine, Engine::Podman)
+            || inode == 0
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        let group = Group::open(&self.binding)?;
+        let pins = self.pins(group.inode);
+        group::private_directory(&pins.directory)?;
+        let id = &self.binding.container_id;
+        let child = group.podman_init(id, inode)?;
+        let program = pins.verified_id(&group.file, &self.policy)?;
+        kernel::verify_effective(&child, program)?;
+        group::private_directory(&pins.directory)?;
+        if pins.verified_id(&group.file, &self.policy)? != program {
+            return Err(Error::Mismatch);
+        }
+        group.podman_init(id, inode)?;
+        Ok(program)
+    }
+
     /// Verify the same guarded parent just before a start or explicit restart.
     pub fn admit(&self) -> Result<Admission, Error> {
         let (group, _) = self.verified()?;
@@ -223,6 +248,23 @@ mod tests {
                 sites: vec![],
             },
         )
+    }
+
+    #[test]
+    fn child_observation_is_limited_to_direct_rootful_podman() {
+        let (mut binding, rule) = fixture();
+        binding.owner_uid = 0;
+        let docker = Guard::new(binding.clone(), &rule).unwrap();
+        binding.engine = Engine::Podman;
+        let redundant = Guard::new_redundant(binding.clone(), &rule).unwrap();
+        binding.owner_uid = 1000;
+        let rootless = Guard::new(binding, &rule).unwrap();
+        for guard in [docker, redundant, rootless] {
+            assert!(matches!(
+                guard.verify_podman_init(7),
+                Err(Error::InvalidIdentity)
+            ));
+        }
     }
 
     #[test]

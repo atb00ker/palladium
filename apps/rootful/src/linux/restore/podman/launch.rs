@@ -3,6 +3,7 @@
 mod phases;
 mod proof;
 mod recovery;
+mod status;
 
 use std::io::Read;
 use std::process::{Child, Stdio};
@@ -17,6 +18,7 @@ use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
 use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
+pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, PODMAN, Process};
 use crate::linux::restore::podman::{Source, anchors, compare, fingerprint};
 use crate::linux::restore::record::boot_id;

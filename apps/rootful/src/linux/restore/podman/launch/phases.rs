@@ -42,11 +42,11 @@ fn parse<'a>(plan: &Plan, args: &'a [String]) -> Result<(Operation, &'a str, Vec
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
-    client: Client,
-    config: [u8; 32],
-    process: [u64; 3],
+    pub(super) client: Client,
+    pub(super) config: [u8; 32],
+    pub(super) process: [u64; 3],
     network: Identity,
-    monitor: Process,
+    pub(super) monitor: Process,
 }
 
 impl Receipt {

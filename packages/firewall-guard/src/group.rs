@@ -124,6 +124,20 @@ impl Group {
         Ok(events)
     }
 
+    pub(crate) fn podman_init(&self, id: &str, inode: u64) -> Result<File, Error> {
+        let path = format!("{}/libpod-{id}.scope/container", self.path);
+        let file = directory(&path, CGROUP2)?;
+        let metadata = file.metadata()?;
+        if metadata.dev() != self.file.metadata()?.dev()
+            || metadata.ino() != inode
+            || metadata.uid() != 0
+        {
+            return Err(Error::Mismatch);
+        }
+        self.recheck()?;
+        Ok(file)
+    }
+
     pub(crate) fn require_empty(&self) -> Result<(), Error> {
         if !self
             .read("cgroup.events")?
