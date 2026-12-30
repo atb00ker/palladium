@@ -39,6 +39,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -463,7 +464,10 @@ public final class VpnProbe {
     }
 
     private void openFixtureRuleEditor() {
-        BySelector row = By.textStartsWith(FIXTURE).pkg(PACKAGE);
+        // The instrumentation APK can share the fixture's label. AppRow displays
+        // the package ID, optionally followed by the saved mode.
+        Pattern appId = Pattern.compile("^" + Pattern.quote(FIXTURE_PACKAGE) + "(?: · .+)?$");
+        BySelector row = By.text(appId).clazz("android.widget.TextView").pkg(PACKAGE);
         BySelector back = By.text("Back").pkg(PACKAGE);
         BySelector editorApp = By.text(FIXTURE_PACKAGE).pkg(PACKAGE);
         for (int attempt = 0; attempt < 3; attempt++) {

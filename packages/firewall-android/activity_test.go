@@ -86,6 +86,77 @@ func TestActivityRecoversAndClears(t *testing.T) {
 	}
 }
 
+func TestActivityCleanSaveExpiresAtExistingCutoff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), activityFile)
+	oldest := time.Unix(0, 0)
+	newer := oldest.Add(2 * time.Second)
+	log := loadActivity(path, oldest)
+	log.add(Entry{Kind: ActivityChanged, Change: RulesChanged}, oldest)
+	log.add(Entry{Kind: ActivityChanged, Change: VpnUp}, newer)
+	if err := log.save(newer); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := path + ".broken"
+	if err := os.WriteFile(broken, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	damagedAt := oldest.Add(250 * time.Millisecond)
+	if err := os.Chtimes(broken, damagedAt, damagedAt); err != nil {
+		t.Fatal(err)
+	}
+	log = loadActivity(path, newer)
+	revision := log.revision
+	boundary := oldest.Add(MaxAge)
+	for _, now := range []time.Time{boundary, boundary.Add(-time.Hour), boundary.Add(750 * time.Millisecond)} {
+		if err := log.save(now); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || !os.SameFile(original, info) || log.revision != revision || len(log.entries) != 2 {
+			t.Fatalf("save at %v changed unexpired clean history: %v", now, err)
+		}
+	}
+	if _, err := os.Stat(broken); !os.IsNotExist(err) {
+		t.Fatalf("clean save did not expire the damaged copy: %v", err)
+	}
+	if err := log.save(boundary.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var persisted []Entry
+	if err := readActivityFile(path, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if log.revision != revision+1 || len(log.entries) != 1 ||
+		len(persisted) != 1 || persisted[0].Change != VpnUp || persisted[0].Last != newer.Unix() {
+		t.Fatalf("save did not publish and persist exactly the retained entry: %+v", persisted)
+	}
+}
+
+func BenchmarkActivitySaveClean(b *testing.B) {
+	path := filepath.Join(b.TempDir(), activityFile)
+	now := time.Unix(2000, 0)
+	log := loadActivity(path, now)
+	if err := log.setSettings(ActivitySettings{RetentionDays: 7, Allowed: false}, now); err != nil {
+		b.Fatal(err)
+	}
+	for i := range MaxEntries {
+		dst := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
+		log.add(Entry{Kind: ActivityBlocked, App: "com.example.blocked", Destination: dst, Reason: ReasonApp}, now)
+	}
+	if err := log.save(now); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if err := log.save(now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestActivityKilledBeforeReplace(t *testing.T) {
 	if path := os.Getenv("PALLADIUM_ACTIVITY_TEST_PATH"); path != "" {
 		err := replaceFile(path, func(file *os.File) error {
