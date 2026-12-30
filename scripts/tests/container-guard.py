@@ -39,6 +39,8 @@ def driver(fields, step):
         DRIVER,
         "--ignored",
         "--nocapture",
+        "--exact",
+        "host_guard",
     ]
 
 

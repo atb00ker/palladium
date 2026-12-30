@@ -49,13 +49,18 @@ fn host() -> Result<(), Error> {
         "/usr/bin/timeout",
         "/usr/sbin/bpftool",
     ] {
-        let metadata = open(path, OFlags::PATH)?.metadata()?;
-        if metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-            || (path != "/usr/lib/palladium" && !metadata.is_file())
-        {
-            return Err(Error::UnsafeHost);
-        }
+        trusted_object(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn trusted_object(path: &str) -> Result<(), Error> {
+    let metadata = open(path, OFlags::PATH)?.metadata()?;
+    if metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || (path != "/usr/lib/palladium" && !metadata.is_file())
+    {
+        return Err(Error::UnsafeHost);
     }
     Ok(())
 }

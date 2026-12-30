@@ -15,6 +15,16 @@ fn field(name: &str) -> String {
 #[test]
 #[ignore = "requires a disposable guest with a trusted test runtime"]
 fn host_guard() {
+    run(false);
+}
+
+#[test]
+#[ignore = "requires a disposable QEMU guest with both guard objects"]
+fn redundant_host_guard() {
+    run(true);
+}
+
+fn run(redundant: bool) {
     assert!(
         Command::new("/usr/bin/systemd-detect-virt")
             .arg("--vm")
@@ -49,15 +59,25 @@ fn host_guard() {
             .to_be_bytes(),
         generation: 1,
     };
-    let guard = Guard::new(binding.clone(), &rule).unwrap();
+    let create = if redundant {
+        Guard::new_redundant
+    } else {
+        Guard::new
+    };
+    let guard = create(binding.clone(), &rule).unwrap();
     match field("STEP").as_str() {
         "install" => {
             assert!(guard.admit().is_err());
             guard.install().unwrap();
             assert!(guard.install().is_err());
+            if redundant {
+                let single = Guard::new(binding, &rule).unwrap();
+                assert!(single.admit().is_err());
+                assert!(single.retire().is_err());
+            }
         }
         "admit" => {
-            let stale = Guard::new(
+            let stale = create(
                 Binding {
                     generation: 2,
                     ..binding
@@ -74,6 +94,15 @@ fn host_guard() {
             assert_eq!(answer, "DONE\n");
         }
         "verify" => guard.verify().unwrap(),
+        "reject" if redundant => {
+            assert!(guard.verify().is_err());
+            assert!(guard.admit().is_err());
+            assert!(guard.retire().is_err());
+        }
+        "reject-retire" if redundant => {
+            assert!(matches!(guard.retire(), Err(Error::Occupied)));
+            guard.verify().unwrap();
+        }
         "retire" => {
             guard.retire().unwrap();
             assert!(guard.admit().is_err());
