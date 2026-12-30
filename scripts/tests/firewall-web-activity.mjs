@@ -56,6 +56,10 @@ class Element {
     this.focused = true;
   }
 
+  scrollIntoView() {
+    this.scrolled = true;
+  }
+
   get valueAsNumber() {
     return Number(this.value);
   }
@@ -84,7 +88,15 @@ const page = (entries, older = null, changes = "view:1") => ({
   changes_cursor: changes,
 });
 
-function web({ capabilities = reader, role = "reader", api, auth, status, BroadcastChannel }) {
+function web({
+  capabilities = reader,
+  role = "reader",
+  api,
+  auth,
+  status,
+  BroadcastChannel,
+  hash = "",
+}) {
   const elements = new Map(
     Array.from(html.matchAll(/\bid="([^"]+)"([^>]*)>/g), ([, id, attributes]) => {
       const element = new Element();
@@ -110,6 +122,7 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
   const timers = new Map();
   let urlCount = 0;
   let timerCount = 0;
+  let now = 0;
   const document = Object.assign(new Element(), {
     body: new Element(),
     getElementById: element,
@@ -124,7 +137,7 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
       return child;
     },
   });
-  const window = new Element();
+  const window = Object.assign(new Element(), { location: { hash } });
   const requests = [];
   let tick;
   const fetch = async (url, options) => {
@@ -150,6 +163,7 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     BroadcastChannel,
     TextEncoder,
     TextDecoder,
+    performance: { now: () => now },
     URL: {
       createObjectURL(blob) {
         const url = `blob:fixture/${++urlCount}`;
@@ -161,7 +175,7 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     clearTimeout: (id) => timers.delete(id),
     setTimeout: (callback, milliseconds) => {
       const id = ++timerCount;
-      timers.set(id, { callback, milliseconds });
+      timers.set(id, { callback, milliseconds, deadline: now + milliseconds });
       return id;
     },
     setInterval: (callback) => {
@@ -182,6 +196,18 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     timers,
     open,
     tick,
+    navigate(fragment) {
+      window.location.hash = fragment;
+      window.emit("hashchange");
+    },
+    advance(milliseconds) {
+      now += milliseconds;
+      for (const [id, timer] of timers) {
+        if (timer.deadline > now) continue;
+        timers.delete(id);
+        timer.callback();
+      }
+    },
     rows: () => element("activity-entries").text,
   };
 }
@@ -198,6 +224,207 @@ const rulesStatus = {
   on: true,
   enforcing: true,
 };
+
+const inventoryRevision = `abcdef12-0000-0000-0000-000000000000:${"a".repeat(64)}`;
+const containerAccess = {
+  permissions: ["policy.read"],
+  operations: ["workloads"],
+  workload_kinds: ["application", "container"],
+  revisions: { ...rulesStatus, inventory_revision: inventoryRevision },
+};
+const discoveredContainer = {
+  target: { kind: "container", id: "b".repeat(64) },
+  display_name: "Same <worker>",
+  runtime: "podman",
+  instance: "owner-a",
+  owner_uid: 1201,
+  coverage: "offline",
+  reason: "container_stopped",
+};
+const sameNameContainer = {
+  ...discoveredContainer,
+  target: { kind: "container", id: "c".repeat(64) },
+  runtime: "docker",
+  instance: "system",
+  owner_uid: 0,
+  coverage: "unsupported",
+  reason: "first_packet_unverified",
+};
+const containerSnapshot = (workloads = [discoveredContainer], revision = inventoryRevision) => ({
+  ...rulesStatus,
+  inventory_revision: revision,
+  workloads,
+});
+
+async function containerBrowser({ state = {}, hash = "#containers" } = {}) {
+  const ui = web({
+    hash,
+    capabilities: () => state.access ?? containerAccess,
+    auth: () => ({ csrf: state.csrf ?? "test-csrf", role: "reader" }),
+    api(path) {
+      assert.equal(path, "firewall/workloads");
+      return state.workloads?.() ?? containerSnapshot();
+    },
+  });
+  await setImmediate();
+  return {
+    ...ui,
+    rows: () => ui.element("container-entries").children,
+    workloadReads: () => ui.requests.filter(({ path }) => path === "firewall/workloads"),
+  };
+}
+
+test("the scoped container deep link projects distinct same-name rows and no other fields", async () => {
+  const ui = await containerBrowser({
+    state: {
+      workloads: () =>
+        containerSnapshot([
+          { target: { kind: "application", id: "/private/application" } },
+          {
+            ...discoveredContainer,
+            socket: "/run/user/1201/private.sock",
+            labels: ["private-label"],
+          },
+          { ...sameNameContainer, incarnation: "private-incarnation" },
+        ]),
+    },
+    hash: "#activity",
+  });
+  assert.equal(ui.element("containers").hidden, false);
+  assert.equal(ui.workloadReads().length, 0);
+  ui.navigate("#containers");
+  await setImmediate();
+  assert.equal(ui.element("containers").scrolled, true);
+  assert.equal(ui.rows().length, 2);
+  assert.match(
+    ui.rows()[0].text,
+    /Same <worker> Podman · owner-a · UID 1201 Offline · Container stopped/u
+  );
+  assert.match(
+    ui.rows()[1].text,
+    /Same <worker> Docker · system · UID 0 Unsupported · First packet protection unverified/u
+  );
+  assert.match(ui.rows()[0].text, new RegExp(discoveredContainer.target.id));
+  assert.match(ui.rows()[1].text, new RegExp(sameNameContainer.target.id));
+  assert.doesNotMatch(ui.element("container-entries").text, /private|active/);
+  assert.equal(ui.workloadReads()[0].options.headers["X-Palladium-Refresh"], "1");
+  assert.deepEqual(
+    ui.requests.slice(-3).map(({ path }) => path),
+    ["firewall/workloads", "firewall/capabilities", "auth/session"]
+  );
+  assert.equal(
+    ui.requests.some(({ options }) => options.method === "POST"),
+    false
+  );
+  assert.equal(ui.window.location.hash, "#containers");
+  ui.navigate("#activity");
+  assert.equal(ui.element("containers").open, false);
+  assert.equal(ui.rows().length, 0);
+});
+
+test("does not request ungranted container inventory and clears on a later grant denial", async () => {
+  for (const access of [
+    { ...containerAccess, permissions: [] },
+    { ...containerAccess, operations: ["rules"] },
+  ]) {
+    const ui = await containerBrowser({ state: { access } });
+    assert.equal(ui.element("containers").hidden, true);
+    assert.equal(ui.workloadReads().length, 0);
+  }
+  const state = {};
+  const ui = await containerBrowser({ state });
+  assert.equal(ui.rows().length, 1);
+  state.access = { ...containerAccess, permissions: [] };
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.element("containers").hidden, true);
+  assert.equal(ui.rows().length, 0);
+});
+
+test("distinguishes verified empty from missing, stale or malformed container inventory", async () => {
+  for (const [workloads, access, empty] of [
+    [containerSnapshot([]), containerAccess, true],
+    [
+      containerSnapshot([], null),
+      { ...containerAccess, workload_kinds: ["application"], revisions: rulesStatus },
+      false,
+    ],
+    [containerSnapshot([], inventoryRevision.replace(/a$/u, "b")), containerAccess, false],
+    [{ ...containerSnapshot(), status_revision: "status:stale" }, containerAccess, false],
+    [containerSnapshot([discoveredContainer, discoveredContainer]), containerAccess, false],
+    [containerSnapshot([{ ...discoveredContainer, coverage: "active" }]), containerAccess, false],
+    [
+      containerSnapshot([{ ...discoveredContainer, reason: "first_packet_unverified" }]),
+      containerAccess,
+      false,
+    ],
+    [
+      containerSnapshot([{ ...discoveredContainer, instance: "/run/private.sock" }]),
+      containerAccess,
+      false,
+    ],
+    [containerSnapshot([{ ...discoveredContainer, owner_uid: "1201" }]), containerAccess, false],
+    [
+      containerSnapshot([{ ...discoveredContainer, display_name: "é".repeat(129) }]),
+      containerAccess,
+      false,
+    ],
+  ]) {
+    const ui = await containerBrowser({ state: { workloads: () => workloads, access } });
+    assert.equal(ui.rows().length, 0);
+    assert.equal(
+      ui.element("containers-message").textContent,
+      empty ? "No containers discovered." : "Container inventory is unavailable."
+    );
+  }
+});
+
+test("expires container rows even with one unresolved request and ignores its late result after reopening", async () => {
+  const state = {};
+  const ui = await containerBrowser({ state });
+  assert.equal(ui.rows().length, 1);
+  let finish;
+  state.workloads = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 2);
+  ui.advance(10_000);
+  assert.equal(ui.rows().length, 0);
+  assert.equal(ui.element("containers-message").textContent, "Container inventory is unavailable.");
+  assert.equal(ui.workloadReads()[1].options.signal.aborted, true);
+  ui.document.hidden = true;
+  ui.document.emit("visibilitychange");
+  assert.equal(ui.element("containers").hidden, true);
+  ui.document.hidden = false;
+  ui.document.emit("visibilitychange");
+  await setImmediate();
+  assert.equal(ui.workloadReads().length, 2);
+  finish(containerSnapshot());
+  await setImmediate();
+  assert.equal(ui.rows().length, 0);
+  state.workloads = () => containerSnapshot([sameNameContainer]);
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.rows().length, 1);
+  assert.match(ui.rows()[0].text, /Docker/);
+});
+
+test("does not publish a container reply after the server-side session changes", async () => {
+  const state = {};
+  const ui = await containerBrowser({ state });
+  assert.equal(ui.rows().length, 1);
+  state.workloads = () => {
+    state.csrf = "replacement-session";
+    return containerSnapshot([sameNameContainer]);
+  };
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.element("containers").hidden, true);
+  assert.equal(ui.rows().length, 0);
+});
 
 const importAccess = {
   permissions: [...rulesAccess.permissions, "destinations.read", "policy.manage"],
