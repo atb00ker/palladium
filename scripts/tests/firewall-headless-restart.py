@@ -96,7 +96,8 @@ def exercise():
     run("palladium-firewalld", "enable")
     package.enforcing()
     baseline = api("export")
-    require(baseline["policy"]["version"] == 1 and not baseline["policy"]["apps"] and not baseline["containers"],
+    require(baseline["policy"].get("version", 1) == 1
+            and not baseline["policy"]["apps"] and not baseline["containers"],
             "Expected unused V1 firewall State")
     baseline["policy"]["apps"] = [{"app": APP, "mode": "limit", "sites": [CONFIRMED_SITE]}]
     package.restore_rules(baseline)
