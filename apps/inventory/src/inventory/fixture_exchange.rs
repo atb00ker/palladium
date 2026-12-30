@@ -179,7 +179,11 @@ impl Producer {
         Ok(report)
     }
 
-    async fn exchange(mut self, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    async fn exchange(
+        mut self,
+        input: impl BufRead,
+        mut output: impl Write,
+    ) -> io::Result<Inventory> {
         let mut expected = Challenge {
             version: 1,
             boot: self.boot.clone(),
@@ -214,7 +218,8 @@ impl Producer {
                 echo: &request,
                 frame: Frame::snapshot(BASELINE + 1, &forced),
             },
-        )
+        )?;
+        Ok(self.inventory)
     }
 }
 

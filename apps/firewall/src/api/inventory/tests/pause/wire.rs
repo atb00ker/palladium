@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use palladium_firewall::contract::MAX_REQUEST;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::inventory::tests::pause::{UID, exact_offline, install_expire};
@@ -15,38 +15,39 @@ use crate::sessions::Principal;
 use crate::state::tests::{Kernel, flush_test_activity, open};
 use crate::state::{Shared, lock};
 
+pub(in crate::api::inventory) mod offline;
 mod transport;
 
 const FIXTURE: &str =
     include_str!("../../../../../../inventory/tests/fixtures/private-pause.ndjson");
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SourceSet {
-    instance: String,
-    targets: Vec<String>,
+pub(in crate::api::inventory) struct SourceSet {
+    pub(in crate::api::inventory) instance: String,
+    pub(in crate::api::inventory) targets: Vec<String>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Held {
-    directory: (u64, u64),
-    lock: (u64, u64),
-    marker: (u64, u64),
-    generation: u64,
+pub(in crate::api::inventory) struct Held {
+    pub(in crate::api::inventory) directory: (u64, u64),
+    pub(in crate::api::inventory) lock: (u64, u64),
+    pub(in crate::api::inventory) marker: (u64, u64),
+    pub(in crate::api::inventory) generation: u64,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    version: u8,
-    boot: String,
-    watcher: String,
-    owner: u32,
-    sources: Vec<SourceSet>,
-    held: Held,
-    flushed: u64,
-    nonce: [u8; 16],
+pub(in crate::api::inventory) struct Request {
+    pub(in crate::api::inventory) version: u8,
+    pub(in crate::api::inventory) boot: String,
+    pub(in crate::api::inventory) watcher: String,
+    pub(in crate::api::inventory) owner: u32,
+    pub(in crate::api::inventory) sources: Vec<SourceSet>,
+    pub(in crate::api::inventory) held: Held,
+    pub(in crate::api::inventory) flushed: u64,
+    pub(in crate::api::inventory) nonce: [u8; 16],
 }
 
 impl Request {
@@ -105,13 +106,16 @@ fn message(input: &mut impl BufRead) -> Option<Message> {
     serde_json::from_slice(&line).ok()
 }
 
-struct Awaiting {
+pub(in crate::api::inventory) struct Awaiting {
     request: Request,
     watcher: Arc<str>,
 }
 
 impl Awaiting {
-    fn begin(request: Request, input: &mut impl BufRead) -> Option<(Self, Stream, View)> {
+    pub(in crate::api::inventory) fn begin(
+        request: Request,
+        input: &mut impl BufRead,
+    ) -> Option<(Self, Stream, View)> {
         let Message::Ready {
             boot,
             watcher,
@@ -147,6 +151,19 @@ impl Awaiting {
         stream: &mut Stream,
         input: &mut impl BufRead,
     ) -> Option<View> {
+        let frame = self.evidence(stream, input)?;
+        install_expire(shared, stream, frame)
+    }
+
+    pub(in crate::api::inventory) fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub(in crate::api::inventory) fn evidence(
+        self,
+        stream: &Stream,
+        input: &mut impl BufRead,
+    ) -> Option<Frame> {
         if !Arc::ptr_eq(&self.watcher, &stream.watcher) || stream.sequence != self.request.flushed {
             return None;
         }
@@ -160,7 +177,7 @@ impl Awaiting {
         {
             return None;
         }
-        install_expire(shared, stream, frame)
+        Some(frame)
     }
 }
 

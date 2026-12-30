@@ -1,6 +1,6 @@
 //! Opt-in worker for a disposable installed Accept=yes socket.
 use std::fs;
-use std::io::{self, BufReader, IoSliceMut, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
@@ -24,6 +24,7 @@ use crate::inventory::{CONFIG, Inventory, Runtime};
 
 const OPT_IN: &str = "/run/palladium-watch-pause/exchange";
 const DEADLINE: Duration = Duration::from_secs(30);
+const TERMINAL: &[u8] = b"done\n";
 
 struct Channel<'fd> {
     fd: BorrowedFd<'fd>,
@@ -83,11 +84,18 @@ impl Read for &Channel<'_> {
         }
         let mut messages = control.drain();
         let credential = messages.next();
-        if received.bytes == 0 && credential.is_none() {
-            return Ok(0);
+        if received.bytes == 0 {
+            // EOF on a PASSCRED stream can include credentials with no payload.
+            if matches!(
+                credential,
+                None | Some(RecvAncillaryMessage::ScmCredentials(_))
+            ) && messages.next().is_none()
+            {
+                return Ok(0);
+            }
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if received.bytes == 0
-            || !matches!(credential, Some(RecvAncillaryMessage::ScmCredentials(found)) if found == self.peer)
+        if !matches!(credential, Some(RecvAncillaryMessage::ScmCredentials(found)) if found == self.peer)
             || messages.next().is_some()
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -147,7 +155,18 @@ fn opt_in() -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::inventory) async fn run(owner: u32) -> io::Result<()> {
+fn terminal(input: impl BufRead) -> io::Result<()> {
+    let mut line = Vec::new();
+    input
+        .take(TERMINAL.len() as u64)
+        .read_until(b'\n', &mut line)?;
+    if !line.is_empty() && line != TERMINAL {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+pub(in crate::inventory) async fn run(owner: u32, hold: bool) -> io::Result<()> {
     let deadline = Instant::now() + DEADLINE;
     opt_in()?;
     let stdin = io::stdin();
@@ -175,10 +194,16 @@ pub(in crate::inventory) async fn run(owner: u32) -> io::Result<()> {
             ..Inventory::default()
         },
     };
-    tokio::time::timeout_at(
-        deadline.into(),
-        producer.exchange(BufReader::new(&channel), &channel),
-    )
+    tokio::time::timeout_at(deadline.into(), async {
+        let mut input = BufReader::new(&channel);
+        let _inventory = producer.exchange(&mut input, &channel).await?;
+        if hold {
+            channel.remaining()?;
+            terminal(&mut input)?;
+            channel.remaining()?;
+        }
+        Ok(())
+    })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
@@ -198,5 +223,41 @@ mod tests {
             result.err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn held_exchange_accepts_only_close_or_the_terminal_line() {
+        assert!(terminal(&b""[..]).is_ok());
+        let mut input = &b"done\nignored"[..];
+        assert!(terminal(&mut input).is_ok());
+        assert_eq!(input, b"ignored");
+        for bytes in [b"done".as_slice(), b"go\n", b"done!\n", b"dome\n"] {
+            assert_eq!(
+                terminal(bytes).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn hold_requires_the_explicit_fixture_option() {
+        let mut args = vec!["--stream-pause-exchange-fixture".into(), "1201".into()];
+        assert!(matches!(
+            crate::mode(&args),
+            Ok(crate::inventory::Mode::PauseExchange {
+                uid: 1201,
+                hold: false
+            })
+        ));
+        args.push("--hold-for-verifier".into());
+        assert!(matches!(
+            crate::mode(&args),
+            Ok(crate::inventory::Mode::PauseExchange {
+                uid: 1201,
+                hold: true
+            })
+        ));
+        args.push("--hold-for-verifier".into());
+        assert!(crate::mode(&args).is_err());
     }
 }

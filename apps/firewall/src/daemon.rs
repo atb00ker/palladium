@@ -448,6 +448,14 @@ pub fn run(options: Options) -> Result<(), String> {
             .ok()
             .and_then(|index| index.trim().parse().ok()),
     };
+    #[cfg(test)]
+    if let Some(probe) = api::inventory::installed_pause::take()? {
+        let mut state = State::open(options.firewall, nftables)?;
+        cache.generation = state.api_epoch().to_owned();
+        state.cache = cache;
+        let shared: Shared = Arc::new(Mutex::new(state));
+        return probe.verify(&shared).map_err(|error| error.to_string());
+    }
     match fs::symlink_metadata(&socket) {
         Ok(metadata) => {
             use std::os::unix::fs::FileTypeExt;
