@@ -78,15 +78,16 @@ fn main() {
     assert_eq!(i128::from(fstatfs(&proc).unwrap().f_type), 0x9fa0);
     let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut control = RecvAncillaryBuffer::new(&mut buffer);
-    let mut byte = [0];
+    let mut nonce = [0; 16];
     let frame = recvmsg(
         &socket,
-        &mut [IoSliceMut::new(&mut byte)],
+        &mut [IoSliceMut::new(&mut nonce)],
         &mut control,
         RecvFlags::CMSG_CLOEXEC,
     )
     .unwrap();
-    assert_eq!((frame.bytes, byte), (1, *b"f"));
+    assert_eq!(frame.bytes, nonce.len());
+    assert_ne!(nonce, [0; 16]);
     assert!(
         !frame
             .flags
@@ -113,7 +114,7 @@ fn main() {
 
     move_into_link_name_space(mount.as_fd(), Some(LinkNameSpaceType::Mount)).unwrap();
     drop(mount);
-    let destination = open_fixed(&target(uid), OFlags::PATH);
+    let destination = open_fixed(&target(uid, nonce), OFlags::PATH);
     // Both mount operands resolve through procfs pinned in the host view.
     fchdir(&proc).unwrap();
     drop(proc);

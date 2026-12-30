@@ -7,8 +7,15 @@ use rustix::net::{RecvFlags, SendFlags, recv, send};
 pub const HELPER: &str = "/usr/lib/palladium/netns-diagnostic-presenter";
 pub const ROLE: &str = "--qemu-netns-presentation";
 
-pub fn target(uid: u32) -> String {
-    format!("/run/palladium-rootless/netns/{uid}/diagnostic/net")
+pub fn token_name(nonce: [u8; 16]) -> String {
+    nonce.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn target(uid: u32, nonce: [u8; 16]) -> String {
+    format!(
+        "/run/palladium-rootless/netns/{uid}/{}/net",
+        token_name(nonce)
+    )
 }
 
 pub fn deadline(socket: impl AsFd) {
