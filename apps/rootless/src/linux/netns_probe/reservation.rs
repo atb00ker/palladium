@@ -159,16 +159,27 @@ impl<'a> Reservation<'a> {
     }
 
     pub(super) fn check_exclusive_binding(self) {
+        let plan = fixture_plan(self.owner_uid, self.nonce);
+        self.check_binding(&plan, "owner");
+    }
+
+    pub(super) fn check_binding(self, plan: &Plan, instance: &str) {
         let supervisor = self.supervisor;
         assert!(matches!(
             Self::reserve(supervisor, self.owner_uid, self.nonce),
             Err(Error::Io(error)) if error.raw_os_error() == Some(Errno::EXIST.raw_os_error())
         ));
-        let plan = fixture_plan(self.owner_uid, self.nonce);
         let mut substitute = fixture_plan(self.owner_uid, self.nonce);
-        substitute.container_id = "c".repeat(64);
+        substitute.target.clone_from(&plan.target);
+        substitute.home.clone_from(&plan.home);
+        substitute.container_id = if plan.container_id == "c".repeat(64) {
+            "d"
+        } else {
+            "c"
+        }
+        .repeat(64);
         let broker = [2; 16];
-        let subject = Subject::fixture(&plan);
+        let subject = Subject { plan, instance };
         let bound = self.bind(subject, broker).unwrap();
         assert_eq!(
             bound
@@ -178,7 +189,14 @@ impl<'a> Reservation<'a> {
         );
         assert!(
             bound
-                .broker_status(Some(supervisor), Subject::fixture(&substitute), broker)
+                .broker_status(
+                    Some(supervisor),
+                    Subject {
+                        plan: &substitute,
+                        instance
+                    },
+                    broker
+                )
                 .is_err()
         );
     }
@@ -284,7 +302,7 @@ impl BoundReservation<'_> {
     }
 }
 
-fn fixture_plan(owner_uid: u32, nonce: [u8; 16]) -> Plan {
+pub(super) fn fixture_plan(owner_uid: u32, nonce: [u8; 16]) -> Plan {
     Plan {
         engine: Engine::Podman,
         owner_uid,

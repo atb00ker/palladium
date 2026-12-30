@@ -334,6 +334,24 @@ does not create or start a Podman container. Stop the keeper to drop the
 private mount before removing the unused token directory, helper and
 opt-in file.
 
+The separate ignored `bind_stopped_podman_namespace` probe uses a stock
+`podman unshare` keeper. It requires the held host and owner placeholder
+mounts to have distinct mount IDs and exactly matching `shared:N` and
+`master:N` mountinfo tags, respectively. Linux then propagates mounts
+from the host group to the owner mount. The owner mount has no shared
+peer group. The probe rechecks this relationship before authorizing the
+bind and during the final verification. Its disposable guest driver
+checks that fresh owner invocations resolve the same user,
+mount and retained network namespaces. It creates a stopped container
+from the pinned local image with `--network=ns:<path>` and checks the full
+ID, requested path and zero init PID. The probe runs the owner-scoped
+inventory stopped verifier before it binds the reservation to that real
+instance, target and container ID. The driver also checks the unchanged
+host placeholder and confirms the other owner's view and container list
+are unaffected. The container stays stopped throughout the fixture.
+Use the [offline QEMU driver](../scripts/research/container-firewall/README.md#verify-a-stopped-rootless-podman-reservation)
+to reproduce the full observation.
+
 ### Reservation Boundary
 
 The tested reservation primitives cover the Podman 5.4.2 experiment. A

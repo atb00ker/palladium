@@ -81,6 +81,60 @@ same guard driver. The experiment establishes the topology and guard
 behavior. Production admission for supplied namespaces requires separate
 identity and lifecycle verification.
 
+### Verify a stopped rootless Podman reservation
+
+Use a fresh disposable Debian 13 QEMU guest with Podman 5.4.2, Python 3,
+and util-linux `lsns` with the `ONS` column. Prepare two ordinary `/home`
+accounts with working systemd user managers and subordinate IDs. Load the
+[pinned image](#guest) into the selected owner's local Podman store first.
+Start `podman.socket` in that owner's systemd user manager, then run with
+all non-loopback guest links disconnected. Leave
+`/etc/palladium/firewall-inventory.json` and
+`/run/palladium-rootless/netns-diagnostic.json` absent. Use a different
+guest if either path contains existing configuration.
+
+From the matching source tree, build both test executables and inventory.
+
+```sh
+cargo test --locked -p palladium-rootless --no-run
+cargo build --locked -p palladium-inventory
+```
+
+Copy the printed `palladium_rootless` and `netns_presenter` test
+executables to the guest as `palladium-rootless-test` and
+`netns-presenter-test`. Copy the matching `palladium-inventory` binary
+and this research directory. As guest root, install the probe inputs.
+
+```sh
+install -d -o root -g root -m755 /etc/palladium /usr/lib/palladium \
+  /run/palladium-rootless /run/palladium-rootless/netns
+install -o root -g root -m700 palladium-rootless-test /usr/lib/palladium/netns-diagnostic-probe
+install -o root -g root -m700 netns-presenter-test /usr/lib/palladium/netns-diagnostic-presenter
+install -o root -g root -m755 palladium-inventory /usr/bin/palladium-inventory
+```
+
+From the copied research directory as guest root, supply the two prepared
+account names. The driver requires the offline guest opt-in and bounds
+command, readiness and verification waits.
+
+```sh
+python3 -B rootless-pause.py --disposable-offline-guest \
+  --owner verifier --other-owner pd137pauseother
+```
+
+The probe presents the retained namespace through the stock Podman pause
+view, even for a fresh owner invocation. It verifies the real stopped
+container through inventory, rechecks the unchanged host placeholder and
+checks the other owner's view and container list. It creates the workload
+with `--pull=never` and checks `created` with PID zero. It never starts
+the container. See the [rootless presentation probe](../../../docs/container-rootless.md#namespace-presentation-probe).
+
+The driver removes the stopped fixture container and the two files it
+created on clean exit. Podman's pause process can retain the owner-view
+bind mount and its token after the fixture's keeper exits. Discard the guest
+after success or failure. Keep the token and pause view out of subsequent
+tests or any launch decision.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

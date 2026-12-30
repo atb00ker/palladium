@@ -59,7 +59,7 @@ pub(crate) fn recover(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
     assignment.discard_obsolete(broker)
 }
 
-fn verify_stopped(plan: &Plan, instance: &str) -> Result<(), Error> {
+pub(super) fn verify_stopped(plan: &Plan, instance: &str) -> Result<(), Error> {
     if !peer::trusted(INVENTORY)?.is_file() {
         return Err(Error::RecoveryBinding);
     }

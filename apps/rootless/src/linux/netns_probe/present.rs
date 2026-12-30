@@ -1,4 +1,6 @@
+mod mounts;
 pub(super) mod shared;
+mod stopped;
 
 use std::fs::{File, read_dir};
 use std::io::IoSlice;
@@ -7,16 +9,17 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
-use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
+use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use rustix::net::{
     AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
     sendmsg, socketpair,
 };
 
 use crate::linux::ROOT;
+use crate::linux::netns_probe::present::mounts::{MountMode, MountProof};
 use crate::linux::netns_probe::reservation::{Reservation, Supervisor};
 use crate::linux::netns_probe::{
-    ProbeChild, Process, construct, file_id, members, opt_in, peer, trusted_command,
+    ProbeChild, Process, Request, construct, file_id, members, opt_in, peer, trusted_command,
     verify_kernel_owner,
 };
 use shared::{HELPER, ROLE, deadline, receive, signal};
@@ -32,25 +35,6 @@ fn open_owner_path(process: &Process, path: &str) -> File {
     )
     .expect("Expected the fresh reservation in the keeper's existing mount view")
     .into()
-}
-
-fn private_mount(process: &Process, file: &File) -> u64 {
-    let mount = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).unwrap();
-    assert_ne!(mount.stx_mask & StatxFlags::MNT_ID.bits(), 0);
-    let id = mount.stx_mnt_id.to_string();
-    let info = process.text("mountinfo");
-    let mut rows = info.lines().filter_map(|line| {
-        let (fields, _) = line.split_once(" - ").unwrap();
-        let mut fields = fields.split_whitespace();
-        (fields.next() == Some(id.as_str())).then_some(fields)
-    });
-    assert!(!rows.next().unwrap().skip(5).any(|field| {
-        ["shared:", "master:", "propagate_from:"]
-            .iter()
-            .any(|prefix| field.starts_with(prefix))
-    }));
-    assert!(rows.next().is_none());
-    mount.stx_mnt_id
 }
 
 fn verify_placement(process: &Process, host: &Process, source: u32, destination: u32) {
@@ -78,6 +62,44 @@ fn verify_placement(process: &Process, host: &Process, source: u32, destination:
 #[test]
 #[ignore = "requires a disposable QEMU guest, private keeper and trusted test presenter"]
 fn present_retained_namespace() {
+    present(MountMode::Private, |_, reservation, _| {
+        reservation.check_exclusive_binding()
+    });
+}
+
+struct Presented<'a> {
+    host: &'a Process,
+    keeper: &'a Process,
+    user: &'a File,
+    mount: &'a File,
+    network: &'a File,
+    placeholder: &'a File,
+    mode: MountMode,
+    proof: MountProof,
+}
+
+impl Presented<'_> {
+    fn verify(&self, reservation: &Reservation<'_>) {
+        let path = reservation.path();
+        assert_eq!(
+            file_id(&open_owner_path(self.keeper, &path)),
+            file_id(self.network)
+        );
+        assert!(members(file_id(self.network)).unwrap().is_empty());
+        let unchanged = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
+        reservation.verify_placeholder(&unchanged).unwrap();
+        assert_eq!(
+            self.mode
+                .prove((self.host, &unchanged), (self.keeper, self.placeholder)),
+            self.proof
+        );
+        assert_eq!(file_id(&self.keeper.ns("user")), file_id(self.user));
+        assert_eq!(file_id(&self.keeper.ns("mnt")), file_id(self.mount));
+        self.keeper.check();
+    }
+}
+
+fn present(mode: MountMode, finish: impl FnOnce(&Request, Reservation<'_>, &Presented<'_>)) {
     let request = opt_in();
     let host = Process::pin(std::process::id());
     let keeper = Process::pin(request.keeper);
@@ -97,8 +119,10 @@ fn present_retained_namespace() {
     let reservation = Reservation::allocate(&supervisor, request.uid).unwrap();
     let path = reservation.path();
     let original = open_owner_path(&keeper, &path);
-    let mount_id = private_mount(&keeper, &original);
+    let host_placeholder = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
     reservation.verify_placeholder(&original).unwrap();
+    reservation.verify_placeholder(&host_placeholder).unwrap();
+    let proof = mode.prove((&host, &host_placeholder), (&keeper, &original));
     let network = construct(&request, &host, &keeper, &user);
 
     let metadata = peer::trusted(HELPER).unwrap();
@@ -157,7 +181,6 @@ fn present_retained_namespace() {
     let destination_fd = process.file(&format!("fd/{destination}"), OFlags::PATH);
     assert_eq!(file_id(&source_fd), file_id(&network));
     reservation.verify_placeholder(&destination_fd).unwrap();
-    assert_eq!(private_mount(&process, &destination_fd), mount_id);
     assert_eq!(file_id(&process.ns("user")), file_id(&user));
     assert_eq!(file_id(&process.ns("mnt")), file_id(&mount));
     verify_placement(&process, &host, source, destination);
@@ -165,18 +188,32 @@ fn present_retained_namespace() {
     process.verify_empty_groups();
     assert_eq!(file_id(&keeper.ns("user")), file_id(&user));
     assert_eq!(file_id(&keeper.ns("mnt")), file_id(&mount));
+    let current_host = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
+    reservation.verify_placeholder(&current_host).unwrap();
+    assert_eq!(
+        mode.prove((&host, &current_host), (&keeper, &original)),
+        proof
+    );
+    assert_eq!(
+        mode.prove((&host, &current_host), (&process, &destination_fd)),
+        proof
+    );
     keeper.check();
     process.check();
     signal(&parent, b"m");
 
     presenter.wait();
     assert!(!process.alive());
-    assert_eq!(file_id(&open_owner_path(&keeper, &path)), file_id(&network));
-    assert!(members(file_id(&network)).unwrap().is_empty());
-    let unchanged = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
-    reservation.verify_placeholder(&unchanged).unwrap();
-    assert_eq!(file_id(&keeper.ns("user")), file_id(&user));
-    assert_eq!(file_id(&keeper.ns("mnt")), file_id(&mount));
-    keeper.check();
-    reservation.check_exclusive_binding();
+    let views = Presented {
+        host: &host,
+        keeper: &keeper,
+        user: &user,
+        mount: &mount,
+        network: &network,
+        placeholder: &original,
+        mode,
+        proof,
+    };
+    views.verify(&reservation);
+    finish(&request, reservation, &views);
 }
