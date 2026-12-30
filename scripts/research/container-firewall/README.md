@@ -696,6 +696,39 @@ recovering change, rechecks the worker and held lease, and closes the socket
 under that lease. Discard the guest after the trial. This trial starts no
 workload and neither stages a policy change nor exercises rollback.
 
+### Check Rollback Before the Trial Deadline
+
+Repeat the live setup above in a new disposable no-NIC guest. Use the same
+stock Podman subject, independent `state-live` marker, private worker and
+lease checks. Require absent `rules.json`, `rules.good` and public firewall
+socket before and after the test. Use just one daemon override at
+`/run/systemd/system/palladium-firewalld.service.d/pause-trial-state-fixture.conf`.
+
+```ini
+[Service]
+Type=exec
+Restart=no
+RuntimeMaxSec=30s
+TimeoutStopSec=1s
+ExecStart=
+ExecStart=/usr/local/libexec/palladium-firewalld-pause-state-tests api::inventory::installed_pause::installed_trial_rollback --exact --ignored --nocapture
+```
+
+Reload systemd and start the service as above. Require successful exit and
+the line `PASS installed State rolled back the live container trial before its deadline on the same worker`.
+Discard the guest after the trial.
+
+The test opens a private in-process v2 session scoped to policy management.
+It stages one Allow Everything intent against the live target, incarnation
+and rules revision. Expiry leaves the original session's change confirmable
+while the worker holds its shared lease. The same worker's fresh offline
+report under the exclusive lease makes the change unconfirmable. Normal
+expiry must then remove it before the original monotonic deadline. The
+test checks the confirmed export, rejects a late confirmation and refuses
+success if recovery remains pending. The intent has no effective container
+coverage. This checks State rollback only. It grants no launch authority
+and makes no claim about packet enforcement.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

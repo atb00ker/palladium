@@ -119,7 +119,7 @@ fn selected(bytes: &[u8], mode: ProbeMode) -> io::Result<(u32, SourceSet, String
     let owner = instance.owner_uid;
     let socket = match mode {
         ProbeMode::Offline => format!("/run/user/{owner}/lab-podman.sock"),
-        ProbeMode::Live => format!("/run/user/{owner}/podman/podman.sock"),
+        ProbeMode::Live | ProbeMode::Trial => format!("/run/user/{owner}/podman/podman.sock"),
     };
     if config.version != 1
         || owner == 0
@@ -181,7 +181,7 @@ impl Lease {
                 flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
                 None
             }
-            ProbeMode::Live => {
+            ProbeMode::Live | ProbeMode::Trial => {
                 let marker = Self::entry(&directory, LIVE_MARKER)?;
                 let expected = format!("{subject}\n");
                 if read(&marker, expected.len() as u64)? != expected.as_bytes() {
