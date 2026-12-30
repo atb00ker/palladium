@@ -139,6 +139,7 @@ button:disabled {
 }
 #rule-target,
 #rule-application-help,
+#rules-import-summary,
 #rule-editor-message {
   overflow-wrap: anywhere;
 }
@@ -146,7 +147,14 @@ button:disabled {
   box-sizing: border-box;
   width: 100%;
 }
+#rules-import-file {
+  min-width: 0;
+  max-width: 100%;
+}
 #rule-notice:empty,
+#rules-export-message:empty,
+#rules-import-message:empty,
+#rules-import-summary:empty,
 #rule-editor-message:empty {
   display: none;
 }

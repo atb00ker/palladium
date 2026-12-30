@@ -15,6 +15,11 @@ let visibleRulesStamp = null;
 let visibleRuleStatus = null;
 let applicationTargets = null;
 let canManageRules = false;
+let canExportRules = false;
+let canImportRules = false;
+let importDraft = null;
+let rulesExport = null;
+let exportDownload = null;
 let ruleDraft = null;
 let ruleAction = null;
 let ruleReceipt = null;
@@ -70,6 +75,10 @@ function resetReadAccess() {
   accessDiscovery = null;
   accessChecked = false;
   canManageRules = false;
+  canExportRules = false;
+  canImportRules = false;
+  byId("export-rules").hidden = true;
+  stopRulesExport();
   abortRuleAction();
   byId("rule-notice").textContent = "";
   clearRules();
@@ -83,14 +92,31 @@ function resetReadAccess() {
   byId("activity-filters").reset();
 }
 
-function rulesManagementAllowed(current, permissions, operations) {
-  return (
+function showRulesAccess(current, permissions, operations) {
+  rulesPanel.hidden = !(
+    permissions.includes("policy.read") &&
+    permissions.includes("status.read") &&
+    operations.includes("rules") &&
+    operations.includes("status")
+  );
+  const canWrite =
     !rulesPanel.hidden &&
     current.role === "administrator" &&
     permissions.includes("policy.manage") &&
+    permissions.includes("destinations.read");
+  canManageRules =
+    canWrite &&
+    ["validate", "apply", "remove", "confirm", "rollback"].every((op) => operations.includes(op));
+  canImportRules =
+    canWrite &&
+    ["export", "validate_replace", "replace", "confirm", "rollback"].every((op) =>
+      operations.includes(op)
+    );
+  canExportRules =
+    !rulesPanel.hidden &&
     permissions.includes("destinations.read") &&
-    ["validate", "apply", "remove", "confirm", "rollback"].every((op) => operations.includes(op))
-  );
+    operations.includes("export");
+  byId("export-rules").hidden = !canExportRules;
 }
 
 async function findReadAccess(current) {
@@ -108,13 +134,7 @@ async function findReadAccess(current) {
     if (accessDiscovery !== controller || session !== current || document.hidden) return;
     if (!Array.isArray(permissions) || !Array.isArray(operations)) return;
     accessChecked = true;
-    rulesPanel.hidden = !(
-      permissions.includes("policy.read") &&
-      permissions.includes("status.read") &&
-      operations.includes("rules") &&
-      operations.includes("status")
-    );
-    canManageRules = rulesManagementAllowed(current, permissions, operations);
+    showRulesAccess(current, permissions, operations);
     if (!permissions.includes("activity.read") || !operations.includes("activity")) return;
     activityAccess = {
       destinations: permissions.includes("destinations.read"),
@@ -189,7 +209,12 @@ function pendingRule(pending) {
 }
 
 function ownedRuleTrial(status) {
-  if (!ruleStatusValid(status) || !canManageRules || ruleReceipt?.session !== session) return null;
+  if (
+    !ruleStatusValid(status) ||
+    !(canManageRules || canImportRules) ||
+    ruleReceipt?.session !== session
+  )
+    return null;
   const pending = pendingRule(status.pending);
   return pending?.revision === ruleReceipt.revision &&
     pending.deadline === ruleReceipt.deadline &&
@@ -253,29 +278,36 @@ function savedPolicyVersion(snapshot) {
 function savedApplicationTargets(snapshot, status) {
   const version = savedPolicyVersion(snapshot);
   if (!version || savedPolicyVersion(status) !== version) return null;
-  const ids = new Set();
+  const apps = new Map();
+  let hasContainers = false;
   for (const entry of snapshot.rules) {
     const target = entry?.target;
-    if (target?.kind === "container") continue;
+    if (target?.kind === "container") {
+      hasContainers = true;
+      continue;
+    }
     if (
       target?.kind !== "application" ||
       !validApplicationId(target.id) ||
       !editableRule(entry) ||
-      ids.has(target.id)
+      apps.has(target.id)
     )
       return null;
-    ids.add(target.id);
+    apps.set(target.id, { mode: entry.saved_mode, sites: entry.sites });
   }
   // The Linux daemon uses exact application IDs for saved rules in both policy versions.
-  return { version, ids };
+  return { version, apps, hasContainers };
 }
 
 function renderRules(snapshot, status) {
   const rows = [];
-  const canEdit =
-    canManageRules && ruleIdle(status) && !snapshot.rules.some((entry) => entry?.pending === true);
-  applicationTargets = canEdit ? savedApplicationTargets(snapshot, status) : null;
-  byId("add-rule").hidden = !applicationTargets;
+  const canEdit = ruleIdle(status) && !snapshot.rules.some((entry) => entry?.pending === true);
+  applicationTargets =
+    canEdit && (canManageRules || canImportRules)
+      ? savedApplicationTargets(snapshot, status)
+      : null;
+  byId("add-rule").hidden = !canManageRules || !applicationTargets;
+  byId("import-rules").hidden = !importReady(status);
   for (const entry of snapshot.rules) {
     const target = entry?.target;
     if (target?.kind !== "application" || typeof target.id !== "string" || !target.id) continue;
@@ -288,7 +320,7 @@ function renderRules(snapshot, status) {
     const effective = effectiveRuleMode(entry, status);
     details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
     row.append(app, details);
-    if (canEdit) addRuleEditor(row, entry, status);
+    if (canEdit && canManageRules) addRuleEditor(row, entry, status);
     rows.push(row);
   }
   byId("rules-entries").replaceChildren(...rows);
@@ -302,7 +334,9 @@ function clearRules(message = "") {
   visibleRuleStatus = null;
   applicationTargets = null;
   byId("add-rule").hidden = true;
+  byId("import-rules").hidden = true;
   closeRuleEditor();
+  closeRulesImport();
   renderRuleTrial(null);
   byId("rules-entries").replaceChildren();
   byId("rules-message").textContent = message;
@@ -373,17 +407,467 @@ rulesPanel.addEventListener("toggle", () => {
     void refresh();
   } else {
     abortRuleAction();
+    stopRulesExport();
     clearRules();
     byId("rule-notice").textContent = "";
   }
 });
 
+function backupRule(rule) {
+  if (typeof rule?.mode !== "string" || !Object.hasOwn(ruleModes, rule.mode)) return null;
+  const { mode, sites = [] } = rule;
+  // Keep the daemon's exact site spellings, including CIDRs with leading zeroes in the prefix.
+  if (
+    !Array.isArray(sites) ||
+    usesSites(mode) !== Boolean(sites.length) ||
+    !sites.every((site) => typeof site === "string" && site && !/\p{Cc}/u.test(site))
+  )
+    return null;
+  return rule.sites === undefined ? { mode } : { mode, sites };
+}
+
+function backupApplication(entry) {
+  if (!validApplicationId(entry?.app)) return null;
+  const rule = backupRule(entry);
+  if (!rule) return null;
+  const app = { app: entry.app, ...rule };
+  if (entry.networks !== undefined) {
+    if (typeof entry.networks?.wifi !== "boolean" || typeof entry.networks?.mobile !== "boolean")
+      return null;
+    app.networks = { wifi: entry.networks.wifi, mobile: entry.networks.mobile };
+  }
+  if (entry.skip_exit !== undefined) {
+    if (typeof entry.skip_exit !== "boolean") return null;
+    app.skip_exit = entry.skip_exit;
+  }
+  return app;
+}
+
+function backupContainer(entry) {
+  const rule = backupRule(entry?.rule);
+  if (
+    typeof entry?.id !== "string" ||
+    entry.id.length !== 64 ||
+    /[^0-9a-f]/u.test(entry.id) ||
+    rule?.mode !== "allow"
+  )
+    return null;
+  return { id: entry.id, rule };
+}
+
+function rulesOnlyBackup(payload) {
+  if (
+    payload?.version !== 2 ||
+    !Array.isArray(payload.policy?.apps) ||
+    !Array.isArray(payload.containers)
+  )
+    return null;
+  const { version } = payload.policy;
+  if (version !== undefined && version !== 1 && version !== 2) return null;
+  const apps = payload.policy.apps.map(backupApplication);
+  const containers = payload.containers.map(backupContainer);
+  if (
+    apps.includes(null) ||
+    containers.includes(null) ||
+    new Set(apps.map((entry) => entry.app)).size !== apps.length ||
+    new Set(containers.map((entry) => entry.id)).size !== containers.length
+  )
+    return null;
+  return { version: 2, policy: version === undefined ? { apps } : { version, apps }, containers };
+}
+
+function revokeRulesDownload() {
+  if (!exportDownload) return;
+  clearTimeout(exportDownload.timer);
+  URL.revokeObjectURL(exportDownload.url);
+  exportDownload = null;
+}
+
+function stopRulesExport() {
+  rulesExport?.abort();
+  rulesExport = null;
+  revokeRulesDownload();
+  byId("export-rules").disabled = false;
+  byId("rules-export-message").textContent = "";
+}
+
+function downloadRules(backup) {
+  revokeRulesDownload();
+  const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: "application/json" }));
+  exportDownload = { url, timer: setTimeout(revokeRulesDownload, 1000) };
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "palladium-rules.json";
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+  }
+}
+
+async function exportRules() {
+  if (!session || !canExportRules || rulesExport || !rulesOpen()) return;
+  const current = session;
+  const controller = new AbortController();
+  const active = () => rulesExport === controller && session === current && rulesOpen();
+  const button = byId("export-rules");
+  const message = byId("rules-export-message");
+  rulesExport = controller;
+  button.disabled = true;
+  message.textContent = "";
+  try {
+    const payload = await request("firewall/export", undefined, undefined, true, controller.signal);
+    if (!active()) return;
+    const backup = rulesOnlyBackup(payload);
+    if (!backup) {
+      message.textContent = "The firewall returned an invalid rules backup.";
+      return;
+    }
+    const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
+    if (!active()) return;
+    if (!sameSession(current, confirmed)) {
+      view(null, sessionEnded);
+      return;
+    }
+    downloadRules(backup);
+    message.textContent = "Rules download started.";
+  } catch (error) {
+    if (!active()) return;
+    if (connectionEnded(error)) view(null, sessionEnded);
+    else message.textContent = "Could not export firewall rules.";
+  } finally {
+    if (rulesExport === controller) {
+      rulesExport = null;
+      button.disabled = false;
+    }
+  }
+}
+
+byId("export-rules").addEventListener("click", () => void exportRules());
+
+// Match the firewall HTTP and Unix bounds, including the adapter's UUID session field.
+const maxRulesRequest = 1 << 20;
+
+function importReady(status) {
+  return (
+    canImportRules &&
+    ruleIdle(status) &&
+    applicationTargets &&
+    !applicationTargets.hasContainers &&
+    applicationTargets.version === savedPolicyVersion(status)
+  );
+}
+
+function openRulesImport() {
+  if (!rulesOpen() || !importReady(visibleRuleStatus) || ruleAction || ruleDraft || importDraft)
+    return;
+  importDraft = {
+    targets: applicationTargets,
+    stamp: visibleRulesStamp,
+    revision: visibleRuleStatus.rules_revision,
+    preview: null,
+    reading: null,
+  };
+  updateImportButtons();
+  byId("rules-import").showModal();
+}
+
+function clearImportPreview(message = "") {
+  if (importDraft) importDraft.preview = null;
+  byId("rules-import-summary").replaceChildren();
+  byId("rules-import-message").textContent = message;
+  updateImportButtons();
+}
+
+function closeRulesImport() {
+  importDraft?.reading?.abort();
+  importDraft = null;
+  const dialog = byId("rules-import");
+  if (dialog.open) dialog.close();
+  byId("rules-import-file").value = "";
+  clearImportPreview();
+}
+
+function updateImportButtons() {
+  const busy = Boolean(ruleAction || importDraft?.reading);
+  byId("rules-import-file").disabled = busy;
+  byId("preview-import").disabled = busy;
+  byId("cancel-import").disabled = ruleAction?.op === "replace";
+  byId("try-import").disabled = busy || !importDraft?.preview;
+}
+
+function importCurrent(draft, status) {
+  return (
+    importDraft === draft &&
+    rulesOpen() &&
+    importReady(status) &&
+    applicationTargets === draft.targets &&
+    rulesStamp(status) === draft.stamp
+  );
+}
+
+function sameBackupValues(left, right) {
+  if (left === right) return true;
+  if (
+    !left ||
+    !right ||
+    typeof left !== "object" ||
+    typeof right !== "object" ||
+    Array.isArray(left) !== Array.isArray(right)
+  )
+    return false;
+  const keys = Object.keys(right);
+  return (
+    keys.length === Object.keys(left).length &&
+    keys.every((key) => Object.hasOwn(left, key) && sameBackupValues(left[key], right[key]))
+  );
+}
+
+function jsonStringEnd(text, start) {
+  let end = start + 1;
+  while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+  return end;
+}
+
+function hasDuplicateJsonKeys(text) {
+  // JSON.parse has checked the syntax. Every colon outside a string follows an object key.
+  const objects = [];
+  let start = 0;
+  let end = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    switch (text[index]) {
+      case "{":
+        objects.push(new Set());
+        break;
+      case "}":
+        objects.pop();
+        break;
+      case '"':
+        start = index;
+        end = jsonStringEnd(text, start);
+        index = end;
+        break;
+      case ":": {
+        const keys = objects.at(-1);
+        const key = JSON.parse(text.slice(start, end + 1));
+        if (keys.has(key)) return true;
+        keys.add(key);
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+async function selectedRuleBackup(file) {
+  if (!file || file.size >= maxRulesRequest) return null;
+  try {
+    const bytes = await file.arrayBuffer();
+    if (bytes.byteLength >= maxRulesRequest) return null;
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(text);
+    if (hasDuplicateJsonKeys(text)) return null;
+    const backup = rulesOnlyBackup(parsed);
+    return backup && !backup.containers.length && sameBackupValues(parsed, backup) ? backup : null;
+  } catch {
+    return null;
+  }
+}
+
+function importFits(fields) {
+  // validate_replace is the longer of the two operation names.
+  const wire = { version: 2, session: "0".repeat(36), op: "validate_replace", ...fields };
+  return new TextEncoder().encode(JSON.stringify(wire)).length < maxRulesRequest;
+}
+
+function matchesSavedApplications(backup, targets) {
+  return (
+    backup &&
+    !backup.containers.length &&
+    (backup.policy.version ?? 1) === targets.version &&
+    backup.policy.apps.length === targets.apps.size &&
+    backup.policy.apps.every((app) => {
+      const saved = targets.apps.get(app.app);
+      return saved?.mode === app.mode && sameBackupValues(saved.sites, app.sites ?? []);
+    })
+  );
+}
+
+async function previewRulesImport(file) {
+  const draft = importDraft;
+  if (!draft || ruleAction || draft.reading || !importCurrent(draft, visibleRuleStatus)) return;
+  clearImportPreview();
+  byId("rules-import-file").value = "";
+  const controller = new AbortController();
+  draft.reading = controller;
+  updateImportButtons();
+  try {
+    const backup = await selectedRuleBackup(file);
+    if (!importCurrent(draft, visibleRuleStatus)) return;
+    const fields = { expected_revision: draft.revision, backup };
+    if (!backup || !importFits(fields)) {
+      clearImportPreview("Choose a valid versioned application rules backup smaller than 1 MiB.");
+      return;
+    }
+    // Export has no revision fields. Compare it to the saved Rules projection, then
+    // let runRuleAction check the same Status stamp after Export and before Preview.
+    const exported = await request(
+      "firewall/export",
+      undefined,
+      undefined,
+      true,
+      controller.signal
+    );
+    if (!importCurrent(draft, visibleRuleStatus)) return;
+    const before = rulesOnlyBackup(exported);
+    if (!matchesSavedApplications(before, draft.targets)) {
+      reconcileRules("Could not verify the saved application rules. Review the current rules.");
+      return;
+    }
+    draft.reading = null;
+    void runRuleAction(
+      "validate_replace",
+      fields,
+      (status) => importCurrent(draft, status),
+      (result) => {
+        showImportPreview(draft, fields, before, result);
+      }
+    );
+  } catch (error) {
+    if (importCurrent(draft, visibleRuleStatus)) handleRuleError(error);
+  } finally {
+    if (draft.reading === controller) {
+      draft.reading = null;
+      updateImportButtons();
+    }
+  }
+}
+
+function importDiff(before, after) {
+  const previous = new Map(before.map((app) => [app.app, app]));
+  const revision = new Map(after.map((app) => [app.app, app]));
+  return [
+    ["Added", after.filter((app) => !previous.has(app.app))],
+    [
+      "Changed",
+      after.filter((app) => previous.has(app.app) && !sameBackupValues(previous.get(app.app), app)),
+    ],
+    ["Removed", before.filter((app) => !revision.has(app.app))],
+  ];
+}
+
+function siteScope(version) {
+  return version === 1 ? "Public destinations only" : "Private and public destinations";
+}
+
+function verifiedMigration(changes) {
+  return (
+    Array.isArray(changes) &&
+    changes.every(
+      (change) =>
+        validApplicationId(change?.application) &&
+        [change.before, change.after].every(
+          (side) =>
+            typeof side?.rule_mode === "string" &&
+            Object.hasOwn(ruleModes, side.rule_mode) &&
+            typeof side.private_mode === "string" &&
+            Object.hasOwn(ruleModes, side.private_mode) &&
+            Array.isArray(side.dns) &&
+            side.dns.every(
+              (entry) => typeof entry?.address === "string" && typeof entry.allowed === "boolean"
+            )
+        )
+    )
+  );
+}
+
+function showImportPreview(draft, fields, before, result) {
+  if (!importCurrent(draft, visibleRuleStatus)) return;
+  const from = draft.targets.version;
+  const to = fields.backup.policy.version ?? 1;
+  const scope = to === 1 ? "legacy_public_only" : "private_and_public";
+  if (
+    result?.can_activate !== true ||
+    result.previous_policy_version !== from ||
+    result.policy_version !== to ||
+    result.destination_scope !== scope ||
+    (from !== to && !verifiedMigration(result.application_changes))
+  ) {
+    clearImportPreview("The firewall did not verify this replacement preview.");
+    return;
+  }
+  const diff = importDiff(before.policy.apps, fields.backup.policy.apps);
+  const summary = diff.map(([label, apps]) => {
+    const names = apps.slice(0, 8).map((app) => app.app);
+    const remaining = apps.length > names.length ? ` and ${apps.length - names.length} more` : "";
+    return `${label}: ${apps.length}${names.length ? ` (${names.join(", ")}${remaining})` : ""}`;
+  });
+  summary.push(
+    from === to
+      ? `Policy version ${to}: ${siteScope(to)}`
+      : `Policy version ${from} → ${to}: ${siteScope(from)} → ${siteScope(to)}. The firewall reports ${result.application_changes.length} application changes to rule, private-network or DNS behavior.`
+  );
+  if (
+    !diff.some(([, apps]) => apps.length) &&
+    !sameBackupValues(before.policy.apps, fields.backup.policy.apps)
+  ) {
+    summary.push("The order or representation of the application rules changed.");
+  }
+  const items = summary.map((line) => {
+    const item = document.createElement("li");
+    item.textContent = line;
+    return item;
+  });
+  byId("rules-import-summary").replaceChildren(...items);
+  const changed =
+    from !== to ||
+    diff.some(([, apps]) => apps.length) ||
+    !sameBackupValues(before.policy.apps, fields.backup.policy.apps);
+  byId("rules-import-message").textContent = changed
+    ? "Review the changes before starting a trial."
+    : "The backup matches the saved application rules.";
+  draft.preview = changed ? fields : null;
+}
+
+function tryRulesImport() {
+  const draft = importDraft;
+  if (!draft?.preview || !importCurrent(draft, visibleRuleStatus)) return;
+  void runRuleAction(
+    "replace",
+    draft.preview,
+    (status) => importCurrent(draft, status),
+    (result, current, before) => acknowledgeRuleTrial(result, current, before, true)
+  );
+}
+
+function cancelRulesImport() {
+  if (ruleAction?.op === "replace") return;
+  if (ruleAction?.op === "validate_replace") abortRuleAction();
+  closeRulesImport();
+}
+
+byId("import-rules").addEventListener("click", openRulesImport);
+byId("rules-import-file").addEventListener("change", () => clearImportPreview());
+byId("rules-import-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void previewRulesImport(byId("rules-import-file").files?.[0]);
+});
+byId("try-import").addEventListener("click", tryRulesImport);
+byId("cancel-import").addEventListener("click", cancelRulesImport);
+byId("rules-import").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  cancelRulesImport();
+});
+
 function updateRuleStatus(status) {
   visibleRuleStatus = status;
   byId("add-rule").hidden =
+    !canManageRules ||
     !applicationTargets ||
     !ruleIdle(status) ||
     applicationTargets.version !== savedPolicyVersion(status);
+  byId("import-rules").hidden = !importReady(status);
   const pending = pendingRule(status.pending);
   if (
     ruleReceipt &&
@@ -431,6 +915,7 @@ function openRuleEditor(selected) {
     !canManageRules ||
     ruleAction ||
     ruleDraft ||
+    importDraft ||
     !ruleIdle(visibleRuleStatus) ||
     selected.stamp !== visibleRulesStamp
   )
@@ -467,7 +952,11 @@ function validApplicationId(id) {
 }
 
 function addApplicationRule() {
-  if (!applicationTargets || savedPolicyVersion(visibleRuleStatus) !== applicationTargets.version)
+  if (
+    !canManageRules ||
+    !applicationTargets ||
+    savedPolicyVersion(visibleRuleStatus) !== applicationTargets.version
+  )
     return;
   openRuleEditor({
     id: null,
@@ -488,7 +977,7 @@ function newTargetAllowed(draft, id, status) {
     draft.targets === applicationTargets &&
     savedPolicyVersion(status) === draft.targets.version &&
     validApplicationId(id) &&
-    !draft.targets.ids.has(id)
+    !draft.targets.apps.has(id)
   );
 }
 
@@ -515,6 +1004,7 @@ function updateRuleButtons() {
     byId(id).disabled = Boolean(ruleAction);
   }
   byId("apply-rule").disabled = Boolean(ruleAction) || !ruleDraft?.preview;
+  updateImportButtons();
 }
 
 function reconcileRules(message) {
@@ -526,11 +1016,17 @@ function reconcileRules(message) {
   void refresh(true);
 }
 
+function ruleActionAllowed(op) {
+  const needsImport = op === "validate_replace" || op === "replace";
+  const finishesTrial = op === "confirm" || op === "rollback";
+  return needsImport ? canImportRules : canManageRules || (finishesTrial && canImportRules);
+}
+
 async function runRuleAction(op, fields, allows, accept) {
-  if (!rulesOpen() || !canManageRules || !session || ruleAction) return;
+  if (!rulesOpen() || !ruleActionAllowed(op) || !session || ruleAction) return;
   const current = session;
   const controller = new AbortController();
-  const action = { controller };
+  const action = { controller, op };
   const active = () => ruleAction === action && session === current && rulesOpen();
   ruleAction = action;
   updateRuleButtons();
@@ -549,7 +1045,7 @@ async function runRuleAction(op, fields, allows, accept) {
       return;
     }
     const result = await request(
-      `firewall/${op}`,
+      `firewall/${op.replaceAll("_", "-")}`,
       { op, ...fields },
       current.csrf,
       true,
@@ -574,6 +1070,8 @@ function handleRuleError(error) {
     ruleDraft.preview = null;
     byId("rule-editor-message").textContent =
       "The firewall rejected the rule. Check its access and destinations.";
+  } else if (error.message === "invalid_request" && importDraft) {
+    clearImportPreview("The firewall rejected the rules backup.");
   } else {
     reconcileRules("The request could not be completed. Review the current firewall rules.");
   }
@@ -583,7 +1081,7 @@ function ruleDraftFields(draft, op) {
   const id = draftApplication(draft);
   if (draft.targets && (op === "remove" || !newTargetAllowed(draft, id, visibleRuleStatus))) {
     if (op !== "remove") {
-      byId("rule-editor-message").textContent = draft.targets.ids.has(id)
+      byId("rule-editor-message").textContent = draft.targets.apps.has(id)
         ? "This application already has a rule. Open its Edit Rule button."
         : "Enter the exact desktop ID or absolute executable path.";
     }
@@ -626,26 +1124,34 @@ function editRule(op) {
         : "The firewall did not approve this rule.";
       return;
     }
-    const pending = pendingRule(result?.pending);
-    if (
-      !rulesStamp(result) ||
-      !pending ||
-      result.rules_revision !== before.rules_revision ||
-      result.status_revision === before.status_revision
-    ) {
-      reconcileRules(
-        "Could not verify whether a trial started. Review the current firewall rules."
-      );
-      return;
-    }
-    ruleReceipt = { session: current, revision: pending.revision, deadline: pending.deadline };
-    reconcileRules("");
+    acknowledgeRuleTrial(result, current, before, false);
   });
+}
+
+function acknowledgeRuleTrial(result, current, before, imported) {
+  const pending = pendingRule(result?.pending);
+  if (
+    !rulesStamp(result) ||
+    !pending ||
+    result.rules_revision !== before.rules_revision ||
+    result.status_revision === before.status_revision
+  ) {
+    reconcileRules("Could not verify whether a trial started. Review the current firewall rules.");
+    return;
+  }
+  ruleReceipt = {
+    session: current,
+    revision: pending.revision,
+    deadline: pending.deadline,
+    imported,
+  };
+  reconcileRules("");
 }
 
 function finishRule(op) {
   const pending = ownedRuleTrial(visibleRuleStatus);
   if (!pending || (op === "confirm" && !pending.confirmable)) return;
+  const imported = ruleReceipt.imported;
   const allows = (status) => {
     const latest = ownedRuleTrial(status);
     return latest?.revision === pending.revision && (op === "rollback" || latest.confirmable);
@@ -666,7 +1172,13 @@ function finishRule(op) {
       }
       ruleReceipt = null;
       reconcileRules(
-        op === "confirm" ? "Application rule saved." : "Application rule trial rolled back."
+        op === "confirm"
+          ? imported
+            ? "Application rules imported."
+            : "Application rule saved."
+          : imported
+            ? "Application rules import rolled back."
+            : "Application rule trial rolled back."
       );
     }
   );
