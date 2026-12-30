@@ -162,7 +162,7 @@ impl Plan {
             .file(&path, OFlags::RDONLY | OFlags::NONBLOCK)
             .map_err(|error| error.resource("created init file"))?;
         if !pidfile.metadata()?.is_file() {
-            return Err(Error::Placement);
+            return Err(Error::Placement("init PID file type"));
         }
         let recorded = read(&pidfile, 32)?;
         if std::str::from_utf8(&recorded)
@@ -170,12 +170,12 @@ impl Plan {
             .and_then(|pid| pid.trim().parse::<u32>().ok())
             != Some(state.pid)
         {
-            return Err(Error::Placement);
+            return Err(Error::Placement("init PID file contents"));
         }
         let pid = i32::try_from(state.pid)
             .ok()
             .and_then(Pid::from_raw)
-            .ok_or(Error::Placement)?;
+            .ok_or(Error::Placement("init PID"))?;
         let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
         let slice = self.slice();
         let expected = self.expected(&slice, &state.bundle);
@@ -183,22 +183,23 @@ impl Plan {
         let process = expected.placement(&runtime_state)?;
         let netns = identity(&fs::metadata(format!("/proc/{pid}/ns/net"))?);
         let userns = peer.namespace("user")?;
-        if userns != identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?)
-            || netns == peer.namespace("net")?
-        {
-            return Err(Error::Placement);
+        if userns != identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?) {
+            return Err(Error::Placement("init user namespace"));
+        }
+        if netns == peer.namespace("net")? {
+            return Err(Error::Placement("shared wrapper network namespace"));
         }
         if self.engine == Engine::Podman {
             let named = document["linux"]["namespaces"]
                 .as_array()
                 .and_then(|namespaces| namespaces.iter().find(|row| row["type"] == "network"))
                 .and_then(|entry| entry["path"].as_str())
-                .ok_or(Error::Placement)?;
+                .ok_or(Error::Placement("Podman network namespace path"))?;
             let handle = peer
                 .file(named, OFlags::PATH)
                 .map_err(|error| error.resource("Podman network namespace"))?;
             if identity(&handle.metadata()?) != netns {
-                return Err(Error::Placement);
+                return Err(Error::Placement("Podman network namespace handle"));
             }
         }
         require_dedicated_namespace(netns, state.pid, self.engine, self.owner_uid)?;
@@ -211,7 +212,9 @@ impl Plan {
             || identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?) != userns
             || poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&instant))? != 0
         {
-            return Err(Error::Placement);
+            return Err(Error::Placement(
+                "init identity changed during verification",
+            ));
         }
         peer.check()?;
         Ok(Prepared {
@@ -256,14 +259,14 @@ fn require_dedicated_namespace(
         // Only the selected rootless owner's known external forwarding helper may
         // already be present. Another workload must have its own netns.
         if engine != Engine::Podman || process.metadata()?.uid() != uid {
-            return Err(Error::Placement);
+            return Err(Error::Placement("network namespace member owner"));
         }
         let executable = identity(&fs::metadata(process.join("exe"))?);
         if !helpers.iter().any(|path| {
             peer::trusted(path)
                 .is_ok_and(|binary| binary.is_file() && identity(&binary) == executable)
         }) {
-            return Err(Error::Placement);
+            return Err(Error::Placement("network namespace member executable"));
         }
     }
     Ok(())
