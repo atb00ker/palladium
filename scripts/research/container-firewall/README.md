@@ -1262,10 +1262,30 @@ the original target as `offline` / `container_stopped` with a null
 incarnation. Validate must return `stale_target` for the old incarnation,
 and private observation must return `init_unverified`. Require the same
 parent cgroup and pinned egress program on the now-empty parent. The launch
-records, Rules, Status and confirmed policy export must match the baseline.
+records, Rules, policy status and confirmed policy export must match the baseline.
 This fixture samples the transition through normal completion and leaves
 the original records and guard in place. Discard the guest after either
 outcome.
+
+For a quiet guest with at most 256 retained entries, also pass
+`--check-activity` with `--installed-status --natural-exit`. The fixture
+opens a local session scoped to `activity.read` and reads one complete
+unfiltered page before validating the live incarnation. After the old
+incarnation returns `stale_target`, require the same generation and
+identical redacted records except for generic host Network changes.
+
+Polling the host LAN routes can record a change as the bridge comes up
+or goes down. This fixture allows at most two such observations. Each
+must advance the scoped sequence and the Status `activity_sequence` by
+one. All other Status fields stay fixed. Starting from the original
+cursor, read one journal step per increment of the Network count. Each
+step must return the same current Network row as the retained page,
+with no target or destination. Reject deletions, resets and unexplained
+cursor movement. A final empty read must leave the cursor unchanged.
+
+The fixture closes the session and prints no records, tokens or cursors.
+It compares local history at the two observations. It does not establish
+the cause of a host route change or attribute traffic to a container.
 
 ### Check a stopped Podman replacement in installed Workloads
 

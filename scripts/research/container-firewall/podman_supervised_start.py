@@ -240,8 +240,8 @@ def public_request(pid, operation, deadline=None, **fields):
     return json.loads(line)
 
 
-def public_read(pid, operation, deadline=None):
-    reply = public_request(pid, operation, deadline)
+def public_read(pid, operation, deadline=None, **fields):
+    reply = public_request(pid, operation, deadline, **fields)
     check(reply.get("ok") is True and isinstance(reply.get("result"), dict), "Firewall read failed")
     return reply["result"]
 
@@ -592,7 +592,133 @@ def guard_window(pid, subject, target, public, deadline, receipt, program, evide
         check(fresh.sample() is True and window.until is None, "Fresh evidence revived an invalid observation")
 
 
-def natural_exit(pid, subject, target, public, deadline, receipt, program):
+def policy_matches(saved, current, stage):
+    if saved == current:
+        return True
+    shared = ("rules_revision", "status_revision", "policy_version", "saved_policy_version")
+    fields = (
+        ("rules", (*shared, "rules")),
+        ("status", (*shared, "on", "enforcing", "pending", "reason", "activity_generation", "activity_sequence")),
+        ("export", ("version", "policy", "containers")),
+    )
+    for (name, keys), previous, observed in zip(fields, saved, current, strict=True):
+        if previous != observed:
+            changed = previous.keys() ^ observed.keys()
+            changed.update(key for key in previous.keys() & observed.keys() if previous[key] != observed[key])
+            labels = [key for key in keys if key in changed]
+            if changed.difference(keys):
+                labels.append("other")
+            print("Changed", stage, name, *labels, flush=True)
+    return False
+
+
+def activity_parts(page):
+    network = None
+    other = []
+    ids = set()
+    for row in page["entries"]:
+        key = row["id"]
+        check(isinstance(key, str) and key and key not in ids, "Invalid retained Activity ID")
+        ids.add(key)
+        if row.get("kind") != "change" or row.get("change") != "network":
+            other.append(row)
+            continue
+        check(network is None and re.fullmatch(r"[1-9][0-9]{0,18}", key)
+              and set(row) == {"id", "kind", "change", "first", "last", "count"}
+              and all(type(row[field]) is int and row[field] > 0 for field in ("count", "first", "last"))
+              and row["last"] >= row["first"], "Unexpected Network Activity shape")
+        network = row
+    return {**page, "entries": other}, network
+
+
+def network_delta(initial, current):
+    previous, old = activity_parts(initial)
+    latest, new = activity_parts(current)
+    check(previous == latest, "Unexpected retained Activity change")
+    if old == new:
+        return 0, None
+    check(new is not None, "Network Activity was deleted")
+    if old is not None:
+        check(new["id"] == old["id"] and new["first"] == old["first"] and new["last"] >= old["last"],
+              "Network Activity identity changed")
+    count = new["count"] - (old["count"] if old else 0)
+    check(1 <= count <= 2, "Expected at most two host network changes for one bridge")
+    return count, new
+
+
+def check_journal(read, generation, cursor, count, network):
+    # A range folds updates by stable ID. A single-step read returns the current
+    # row for that ID, even when both bridge transitions updated the same row.
+    seen = {cursor}
+    for index in range(count + 1):
+        delta = read(cursor)
+        following = delta["changes_cursor"]
+        advanced = index < count
+        check(isinstance(following, str) and following
+              and (following not in seen if advanced else following == cursor),
+              "Unexpected Activity cursor movement")
+        expected = {"generation": generation, "upserts": [network] if advanced else [], "deleted": [],
+                    "changes_cursor": following, "has_more": index + 1 < count}
+        check(json.dumps(delta, sort_keys=True) == json.dumps(expected, sort_keys=True),
+              "Unexpected Activity journal change")
+        seen.add(following)
+        cursor = following
+
+
+@contextmanager
+def activity_window(pid, deadline, saved):
+    grants = ["activity.read"]
+    token = public_read(pid, "open_scoped_session", deadline, grants=grants)["session"]
+    check(isinstance(token, str) and token, "Expected a scoped Activity session")
+
+    def revisions():
+        caps = public_read(pid, "capabilities", deadline, session=token)
+        check(caps["permissions"] == grants, "Expected Activity read access only")
+        stamps = caps["revisions"]
+        generation, sequence = stamps["activity_generation"], stamps["activity_sequence"]
+        check(isinstance(generation, str) and generation and isinstance(sequence, str) and sequence,
+              "Expected an Activity generation and journal sequence")
+        return generation, sequence
+
+    def page():
+        result = public_read(pid, "activity", deadline, session=token, limit=256)
+        cursor = result.pop("changes_cursor")
+        rows = result["entries"]
+        check(isinstance(cursor, str) and cursor and result["older_cursor"] is None
+              and isinstance(rows, list), "Expected one complete Activity page")
+        check(all(isinstance(row, dict) and "destination" not in row and "domain" not in row for row in rows),
+              "Expected destination-redacted Activity")
+        return result, cursor
+
+    def changes(cursor):
+        return public_read(pid, "activity_changes", deadline, session=token, cursor=cursor, limit=1)
+
+    try:
+        generation, sequence = revisions()
+        initial, cursor = page()
+        rules, status, export = saved
+        check(initial["generation"] == generation == status["activity_generation"]
+              and status["activity_sequence"] == sequence and re.fullmatch(r"0|[1-9][0-9]{0,19}", sequence),
+              "Activity revisions changed before exit")
+        check(policy_matches(saved, policy_sample(pid, deadline), "after initial Activity page"),
+              "Confirmed policy or status changed before exit")
+        yield
+        current, _ = page()
+        count, network = network_delta(initial, current)
+        check_journal(changes, generation, cursor, count, network)
+        expected = str(int(sequence) + count)
+        check(revisions() == (generation, expected), "Unexpected Activity revision after exit")
+        confirmed = (rules, {**status, "activity_sequence": expected}, export)
+        check(policy_matches(confirmed, policy_sample(pid, deadline), "after exit"),
+              "Confirmed policy or status changed after exit")
+        if count:
+            print("Observed generic host Network Activity with matching journal updates")
+    finally:
+        closed = public_read(pid, "close_session", session=token)
+        check(closed.get("closed") is True, "Could not close the scoped Activity session")
+
+
+def natural_exit(pid, subject, target, public, deadline, receipt, program, *, check_activity=False):
     assignment = staged_assignment(subject)
     rule = assignment["rule"]
     check(assignment["target"] == target and rule == {"mode": "block", "sites": []},
@@ -628,6 +754,8 @@ def natural_exit(pid, subject, target, public, deadline, receipt, program):
         check(isinstance(started, str) and started and not started.startswith("0001-"),
               "Expected the enrolled init's start time")
         check(public_sample(pid, target, deadline, watcher=watcher) == public, "Original public incarnation changed")
+        if check_activity:
+            stack.enter_context(activity_window(pid, deadline, saved))
         validate_block(pid, target, rule, stamps[1], incarnation, deadline)
         check(observe_guard(subject, deadline), "Expected a positive private snapshot before exit")
         verify_monitor(f"palladium-podman-{subject}.service", receipt)
@@ -656,8 +784,10 @@ def natural_exit(pid, subject, target, public, deadline, receipt, program):
               and observation.stderr.startswith("Palladium: init_unverified "),
               "Expected private observation to refuse after the original init exited")
         validate_block(pid, target, rule, stamps[1], incarnation, deadline, error="stale_target")
-        check(stopped_sample() == (stopped, None) and policy_sample(pid, deadline) == saved,
-              "Stopped inventory or confirmed policy changed after exit")
+        check(stopped_sample() == (stopped, None), "Stopped inventory changed after exit")
+        if not check_activity:
+            check(policy_matches(saved, policy_sample(pid, deadline), "after exit"),
+                  "Confirmed policy or status changed after exit")
         check(handles[pid] not in dict(held.poll(0)) and identity(SOCKET) == endpoint
               and identity(parent_path) == parent_id and pinned(parent, nonce, execute=execute) == program
               and "populated 0" in (parent_path / "cgroup.events").read_text().splitlines()
@@ -674,6 +804,7 @@ def main():
     restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     restart.add_argument("--natural-exit", action="store_true", help="observe natural exit of the supervised init")
+    parser.add_argument("--check-activity", action="store_true", help="compare scoped Activity across natural exit")
     args = parser.parse_args()
     if args.guard_window and not args.installed_status:
         parser.error("--guard-window requires --installed-status")
@@ -683,6 +814,8 @@ def main():
         parser.error("--engine-restart requires --installed-status")
     if args.natural_exit and not args.installed_status:
         parser.error("--natural-exit requires --installed-status")
+    if args.check_activity and not args.natural_exit:
+        parser.error("--check-activity requires --natural-exit")
     require_guest()
     if args.engine_restart:
         require_podman_units()
@@ -723,7 +856,10 @@ def main():
         check(public_sample(pid, target) == public, "Public view changed during private observation")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
     if args.natural_exit:
-        natural_exit(pid, subject, target, public, requested_at + 200, receipt, program)
+        natural_exit(pid, subject, target, public, requested_at + 200, receipt, program,
+                     check_activity=args.check_activity)
+        if args.check_activity:
+            print("PASS scoped Activity and journal preserved all non-network records across natural exit")
         print("PASS natural Podman exit invalidated the live incarnation and kept the empty parent guard and records")
         return
     run(ADAPTER, "arm", subject, refused=True)
