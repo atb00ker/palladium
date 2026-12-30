@@ -153,6 +153,29 @@ fragment and omit query parameters, credentials and workload identifiers.
 For a link from another application, open it directly without an opener
 or referrer.
 
+### Verify Inventory Across a Runtime Outage
+
+In a disposable Linux guest with only loopback, configure two stopped
+workloads from local images with networking disabled, one in each rootful
+engine. Keep Docker's default bridge off in the guest. Use a shared display
+and deployment name, distinct instances and each exact full ID as described
+in [Container Inventory](container-inventory.md). Sign in with an ephemeral
+reader at `http://127.0.0.1:24817/#containers`. Use a browser inside the guest
+or a private test channel that preserves the loopback origin.
+
+1. Verify both rows show `Offline · Container stopped` and have different
+   opaque workload IDs.
+2. Stop the Podman API socket and service. Verify the same Podman row shows
+   `Offline · Runtime unavailable` while Docker still shows `Container stopped`.
+3. Start the Podman socket again. Verify both original IDs and stopped
+   reasons return. Sign out, revoke the reader and disable Web access.
+
+This sequence passed in an offline Debian 13 guest running stock Docker
+and Podman. The guest used the helper package's service layout and local
+builds of Web, the daemon and inventory from commit `6141b0c`. Host Chromium
+loaded the verified assets over a private test channel. The sampled policy
+revisions matched before, during and after the outage.
+
 ## API
 
 Requests start at the configured base path. To sign in, POST a JSON
