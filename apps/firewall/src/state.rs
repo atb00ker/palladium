@@ -1486,6 +1486,195 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_container_intents_fold_into_generic_activity() {
+        use crate::api::history::{Access, History};
+        use crate::api::{Caller, serve};
+        use crate::sessions::Sessions;
+        use palladium_firewall::contract::v2::Grant;
+
+        let directory = directory("container-activity");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let target = json!({"kind": "container", "id": id});
+        let incarnation = state.inventory.seed_container("original", &id).incarnation;
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let mut sessions = Sessions::default();
+        let admin = sessions.open(owner, 1, Instant::now(), None).unwrap();
+        let reader = sessions
+            .open(
+                owner,
+                1,
+                Instant::now(),
+                Some([Grant::PolicyRead, Grant::ActivityRead].into()),
+            )
+            .unwrap();
+        let grants = [
+            Grant::PolicyRead,
+            Grant::PolicyManage,
+            Grant::ActivityRead,
+            Grant::DestinationsRead,
+        ]
+        .into();
+        let mut request = |state: &mut State<Kernel>, token: &str, mut input: Value| {
+            let scopes = sessions
+                .effective(token, owner, Instant::now(), &grants)
+                .unwrap();
+            input["version"] = json!(2);
+            input["session"] = json!(token);
+            let caller = Caller {
+                scopes: &scopes,
+                generation: 1,
+                owner,
+                local: false,
+                reauthorize: &|| true,
+            };
+            serve(
+                state,
+                caller,
+                &mut sessions,
+                serde_json::from_value(input).unwrap(),
+            )
+            .into_result()
+        };
+        let export = json!({"op": "export"});
+        assert_eq!(
+            request(&mut state, &reader, export.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        let mut call = |state: &mut State<Kernel>, input| request(state, &admin, input);
+        let empty = call(&mut state, export.clone()).unwrap();
+
+        let access = |session, destinations| Access {
+            owner,
+            session,
+            filter: Default::default(),
+            destinations,
+        };
+        let mut history = History::default();
+        let page = history
+            .read(
+                &state.activity,
+                state.api_epoch(),
+                access(&reader, false),
+                None,
+                None,
+            )
+            .unwrap()
+            .result;
+        assert_eq!(page["entries"], json!([]));
+        let cursor = page["changes_cursor"].as_str().unwrap();
+        let delta = |history: &mut History, state: &State<Kernel>, cursor: &str| {
+            flush_test_activity(state);
+            history
+                .read_changes(
+                    &state.activity,
+                    state.api_epoch(),
+                    &access(&reader, false),
+                    cursor,
+                    None,
+                )
+                .unwrap()
+                .result
+        };
+        let unchanged = |delta: Value, cursor: &str| {
+            assert_eq!(delta["changes_cursor"], cursor);
+            assert_eq!(delta["upserts"], json!([]));
+            assert_eq!(delta["deleted"], json!([]));
+        };
+        let pending = |trial: Value| {
+            assert_eq!(trial["pending"]["effective"], false);
+            json!({"op": "confirm", "pending_revision": trial["pending"]["revision"].as_str().unwrap()})
+        };
+
+        let mut edit = json!({
+            "op": "validate", "target": target, "expected_revision": state.rules_revision(),
+            "expected_incarnation": incarnation, "rule": {"mode": "block", "sites": []}
+        });
+        assert_eq!(
+            call(&mut state, edit.clone()).unwrap(),
+            json!({"can_activate": false, "reason": "first_packet_unverified"})
+        );
+        edit["op"] = json!("apply");
+        assert_eq!(
+            call(&mut state, edit.clone()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        edit["rule"]["mode"] = json!("allow");
+        let confirm = pending(call(&mut state, edit).unwrap());
+        unchanged(delta(&mut history, &state, cursor), cursor);
+        assert_eq!(call(&mut state, export.clone()).unwrap(), empty);
+        call(&mut state, confirm).unwrap();
+
+        let added = delta(&mut history, &state, cursor);
+        let row = &added["upserts"][0];
+        let event_id = row["id"].as_str().unwrap();
+        let change = |row: &Value, count| {
+            json!({
+                "id": event_id, "kind": "change", "change": "rules", "count": count,
+                "first": row["first"].as_u64().unwrap(), "last": row["last"].as_u64().unwrap(),
+            })
+        };
+        assert_eq!(added["upserts"], json!([change(row, 1)]));
+        assert_eq!(added["deleted"], json!([]));
+        let full = history
+            .read(
+                &state.activity,
+                state.api_epoch(),
+                access(&admin, true),
+                None,
+                None,
+            )
+            .unwrap()
+            .result;
+        assert_eq!(full["entries"], added["upserts"]);
+        let mut saved: v2::Backup = serde_json::from_value(empty.clone()).unwrap();
+        saved.containers.push(v2::ContainerRule {
+            id: id.clone(),
+            rule: v2::Rule {
+                mode: palladium_firewall::rules::Mode::Allow,
+                sites: vec![],
+            },
+        });
+        let saved = serde_json::to_value(saved).unwrap();
+        assert_eq!(call(&mut state, export.clone()).unwrap(), saved);
+
+        let cursor = added["changes_cursor"].as_str().unwrap();
+        let remove = |state: &State<Kernel>, incarnation: Option<String>| {
+            json!({
+                "op": "remove", "target": target, "expected_revision": state.rules_revision(),
+                "expected_incarnation": incarnation,
+            })
+        };
+        let removal = remove(&state, incarnation);
+        let confirm = pending(call(&mut state, removal).unwrap());
+        let fresh = state
+            .inventory
+            .seed_container("replacement", &id)
+            .incarnation;
+        assert_eq!(
+            call(&mut state, confirm).unwrap_err().code,
+            ErrorCode::ConfirmationExpired
+        );
+        unchanged(delta(&mut history, &state, cursor), cursor);
+        assert_eq!(call(&mut state, export.clone()).unwrap(), saved);
+
+        let removal = remove(&state, fresh);
+        let confirm = pending(call(&mut state, removal).unwrap());
+        call(&mut state, confirm).unwrap();
+        let folded = delta(&mut history, &state, cursor);
+        assert_ne!(folded["changes_cursor"], cursor);
+        assert_eq!(folded["upserts"], json!([change(&folded["upserts"][0], 2)]));
+        assert_eq!(folded["deleted"], json!([]));
+        assert_eq!(call(&mut state, export).unwrap(), empty);
+        remove_directory(state, directory);
+    }
+
+    #[test]
     fn a_replaced_inventory_session_rolls_back_pending_container_intent() {
         let directory = directory("versioned-container-expiry");
         let mut state = open(&directory);
