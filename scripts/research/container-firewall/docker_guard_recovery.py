@@ -30,9 +30,9 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def run(*args, refused=False):
+def run(*args, refused=False, timeout=180):
     result = subprocess.run(
-        args, env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180
+        args, env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout
     )
     check(result.returncode == int(refused), f"Unexpected {Path(args[0]).name} result")
     return result.stdout.strip()
