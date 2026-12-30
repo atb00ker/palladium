@@ -156,6 +156,8 @@ pub(crate) struct Prepared {
     pub(crate) bundle: String,
     pub(crate) config: [u8; 32],
     pub(crate) process: [u64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) executable: Option<Identity>,
     pub(crate) netns: Identity,
     pub(crate) mountns: Identity,
     pub(crate) userns: Identity,
@@ -167,6 +169,7 @@ impl Prepared {
             bundle,
             config,
             process,
+            executable,
             netns,
             mountns,
             userns,
@@ -175,6 +178,7 @@ impl Prepared {
             (bundle == &current.bundle, "OCI bundle"),
             (config == &current.config, "OCI configuration"),
             (process == &current.process, "init process"),
+            (executable == &current.executable, "init executable"),
             (netns == &current.netns, "init network namespace"),
             (mountns == &current.mountns, "wrapper mount namespace"),
             (userns == &current.userns, "wrapper user namespace"),
@@ -378,9 +382,24 @@ mod tests {
             bundle: "/bundle".into(),
             config: [1; 32],
             process: [1; 3],
+            executable: Some([1; 2]),
             netns: [1; 2],
             mountns: [1; 2],
             userns: [1; 2],
+        }
+    }
+
+    #[test]
+    fn requires_same_executable() {
+        for executable in [None, Some([2; 2])] {
+            let current = Prepared {
+                executable,
+                ..prepared()
+            };
+            assert!(matches!(
+                prepared().verify(&current),
+                Err(Error::Placement("init executable"))
+            ));
         }
     }
 
