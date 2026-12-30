@@ -27,8 +27,10 @@ func TestVersion2AndroidRouteVectors(t *testing.T) {
 			UID                       int32
 			Medium                    Medium
 			UDP                       bool
+			Exit                      bool
 			NameOnFlow                string `json:"name_on_flow"`
 			NoVPNDial                 bool   `json:"no_vpn_dial"`
+			NoExitDial                bool   `json:"no_exit_dial"`
 		}
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
@@ -44,12 +46,16 @@ func TestVersion2AndroidRouteVectors(t *testing.T) {
 			}
 			direct := errors.New("direct")
 			vpn := errors.New("vpn_dial")
+			exit := errors.New("exit_dial")
 			options := Options{
 				DestinationPolicyV2: true,
 				DialContext:         func(context.Context, string, string) (net.Conn, error) { return nil, direct },
 			}
 			if !tc.NoVPNDial {
 				options.TailnetDialContext = func(context.Context, string, string) (net.Conn, error) { return nil, vpn }
+			}
+			if !tc.NoExitDial {
+				options.ExitDialContext = func(context.Context, string, string) (net.Conn, error) { return nil, exit }
 			}
 			fw, err := New(t.TempDir(), host, options)
 			if err != nil {
@@ -59,7 +65,7 @@ func TestVersion2AndroidRouteVectors(t *testing.T) {
 			if err := fw.SetRules(vectors.Rules); err != nil {
 				t.Fatal(err)
 			}
-			fw.SetRoutes(Routes{Connected: true, Tailscale: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}})
+			fw.SetRoutes(Routes{Connected: true, Exit: tc.Exit, Tailscale: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/16")}})
 			destination := netip.MustParseAddrPort(tc.Destination)
 			p := packet{proto: protoTCP, src: phoneAddr, dst: destination.Addr(), sport: 40_000, dport: destination.Port(), tcpFlags: 0x02}
 			if tc.UDP {

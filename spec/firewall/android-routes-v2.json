@@ -148,6 +148,45 @@
       "expect": "drop"
     },
     {
+      "name": "listed address uses the raw exit route",
+      "uid": 10001,
+      "destination": "198.51.100.8:443",
+      "exit": true,
+      "expect": "vpn"
+    },
+    {
+      "name": "visible name is held for the exit dialer",
+      "uid": 10001,
+      "destination": "[2001:db8::9]:443",
+      "exit": true,
+      "name_on_flow": "sub.peer.example",
+      "expect": "exit_dial"
+    },
+    {
+      "name": "denied name never enters the exit route",
+      "uid": 10002,
+      "destination": "198.51.100.9:443",
+      "exit": true,
+      "name_on_flow": "peer.example",
+      "expect": "drop"
+    },
+    {
+      "name": "unknown name outside allowlist is denied on exit",
+      "uid": 10001,
+      "destination": "198.51.100.9:443",
+      "exit": true,
+      "expect": "drop"
+    },
+    {
+      "name": "allowed name cannot fall back when exit dialer is missing",
+      "uid": 10001,
+      "destination": "198.51.100.9:443",
+      "exit": true,
+      "name_on_flow": "peer.example",
+      "no_exit_dial": true,
+      "expect": "drop"
+    },
+    {
       "name": "listed LAN denied on mobile",
       "uid": 10001,
       "destination": "10.0.0.8:443",
