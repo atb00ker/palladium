@@ -143,7 +143,24 @@ impl Guard {
     // A failed setup may leave partial pins. Never overwrite or adopt those
     // resources, and never detach in a failure path.
     pub fn install(&self) -> Result<(), Error> {
+        self.install_on(None)
+    }
+
+    /// Require the same parent pinned before persisting an inhibited assignment.
+    /// The caller cannot select its location or override any install check.
+    pub fn install_pinned(&self, parent: &fs::File) -> Result<(), Error> {
+        self.install_on(Some(parent))
+    }
+
+    fn install_on(&self, parent: Option<&fs::File>) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
         let group = Group::open(&self.binding)?;
+        if let Some(parent) = parent {
+            let pinned = parent.metadata()?;
+            if pinned.ino() != group.inode || pinned.dev() != group.file.metadata()?.dev() {
+                return Err(Error::Mismatch);
+            }
+        }
         group.require_empty()?;
         kernel::require_unclaimed(&group.file)?;
         let pins = self.pins(group.inode);

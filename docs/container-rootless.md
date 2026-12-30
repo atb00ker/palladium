@@ -139,42 +139,64 @@ upgrade still need acceptance coverage before distribution or default
 activation. A host supervisor must own configuration, recovery and admission
 for every managed runtime.
 
-## Proposed Host Enrollment With Starts Inhibited
+## Experimental Docker Enrollment With Starts Inhibited
 
-This contract is **not implemented**. It applies only to a dedicated
-rootless runtime that an administrator explicitly places under host
-supervision. The manual broker commands above remain separate. Successful
-enrollment would leave one stopped container with a verified guard on its
-empty parent. It would issue no create or start permit and make no claim
-of active policy through the local API.
+An administrator can install a guard on one empty parent for a never-started
+rootless Docker container. This opt-in command issues no permit, starts no
+service and reports no active coverage to the local API. Podman enrollment,
+managed launches and automatic recovery remain unsupported. The manual
+broker above remains separate.
 
-The administrator and delegated owner must both be trusted. A separate
-root service would own the managed wrapper configuration and serialize
-enrollment, guard installation and recovery. The managed runtime must
-refuse starts from boot, even when the service or its state is missing.
-It must never fall back to manual admission. Reject enrollment if another launch
-path, automatic restart, exec or socket transfer remains possible. Keep
-the image, workload command and existing firewall and inventory service
-privileges unchanged.
+Use a fresh dedicated owner and keep all runtime operations quiescent.
+The administrator and delegated owner must both be trusted. Exclude alternate
+start paths, automatic restarts, exec and descriptor transfer. The controller
+observes the selected owner runtime at specific points. It cannot stop
+independent clients from making requests or guarantee continuity afterwards.
 
-1. **Verify the stopped subject.** Lock the owner, then the assignment.
-   Require no outstanding permits or in-flight runtime operations.
-   Match the trusted account and home, engine, inventory instance, exact
-   socket, target and full container ID. Pin the live processes and check
-   their owners and executables. For Docker, verify the selected daemon and
-   RootlessKit. For Podman, verify the listener and owner namespace. A
-   socket path or display name alone cannot identify the runtime.
-2. **Persist the restart barrier.** Before installing a guard, exclusively
-   create a versioned record in root-only persistent storage. Bind the
-   verified subject and runtime configuration, fresh nonce and dedicated
-   parent, approved address or CIDR rule and nonzero policy generation.
-   Sync the record and its directory. An incomplete or unknown record
-   blocks enrollment. Never reconstruct approval from `/run` or old permits.
-3. **Check the guard while starts remain inhibited.** Acquire the guard
-   lock last. Verify the empty parent, install the guard and read back its
-   attachment and frozen policy. Recheck the assignment and stopped runtime
-   binding. A successful check leaves the barrier in place.
+The stopped runtime measurements used Debian 13 Docker package
+`26.1.5+dfsg1-9+deb13u1+b1`. The command checks the following profile.
 
+- Install separate root-owned, single-link, mode `0755` copies of the same
+  executable at `/usr/lib/palladium/palladium-rootless` and
+  `/usr/lib/palladium/palladium-rootless-managed`. The managed copy refuses
+  OCI create and start before broker contact, even without enrollment state.
+  Use the matching `/usr/bin/palladium-inventory`.
+- Use a local account with home `/home/<user>`, the user systemd unit
+  `palladium-managed-docker.service`, systemd cgroups v2, the Docker store
+  `.local/share/docker` under that home and the managed executable as the
+  direct runtime alias `palladium-managed`. Under `/run/user/<uid>`, use
+  `docker.sock`, `docker.pid` and `palladium-managed-kit/child_pid`.
+- Use a fresh parent as above. The only Docker container must be in
+  `created` state with zero PID, the managed alias, one dedicated named
+  local bridge, no mounts, published ports or health check, and the
+  isolation settings above. Bind it by full ID in this owner's sole
+  inventory instance, without Compose. Keep
+  `/etc/palladium/firewall-inventory.json` root-owned and mode `0600`.
+- Prepare the existing guard and runtime directories without starting a
+  broker or staging a manual assignment. Create root-only mode `0700`
+  directories `/etc/palladium/rootless-managed` and
+  `/var/lib/palladium/rootless`. Put a root-owned mode `0600` file
+  `<uid>.json` in the former. It contains `version` set to `1`, the inventory
+  `instance`, `image_id` as 64 lowercase hex digits, the bridge name in
+  `network` and the assignment object above in `plan`. Use the confirmed
+  address or CIDR policy and its nonzero generation. Provisioning this
+  file reserves the owner against manual broker and assignment operations.
+
+Run `/usr/lib/palladium/palladium-rootless enroll-inhibited <uid> <full-id> <instance>`
+as host root. The command locks the owner and plan. It pins dockerd,
+RootlessKit, the socket and parent, then checks the inventory and runtime
+over peer-verified read requests. It syncs the versioned restart barrier
+`/var/lib/palladium/rootless/<uid>.inhibited` before installing the guard.
+It repeats the stopped checks and verifies the empty guarded parent.
+Success leaves the barrier in place. A partial write, an existing record
+or uncertainty blocks further enrollment. Preserve all records and pins
+for inspection. No command clears or adopts a prior barrier.
+
+### Additional Host Supervision Requirements
+
+A future service must serialize admission, recovery and guard retirement.
+It must verify the live identities above and require equivalent evidence
+for Podman, including the selected listener and owner namespace.
 The firewall daemon owns trial rollback. A private inventory pause must
 invalidate the old binding and roll back any affected trial before the
 daemon acknowledges it. Advancing the watcher generation and taking a

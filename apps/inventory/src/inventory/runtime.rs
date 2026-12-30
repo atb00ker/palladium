@@ -10,6 +10,7 @@ use crate::inventory::endpoint::Endpoint;
 use crate::inventory::verify::RunningBinding;
 use crate::inventory::{Observation, Scope, digest};
 
+pub(super) mod inhibited_docker;
 pub(super) mod podman_stopped;
 
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(12);
@@ -186,7 +187,6 @@ impl Inspection {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn decode(bytes: &[u8], expected: &str) -> io::Result<Observation> {
     let inspect: Inspection = serde_json::from_slice(bytes)?;
     inspect.observation(expected)

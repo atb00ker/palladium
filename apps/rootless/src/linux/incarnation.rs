@@ -42,6 +42,35 @@ fn lock_path(uid: u32) -> String {
     format!("{ROOT}/{uid}.lock")
 }
 
+pub(super) fn reserve_owner(uid: u32) -> Result<File, Error> {
+    let lock = lock_file(&lock_path(uid), true)?;
+    lock.try_lock().map_err(|_| Error::Approval)?;
+    check_reserved(uid, &lock)?;
+    Ok(lock)
+}
+
+pub(super) fn check_reserved(uid: u32, lock: &File) -> Result<(), Error> {
+    require_identity(
+        &lock_file(&lock_path(uid), false)?,
+        identity(&lock.metadata()?),
+    )?;
+    if lock.metadata()?.len() != 0
+        || !matches!(fs::symlink_metadata(protocol::path(uid)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(Error::Approval);
+    }
+    let prefix = format!("{uid}-");
+    let pending = format!("{uid}.");
+    for entry in fs::read_dir(Assignment::directory()?)? {
+        let name = entry?.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(prefix.as_bytes()) || bytes.starts_with(pending.as_bytes()) {
+            return Err(Error::Approval);
+        }
+    }
+    Ok(())
+}
+
 fn lock_file(path: &str, create: bool) -> Result<File, Error> {
     let file = if create {
         File::from(openat2(
@@ -155,6 +184,7 @@ impl Broker {
         allow_reclaim: bool,
     ) -> Result<Self, Error> {
         lock.try_lock().map_err(|_| Error::Approval)?;
+        crate::linux::managed::require_manual_owner(uid)?;
         // A different broker could have won the lock after create_new.
         if !allow_reclaim && lock.metadata()?.len() != 0 {
             return Err(Error::Approval);
