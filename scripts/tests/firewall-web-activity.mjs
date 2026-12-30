@@ -105,9 +105,24 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     element("rule-mode").value = "allow";
     element("rule-sites").value = "";
   };
+  const downloads = [];
+  const urls = new Map();
+  const timers = new Map();
+  let urlCount = 0;
+  let timerCount = 0;
   const document = Object.assign(new Element(), {
+    body: new Element(),
     getElementById: element,
-    createElement: () => new Element(),
+    createElement: (tag) => {
+      const child = new Element();
+      if (tag === "a") {
+        child.click = () =>
+          downloads.push({ filename: child.download, blob: urls.get(child.href) });
+        child.remove = () =>
+          document.body.children.splice(document.body.children.indexOf(child), 1);
+      }
+      return child;
+    },
   });
   const window = new Element();
   const requests = [];
@@ -131,8 +146,24 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     window,
     fetch,
     AbortController,
+    Blob,
     BroadcastChannel,
     TextEncoder,
+    TextDecoder,
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:fixture/${++urlCount}`;
+        urls.set(url, blob);
+        return url;
+      },
+      revokeObjectURL: (url) => urls.delete(url),
+    },
+    clearTimeout: (id) => timers.delete(id),
+    setTimeout: (callback, milliseconds) => {
+      const id = ++timerCount;
+      timers.set(id, { callback, milliseconds });
+      return id;
+    },
     setInterval: (callback) => {
       tick = callback;
     },
@@ -146,6 +177,9 @@ function web({ capabilities = reader, role = "reader", api, auth, status, Broadc
     document,
     window,
     requests,
+    downloads,
+    urls,
+    timers,
     open,
     tick,
     rows: () => element("activity-entries").text,
@@ -164,6 +198,544 @@ const rulesStatus = {
   on: true,
   enforcing: true,
 };
+
+const importAccess = {
+  permissions: [...rulesAccess.permissions, "destinations.read", "policy.manage"],
+  operations: [
+    ...rulesAccess.operations,
+    "export",
+    "validate_replace",
+    "replace",
+    "confirm",
+    "rollback",
+  ],
+};
+const currentApps = [
+  { app: "browser", mode: "allow", skip_exit: true },
+  { app: "removed.browser", mode: "block" },
+];
+const replacementBackup = {
+  version: 2,
+  policy: {
+    version: 2,
+    apps: [
+      { app: "browser", mode: "allow" },
+      { app: "new.browser", mode: "allow" },
+    ],
+  },
+  containers: [],
+};
+const approvedImport = {
+  can_activate: true,
+  previous_policy_version: 1,
+  policy_version: 2,
+  destination_scope: "private_and_public",
+  application_changes: [],
+};
+
+async function importBrowser({
+  state = {},
+  capabilities = importAccess,
+  role = "administrator",
+  api = (path) => assert.fail(path),
+} = {}) {
+  const ui = web({
+    capabilities,
+    role,
+    status: () => state.status ?? rulesStatus,
+    api: (path, body) => {
+      if (path === "firewall/rules")
+        return {
+          ...(state.status ?? rulesStatus),
+          rules: currentApps
+            .map((app) => ({
+              target: { kind: "application", id: app.app },
+              saved_mode: app.mode,
+              sites: app.sites ?? [],
+              pending: false,
+            }))
+            .concat(state.extraRules ?? []),
+        };
+      if (path === "firewall/export")
+        return state.backup ?? { version: 2, policy: { apps: currentApps }, containers: [] };
+      return api(path, body);
+    },
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  const select = (file) => {
+    ui.element("rules-import-file").files = [file];
+    ui.element("rules-import-file").value = "selected.json";
+    ui.element("rules-import-file").emit("change");
+    ui.element("rules-import-form").emit("submit");
+  };
+  return {
+    ...ui,
+    select,
+    posts: () => ui.requests.filter((item) => item.options.method === "POST"),
+  };
+}
+
+test("previews an application-only replacement, then tries the exact backup and can roll it back", async () => {
+  const state = {};
+  const receipt = { revision: "pending:import", deadline: "2032-01-02T03:04:05Z", effective: true };
+  const ui = await importBrowser({
+    state,
+    api(path) {
+      if (path === "firewall/validate-replace") return approvedImport;
+      if (path === "firewall/replace") {
+        state.status = {
+          ...rulesStatus,
+          status_revision: "status:import",
+          policy_version: 2,
+          pending: { ...receipt, confirmable: true },
+        };
+        return { ...state.status, pending: receipt };
+      }
+      assert.equal(path, "firewall/rollback");
+      state.status = {
+        ...rulesStatus,
+        rules_revision: "rules:rollback",
+        status_revision: "status:rollback",
+      };
+      return state.status;
+    },
+  });
+  ui.element("import-rules").emit("click");
+  ui.select(new Blob([JSON.stringify(replacementBackup)]));
+  await setImmediate();
+  assert.deepEqual(
+    ui.posts().map(({ path }) => path),
+    ["firewall/validate-replace"]
+  );
+  assert.match(
+    ui.element("rules-import-summary").text,
+    /Added: 1 \(new.browser\).*Changed: 1 \(browser\).*Removed: 1 \(removed.browser\).*Policy version 1 → 2.*Private and public/
+  );
+  assert.equal(ui.element("rules-import-file").value, "");
+  ui.element("try-import").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("rules-deadline").dateTime, receipt.deadline);
+  ui.element("rollback-rule").emit("click");
+  await setImmediate();
+  const fields = { expected_revision: "rules:1", backup: replacementBackup };
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [
+      { op: "validate_replace", ...fields },
+      { op: "replace", ...fields },
+      { op: "rollback", pending_revision: receipt.revision },
+    ]
+  );
+  assert.ok(ui.posts().every(({ options }) => options.headers["X-Palladium-CSRF"] === "test-csrf"));
+  assert.equal(ui.element("rule-notice").textContent, "Application rules import rolled back.");
+});
+
+test("refuses malformed, foreign, protected or oversized import documents before any preview", async () => {
+  const nearLimit = {
+    version: 2,
+    policy: { apps: [{ app: "browser", mode: "limit", sites: [] }] },
+    containers: [],
+  };
+  const sites = nearLimit.policy.apps[0].sites;
+  const label = "a".repeat(63);
+  sites.push(...Array(4095).fill(`${label}.${label}.${label}.${"a".repeat(61)}`));
+  // The selected JSON is smaller than the limit, but the revision and session envelope would not fit.
+  const remaining = (1 << 20) - JSON.stringify(nearLimit).length - 4;
+  sites.push(`${label}.${label}.${"a".repeat(remaining - 128)}`);
+  const large = new Blob([JSON.stringify(nearLimit)]);
+  assert.equal(large.size, (1 << 20) - 1);
+  const malformed = [
+    new Blob(["{"]),
+    new Blob([new Uint8Array([0xff])]),
+    new Blob([JSON.stringify({ ...replacementBackup, activity: [] })]),
+    new Blob([
+      JSON.stringify({
+        ...replacementBackup,
+        containers: [{ id: "a".repeat(64), rule: { mode: "allow" } }],
+      }),
+    ]),
+    new Blob([
+      JSON.stringify({ ...replacementBackup, policy: { ...replacementBackup.policy, version: 4 } }),
+    ]),
+    new Blob([
+      JSON.stringify({
+        ...replacementBackup,
+        policy: { apps: [{ app: "browser", mode: "allow", owner_uid: 1234 }] },
+      }),
+    ]),
+    new Blob([
+      JSON.stringify({
+        ...replacementBackup,
+        policy: { apps: [{ app: "browser", mode: "limit", sites: ["example.test\n"] }] },
+      }),
+    ]),
+    new Blob([" ".repeat(1 << 20)]),
+    large,
+  ];
+  for (const file of malformed) {
+    const ui = await importBrowser();
+    ui.element("import-rules").emit("click");
+    ui.select(file);
+    await setImmediate();
+    assert.equal(ui.posts().length, 0);
+    assert.equal(ui.requests.filter(({ path }) => path === "firewall/export").length, 0);
+    assert.match(
+      ui.element("rules-import-message").textContent,
+      /valid versioned application rules backup/
+    );
+  }
+});
+
+test("rejects duplicate decoded keys at every backup depth before export or preview", async () => {
+  const documents = [
+    String.raw`{"version":1,"\u0076ersion":2,"policy":{"apps":[]},"containers":[]}`,
+    `{"version":2,"policy":{"apps":[null],"apps":[]},"containers":[]}`,
+    `{"version":2,"policy":{"apps":[{"app":"browser","mode":"limit","mode":"allow"}]},"containers":[]}`,
+    String.raw`{"version":2,"policy":{"apps":[{"app":"browser","mode":"block","networks":{"wifi":false,"\u0077ifi" : true,"mobile":true}}]},"containers":[]}`,
+  ];
+  for (const document of documents) {
+    const ui = await importBrowser();
+    ui.element("import-rules").emit("click");
+    ui.select(new Blob([document]));
+    await setImmediate();
+    assert.equal(ui.posts().length, 0, document);
+    assert.equal(ui.requests.filter(({ path }) => path === "firewall/export").length, 0, document);
+    assert.match(
+      ui.element("rules-import-message").textContent,
+      /valid versioned application rules backup/
+    );
+  }
+});
+
+test("requires both a complete saved projection and a container-free confirmed export", async () => {
+  const container = { id: "a".repeat(64), rule: { mode: "allow", sites: [] } };
+  for (const setup of [
+    { capabilities: exportAccess, role: "reader" },
+    {
+      state: {
+        extraRules: [{ target: { kind: "container", id: container.id }, saved_mode: "allow" }],
+      },
+    },
+    {
+      state: {
+        extraRules: [{ target: { kind: "application", id: "missing.sites" }, saved_mode: "allow" }],
+      },
+    },
+  ]) {
+    const ui = await importBrowser(setup);
+    assert.equal(ui.element("import-rules").hidden, true);
+  }
+  const ui = await importBrowser({
+    state: { backup: { version: 2, policy: { apps: currentApps }, containers: [container] } },
+  });
+  ui.element("import-rules").emit("click");
+  ui.select(new Blob([JSON.stringify(replacementBackup)]));
+  await setImmediate();
+  assert.equal(ui.posts().length, 0);
+  assert.match(
+    ui.element("rule-notice").textContent,
+    /Could not verify the saved application rules/
+  );
+});
+
+test("discards stale, unverified, canceled and hidden import previews", async () => {
+  for (const ending of [
+    "stale",
+    "late-stale",
+    "unverified",
+    "canceled",
+    "cancel-loading",
+    "hidden",
+  ]) {
+    const state = {};
+    let finish;
+    const ui = await importBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/replace" && ending === "late-stale") {
+          state.status = {
+            ...rulesStatus,
+            rules_revision: "rules:other",
+            status_revision: "status:other",
+          };
+          return { http: 409, error: { code: "stale_revision" } };
+        }
+        assert.equal(path, "firewall/validate-replace");
+        if (ending === "hidden" || ending === "cancel-loading")
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        return ending === "unverified"
+          ? { ...approvedImport, destination_scope: "legacy_public_only" }
+          : approvedImport;
+      },
+    });
+    ui.element("import-rules").emit("click");
+    ui.select(new Blob([JSON.stringify(replacementBackup)]));
+    await setImmediate();
+    if (ending === "stale") state.status = { ...rulesStatus, rules_revision: "rules:other" };
+    if (ending === "canceled" || ending === "cancel-loading")
+      ui.element("cancel-import").emit("click");
+    if (ending === "hidden") {
+      ui.document.hidden = true;
+      ui.document.emit("visibilitychange");
+    }
+    if (ending === "hidden" || ending === "cancel-loading") {
+      assert.equal(ui.posts()[0].options.signal.aborted, true);
+      finish(approvedImport);
+      await setImmediate();
+    }
+    ui.element("try-import").emit("click");
+    await setImmediate();
+    ui.tick();
+    await setImmediate();
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body.op),
+      ending === "late-stale" ? ["validate_replace", "replace"] : ["validate_replace"]
+    );
+    assert.equal(ui.element("try-import").disabled, true);
+    assert.equal(ui.element("rules-import-summary").text, "");
+    if (ending !== "unverified") assert.equal(ui.element("rules-import").open, false);
+  }
+});
+
+const exportAccess = {
+  permissions: [...rulesAccess.permissions, "destinations.read"],
+  operations: [...rulesAccess.operations, "export"],
+};
+const exportApp = {
+  app: "/usr/bin/browser",
+  mode: "except",
+  sites: ["example.test", "192.0.2.0/24"],
+  networks: { wifi: true, mobile: true },
+  skip_exit: true,
+};
+
+async function exportBrowser({ api, capabilities = exportAccess, auth }) {
+  const ui = web({
+    capabilities,
+    auth,
+    role: "administrator",
+    status: () => rulesStatus,
+    api: (path) => (path === "firewall/rules" ? { ...rulesStatus, rules: [] } : api(path)),
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  return ui;
+}
+
+test("only an explicitly authorized export creates one scoped versioned download", async () => {
+  const id = "a".repeat(64);
+  const containerRule = { id, rule: { mode: "allow", sites: [] } };
+  const ui = await exportBrowser({
+    api(path) {
+      assert.equal(path, "firewall/export");
+      return {
+        version: 2,
+        activity: ["private-history"],
+        policy: {
+          version: 2,
+          on: false,
+          settings: "private-settings",
+          apps: [
+            {
+              ...exportApp,
+              owner_uid: 1234,
+              networks: { ...exportApp.networks, location: "private-location" },
+            },
+          ],
+        },
+        containers: [
+          {
+            ...containerRule,
+            runtime: "podman",
+            incarnation: "private-incarnation",
+            rule: { ...containerRule.rule, container_id: "raw-runtime-id" },
+          },
+        ],
+        grant_generation: "private-grant",
+      };
+    },
+  });
+  assert.equal(ui.element("export-rules").hidden, false);
+  assert.equal(ui.downloads.length, 0);
+  assert.equal(ui.requests.filter(({ path }) => path === "firewall/export").length, 0);
+  ui.element("export-rules").emit("click");
+  ui.element("export-rules").emit("click");
+  await setImmediate();
+  const [download] = ui.downloads;
+  assert.equal(ui.downloads.length, 1);
+  assert.equal(download.filename, "palladium-rules.json");
+  assert.equal(download.blob.type, "application/json");
+  assert.deepEqual(JSON.parse(await download.blob.text()), {
+    version: 2,
+    policy: { version: 2, apps: [exportApp] },
+    containers: [containerRule],
+  });
+  assert.deepEqual(
+    ui.requests.slice(-2).map(({ path }) => path),
+    ["firewall/export", "auth/session"]
+  );
+  assert.equal(ui.requests.at(-2).options.method, undefined);
+  assert.equal(ui.requests.at(-2).options.cache, "no-store");
+  const [cleanup] = ui.timers.values();
+  assert.equal(cleanup.milliseconds, 1000);
+  assert.equal(ui.urls.size, 1);
+  cleanup.callback();
+  assert.equal(ui.urls.size, 0);
+});
+
+test("a large compact rules download fits the exact preview and replacement requests", async () => {
+  const backup = {
+    version: 2,
+    policy: {
+      version: 2,
+      apps: [
+        {
+          app: '/usr/bin/browser "text": {x}',
+          mode: "limit",
+          sites: Array.from({ length: 50_000 }, (_, i) => `d${i.toString(36)}.test`),
+        },
+        { app: "second.browser", mode: "allow" },
+      ],
+    },
+    containers: [],
+  };
+  const limit = 1 << 20;
+  const fields = { expected_revision: "rules:1", backup };
+  const envelope = { version: 2, session: "0".repeat(36), op: "validate_replace", ...fields };
+  assert.ok(new Blob([JSON.stringify(backup, null, 2)]).size > limit);
+  assert.ok(new Blob([JSON.stringify(envelope)]).size < limit);
+  const source = await exportBrowser({ api: () => backup });
+  source.element("export-rules").emit("click");
+  await setImmediate();
+  assert.equal(source.downloads.length, 1);
+  const { blob } = source.downloads[0];
+  assert.ok(blob.size < limit);
+  assert.equal(await blob.text(), JSON.stringify(backup));
+
+  const ui = await importBrowser({
+    api(path) {
+      if (path === "firewall/validate-replace") return approvedImport;
+      assert.equal(path, "firewall/replace");
+      return {
+        ...rulesStatus,
+        status_revision: "status:import",
+        policy_version: 2,
+        pending: trial,
+      };
+    },
+  });
+  ui.element("import-rules").emit("click");
+  ui.select(blob);
+  await setImmediate();
+  assert.equal(ui.element("try-import").disabled, false);
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [{ op: "validate_replace", ...fields }]
+  );
+  ui.element("try-import").emit("click");
+  await setImmediate();
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [
+      { op: "validate_replace", ...fields },
+      { op: "replace", ...fields },
+    ]
+  );
+});
+
+test("leaves long CIDR spellings intact in the download and exact import preview", async () => {
+  const sites = [`192.0.2.0/${"0".repeat(300)}24`, "Example.Test."];
+  const backup = {
+    version: 2,
+    policy: { version: 2, apps: [{ app: "browser", mode: "limit", sites }] },
+    containers: [],
+  };
+  const source = await exportBrowser({ api: () => backup });
+  source.element("export-rules").emit("click");
+  await setImmediate();
+  assert.equal(source.downloads.length, 1);
+  const { blob } = source.downloads[0];
+  assert.deepEqual(JSON.parse(await blob.text()), backup);
+
+  const ui = await importBrowser({
+    api(path) {
+      assert.equal(path, "firewall/validate-replace");
+      return approvedImport;
+    },
+  });
+  ui.element("import-rules").emit("click");
+  ui.select(blob);
+  await setImmediate();
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [{ op: "validate_replace", expected_revision: "rules:1", backup }]
+  );
+});
+
+test("rejects denied and malformed exports while preserving the legacy policy version", async () => {
+  for (const capabilities of [
+    { ...exportAccess, permissions: rulesAccess.permissions },
+    { ...exportAccess, operations: rulesAccess.operations },
+  ]) {
+    const ui = await exportBrowser({ capabilities, api: (path) => assert.fail(path) });
+    assert.equal(ui.element("export-rules").hidden, true);
+    ui.element("export-rules").emit("click");
+    assert.equal(ui.downloads.length, 0);
+  }
+  const legacy = {
+    version: 2,
+    policy: { apps: [{ app: "browser", mode: "allow" }] },
+    containers: [],
+  };
+  for (const [payload, allowed] of [
+    [{ http: 403, error: { code: "permission_denied" } }, false],
+    [{ ...legacy, policy: { ...legacy.policy, version: 3 } }, false],
+    [{ ...legacy, policy: { apps: [{ app: "browser", mode: ["allow"] }] } }, false],
+    [{ ...legacy, containers: [{ id: "raw-id", rule: { mode: "allow" } }] }, false],
+    [legacy, true],
+  ]) {
+    const ui = await exportBrowser({ api: () => payload });
+    ui.element("export-rules").emit("click");
+    await setImmediate();
+    assert.equal(ui.downloads.length, allowed ? 1 : 0);
+    if (allowed) assert.deepEqual(JSON.parse(await ui.downloads[0].blob.text()), legacy);
+  }
+});
+
+test("drops the export on session replacement or disconnect even when a late response arrives", async () => {
+  const backup = { version: 2, policy: { apps: [] }, containers: [] };
+  for (const ending of ["replaced", "offline", "hidden"]) {
+    let csrf = "test-csrf";
+    let finish;
+    const ui = await exportBrowser({
+      auth: () => ({ csrf, role: "administrator" }),
+      api: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    ui.element("export-rules").emit("click");
+    if (ending === "replaced") {
+      csrf = "replacement";
+    } else {
+      if (ending === "offline") ui.window.emit("offline");
+      else {
+        ui.document.hidden = true;
+        ui.document.emit("visibilitychange");
+      }
+      assert.equal(ui.requests.at(-1).options.signal.aborted, true);
+    }
+    finish(backup);
+    await setImmediate();
+    assert.equal(ui.downloads.length, 0);
+    assert.equal(ui.urls.size, 0);
+  }
+});
 const ruleAdmin = {
   permissions: [...rulesAccess.permissions, "policy.manage", "destinations.read"],
   operations: [...rulesAccess.operations, "validate", "apply", "remove", "confirm", "rollback"],

@@ -40,6 +40,9 @@
       </div>
       <ul id="rules-entries" aria-label="Application Rules"></ul>
       <button id="add-rule" type="button" hidden>Add Application Rule</button>
+      <button id="export-rules" type="button" hidden>Export Rules</button>
+      <button id="import-rules" type="button" hidden>Import Rules</button>
+      <p id="rules-export-message" role="status"></p>
     </details>
     <details id="activity" hidden>
       <summary>Activity</summary>
@@ -67,6 +70,21 @@
       </div>
       <p id="activity-action-message" role="status" aria-live="polite"></p>
     </details>
+    <dialog id="rules-import" aria-labelledby="rules-import-heading">
+      <h2 id="rules-import-heading">Import Application Rules</h2>
+      <p>Import replaces the saved application rules. Choose a versioned rules backup for review.</p>
+      <form id="rules-import-form">
+        <label for="rules-import-file">Rules Backup</label>
+        <input id="rules-import-file" type="file" accept=".json,application/json" required>
+        <p id="rules-import-message" role="status"></p>
+        <ul id="rules-import-summary" aria-label="Rule Changes"></ul>
+        <div class="toolbar">
+          <button id="cancel-import" type="button" autofocus>Cancel</button>
+          <button id="preview-import" type="submit">Preview Import</button>
+          <button id="try-import" type="button" disabled>Try Import</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="rule-editor" aria-labelledby="rule-editor-heading">
       <h2 id="rule-editor-heading">Edit Application Rule</h2>
       <p id="rule-target"></p>
