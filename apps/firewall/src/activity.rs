@@ -192,6 +192,7 @@ pub struct HistoricalEntry {
 pub struct HistorySnapshot {
     pub mark: HistoryMark,
     pub rows: Vec<HistoricalEntry>,
+    pub recovered: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -602,6 +603,7 @@ impl Worker {
                     deletions,
                 },
                 rows,
+                recovered: self.recovered,
             },
             cursor,
         })
@@ -1539,6 +1541,14 @@ mod tests {
             .list(ActivityFilter::default())
             .expect("fresh activity");
         assert!(view.recovered && view.entries.is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            let snapshot = activity
+                .journal_snapshot(ActivityFilter::default(), false)
+                .expect("recovered history");
+            assert!(snapshot.history.recovered);
+            assert!(snapshot.history.rows.is_empty());
+        }
         assert_eq!(fs::read(&rules).expect("rules"), b"rules");
         assert_eq!(
             fs::read(directory.path().join("activity.sqlite.damaged")).expect("damaged copy"),

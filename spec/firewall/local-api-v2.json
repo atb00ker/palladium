@@ -237,6 +237,7 @@
               "count": 2
             }
           ],
+          "recovered": false,
           "older_cursor": "older-2",
           "changes_cursor": "changes-14"
         }
@@ -490,6 +491,7 @@
               "count": 1
             }
           ],
+          "recovered": false,
           "older_cursor": null,
           "changes_cursor": "changes-14"
         }

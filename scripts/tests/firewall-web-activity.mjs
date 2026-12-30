@@ -2172,6 +2172,7 @@ test("filters, resets a lost cursor and retains manual refresh on older services
   ui.open();
   olderService.open();
   await setImmediate();
+  assert.equal(olderService.element("activity-recovery").hidden, true);
   ui.element("activity-kind").value = "blocked";
   ui.element("activity-search").value = "  match  ";
   ui.element("activity-filters").emit("submit");
@@ -2232,12 +2233,13 @@ test("recovers an expired snapshot and clears Activity when authorization is rev
       if (path === "firewall/activity-changes")
         return { http: 403, error: { code: "permission_denied" } };
       if (body.before) return { http: 409, error: { code: "cursor_reset" } };
-      return page([connection("current")], "page:24");
+      return { ...page([connection("current")], "page:24"), recovered: true };
     },
   });
   await setImmediate();
   ui.open();
   await setImmediate();
+  assert.equal(ui.element("activity-recovery").hidden, false);
   ui.element("activity-older").emit("click");
   await setImmediate();
   assert.equal(
@@ -2249,6 +2251,7 @@ test("recovers an expired snapshot and clears Activity when authorization is rev
   ui.element("activity-refresh").emit("click");
   await setImmediate();
   assert.equal(ui.rows(), "");
+  assert.equal(ui.element("activity-recovery").hidden, true);
   assert.equal(ui.element("activity").hidden, true);
   assert.equal(ui.element("sign-in").hidden, false);
 });
