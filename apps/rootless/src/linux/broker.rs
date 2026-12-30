@@ -130,7 +130,7 @@ fn handle(channel: &Channel, uid: u32, broker: Generation) -> Result<(), Error> 
 
 fn verify_guard(engine: Engine, guard: &Guard, prepared: &Prepared) -> Result<(), Error> {
     match engine {
-        Engine::Docker => guard.verify()?,
+        Engine::Docker => guard.verify_rootless_docker(prepared.process[2])?,
         Engine::Podman => guard.verify_rootless_podman(prepared.process[2])?,
     }
     Ok(())
@@ -208,4 +208,35 @@ fn start(
     peer.check()?;
     ticket.check(&assignment, broker)?;
     channel.send(&Reply::Go)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_barrier_requires_the_prepared_cgroup_inode() {
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "engine": "docker", "owner_uid": 1000, "home": "/home/fixture",
+            "target": {"kind": "container", "id": "a".repeat(64)},
+            "container_id": "b".repeat(64), "nonce": vec![3; 16], "generation": 1,
+            "rule": {"mode": "block", "sites": []},
+        }))
+        .unwrap();
+        let prepared = Prepared {
+            bundle: "/bundle".into(),
+            config: [1; 32],
+            process: [123, 456, 0],
+            executable: Some([1; 2]),
+            netns: [1; 2],
+            mountns: [1; 2],
+            userns: [1; 2],
+        };
+        assert!(matches!(
+            verify_guard(plan.engine, &plan.guard().unwrap(), &prepared),
+            Err(Error::Guard(
+                palladium_firewall_guard::Error::InvalidIdentity
+            ))
+        ));
+    }
 }
