@@ -94,6 +94,26 @@ checks that the package restarts the running service, checks the confirmed
 rules after the restart and verifies that helper
 removal leaves the unrelated nftables table in place.
 
+### Verify Restart With a Pending Trial
+
+In a fresh no-NIC Debian or Fedora QEMU guest with the helper dependencies,
+run the restart fixture using one official helper package and its SHA-256
+from the artifact manifest. Keep SELinux enforcing on Fedora.
+
+```sh
+sudo python3 scripts/tests/firewall-headless-restart.py --disposable-guest --sha256 CHECKSUM HELPER.deb
+sudo python3 scripts/tests/firewall-headless-restart.py --disposable-guest --sha256 CHECKSUM HELPER.rpm
+```
+
+The fixture starts the packaged firewall with Web access off, saves an
+application rule through the versioned CLI and stages a change from policy
+version 1 to 2. It restarts the daemon while the trial is still effective and
+before the original deadline. A successful run verifies the confirmed rules
+and good copy, the restored kernel rule and network scope, a new daemon
+invocation and API epoch, and rejection of the old confirmation. The daemon
+reloads the last confirmed policy because trial sessions end at restart.
+Discard the guest after the check.
+
 ## HTTPS and a Base Path
 
 For an explicit HTTPS listener, install a certificate chain and its private
