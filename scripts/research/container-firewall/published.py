@@ -16,7 +16,11 @@ PROXY6 = "fdff:26::1"
 SO_COOKIE = getattr(socket, "SO_COOKIE", 57)  # Linux UAPI on the fixture architecture.
 
 
-def serve(mark_receive=False):
+def socket_cookie(sock):
+    return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, SO_COOKIE, 8), sys.byteorder)
+
+
+def serve(mark_receive=False, mark_tcp=False):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     events = selectors.DefaultSelector()
     for family, address in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
@@ -28,6 +32,8 @@ def serve(mark_receive=False):
             listener.bind((address, INTERNAL))
             if protocol == socket.SOCK_STREAM:
                 listener.listen()
+                if mark_tcp and family == socket.AF_INET:
+                    print("listener", socket_cookie(listener), time.monotonic_ns(), flush=True)
             events.register(listener, selectors.EVENT_READ)
     print("ready", flush=True)
     deadline = time.monotonic() + 55
@@ -37,6 +43,9 @@ def serve(mark_receive=False):
             if listener.type == socket.SOCK_STREAM:
                 conn, peer = listener.accept()
                 with conn:
+                    if mark_tcp and listener.family == socket.AF_INET:
+                        print("accept", time.monotonic_ns(), socket_cookie(listener),
+                              socket_cookie(conn), *conn.getsockname(), *peer, flush=True)
                     conn.settimeout(2)
                     try:
                         data = conn.recv(32)
@@ -51,9 +60,7 @@ def serve(mark_receive=False):
                     raise RuntimeError("Unexpected peer")
                 if mark_receive and listener.family == socket.AF_INET:
                     received = time.monotonic_ns()
-                    cookie = int.from_bytes(
-                        listener.getsockopt(socket.SOL_SOCKET, SO_COOKIE, 8), sys.byteorder
-                    )
+                    cookie = socket_cookie(listener)
                     print("recvfrom", cookie, received, peer[0], peer[1], flush=True)
                 for addr, dest in [
                     (peer[0], peer[1]),
@@ -96,7 +103,7 @@ def probe():
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("serve", "serve-shadow"):
-        serve(mark_receive=sys.argv[1] == "serve-shadow")
+    if sys.argv[1] in ("serve", "serve-shadow", "serve-tcp"):
+        serve(mark_receive=sys.argv[1] == "serve-shadow", mark_tcp=sys.argv[1] == "serve-tcp")
     else:
         probe()

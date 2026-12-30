@@ -191,7 +191,10 @@ def verify(allowed, proxy6, replies, counts, attempts, events):
             raise RuntimeError("Unexpected UDP egress decisions")
 
 
-def trial(engine, side, *, phases=("first", "restart"), observer=None, mark_receive=False):
+def trial(engine, side, *, phases=("first", "restart"), observer=None, mark_receive=False, mark_tcp=False):
+    mode = "serve-shadow" if mark_receive else "serve"
+    if mark_tcp:
+        mode = "serve-tcp"
     nonce = secrets.token_hex(16)
     unit = f"palladium{nonce}.slice"
     measure.run("sudo", "systemctl", "start", unit)
@@ -214,7 +217,7 @@ def trial(engine, side, *, phases=("first", "restart"), observer=None, mark_rece
         "python",
         "-c",
         SERVICE,
-        "serve-shadow" if mark_receive else "serve",
+        mode,
     )
     fields = {
         "OWNER": 0,

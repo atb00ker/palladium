@@ -10,6 +10,32 @@ typedef struct in6_addr packet_address;
 typedef __be32 packet_address;
 #endif
 
+#ifdef PD138_TCP
+#ifdef PD138_IPV6
+#error "The TCP trial is IPv4 only"
+#endif
+enum stage { HOST_VETH, SOCKET_RECV, SOCKET_SEND, STAGES };
+enum { MAX_SEGMENTS = 16 };
+
+struct segment {
+    __u64 time_ns;
+    __u64 cookie;
+    __be32 source;
+    __be32 dest;
+    __u32 sequence;
+    __u32 ack;
+    __u32 state;
+    __u16 source_port;
+    __u16 dest_port;
+    __u16 payload;
+    __u8 flags;
+};
+
+struct event {
+    __u64 count;
+    struct segment segments[MAX_SEGMENTS];
+};
+#else
 enum stage { HOST_VETH, SOCKET_RECV, ECHO_SEND, EXTRA_SEND, STAGES };
 
 struct event {
@@ -21,6 +47,7 @@ struct event {
     __u16 source_port;
     __u16 dest_port;
 };
+#endif
 
 struct ct_tuple {
     packet_address source;

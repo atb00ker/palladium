@@ -1,4 +1,4 @@
-# Passive conntrack observation for a published UDP service
+# Passive Conntrack Observation for Published Services
 
 Use the [published-services fixture](../../../../docs/rootful-flows.md#reproduce)
 in a fresh, disposable Debian 13 QEMU guest with Podman 5.4.2 and Netavark.
@@ -99,6 +99,48 @@ permitted control must deliver both
 sends. The excluded policy must return `EPERM` for both sends, with neither
 packet observed at the peer. The original published harness checks the
 actual guard and forwarding counts for each policy.
+
+## Observe the First IPv4 TCP Response
+
+Use the same fresh, offline guest and repository paths. Copy `probe.py`,
+`handshake.py` and the matching published fixture and test driver.
+Build the TCP pair in the observation directory with BPF v3 atomic
+instructions to keep distinct slots for retransmissions.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -DPD138_TCP -target bpf -mcpu=v3 -I/usr/include/x86_64-linux-gnu \
+  -c observe.bpf.c -o pd138-observe-tcp.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DPD138_TCP observe.c -lbpf -o pd138-observe-tcp
+sudo install -o root -g root -m755 pd138-observe-tcp /usr/lib/palladium/pd138-observe-tcp
+sudo install -o root -g root -m644 pd138-observe-tcp.bpf.o /usr/lib/palladium/pd138-observe-tcp.bpf.o
+```
+
+From the copied repository root, run one Podman first start per policy.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/handshake.py --disposable-offline-guest
+```
+
+The same three passive hooks retain up to 16 segments each. The driver
+rejects overflow. Only the first host-veth SYN triggers the zone 0 lookup
+and the zone 1 negative control. The original TCP tuple must target
+`10.211.0.1:28150` and the reply must originate at the container's IPv4
+address on port 28152. The test joins the incoming SYN and first attempted
+SYN-ACK to the controlled service's listening socket by cookie and state.
+
+The permitted case requires a matching third ACK, an accept on that
+listener and the echo on a distinct established child socket. The
+excluded case requires a dropped response, no reverse forwarding, a
+client connection timeout and no accept. Retransmissions can produce
+different packet counts across the hooks. The ordinary driver still
+checks both families, guard counters and actual client results.
+
+Missing socket attribution fails the trial. The service's own logs
+provide test evidence only. This experiment grants no reply permission
+and cannot establish a trusted kernel link from a request socket to an
+accepted child. It does not test active opens, tuple reuse, simultaneous
+opens, SYN cookies or TCP Fast Open.
 
 Discard the guest after either result. A timeout or a missing observation
 leaves this configuration unverified.
