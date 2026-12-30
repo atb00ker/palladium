@@ -1,5 +1,6 @@
 package io.github.atb00ker.palladium.fixture;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -29,17 +30,25 @@ import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngineResult;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -62,6 +71,8 @@ public final class VpnProbe {
     private static final String PEER_PACKAGE = FIXTURE_PACKAGE + ".peer";
     private static final String LAN = "10.0.2.2";
     private static final String UNLISTED_LAN = "10.0.2.222";
+    private static final String LISTED_NAME = "allowed.example";
+    private static final String UNLISTED_NAME = "blocked.example";
     private static final String EDIT_TEXT = "android.widget.EditText";
     private final UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
 
@@ -247,6 +258,79 @@ public final class VpnProbe {
         } catch (IOException denied) {
             return false;
         }
+    }
+
+    @Test public void filtersVisibleNamesAtOneAddress() throws Exception {
+        shell(LAUNCH);
+        activate("Turn On");
+        probeSite(UNLISTED_NAME, false);
+        probeSite(LISTED_NAME, true);
+
+        click("Activity");
+        click("Allowed");
+        assertNotNull("Activity should show the allowed hostname", find(LISTED_NAME));
+        click("Blocked");
+        assertNotNull("Activity should show the blocked hostname", find(UNLISTED_NAME));
+        awaitSiteActivity();
+    }
+
+    private static void probeSite(String name, boolean allowed) throws Exception {
+        // Generate a normal visible ClientHello and send it without resolving the name.
+        var tls = SSLContext.getDefault().createSSLEngine(name, 443);
+        tls.setUseClientMode(true);
+        var parameters = tls.getSSLParameters();
+        parameters.setServerNames(Collections.singletonList(new SNIHostName(name)));
+        tls.setSSLParameters(parameters);
+        tls.beginHandshake();
+        var packet = ByteBuffer.allocate(tls.getSession().getPacketBufferSize());
+        assertEquals(SSLEngineResult.Status.OK, tls.wrap(ByteBuffer.allocate(0), packet).getStatus());
+        assertTrue("The TLS engine should produce the ClientHello", packet.position() > 5);
+        byte[] hello = new byte[packet.position()];
+        packet.flip();
+        packet.get(hello);
+
+        try (var socket = new Socket()) {
+            socket.connect(new InetSocketAddress(LAN, 443), 6_000);
+            socket.setSoTimeout(6_000);
+            socket.getOutputStream().write(hello);
+            var input = new DataInputStream(socket.getInputStream());
+            if (allowed) {
+                byte[] reply = new byte[hello.length];
+                input.readFully(reply);
+                assertArrayEquals("The listed ClientHello should reach the echo server unchanged", hello, reply);
+            } else {
+                try {
+                    assertEquals("The unlisted ClientHello should not get an upstream reply", -1, input.read());
+                } catch (SocketException | SocketTimeoutException expected) {
+                    // The Activity and upstream counter assertions also require a policy denial.
+                }
+            }
+        }
+    }
+
+    private void awaitSiteActivity() throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 30_000;
+        do {
+            String activity = shellOutput("run-as " + PACKAGE
+                + " cat no_backup/firewall/firewall-activity.json");
+            if (!activity.trim().isEmpty()) {
+                var entries = new JSONArray(activity);
+                boolean allowed = false;
+                boolean blocked = false;
+                for (int i = 0; i < entries.length(); i++) {
+                    var entry = entries.getJSONObject(i);
+                    if (!FIXTURE_PACKAGE.equals(entry.optString("app")) || !LAN.equals(entry.optString("destination"))) {
+                        continue;
+                    }
+                    allowed |= "allowed".equals(entry.optString("kind")) && LISTED_NAME.equals(entry.optString("domain"));
+                    blocked |= "blocked".equals(entry.optString("kind")) && UNLISTED_NAME.equals(entry.optString("domain"))
+                        && "sites".equals(entry.optString("reason"));
+                }
+                if (allowed && blocked) return;
+            }
+            SystemClock.sleep(500);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Activity should record the real app and common address for both site decisions");
     }
 
     @Test public void filtersRestartsAndRecoversFromVpnTakeover() throws Exception {
@@ -470,8 +554,12 @@ public final class VpnProbe {
         BySelector row = By.text(appId).clazz("android.widget.TextView").pkg(PACKAGE);
         BySelector back = By.text("Back").pkg(PACKAGE);
         BySelector editorApp = By.text(FIXTURE_PACKAGE).pkg(PACKAGE);
+        // Search puts apps above Activity. A layout update can leave those rows
+        // above the visible area after filtering, so search toward the top.
+        boolean fromSearch = device.hasObject(By.clazz(EDIT_TEXT).pkg(PACKAGE).text(FIXTURE_PACKAGE));
+        Direction direction = fromSearch ? Direction.UP : Direction.DOWN;
         for (int attempt = 0; attempt < 3; attempt++) {
-            scrollTo(row);
+            scrollTo(row, direction);
             try {
                 click(row);
             } catch (StaleObjectException changed) {
@@ -560,15 +648,22 @@ public final class VpnProbe {
     }
 
     private void scrollTo(BySelector selector) {
+        scrollTo(selector, Direction.DOWN);
+    }
+
+    private void scrollTo(BySelector selector, Direction direction) {
         for (int attempt = 0; attempt < 4 && !device.hasObject(selector); attempt++) {
             UiObject2 content = device.findObject(By.scrollable(true).pkg(PACKAGE));
             try {
                 if (content != null) {
-                    if (!content.scroll(Direction.DOWN, 0.65f)) break;
+                    if (!content.scroll(direction, 0.65f)) break;
                 } else {
                     int x = device.getDisplayWidth() / 2;
                     int h = device.getDisplayHeight();
-                    device.swipe(x, h * 3 / 4, x, h / 3, 20);
+                    int top = h / 3;
+                    int bottom = h * 3 / 4;
+                    if (direction == Direction.UP) device.swipe(x, top, x, bottom, 20);
+                    else device.swipe(x, bottom, x, top, 20);
                 }
             } catch (StaleObjectException changed) {
                 // The next pass finds the current scroll container.
