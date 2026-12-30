@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fstatfs, openat2};
 
-use crate::{Binding, Error, Guard, ROOT, kernel};
+use crate::{Binding, Engine, Error, Guard, ROOT, kernel};
 
 // Linux UAPI, linux/magic.h.
 const CGROUP2: u32 = 0x63677270;
@@ -73,6 +73,13 @@ fn path(binding: &Binding) -> String {
     }
 }
 
+fn init_path(parent: &str, engine: Engine, id: &str) -> String {
+    match engine {
+        Engine::Docker => format!("{parent}/docker-{id}.scope"),
+        Engine::Podman => format!("{parent}/libpod-{id}.scope/container"),
+    }
+}
+
 pub(crate) struct Group {
     pub(crate) file: File,
     pub(crate) inode: u64,
@@ -124,8 +131,8 @@ impl Group {
         Ok(events)
     }
 
-    pub(crate) fn podman_init(&self, id: &str, inode: u64) -> Result<File, Error> {
-        let path = format!("{}/libpod-{id}.scope/container", self.path);
+    pub(crate) fn init(&self, binding: &Binding, inode: u64) -> Result<File, Error> {
+        let path = init_path(&self.path, binding.engine, &binding.container_id);
         let file = directory(&path, CGROUP2)?;
         let metadata = file.metadata()?;
         if metadata.dev() != self.file.metadata()?.dev()
@@ -151,5 +158,24 @@ impl Group {
             return Err(Error::Occupied);
         }
         self.recheck()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_paths_match_the_engine_specific_oci_placement() {
+        let parent = format!("/sys/fs/cgroup/{}", Guard::slice([1; 16]));
+        let id = "b".repeat(64);
+        assert_eq!(
+            init_path(&parent, Engine::Docker, &id),
+            format!("{parent}/docker-{id}.scope")
+        );
+        assert_eq!(
+            init_path(&parent, Engine::Podman, &id),
+            format!("{parent}/libpod-{id}.scope/container")
+        );
     }
 }

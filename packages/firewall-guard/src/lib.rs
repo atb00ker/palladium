@@ -174,40 +174,48 @@ impl Guard {
         self.verified().map(|_| ())
     }
 
+    /// Verify the direct rootful Docker guard and sole effective egress on
+    /// the exact scope recorded by the caller's OCI placement check.
+    pub fn verify_docker_init(&self, inode: u64) -> Result<(), Error> {
+        if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Docker) {
+            return Err(Error::InvalidIdentity);
+        }
+        self.init_egress(inode, Egress::Sole).map(|_| ())
+    }
+
     /// Snapshot of the direct rootful Podman guard and the effective egress
     /// program on its fixed init cgroup. The caller verifies the live init.
     pub fn verify_podman_init(&self, inode: u64) -> Result<u64, Error> {
-        if self.binding.owner_uid != 0 {
+        if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Podman) {
             return Err(Error::InvalidIdentity);
         }
-        self.podman_egress(inode, Egress::Sole)
+        self.init_egress(inode, Egress::Sole)
     }
 
     /// Require the direct guard on a delegated Podman init. Ancestor filters
     /// can also be effective on the owner's cgroup hierarchy.
     pub fn verify_rootless_podman(&self, inode: u64) -> Result<(), Error> {
-        if self.binding.owner_uid == 0 {
+        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Podman) {
             return Err(Error::InvalidIdentity);
         }
-        self.podman_egress(inode, Egress::Required).map(|_| ())
+        self.init_egress(inode, Egress::Required).map(|_| ())
     }
 
-    fn podman_egress(&self, inode: u64, mode: Egress) -> Result<u64, Error> {
-        if self.redundant || !matches!(self.binding.engine, Engine::Podman) || inode == 0 {
+    fn init_egress(&self, inode: u64, mode: Egress) -> Result<u64, Error> {
+        if self.redundant || inode == 0 {
             return Err(Error::InvalidIdentity);
         }
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
         group::private_directory(&pins.directory)?;
-        let id = &self.binding.container_id;
-        let child = group.podman_init(id, inode)?;
+        let child = group.init(&self.binding, inode)?;
         let program = pins.verified_id(&group.file, &self.policy)?;
         kernel::verify_effective(&child, program, mode)?;
         group::private_directory(&pins.directory)?;
         if mode == Egress::Sole && pins.verified_id(&group.file, &self.policy)? != program {
             return Err(Error::Mismatch);
         }
-        group.podman_init(id, inode)?;
+        group.init(&self.binding, inode)?;
         Ok(program)
     }
 
@@ -260,6 +268,23 @@ mod tests {
                 sites: vec![],
             },
         )
+    }
+
+    #[test]
+    fn docker_init_requires_direct_rootful_docker_and_a_child_inode() {
+        let (mut binding, rule) = fixture();
+        let delegated = Guard::new(binding.clone(), &rule).unwrap();
+        binding.owner_uid = 0;
+        let docker = Guard::new(binding.clone(), &rule).unwrap();
+        let redundant = Guard::new_redundant(binding.clone(), &rule).unwrap();
+        binding.engine = Engine::Podman;
+        let podman = Guard::new(binding, &rule).unwrap();
+        for (guard, inode) in [(delegated, 7), (redundant, 7), (podman, 7), (docker, 0)] {
+            assert!(matches!(
+                guard.verify_docker_init(inode),
+                Err(Error::InvalidIdentity)
+            ));
+        }
     }
 
     #[test]

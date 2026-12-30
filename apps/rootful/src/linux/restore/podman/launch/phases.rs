@@ -1,5 +1,6 @@
 use std::fs;
 
+use palladium_firewall_guard::Guard;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,10 +51,15 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
-    fn created(client: Client, plan: &Plan, monitor: Process) -> Result<Self, Error> {
+    fn created(
+        client: Client,
+        plan: &Plan,
+        guard: &Guard,
+        monitor: Process,
+    ) -> Result<Self, Error> {
         let (bundle, config) = plan.config()?;
         plan.isolate(&bundle)?;
-        let process = plan.placement(&bundle)?;
+        let process = plan.placement(&bundle, guard)?;
         let network = origin::identity(&format!("/proc/{}/ns/net", process[0]))?;
         Ok(Self {
             client,
@@ -197,11 +203,10 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             check()?;
             invoke(&clean)?;
             drop(admission);
-            let receipt = Receipt::created(client, plan, origin.parent)?;
+            let receipt = Receipt::created(client, plan, &guard, origin.parent)?;
             if receipt.config != config {
                 return Err(Error::Isolation);
             }
-            guard.verify()?;
             check()?;
             journal.require(2)?;
             journal.write("created", &receipt)
@@ -211,11 +216,10 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             let created = journal.created(client)?;
             journal.write("start", &created)?;
             if Some(created.monitor) != monitor
-                || Receipt::created(client, plan, created.monitor)? != created
+                || Receipt::created(client, plan, &guard, created.monitor)? != created
             {
                 return Err(Error::Placement);
             }
-            guard.verify()?;
             check()?;
             invoke(&clean)?;
             guard.verify()?;
