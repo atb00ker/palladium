@@ -14,9 +14,10 @@ WEB = "palladium-firewall-web.service"
 CONTROL = "palladium_package_control"
 
 
-def run(*arguments, input=None, check=True):
+def run(*arguments, input=None, check=True, umask=-1):
     return subprocess.run(
-        arguments, input=input, text=True, capture_output=True, check=check, timeout=60
+        arguments, input=input, text=True, capture_output=True, check=check, timeout=60,
+        umask=umask,
     )
 
 
@@ -50,6 +51,12 @@ def enforcing():
     require(status["on"] and status["enforcing"], "The local firewall is not enforcing")
 
 
+def invocation():
+    identifier = run("systemctl", "show", "--property=InvocationID", "--value", FIREWALL).stdout.strip()
+    require(len(identifier) == 32 and identifier != "0" * 32, "The firewall has no service invocation")
+    return identifier
+
+
 def web_listener():
     return run("ss", "-H", "-ltn", "sport = :24817").stdout.splitlines()
 
@@ -63,8 +70,10 @@ def tables():
     }
 
 
-def exercise(old, replacement):
-    run("dpkg", "-i", old)
+def exercise(old, replacement, rpm, private_umask):
+    install = ("rpm", "-U", "--replacepkgs") if rpm else ("dpkg", "-i")
+    remove = ("rpm", "-e") if rpm else ("dpkg", "-r")
+    run(*install, old)
     require(run("systemctl", "is-active", "--quiet", FIREWALL, WEB, check=False).returncode != 0,
             "A fresh helper install started a service")
     require(not web_listener(), "A fresh helper install opened the Web listener")
@@ -80,16 +89,17 @@ def exercise(old, replacement):
     backup = api("export")
     print("PASS rules-only backup from a confirmed application rule", flush=True)
 
-    run("dpkg", "-i", replacement)
-    run("systemctl", "restart", FIREWALL)
+    previous_invocation = invocation()
+    run(*install, replacement)
     enforcing()
+    require(invocation() != previous_invocation, "Package replacement did not restart the active firewall")
     require(not web_listener() and api("export") == backup,
             "Package replacement changed the confirmed rules or Web state")
     restore_rules(original)
     restore_rules(backup)
-    print("PASS helper replacement retained rules and CLI restored the backup", flush=True)
+    print("PASS helper replacement restarted the active firewall, retained rules and allowed CLI restore", flush=True)
 
-    run("palladium-firewall-web", "enable")
+    run("palladium-firewall-web", "enable", umask=0o077 if private_umask else -1)
     enforcing()
     require([line.split()[3] for line in web_listener()] == ["127.0.0.1:24817"],
             "Expected one loopback Web listener before removal")
@@ -97,7 +107,7 @@ def exercise(old, replacement):
     try:
         before = tables()
         require(("inet", "palladium") in before, "The installed firewall did not create its table")
-        run("dpkg", "-r", HELPER)
+        run(*remove, HELPER)
         require(run("systemctl", "is-active", "--quiet", FIREWALL, WEB, check=False).returncode != 0,
                 "A service is still active after helper removal")
         require(not Path("/run/palladium/firewall.sock").exists() and not web_listener(),
@@ -108,12 +118,16 @@ def exercise(old, replacement):
                 "Helper removal did not preserve the unrelated table and release its own table")
     finally:
         run("nft", "delete", "table", "inet", CONTROL)
+    if rpm:
+        require(run("getenforce").stdout.strip() == "Enforcing", "SELinux enforcement changed")
     print("PASS helper removal stopped both services and released only its own firewall table", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
+    parser.add_argument("--private-umask", action="store_true",
+                        help="Enable Web access under umask 077")
     parser.add_argument("old", type=Path)
     parser.add_argument("replacement", type=Path)
     args = parser.parse_args()
@@ -121,22 +135,33 @@ def main():
     require(run("systemd-detect-virt", "--vm").stdout.strip() == "qemu"
             and os.listdir("/sys/class/net") == ["lo"],
             "Use a disposable QEMU guest with only loopback")
+    old, replacement = args.old.resolve(strict=True), args.replacement.resolve(strict=True)
+    require(old.suffix == replacement.suffix and old.suffix in (".deb", ".rpm"),
+            "Supply a pair of Debian or RPM packages")
+    rpm = old.suffix == ".rpm"
+    if rpm:
+        require(run("getenforce").stdout.strip() == "Enforcing", "Run the RPM case with SELinux enforcing")
+    query = ("rpm", "-q", "--quiet") if rpm else ("dpkg-query", "-W", "-f=${db:Status-Status}")
     for package in (HELPER, "palladium"):
-        status = run("dpkg-query", "-W", "-f=${db:Status-Status}", package, check=False)
+        status = run(*query, package, check=False)
         require(status.returncode == 1 and not status.stdout,
                 f"The guest already has a package record for {package}")
-    old, replacement = args.old.resolve(strict=True), args.replacement.resolve(strict=True)
     metadata = []
     digests = set()
     for archive in (old, replacement):
-        require(run("dpkg-deb", "-f", archive, "Package").stdout.strip() == HELPER,
-                "Both archives must be helper-only Debian packages")
-        metadata.append(run("dpkg-deb", "-f", archive, "Version", "Architecture").stdout)
+        if rpm:
+            fields = run("rpm", "-qp", "--qf", "%{NAME}\n%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n%{ARCH}", archive)
+            name, *identity = fields.stdout.splitlines()
+        else:
+            name = run("dpkg-deb", "-f", archive, "Package").stdout.strip()
+            identity = run("dpkg-deb", "-f", archive, "Version", "Architecture").stdout.splitlines()
+        require(name == HELPER and len(identity) == 2, "Both archives must be helper-only packages")
+        metadata.append(identity)
         with archive.open("rb") as package:
             digests.add(hashlib.file_digest(package, "sha256").hexdigest())
     require(len(digests) == 2 and metadata[0] == metadata[1],
             "Use distinct helper builds with the same version and architecture")
-    exercise(old, replacement)
+    exercise(old, replacement, rpm, args.private_umask)
 
 
 if __name__ == "__main__":
