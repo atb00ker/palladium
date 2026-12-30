@@ -1,19 +1,15 @@
-use std::fs::{File, Metadata};
-use std::io::Write;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
 use palladium_firewall::contract::v2::Target;
 use palladium_firewall_guard::Guard;
-use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with, statat,
-};
-use rustix::io::Errno;
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
-use crate::linux::store::{self, Assignment};
+use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id, runtime};
 
 const CONFIG: &str = "/etc/palladium";
@@ -50,14 +46,13 @@ impl Intent {
         }
     }
 
-    fn current(assignment: &Assignment, socket: &Endpoint) -> Result<Self, Error> {
-        let plan = &assignment.plan;
+    fn current(plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Self, Error> {
         let container = plan.inspect_at(socket)?;
         let info = socket.inspect(&["info", "--format", "{{json .}}"])?;
         let network = socket.inspect(&["network", "inspect", "--", &plan.network])?;
         let metadata = fingerprint(plan, &container, &info, &network)?;
         socket.recheck()?;
-        Ok(Self::new(plan, assignment.digest(), metadata))
+        Ok(Self::new(plan, digest, metadata))
     }
 }
 
@@ -138,162 +133,338 @@ fn fingerprint(
     Ok(Sha256::digest(bytes).into())
 }
 
-fn identity(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
 struct IntentStore {
-    directory: File,
-    name: String,
+    directory: RestoreDirectory,
+    lock_name: String,
+    lock: File,
+    seal: String,
+    assignment: String,
 }
 
 impl IntentStore {
-    fn directory() -> Result<File, Error> {
+    fn new(id: &str) -> Result<Self, Error> {
         let parent = store::open(CONFIG, OFlags::RDONLY | OFlags::DIRECTORY)?.metadata()?;
         if parent.uid() != 0 || parent.mode() & 0o022 != 0 {
             return Err(Error::Restore);
         }
-        let directory = store::open(DIRECTORY, OFlags::RDONLY | OFlags::DIRECTORY)?;
-        let meta = directory.metadata()?;
-        if meta.uid() != 0 || meta.mode() & 0o7777 != 0o700 {
-            return Err(Error::Restore);
-        }
-        Ok(directory)
+        let directory = RestoreDirectory::open(DIRECTORY)?;
+        Self::lock(directory, id)
     }
 
-    fn new(assignment: &Assignment) -> Result<Self, Error> {
-        Ok(Self {
-            directory: Self::directory()?,
-            name: format!("{}.json", assignment.plan.container_id),
-        })
+    fn lock(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
+        let lock_name = format!("{id}.lock");
+        let lock = directory.private(&lock_name, OFlags::CREATE | OFlags::RDWR)?;
+        lock.try_lock().map_err(|_| Error::Restore)?;
+        let store = Self {
+            directory,
+            lock_name,
+            lock,
+            seal: format!("{id}.json"),
+            assignment: format!("{id}.assignment"),
+        };
+        store.recheck_lock()?;
+        Ok(store)
     }
 
-    fn recheck_directory(&self) -> Result<(), Error> {
-        let current = Self::directory()?.metadata()?;
-        if identity(&current) != identity(&self.directory.metadata()?) {
+    fn recheck_lock(&self) -> Result<(), Error> {
+        let current = self.directory.private(&self.lock_name, OFlags::RDONLY)?;
+        if store::identity(&current)? != store::identity(&self.lock)? {
             return Err(Error::Restore);
         }
         Ok(())
     }
 
-    fn open(&self, name: &str, flags: OFlags) -> Result<File, Error> {
-        self.recheck_directory()?;
-        let file = File::from(
-            openat2(
-                &self.directory,
-                name,
-                flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::from_raw_mode(if flags.contains(OFlags::CREATE) {
-                    0o600
-                } else {
-                    0
-                }),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-            )
-            .map_err(|_| Error::Restore)?,
-        );
-        let meta = file.metadata()?;
-        if meta.uid() != 0 || meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 || !meta.is_file()
-        {
+    fn completed(&self, name: &str) -> Result<File, Error> {
+        self.recheck_lock()?;
+        if !self.directory.absent(&format!(".{name}.pending"))? {
             return Err(Error::Restore);
         }
-        Ok(file)
+        self.directory.private(name, OFlags::RDONLY)
     }
 
-    fn seal(&self, intent: &Intent) -> Result<(), Error> {
-        let bytes = serde_json::to_vec(intent).map_err(|_| Error::Restore)?;
-        self.recheck_directory()?;
-        if !matches!(
-            statat(&self.directory, &*self.name, AtFlags::SYMLINK_NOFOLLOW),
-            Err(Errno::NOENT)
-        ) {
-            return Err(Error::Restore);
-        }
-        let pending = format!(".{}.pending", self.name);
-        let mut file = self.open(&pending, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        self.recheck_directory()?;
-        renameat_with(
-            &self.directory,
-            &*pending,
-            &self.directory,
-            &*self.name,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(|_| Error::Restore)?;
-        self.directory.sync_all()?;
-        self.recheck(&file, intent)
-    }
-
-    fn read(file: &File) -> Result<Intent, Error> {
-        let bytes = store::read(file, MAX_INTENT).map_err(|_| Error::Restore)?;
-        serde_json::from_slice(&bytes).map_err(|_| Error::Restore)
-    }
-
-    fn recheck(&self, locked: &File, expected: &Intent) -> Result<(), Error> {
-        let current = self.open(&self.name, OFlags::RDONLY)?;
-        if identity(&current.metadata()?) != identity(&locked.metadata()?)
-            || &Self::read(&current)? != expected
+    fn recheck(&self, name: &str, observed: &File, max: u64, bytes: &[u8]) -> Result<(), Error> {
+        let current = self.completed(name)?;
+        if store::identity(&current)? != store::identity(observed)?
+            || store::read(&current, max)? != bytes
         {
             return Err(Error::Restore);
         }
         Ok(())
     }
+
+    fn check_seal(&self, plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Seal, Error> {
+        let file = self.completed(&self.seal)?;
+        let bytes = store::read(&file, MAX_INTENT)?;
+        let expected: Intent = serde_json::from_slice(&bytes).map_err(|_| Error::Restore)?;
+        if expected != Intent::new(plan, digest, expected.metadata)
+            || expected != Intent::current(plan, digest, socket)?
+        {
+            return Err(Error::Restore);
+        }
+        self.recheck(&self.seal, &file, MAX_INTENT, &bytes)?;
+        Ok(Seal { file, bytes })
+    }
+}
+
+struct Seal {
+    file: File,
+    bytes: Vec<u8>,
+}
+
+impl Seal {
+    fn recheck(&self, store: &IntentStore) -> Result<(), Error> {
+        store.recheck(&store.seal, &self.file, MAX_INTENT, &self.bytes)
+    }
+}
+
+fn endpoint(plan: &Plan) -> Result<Endpoint, Error> {
+    if plan.engine != Engine::Docker {
+        return Err(Error::Restore);
+    }
+    plan.engine.endpoint()
 }
 
 impl Assignment {
     fn restore_endpoint(&self) -> Result<Endpoint, Error> {
-        if self.plan.engine != Engine::Docker {
-            return Err(Error::Restore);
-        }
         self.recheck()?;
         self.require_idle()?;
-        self.plan.engine.endpoint()
+        endpoint(&self.plan)
     }
 
     pub(crate) fn seal_restore(&self, guard: &Guard) -> Result<(), Error> {
         let socket = self.restore_endpoint()?;
-        let store = IntentStore::new(self)?;
+        let store = IntentStore::new(&self.plan.container_id)?;
         let _admission = guard.admit()?;
-        let intent = Intent::current(self, &socket)?;
-        self.recheck()?;
-        self.require_idle()?;
-        store.seal(&intent)
+        let intent = Intent::current(&self.plan, self.digest(), &socket)?;
+        let bytes = serde_json::to_vec(&intent).map_err(|_| Error::Restore)?;
+        store.directory.publish(&store.seal, &bytes, || {
+            self.recheck()?;
+            self.require_idle()?;
+            socket.recheck()?;
+            store.recheck_lock()
+        })
+    }
+
+    pub(crate) fn enroll_restore(&self) -> Result<(), Error> {
+        let socket = self.restore_endpoint()?;
+        let store = IntentStore::new(&self.plan.container_id)?;
+        let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
+        let bytes = self.bytes()?;
+        store.directory.publish(&store.assignment, &bytes, || {
+            self.recheck()?;
+            self.require_idle()?;
+            socket.recheck()?;
+            seal.recheck(&store)
+        })
     }
 
     pub(crate) fn restore_guard(&self, guard: &Guard) -> Result<(), Error> {
         let socket = self.restore_endpoint()?;
-        let store = IntentStore::new(self)?;
-        let lock = store.open(&store.name, OFlags::RDONLY)?;
-        lock.try_lock().map_err(|_| Error::Restore)?;
-        let intent = IntentStore::read(&lock)?;
-        self.check_restore(&socket, &store, &lock, &intent)?;
-        guard.install()?;
-        let _admission = guard.admit()?;
-        self.check_restore(&socket, &store, &lock, &intent)
-    }
-
-    fn check_restore(
-        &self,
-        socket: &Endpoint,
-        store: &IntentStore,
-        lock: &File,
-        expected: &Intent,
-    ) -> Result<(), Error> {
-        if &Intent::current(self, socket)? != expected {
-            return Err(Error::Restore);
-        }
+        let store = IntentStore::new(&self.plan.container_id)?;
+        let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
         self.recheck()?;
         self.require_idle()?;
-        store.recheck(lock, expected)
+        guard.install()?;
+        let _admission = guard.admit()?;
+        store.check_seal(&self.plan, self.digest(), &socket)?;
+        self.recheck()?;
+        self.require_idle()?;
+        seal.recheck(&store)
     }
+}
+
+fn require_no_tickets(directory: &RestoreDirectory, id: &str) -> Result<(), Error> {
+    for phase in ["armed", "created"] {
+        if !directory.absent(&format!("{id}.{phase}"))? {
+            return Err(Error::Restore);
+        }
+    }
+    Ok(())
+}
+
+fn stage_transient(
+    directory: &RestoreDirectory,
+    id: &str,
+    bytes: &[u8],
+    recheck: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let name = format!("{id}.json");
+    let pending = format!(".{name}.pending");
+    require_no_tickets(directory, id)?;
+    if !directory.absent(&pending)? {
+        return Err(Error::Restore);
+    }
+    if directory.absent(&name)? {
+        return directory.publish(&name, bytes, || {
+            recheck()?;
+            require_no_tickets(directory, id)
+        });
+    }
+    // Existing assignments share their inode lock with the OCI operations.
+    let locked = directory.private(&name, OFlags::RDONLY)?;
+    locked.try_lock().map_err(|_| Error::Restore)?;
+    recheck()?;
+    require_no_tickets(directory, id)?;
+    let current = directory.private(&name, OFlags::RDONLY)?;
+    if !directory.absent(&pending)?
+        || store::identity(&current)? != store::identity(&locked)?
+        || store::read(&current, store::MAX_ASSIGNMENT)? != bytes
+    {
+        return Err(Error::Restore);
+    }
+    Ok(())
+}
+
+pub(super) fn stage(id: &str) -> Result<(), Error> {
+    let store = IntentStore::new(id)?;
+    let source = store.completed(&store.assignment)?;
+    let bytes = store::read(&source, store::MAX_ASSIGNMENT)?;
+    let (plan, digest) = store::parse_assignment(id, &bytes)?;
+    let socket = endpoint(&plan)?;
+    let transient = RestoreDirectory::open(store::ROOT)?;
+    let seal = store.check_seal(&plan, digest, &socket)?;
+    stage_transient(&transient, id, &bytes, || {
+        store.recheck(&store.assignment, &source, store::MAX_ASSIGNMENT, &bytes)?;
+        store.check_seal(&plan, digest, &socket)?;
+        seal.recheck(&store)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::linux::fixture;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "palladium-restore-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn protected(&self) -> RestoreDirectory {
+            RestoreDirectory::open(self.0.to_str().unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn stable_lock_serializes_operations_without_locking_data_files() {
+        let temp = TestDirectory::new();
+        let id = "b".repeat(64);
+        let store = IntentStore::lock(temp.protected(), &id).unwrap();
+        assert!(IntentStore::lock(temp.protected(), &id).is_err());
+        let original = store::identity(&store.lock).unwrap();
+        store
+            .directory
+            .publish(&store.seal, b"seal", || Ok(()))
+            .unwrap();
+        store
+            .directory
+            .publish(&store.assignment, b"assignment", || Ok(()))
+            .unwrap();
+        assert!(IntentStore::lock(temp.protected(), &id).is_err());
+        assert!(
+            store
+                .directory
+                .publish(&store.assignment, b"different", || Ok(()))
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(temp.0.join(&store.assignment)).unwrap(),
+            b"assignment"
+        );
+        drop(store);
+        let reopened = IntentStore::lock(temp.protected(), &id).unwrap();
+        assert_eq!(store::identity(&reopened.lock).unwrap(), original);
+        fs::remove_file(temp.0.join(&reopened.lock_name)).unwrap();
+        let _replacement = IntentStore::lock(temp.protected(), &id).unwrap();
+        assert!(reopened.recheck_lock().is_err());
+    }
+
+    #[test]
+    fn staging_preserves_bytes_and_checks_transient_conflicts() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        let path = temp.0.join(format!("{id}.json"));
+        let bytes = b"{ }\n";
+        stage_transient(&directory, &id, bytes, || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        stage_transient(&directory, &id, bytes, || {
+            let competing = directory.private(&format!("{id}.json"), OFlags::RDONLY)?;
+            assert!(competing.try_lock().is_err());
+            Ok(())
+        })
+        .unwrap();
+
+        stage_transient(&directory, &id, bytes, || Ok(())).unwrap();
+        assert!(stage_transient(&directory, &id, b"{}", || Ok(())).is_err());
+        let lock = directory
+            .private(&format!("{id}.json"), OFlags::RDONLY)
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(stage_transient(&directory, &id, bytes, || Ok(())).is_err());
+        drop(lock);
+        for name in [
+            format!("{id}.armed"),
+            format!("{id}.created"),
+            format!(".{id}.json.pending"),
+        ] {
+            let conflict = temp.0.join(name);
+            symlink("missing", &conflict).unwrap();
+            assert!(stage_transient(&directory, &id, bytes, || Ok(())).is_err());
+            fs::remove_file(conflict).unwrap();
+        }
+        let alias = temp.0.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(stage_transient(&directory, &id, bytes, || Ok(())).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(stage_transient(&directory, &id, bytes, || Ok(())).is_err());
+        fs::remove_file(&path).unwrap();
+        symlink("missing", &path).unwrap();
+        assert!(stage_transient(&directory, &id, bytes, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn staging_refuses_stale_inputs_and_concurrent_publication() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        let path = temp.0.join(format!("{id}.json"));
+        assert!(stage_transient(&directory, &id, b"exact", || Err(Error::Restore)).is_err());
+        assert!(!path.exists());
+        let pending = temp.0.join(format!(".{id}.json.pending"));
+        assert_eq!(fs::read(&pending).unwrap(), b"exact");
+        assert!(stage_transient(&directory, &id, b"exact", || Ok(())).is_err());
+        fs::remove_file(pending).unwrap();
+        assert!(
+            stage_transient(&directory, &id, b"exact", || {
+                fs::write(&path, b"concurrent")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent");
+    }
 
     fn metadata(plan: &Plan) -> (Value, Value, Value) {
         let network_id = "d".repeat(64);
@@ -323,6 +494,30 @@ mod tests {
             "Containers": {},
         }]);
         (container, info, networks)
+    }
+
+    #[test]
+    fn assignment_digest_covers_raw_bytes() {
+        let id = "b".repeat(64);
+        let bytes = json!({
+            "engine": "docker",
+            "container_id": id,
+            "image_id": id,
+            "target": {"kind": "container", "id": id},
+            "network": "bridge1",
+            "nonce": vec![0; 16],
+            "generation": 1,
+            "rule": {"mode": "block", "sites": []},
+        })
+        .to_string();
+        let (plan, digest) = store::parse_assignment(&id, bytes.as_bytes()).unwrap();
+        let changed = format!("{bytes} ");
+        let (same, different_digest) = store::parse_assignment(&id, changed.as_bytes()).unwrap();
+        assert_eq!(same.container_id, plan.container_id);
+        assert_ne!(
+            Intent::new(&same, different_digest, [2; 32]),
+            Intent::new(&plan, digest, [2; 32])
+        );
     }
 
     #[test]
