@@ -28,13 +28,18 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
             Mode::PauseStream(uid)
         }
         #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
-        [arg, uid] if arg == "--stream-pause-exchange-fixture" => {
+        [arg, uid, options @ ..] if arg == "--stream-pause-exchange-fixture" => {
             let uid = uid
                 .to_str()
                 .and_then(|uid| uid.parse().ok())
                 .filter(|uid| *uid != 0)
                 .ok_or("The watcher exchange fixture requires a nonzero owner UID.")?;
-            Mode::PauseExchange(uid)
+            let hold = match options {
+                [] => false,
+                [option] if option == "--hold-for-verifier" => true,
+                _ => return Err(USAGE),
+            };
+            Mode::PauseExchange { uid, hold }
         }
         [arg, uid, gid, pid, instance, target, container] if arg == DIAGNOSE_PODMAN_STOPPED => {
             let uid = uid.to_str().and_then(|uid| uid.parse().ok()).ok_or(USAGE)?;

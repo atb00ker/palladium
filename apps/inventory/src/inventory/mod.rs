@@ -382,7 +382,10 @@ pub(crate) enum Mode<'a> {
     #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
     PauseStream(u32),
     #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
-    PauseExchange(u32),
+    PauseExchange {
+        uid: u32,
+        hold: bool,
+    },
     VerifyStopped(StoppedBinding<'a>),
     DiagnosePodmanStopped(PodmanStopped<'a>),
 }
@@ -404,7 +407,9 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
             }))
         }),
         #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
-        Mode::PauseExchange(uid) => runtime.block_on(fixture_exchange::socket::run(uid)),
+        Mode::PauseExchange { uid, hold } => {
+            runtime.block_on(fixture_exchange::socket::run(uid, hold))
+        }
         Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
         Mode::DiagnosePodmanStopped(binding) => runtime.block_on(binding.diagnose()),
     };

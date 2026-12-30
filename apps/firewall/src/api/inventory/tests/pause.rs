@@ -16,7 +16,7 @@ use crate::sessions::{Principal, new_token};
 use crate::state::tests::{Kernel, flush_test_activity, open};
 use crate::state::{Shared, lock};
 
-mod wire;
+pub(in crate::api::inventory) mod wire;
 
 const UID: u32 = 1201;
 const SLOTS: [(&str, &str); 2] = [("one", "a"), ("two", "b")];

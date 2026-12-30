@@ -496,6 +496,73 @@ all three exchanges.
 The fixture produces private evidence only and does not install a daemon view
 or run the State gate. Discard the guest afterward.
 
+### Keep a fixture worker alive for a final verifier check
+
+Append `--hold-for-verifier` to the private worker's `ExecStart` command in a
+separate disposable trial. After flushing the same evidence, the worker keeps
+the checked connection and its pinned lease files until the connector closes,
+sends the exact line `done\n`, or reaches the original 30-second deadline.
+Nonempty terminal bytes must come from the original authenticated peer. The
+terminal line ends the exchange and produces no reply. The ordinary one-shot
+controller above still uses the original worker mode.
+
+The State-side prerequisite runs against `State<E>` in the daemon tests,
+with the fixture kernel enforcer and shared wire sample. It accepts only a
+fresh State with no inventory view or pending change. It installs the two
+offline snapshots, runs expiry with the Inventory lock released, and calls
+the final verifier outside State. It checks the same view under one deadline
+and clears only its own temporary view when it can reacquire the locks. A
+failed verifier, view replacement, expired budget or contended State stops
+the check.
+
+```sh
+cargo test --locked --offline -p palladium-firewalld -- inventory::tests::pause::wire::offline
+```
+
+### Check an already-offline view in the installed daemon
+
+Use the held-worker override in a new no-NIC Debian QEMU guest and an unused
+installed firewall State. Prepare one nonzero UID, one explicitly bound
+Podman source and the literal socket `/run/user/UID/lab-podman.sock`, with
+no listening runtime. Use a single root `0600` inventory config without
+Compose metadata. In `/run/palladium-watch-pause`, add a separate root-owned,
+single-link `0600` file `state` containing `probe` and a newline. Keep the
+stable lock unheld for the daemon fixture to acquire. Stage the daemon test
+binary at `/usr/local/libexec/palladium-firewalld-pause-state-tests` as root,
+mode `0755`, after building it with:
+
+```sh
+cargo test --locked --offline -p palladium-firewalld --no-run
+```
+
+Use this exact volatile override at
+`/run/systemd/system/palladium-firewalld.service.d/pause-state-fixture.conf`.
+It changes startup and exit handling while retaining the installed sandbox.
+
+```ini
+[Service]
+Type=exec
+Restart=no
+RuntimeMaxSec=30s
+TimeoutStopSec=1s
+ExecStart=
+ExecStart=/usr/local/libexec/palladium-firewalld-pause-state-tests api::inventory::installed_pause::installed_offline_pause_state --exact --ignored --nocapture
+```
+
+Reload systemd and start `palladium-firewalld.service`. The ignored test
+checks the exact service and disposable guest before invoking the real daemon
+startup. The fixture takes the exclusive lock, opens the real nftables State
+and runs one private exchange before opening the public listener or spawning
+the ordinary watcher. It checks per-chunk worker credentials, its pidfd,
+installed template, executable and accepted socket, and the literal config,
+independent target and lease. The final verifier runs outside State before
+the exact current-view check. The fixture closes the socket before releasing
+its lock. Require the test's `PASS` and exit status 0. Discard the guest.
+
+This trial starts with an offline target and no pending change. It covers
+the installed State gate for that case. Live-to-offline invalidation and
+rollback remain separate tests.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.

@@ -19,6 +19,10 @@ tempfile.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "user", "fs"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["event", "net"] }
+sha2.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 palladium-firewall-windows = { path = "../../packages/firewall-windows" }
 palladium-firewall-windows-control = { path = "../../packages/firewall-windows-control" }

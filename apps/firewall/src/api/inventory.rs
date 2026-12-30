@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 use crate::sessions::new_token;
 
+#[cfg(test)]
+pub(crate) mod installed_pause;
+
 const INVENTORY_SOCKET: &str = "/run/palladium-inventory.sock";
 const INVENTORY_UNIT: &str = "/usr/lib/systemd/system/palladium-inventory.socket";
 const INVENTORY_BIN: &str = "/usr/bin/palladium-inventory";
@@ -502,7 +505,7 @@ impl Inventory {
 
 #[cfg(test)]
 mod tests {
-    mod pause;
+    pub(super) mod pause;
 
     use super::*;
 
