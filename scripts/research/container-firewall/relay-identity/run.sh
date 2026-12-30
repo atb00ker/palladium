@@ -5,6 +5,11 @@ cd /run/pd139
 test "$(id -u)" = 0
 test "$(systemd-detect-virt --vm)" = qemu
 test -d /run/pd131
+[[ $# == 0 || ( $# == 1 && $1 == --tls ) ]]
+mode=${1:-identity}
+if [[ $mode == --tls ]]; then
+    [[ ! -e tls-state && ! -L tls-state && -x decide ]]
+fi
 src=pd139src
 dst=pd139dst
 bp=/sys/fs/bpf/pd139
@@ -25,6 +30,12 @@ cleanup() {
         done
         rmdir "$cg/$side" 2>/dev/null
     done
+    if [[ $mode == --tls ]]; then
+        bpftool cgroup detach "$cg" egress pinned "$bp/program/gate" 2>/dev/null
+        rm -f "$bp/program/gate" tls-state/{receiver,cert.pem,key.pem}
+        rmdir tls-state 2>/dev/null
+        [[ ! -e tls-state ]] || exit 1
+    fi
     rmdir "$cg" 2>/dev/null
     rm -f "$bp/program/pd139c4" "$bp/program/pd139c6" "$bp/maps/requested"
     rmdir "$bp"/{program,maps} "$bp" 2>/dev/null
@@ -64,7 +75,19 @@ for side in a b; do
     echo "workload $side cgroup=$(stat -c %i "$cg/$side")"
     bpftool cgroup show "$cg/$side"
 done
-ip netns exec "$dst" python3 -I -u proof.py receiver > sink.log &
-receiver=$!
-nsenter --net="/run/netns/$src" python3 -I -u proof.py relay
-cat sink.log
+if [[ $mode == --tls ]]; then
+    mkdir -m700 tls-state
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=alpha.test' \
+        -addext 'subjectAltName=DNS:alpha.test,DNS:beta.test,IP:192.0.2.139,IP:2001:db8:139::2' \
+        -keyout tls-state/key.pem -out tls-state/cert.pem
+    bpftool prog load gate.o "$bp/program/gate"
+    bpftool cgroup attach "$cg" egress pinned "$bp/program/gate" multi
+    ip netns exec "$dst" python3 -I -u visible.py receiver > tls-state/receiver &
+    receiver=$!
+    nsenter --net="/run/netns/$src" python3 -I -u visible.py relay
+else
+    ip netns exec "$dst" python3 -I -u proof.py receiver > sink.log &
+    receiver=$!
+    nsenter --net="/run/netns/$src" python3 -I -u proof.py relay
+    cat sink.log
+fi
