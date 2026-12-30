@@ -23,6 +23,7 @@ use crate::inventory::fixture_pause::Pause;
 use crate::inventory::{CONFIG, Inventory, Runtime};
 
 const OPT_IN: &str = "/run/palladium-watch-pause/exchange";
+const LIVE_OPT_IN: &str = "/run/palladium-watch-pause/exchange-live";
 const DEADLINE: Duration = Duration::from_secs(30);
 const TERMINAL: &[u8] = b"done\n";
 
@@ -130,14 +131,14 @@ fn identifiers(path: &Path) -> io::Result<String> {
     Ok(identity.into())
 }
 
-fn opt_in() -> io::Result<()> {
+fn opt_in(path: &Path) -> io::Result<()> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let devices: Vec<_> = fs::read_dir("/sys/class/net")?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<_>>()?;
-    let marker = open(Path::new(OPT_IN), OFlags::RDONLY | OFlags::NONBLOCK)?;
+    let marker = open(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
     let info = marker.metadata()?;
     if devices != ["lo"]
         || !info.is_file()
@@ -166,15 +167,13 @@ fn terminal(input: impl BufRead) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::inventory) async fn run(owner: u32, hold: bool) -> io::Result<()> {
-    let deadline = Instant::now() + DEADLINE;
-    opt_in()?;
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let channel = Channel::accepted(stdin.as_fd(), stdout.as_fd(), deadline)?;
-    let pause = Pause::installed(owner)?;
-    let config_path = Path::new(CONFIG);
-    let config = Config::read(config_path)?;
+#[derive(Clone, Copy)]
+pub(in crate::inventory) enum Exchange {
+    Offline { hold: bool },
+    Live,
+}
+
+fn check_sources(config: &Config, owner: u32, mode: Exchange) -> io::Result<()> {
     // Keep the lab exchange away from unrelated runtime sockets.
     if config
         .instances
@@ -183,6 +182,34 @@ pub(in crate::inventory) async fn run(owner: u32, hold: bool) -> io::Result<()> 
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    if let Exchange::Live = mode {
+        let [source] = config.instances.as_slice() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let [binding] = source.bindings.as_slice() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if binding.compose.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::inventory) async fn run(owner: u32, mode: Exchange) -> io::Result<()> {
+    let deadline = Instant::now() + DEADLINE;
+    let marker = match mode {
+        Exchange::Offline { .. } => OPT_IN,
+        Exchange::Live => LIVE_OPT_IN,
+    };
+    opt_in(Path::new(marker))?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let channel = Channel::accepted(stdin.as_fd(), stdout.as_fd(), deadline)?;
+    let pause = Pause::installed(owner)?;
+    let config_path = Path::new(CONFIG);
+    let config = Config::read(config_path)?;
+    check_sources(&config, owner, mode)?;
     let producer = Producer {
         boot: identifiers(Path::new("/proc/sys/kernel/random/boot_id"))?,
         watcher: identifiers(Path::new("/proc/sys/kernel/random/uuid"))?,
@@ -196,8 +223,15 @@ pub(in crate::inventory) async fn run(owner: u32, hold: bool) -> io::Result<()> 
     };
     tokio::time::timeout_at(deadline.into(), async {
         let mut input = BufReader::new(&channel);
-        let _inventory = producer.exchange(&mut input, &channel).await?;
-        if hold {
+        let _inventory = match mode {
+            Exchange::Offline { .. } => producer.exchange(&mut input, &channel).await?,
+            Exchange::Live => {
+                producer
+                    .live_exchange(&mut input, &channel, deadline)
+                    .await?
+            }
+        };
+        if !matches!(mode, Exchange::Offline { hold: false }) {
             channel.remaining()?;
             terminal(&mut input)?;
             channel.remaining()?;
@@ -259,5 +293,40 @@ mod tests {
         ));
         args.push("--hold-for-verifier".into());
         assert!(crate::mode(&args).is_err());
+    }
+
+    #[test]
+    fn live_exchange_requires_its_own_mode_and_one_ordinary_podman_binding() {
+        for (uid, accepted) in [("1201", true), ("0", false), ("owner", false)] {
+            let args = ["--stream-pause-live-exchange-fixture".into(), uid.into()];
+            assert_eq!(
+                matches!(
+                    crate::mode(&args),
+                    Ok(crate::inventory::Mode::PauseLiveExchange(1201))
+                ),
+                accepted
+            );
+        }
+        let config = serde_json::json!({"version":1,"instances":[{
+            "id":"one","runtime":"podman","owner_uid":1201,"socket":"/run/user/1201/one.sock",
+            "bindings":[{"deployment":"worker","container_id":"a".repeat(64)}]
+        }]});
+        let parse =
+            |value: &serde_json::Value| Config::parse(&serde_json::to_vec(value).unwrap()).unwrap();
+        let one = parse(&config);
+        assert!(check_sources(&one, 1201, Exchange::Live).is_ok());
+        assert!(check_sources(&one, 1202, Exchange::Live).is_err());
+        let mut two = config.clone();
+        let mut second = config["instances"][0].clone();
+        second["id"] = "two".into();
+        second["socket"] = "/run/user/1201/two.sock".into();
+        two["instances"].as_array_mut().unwrap().push(second);
+        assert!(check_sources(&parse(&two), 1201, Exchange::Live).is_err());
+        assert!(check_sources(&parse(&two), 1201, Exchange::Offline { hold: true }).is_ok());
+        let mut compose = config;
+        compose["instances"][0]["bindings"][0]["compose"] = serde_json::json!({
+            "project":"demo","service":"service","replica":1
+        });
+        assert!(check_sources(&parse(&compose), 1201, Exchange::Live).is_err());
     }
 }

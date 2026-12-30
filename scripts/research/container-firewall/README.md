@@ -563,6 +563,100 @@ This trial starts with an offline target and no pending change. It covers
 the installed State gate for that case. Live-to-offline invalidation and
 rollback remain separate tests.
 
+### Test the live-to-offline lease handoff
+
+Run the staged handoff tests with the private fixture feature.
+
+```sh
+cargo test --locked --offline -p palladium-inventory --features fixture-watcher-exchange \
+  inventory::fixture_exchange::tests
+```
+
+The model holds a real outer shared flock while checking a live fixture
+report. Each selected target must be online with unsupported coverage and a
+non-null incarnation. A private `release` frame must match the boot, watcher,
+owner, source and target set, sequence 1, exact lease evidence and a nonzero
+nonce. It consumes the shared phase. After release the worker remains parked,
+without a runtime read, until the ordinary challenge matches the same scope
+and uses a different nonzero nonce. The parked phase requires actual exclusive
+contention on the pinned inode. Literal config and the generation tuple must
+remain unchanged under the same deadline. The tests use a synthetic live
+report and the real offline inventory refresh.
+
+### Exercise the live-to-offline worker in a disposable guest
+
+Use the authenticated exchange build in a fresh Debian QEMU guest with
+`-nic none` and its installed inventory socket initially inactive. Copy this
+research directory into the guest and stage the worker as root at
+`/usr/lib/palladium/palladium-inventory-pause-exchange` with mode `0755`, as in
+the already-offline trial. Use a seed with stock Podman 5.4.2, the `verifier`
+user's pinned offline image and no existing inventory configuration or lab
+override. Keep the installed firewall daemon inactive.
+
+Run the following preparation once from the copied research directory as
+root. The existing watcher setup creates a fresh `pd137-pause-a` owner and
+loads the pinned image without network access. `subject` starts one ordinary
+stock container with `--network=none` and `--pull=never` before verification.
+
+```sh
+python3 -B - <<'PY'
+import importlib
+import json
+import os
+from pathlib import Path
+
+trial = importlib.import_module("private-installed-live-exchange")
+wire, fixture, owners = trial.wire, trial.watcher, trial.owners
+trial.require_guest()
+drop_in = Path(wire.DROP_IN)
+wire.need(not any(os.path.lexists(path) for path in (
+    wire.CONFIG, wire.DOMAIN, wire.SOCKET, drop_in.parent,
+    Path("/etc/systemd/system") / drop_in.parent.name,
+)), "Use a fresh guest without inventory configuration, overrides or sockets")
+os.umask(0o077)
+owner, _ = fixture.accounts()
+container = fixture.subject(owner)
+uid = owner.pw_uid
+wire.CONFIG.parent.mkdir(exist_ok=True)
+fixture.private_file(wire.CONFIG, json.dumps({"version": 1, "instances": [{
+    "id": "live", "runtime": "podman", "owner_uid": uid,
+    "socket": str(owners.runtime_socket(owner)),
+    "bindings": [{"deployment": "live", "container_id": container}],
+}]}).encode())
+wire.DOMAIN.mkdir(mode=0o700)
+fixture.private_file(wire.DOMAIN / f"{uid}.lock", b"")
+fixture.private_file(wire.DOMAIN / f"{uid}.generation", b"1\n")
+fixture.private_file(trial.MARKER, b"probe\n")
+drop_in.parent.mkdir(mode=0o700)
+fixture.private_file(drop_in, (f"[Service]\nExecStart=\nExecStart={wire.WORKER} "
+                              f"--stream-pause-live-exchange-fixture {uid}\n").encode())
+owners.run("systemctl", "daemon-reload")
+owners.run("systemctl", "start", "palladium-inventory.socket")
+print(f"python3 -B private-installed-live-exchange.py --disposable-guest --owner-uid {uid} --container-id {container}")
+PY
+```
+
+Run the printed command using that independently recorded full ID. Keep the
+workload and configuration fixed and leave the lock unheld until the
+controller takes it. The controller checks the stock client and server
+versions, rootless owner socket, exact protected configuration and sole
+running fixture subject before connecting. It issues no Podman commands
+during the exchange.
+
+The controller requires a credential-verified live snapshot at sequence 1
+and confirms the shared lock blocks an exclusive attempt. It authenticates
+the exact release echo, acquires and retains the exclusive lock, and checks
+the distinct challenge gets a fresh offline snapshot at sequence 2 from the
+same worker. It verifies the same target with null incarnation and rechecks
+the scope, pidfd and accepted endpoint before `done`. Require both `PASS`
+lines and exit 0. The worker must close without further evidence before the
+controller drops the lock.
+
+After release, the cooperating worker's blocked refresh never contacts
+Podman. The installed State binding and expiry trial is separate. This
+controller gives no launch or policy authority. Discard the guest after the
+trial.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
