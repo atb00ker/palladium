@@ -19,7 +19,9 @@ use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
 use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
 use palladium_firewall::policy::PolicyVersion;
-use palladium_firewall::rules::{AppRule, Network, Policy, Reason, Rules, app_key, same_app};
+use palladium_firewall::rules::{
+    AppRule, Network, Policy, Reason, Rules, SiteError, app_key, parse_sites, same_app,
+};
 
 /// The tailnet's own addresses.
 pub const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
@@ -963,6 +965,14 @@ impl<E: Enforcer> State<E> {
     ) -> Result<SavedPolicy, v2::Error> {
         let mut candidate = self.confirmed();
         if let Some(rule) = rule {
+            parse_sites(rule.mode, &rule.sites).map_err(|error| {
+                let message = match error {
+                    SiteError::Required => "This container rule requires at least one site.",
+                    SiteError::Unused => "Allow Everything and Block Everything cannot list sites.",
+                    SiteError::Invalid(_) => "Use a domain name, IP address or CIDR for each site.",
+                };
+                api_error(ErrorCode::InvalidRequest, message)
+            })?;
             if !container_rule_supported(&rule) {
                 return Err(api_error(
                     ErrorCode::Unsupported,
@@ -1496,6 +1506,102 @@ pub(crate) mod tests {
             Value::Null
         );
         remove_directory(restarted, directory);
+    }
+
+    #[test]
+    fn container_site_errors() {
+        use crate::api::{Caller, serve};
+        use crate::sessions::Sessions;
+        use palladium_firewall::contract::v2::Grant;
+
+        let directory = directory("container-site-errors");
+        let mut state = open(&directory);
+        let id = "c".repeat(64);
+        let binding = state.inventory.seed_container("current", &id);
+        let owner = Principal {
+            uid: 1201,
+            grant_generation: Some(1),
+        };
+        let mut sessions = Sessions::default();
+        let token = sessions.open(owner, 1, Instant::now(), None).unwrap();
+        let snapshot = |state: &State<Kernel>| {
+            flush_test_activity(state);
+            (
+                state.api_status(),
+                state.api_rules(true),
+                state.api_export(),
+                state.activity.journal_revision(),
+            )
+        };
+        let before = snapshot(&state);
+        let revision = state.rules_revision();
+        let mut call = |input: Value, grant| {
+            let caller = Caller {
+                scopes: &[grant].into(),
+                generation: 1,
+                owner,
+                local: false,
+                reauthorize: &|| true,
+            };
+            serve(
+                &mut state,
+                caller,
+                &mut sessions,
+                serde_json::from_value(input).unwrap(),
+            )
+            .into_result()
+        };
+        for op in ["validate", "apply"] {
+            let mut input = json!({
+                "version": 2, "op": op, "session": token, "target": binding.target,
+                "expected_revision": revision, "expected_incarnation": binding.incarnation,
+                "rule": {"mode": "limit", "sites": ["private.test/path"]}
+            });
+            let denied = call(input.clone(), Grant::PolicyRead).unwrap_err();
+            assert_eq!(denied.code, ErrorCode::PermissionDenied);
+            for (field, code) in [
+                ("expected_revision", ErrorCode::StaleRevision),
+                ("expected_incarnation", ErrorCode::StaleTarget),
+            ] {
+                let mut stale = input.clone();
+                stale[field] = json!("previous");
+                assert_eq!(call(stale, Grant::PolicyManage).unwrap_err().code, code);
+            }
+            for rule in [
+                json!({"mode": "allow", "sites": ["private.test"]}),
+                json!({"mode": "block", "sites": ["10.0.0.0/8"]}),
+                json!({"mode": "limit"}),
+                json!({"mode": "except", "sites": []}),
+                json!({"mode": "limit", "sites": ["10.0.0.1", "private.test/path"]}),
+                json!({"mode": "except", "sites": ["private.test", "2001:db8::/129"]}),
+            ] {
+                input["rule"] = rule;
+                let failure = call(input.clone(), Grant::PolicyManage).unwrap_err();
+                assert_eq!(failure.code, ErrorCode::InvalidRequest);
+                for site in input["rule"]["sites"].as_array().into_iter().flatten() {
+                    assert!(!failure.message.contains(site.as_str().unwrap()));
+                }
+            }
+            for mode in ["limit", "except"] {
+                input["rule"] = json!({
+                    "mode": mode, "sites": ["Example.Test.", "10.0.0.1", "2001:db8::/56"]
+                });
+                let result = call(input.clone(), Grant::PolicyManage);
+                if op == "validate" {
+                    assert_eq!(
+                        result.unwrap(),
+                        json!({
+                            "can_activate": false, "reason": "first_packet_unverified"
+                        })
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::Unsupported);
+                }
+            }
+        }
+        assert_eq!(snapshot(&state), before);
+        assert!(state.pending.is_none());
+        remove_directory(state, directory);
     }
 
     #[test]

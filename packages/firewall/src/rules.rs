@@ -210,6 +210,37 @@ pub fn covers(domain: &str, name: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
+/// A site list has the same syntax for applications and containers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SiteError<'a> {
+    Required,
+    Unused,
+    Invalid(&'a str),
+}
+
+pub fn parse_sites(
+    mode: Mode,
+    sites: &[String],
+) -> Result<(Vec<Network>, Vec<String>), SiteError<'_>> {
+    match (mode, sites.is_empty()) {
+        (Mode::Limit | Mode::Except, true) => return Err(SiteError::Required),
+        (Mode::Allow | Mode::Block, false) => return Err(SiteError::Unused),
+        _ => {}
+    }
+    let mut networks = Vec::new();
+    let mut domains = Vec::new();
+    for site in sites {
+        if let Some(network) = Network::parse(site) {
+            networks.push(network);
+        } else if let Some(name) = domain(site) {
+            domains.push(name);
+        } else {
+            return Err(SiteError::Invalid(site));
+        }
+    }
+    Ok((networks, domains))
+}
+
 /// Rules that passed validation, in document order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -233,29 +264,15 @@ impl Policy {
             if !seen.insert(app_key(&rule.app)) {
                 return Err(RuleError::Duplicate(rule.app.clone()));
             }
-            match (rule.mode, rule.sites.is_empty()) {
-                (Mode::Limit | Mode::Except, true) => {
-                    return Err(RuleError::NoSites(rule.app.clone()));
-                }
-                (Mode::Allow | Mode::Block, false) => {
-                    return Err(RuleError::UnusedSites(rule.app.clone()));
-                }
-                _ => {}
-            }
-            let mut networks = Vec::new();
-            let mut domains = Vec::new();
-            for site in &rule.sites {
-                if let Some(network) = Network::parse(site) {
-                    networks.push(network);
-                } else if let Some(domain) = domain(site) {
-                    domains.push(domain);
-                } else {
-                    return Err(RuleError::Site {
+            let (mut networks, mut domains) =
+                parse_sites(rule.mode, &rule.sites).map_err(|error| match error {
+                    SiteError::Required => RuleError::NoSites(rule.app.clone()),
+                    SiteError::Unused => RuleError::UnusedSites(rule.app.clone()),
+                    SiteError::Invalid(site) => RuleError::Site {
                         app: rule.app.clone(),
-                        site: site.clone(),
-                    });
-                }
-            }
+                        site: site.to_owned(),
+                    },
+                })?;
             networks.sort_by_key(|network| (network.is_ipv4(), network.address, network.prefix));
             networks.dedup();
             domains.sort();
