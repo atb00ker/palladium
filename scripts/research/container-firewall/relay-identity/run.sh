@@ -5,14 +5,14 @@ cd /run/pd139
 test "$(id -u)" = 0
 test "$(systemd-detect-virt --vm)" = qemu
 test -d /run/pd131
-[[ $# == 0 || ( $# == 1 && ( $1 == --tls || $1 == --tls-policy ) ) ]]
+[[ $# == 0 || ( $# == 1 && ( $1 == --tls || $1 == --tls-policy || $1 == --tls-overlap ) ) ]]
 mode=${1:-identity}
 if [[ $mode != identity ]]; then
     [[ ! -e tls-state && ! -L tls-state && -x decide ]]
 fi
 hosts=(192.0.2.139 2001:db8:139::2)
 matrix=()
-if [[ $mode == --tls-policy ]]; then
+if [[ $mode == --tls-policy || $mode == --tls-overlap ]]; then
     for path in /sys/class/net/*/device; do
         test ! -e "$path"
     done
@@ -21,6 +21,12 @@ if [[ $mode == --tls-policy ]]; then
     hosts=(192.0.2.139 192.0.2.140 10.139.0.3 10.139.0.4
            2001:db8:139::2 2001:db8:139::3 fdab:139::3 fdab:139::4)
     matrix=(matrix)
+    if [[ $mode == --tls-overlap ]]; then
+        devices=(/sys/class/net/*)
+        [[ ${devices[*]} == /sys/class/net/lo ]]
+        command -v timeout >/dev/null
+        matrix=(overlap)
+    fi
 fi
 src=pd139src
 dst=pd139dst
@@ -71,7 +77,7 @@ ip -n "$src" addr add 192.0.2.138/24 dev from139
 ip -n "$src" addr add 2001:db8:139::1/64 dev from139 nodad
 ip -n "$dst" addr add 192.0.2.139/24 dev to139
 ip -n "$dst" addr add 2001:db8:139::2/64 dev to139 nodad
-if [[ $mode == --tls-policy ]]; then
+if (( ${#matrix[@]} )); then
     ip -n "$src" addr add 10.139.0.1/24 dev from139
     ip -n "$src" addr add fdab:139::1/64 dev from139 nodad
     for ip in 192.0.2.140 10.139.0.3 10.139.0.4; do
@@ -103,7 +109,7 @@ done
 if [[ $mode != identity ]]; then
     mkdir -m700 tls-state
     san='subjectAltName=DNS:alpha.test,DNS:beta.test'
-    if [[ $mode == --tls-policy ]]; then
+    if (( ${#matrix[@]} )); then
         san+=',DNS:wrong.test'
     fi
     for ip in "${hosts[@]}"; do
@@ -116,7 +122,11 @@ if [[ $mode != identity ]]; then
     bpftool cgroup attach "$cg" egress pinned "$bp/program/gate" multi
     ip netns exec "$dst" python3 -I -u visible.py receiver "${matrix[@]}" > tls-state/receiver &
     receiver=$!
-    nsenter --net="/run/netns/$src" python3 -I -u visible.py relay "${matrix[@]}"
+    if [[ $mode == --tls-overlap ]]; then
+        timeout --kill-after=5 90 nsenter --net="/run/netns/$src" python3 -I -u visible.py relay overlap
+    else
+        nsenter --net="/run/netns/$src" python3 -I -u visible.py relay "${matrix[@]}"
+    fi
 else
     ip netns exec "$dst" python3 -I -u proof.py receiver > sink.log &
     receiver=$!
