@@ -7,6 +7,13 @@ use palladium_firewall::rules::{AppRule, Mode};
 use palladium_firewall::tls::{self, Hostname, MAX_HELLO};
 use palladium_firewall::verdict::{Connection, Scope};
 
+const ADDRESSES: [&str; 4] = [
+    "192.0.2.139",
+    "2001:db8:139::2",
+    "10.139.0.2/31",
+    "fdab:139::2/127",
+];
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let first = match args.next().as_deref() {
@@ -29,16 +36,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Limit,
             vec![if first { "alpha.test" } else { "beta.test" }],
         ),
-        Some("precedence") => (
-            if first { Mode::Limit } else { Mode::Except },
-            vec![
-                "alpha.test",
-                "192.0.2.139",
-                "2001:db8:139::2",
-                "10.139.0.2/31",
-                "fdab:139::2/127",
-            ],
-        ),
+        Some(profile @ ("precedence" | "addresses")) => {
+            let mut sites = ADDRESSES.to_vec();
+            if profile == "precedence" {
+                sites.insert(0, "alpha.test");
+            }
+            (if first { Mode::Limit } else { Mode::Except }, sites)
+        }
         Some("modes") => (if first { Mode::Allow } else { Mode::Block }, Vec::new()),
         _ => return Err("unbound profile".into()),
     };

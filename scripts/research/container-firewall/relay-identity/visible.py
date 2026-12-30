@@ -285,8 +285,12 @@ def matrix_trials():
             i = start + 2 * family
             for side, want in (("a", "allow"), ("b", "deny")):
                 trial(server, side, i, MATRIX_HOSTS[i], want, hosts=MATRIX_HOSTS, profile="modes", phase="address")
+            for i in (start + 1, start + 3):
+                for side, want in (("a", "deny"), ("b", "allow")):
+                    trial(server, side, i, "alpha.test", want, hosts=MATRIX_HOSTS,
+                          profile="addresses", phase="address")
         check_missing_redirect(MATRIX_HOSTS[start], MATRIX_HOSTS)
-    assert identity.snapshot(MATRIX_HOSTS) == [4, 0, 4, 0, 3, 0, 4, 0, 3, 0, 4, 0, 4, 0, 4, 0]
+    assert identity.snapshot(MATRIX_HOSTS) == [4, 0, 5, 0, 3, 0, 5, 0, 3, 0, 5, 0, 4, 0, 5, 0]
 
 
 def attest_pair(streams, children, address):

@@ -93,11 +93,16 @@ At adjacent unlisted destinations, matching names, wrong names and no SNI
 must wait for the rest of the ClientHello. Separate fixed Allow and Block
 trials classify before TLS bytes as well.
 
+The same adjacent unlisted destinations also receive an address-only
+profile. With no domain entries, Only These Sites denies and Everything
+Except These Sites allows before the client releases any TLS bytes. The
+allowed client still completes verified TLS for `alpha.test`.
+
 Every decision is bracketed by receiver SYN counters keyed by destination
 and port. Each permitted trial completes verified TLS, sends a fixture
 payload and receives the server's actual local address and observed name.
 Each refused trial adds zero receiver SYNs. Expect eight direct controls,
-22 permitted relays, 22 refused relays and zero receiver SYNs on port 28141.
+26 permitted relays, 26 refused relays and zero receiver SYNs on port 28141.
 The variant covers serial TLS
 connections from disposable cgroups. Container, production routing and
 other transport coverage are outside this fixture.

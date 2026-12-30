@@ -1,4 +1,4 @@
-"""Exercise the overlap controller without opening sockets or attaching hooks."""
+"""Exercise the relay controller without opening sockets or attaching hooks."""
 
 import unittest
 from pathlib import Path
@@ -90,6 +90,44 @@ class Overlap(unittest.TestCase):
         self.children["b"].wait.side_effect = changed
         self.assertRaises(AssertionError, self.run_pair)
         self.forward.assert_not_called()
+
+
+class AddressOnly(unittest.TestCase):
+    def check_verdict(self, side, verdict):
+        bound = (side, visible.MATRIX_HOSTS[1], visible.PORT)
+        stream, child = MagicMock(), MagicMock()
+        live = (42, 100, 65534)
+        expected = [0]
+        with (patch.object(visible.identity, "live_client", return_value=live),
+              patch.object(visible.identity, "attest", return_value=bound),
+              patch.object(visible.identity, "snapshot", return_value=expected),
+              patch.object(visible, "verify_live"),
+              patch.object(visible, "classify") as classify,
+              patch.object(visible, "forward") as forward):
+            def decide(actual, data, _deadline, hosts, profile):
+                self.assertEqual((actual, data, hosts, profile),
+                                 (bound, b"", visible.MATRIX_HOSTS, "addresses"))
+                child.stdin.write.assert_not_called()
+                return verdict.encode()
+
+            classify.side_effect = decide
+            result = visible.inspect(
+                stream, child, expected, visible.MATRIX_HOSTS, "addresses", "address", verdict,
+            )
+
+        self.assertEqual(result, (bound, verdict))
+        classify.assert_called_once()
+        stream.recv.assert_not_called()
+        child.stdin.write.assert_called_once_with("continue\n")
+        if verdict == "allow":
+            forward.assert_called_once_with(stream, bound, b"")
+        else:
+            forward.assert_not_called()
+
+    def test_decides_without_reading_client_bytes(self):
+        for side, verdict in (("a", "deny"), ("b", "allow")):
+            with self.subTest(side=side):
+                self.check_verdict(side, verdict)
 
 
 if __name__ == "__main__":
