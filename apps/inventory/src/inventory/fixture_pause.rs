@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, ResolveFlags, flock, openat2};
 
-use super::{Instance, Runtime, config};
+use crate::inventory::{Instance, Runtime, config};
 
 const DOMAIN: &str = "/run/palladium-watch-pause";
 
