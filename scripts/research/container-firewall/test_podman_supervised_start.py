@@ -1,6 +1,7 @@
 """Check supervised Podman fixture gates without a guest or root."""
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +40,30 @@ class SupervisedFixture(unittest.TestCase):
         ), patch.object(proof, "prepare") as prepare:
             self.assertRaises(RuntimeError, proof.main)
             prepare.assert_not_called()
+
+    def test_prepare_preserves_id_and_stages_exact_target(self):
+        subject = "a" * 64
+        nonce = "b" * 32
+        target = {"kind": "container", "id": "c" * 64}
+        report = {"workloads": [{
+            "target": target, "instance": proof.INSTANCE,
+            "display_name": f"pd138-supervised-{nonce[:12]}", "reason": "container_stopped",
+        }]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staged = root / "staged"
+            with patch.multiple(proof, STAGED=staged, PINS=root / "pins", RESTORE=root / "restore",
+                                ANCHOR=root / "anchor", CONFIG=root / "config"), patch.object(
+                proof, "run", side_effect=["", json.dumps(report), "", "{}"]
+            ), patch.object(proof, "podman", side_effect=["", subject]), patch.object(proof, "private") as private:
+                self.assertEqual(proof.prepare(nonce, f"palladium{nonce}.slice"), subject)
+                self.assertEqual(proof.staged_target(subject), target)
+                assignment = staged / f"{subject}.json"
+                private.assert_called_once_with(assignment)
+                record = json.loads(assignment.read_bytes())
+                record["container_id"] = "d" * 64
+                assignment.write_text(json.dumps(record))
+                self.assertRaisesRegex(RuntimeError, "does not match", proof.staged_target, subject)
 
     def test_service_exit_without_result_is_not_success(self):
         status = "MainPID=0\nExecMainPID=19\nExecMainStatus=0\nSubState=exited\nResult=success"
