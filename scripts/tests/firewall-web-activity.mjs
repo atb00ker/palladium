@@ -260,7 +260,8 @@ async function containerBrowser({ state = {}, hash = "#containers" } = {}) {
   const ui = web({
     hash,
     capabilities: () => state.access ?? containerAccess,
-    auth: () => ({ csrf: state.csrf ?? "test-csrf", role: "reader" }),
+    auth: () => state.auth?.() ?? { csrf: state.csrf ?? "test-csrf", role: "reader" },
+    status: () => state.status ?? rulesStatus,
     api(path) {
       assert.equal(path, "firewall/workloads");
       return state.workloads?.() ?? containerSnapshot();
@@ -424,6 +425,61 @@ test("does not publish a container reply after the server-side session changes",
   await setImmediate();
   assert.equal(ui.element("containers").hidden, true);
   assert.equal(ui.rows().length, 0);
+});
+
+test("invalidates container rows and an older reply when Status changes during final authentication", async () => {
+  for (const staleStatus of [false, true]) {
+    const state = {};
+    const ui = await containerBrowser({ state });
+    assert.equal(ui.rows().length, 1);
+    let finishAuth;
+    state.workloads = () => {
+      state.auth = () => {
+        state.auth = null;
+        return new Promise((resolve) => {
+          finishAuth = resolve;
+        });
+      };
+      return containerSnapshot([sameNameContainer]);
+    };
+    ui.tick();
+    await setImmediate();
+    assert.equal(typeof finishAuth, "function");
+
+    const latest = { ...rulesStatus, status_revision: "status:latest" };
+    state.status = staleStatus ? { http: 409, error: { code: "stale_revision" } } : latest;
+    state.access = {
+      ...containerAccess,
+      revisions: { ...latest, inventory_revision: inventoryRevision },
+    };
+    state.workloads = () => ({ ...containerSnapshot(), ...latest });
+    ui.tick();
+    await setImmediate();
+    assert.equal(ui.rows().length, 0);
+    assert.equal(ui.workloadReads().length, 2);
+    assert.equal(ui.workloadReads()[1].options.signal.aborted, true);
+
+    finishAuth({ csrf: "test-csrf", role: "reader" });
+    await setImmediate();
+    if (staleStatus) {
+      assert.equal(ui.rows().length, 0);
+      assert.equal(ui.workloadReads().length, 2);
+      state.status = latest;
+      ui.tick();
+      await setImmediate();
+    }
+    assert.equal(ui.workloadReads().length, 3);
+    assert.equal(ui.rows().length, 1);
+    assert.match(ui.rows()[0].text, /Podman/);
+  }
+});
+
+test("a matching Workloads and Capabilities pair cannot override the latest Status stamp", async () => {
+  const ui = await containerBrowser({
+    state: { status: { ...rulesStatus, rules_revision: "rules:latest" } },
+  });
+  assert.equal(ui.rows().length, 0);
+  assert.equal(ui.element("containers-message").textContent, "Container inventory is unavailable.");
 });
 
 const importAccess = {
