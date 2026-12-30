@@ -1981,24 +1981,39 @@ byId("logout").addEventListener("click", async () => {
 byId("disable").addEventListener("click", () => byId("shutdown").showModal());
 byId("cancel").addEventListener("click", () => byId("shutdown").close());
 byId("confirm").addEventListener("click", async () => {
-  if (!session) return;
-  byId("confirm").disabled = true;
+  if (session?.role !== "administrator") return;
+  const { csrf } = session;
+  view(null, "Disabling Web Access…");
+  byId("sign-in").hidden = true;
+  const version = authVersion;
   try {
-    const result = await request("auth/disable", { confirm: true }, session.csrf);
-    disabled = result.disabled;
+    const result = await request(
+      "auth/disable",
+      { confirm: true },
+      csrf,
+      false,
+      AbortSignal.timeout(30_000)
+    );
+    if (version !== authVersion) return;
+    if (result?.disabled !== true || typeof result.rollback_checked !== "boolean") {
+      throw new Error("invalid_shutdown_result");
+    }
+    disabled = true;
     authChannel?.postMessage("session-changed");
-    byId("shutdown").close();
     view(
       null,
       result.rollback_checked
         ? "Web access is disabled. Manage the firewall locally."
         : "Web access is disabled. Any unresolved firewall trial will expire on the device."
     );
-  } catch {
-    byId("message").textContent = "Could not verify shutdown. Check web access from this machine.";
-    byId("shutdown").close();
-  } finally {
-    byId("confirm").disabled = false;
+  } catch (error) {
+    if (version !== authVersion) return;
+    view(
+      null,
+      error.message === "firewall_unavailable"
+        ? "The local firewall service is unavailable. Sign in again when it returns."
+        : "Could not verify shutdown. Check web access from this machine."
+    );
   }
 });
 
