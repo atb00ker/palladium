@@ -44,8 +44,9 @@ and its content digest.
 1. `install <owner-uid> <full-container-id>` installs that guard on the empty
    parent. Installation and admission verify the actual attachment and policy
    through the [shared guard](container-guard.md).
-2. `arm <owner-uid> <full-container-id>` writes a boot-local, 120-second
-   single-use permit. The wrapper consumes it before creating the OCI init.
+2. `arm <owner-uid> <full-container-id>` verifies the live owner broker and
+   writes a boot-local, 120-second single-use permit for that broker's current
+   incarnation. The wrapper consumes it before creating the OCI init.
    The verifier holds the verified parent through create and checks the
    created PID, user namespace, cgroup, network namespace, OCI bundle and
    runtime identity before issuing its start permit.
@@ -70,6 +71,35 @@ bind mounts, privileged configurations, arbitrary OCI arguments and changed
 runtime identities fail admission. The guard makes address and CIDR
 decisions. General workload peers, live guard changes, automated boot
 recovery and local API activation have separate acceptance checks.
+
+## Restart One Owner Broker
+
+For experimental same-boot recovery, use the trusted supervisor to inhibit
+starts for that owner, then stop and restart the owner's
+`palladium-rootless serve <owner-uid>` process. Keep the engine running and
+the assignment and dedicated cgroup guard in place. Running workloads
+continue under their attached policy.
+
+The broker holds a private per-owner lifetime lock in
+`/run/palladium-rootless/<owner-uid>.lock` and records its fresh incarnation and
+socket identity there. Leave this lock file in place between restarts. A new
+broker reclaims an existing socket only when it matches the trusted record and
+a nonblocking probe confirms the listener is gone. It prepares the replacement
+socket in the root-only assignment directory and publishes it exclusively
+after recording its identity. A failure before publication can leave a private
+staging socket. Keep starts inhibited and have the supervisor reconcile any
+unexpected resources while the broker is stopped.
+
+A permit issued by the previous broker cannot authorize either half of a
+launch. Reconcile any incomplete runtime create with the trusted owner and
+disarm obsolete permits before explicitly rearming. A missing or unexpected
+broker, or a full listener queue, causes arm to fail closed. Other owners'
+brokers and permits have independent identities.
+
+When replacing a version whose broker did not record its socket identity,
+inhibit starts, stop that broker and use the existing operator-controlled
+stale socket cleanup once. Verify that the old listener has exited before
+removing its socket. Disarm earlier permits before using the new broker.
 
 ## Shipping Status
 
@@ -124,9 +154,9 @@ same-name replacement without its own assignment. The addresses are routed
 to the guest's isolated receiver. A same-owner host application probes all
 endpoints outside the guarded slices. The fixture removes its containers,
 slices, assignments, pins and receiver state. Stop the test verifier and wait
-for it to exit before unlinking its socket at
-`/run/palladium-rootless/1000.sock` and removing its installation. Clear a
-stale socket the same way before restarting the verifier. Restore the
+for it to exit before removing its fixture socket and lock at
+`/run/palladium-rootless/1000.sock` and
+`/run/palladium-rootless/1000.lock` when dismantling the test. Restore the
 original rootless daemon configuration if the fixture added a runtime entry.
 
 ## Two Podman Owners
@@ -158,8 +188,8 @@ On Debian 13 with Linux 6.12.122, one owner reached only the private IPv4 and IP
 and the other reached only the documentation IPv4 and IPv6 destinations. Both
 results covered TCP and UDP. The isolated receiver observed zero packets at the
 denied endpoints. Each launch left the other owner's guard and receiver counts unchanged.
-Both brokers refused the other owner, and an armed owner could start even after
-the other owner's same-name unarmed launch was refused. Ordinary host processes
+Both brokers closed the cross-owner probes without replying, and an armed owner
+could start even after the other owner's same-name unarmed launch was refused. Ordinary host processes
 and an unmanaged container reached every test endpoint. One repetition refused
 the second owner's authorized launch during placement verification. The fixture
 reports a failed trial if either authorized launch is refused.
@@ -167,3 +197,38 @@ reports a failed trial if either authorized launch is refused.
 The fixture removes its temporary user, containers, slices, brokers, guard pins
 and receiver. It compares existing Podman workloads and the original owner's
 Docker service state before and after the run.
+
+## Two Docker Owners
+
+Use the same disposable QEMU guest before the single-owner or Podman fixture
+preparation. Install a matching Moby `dockerd-rootless.sh`, Docker client and
+daemon, RootlessKit, slirp4netns, runc and the subordinate-ID helpers. Use a
+logged-in `/home` account with a systemd user manager and subordinate IDs.
+Choose a fresh Docker owner whose `$HOME/.local/share/docker` path is absent,
+and keep the account's ordinary `docker.service` and `docker.socket` inactive.
+The fixture uses the conventional per-owner socket, exec and data paths.
+
+Supply a local Docker archive containing the [pinned fixture image](../scripts/research/container-firewall/README.md).
+The fixture loads the archive into each temporary store, requires the exact
+image ID and runs with pulls disabled. It creates each store exclusively at
+`$HOME/.local/share/docker` and refuses to reuse an existing store.
+
+```sh
+sudo python3 -B scripts/research/container-firewall/rootless-owners.py \
+  --disposable-guest --engine docker --owner "$(id -un)" \
+  --wrapper ./palladium-rootless --guard ./egress.o \
+  --dockerd-rootless /usr/bin/dockerd-rootless.sh --docker-image ./image.tar
+```
+
+The fixture selects the same workload name in both daemons. It checks separate
+engine IDs, data directories, Unix sockets, subordinate ranges and RootlessKit
+network namespaces. The fixture adds only the two IPv6 receiver host routes in
+each verified helper namespace. It checks opposite first-send decisions for TCP
+and UDP on IPv4 and IPv6. Both brokers must close the cross-owner probes
+without replying. An unarmed launch while the other owner is armed must fail
+with a fresh missing-approval diagnostic from the expected broker and no
+counter changes. Unrelated host and container traffic must stay outside the
+guards. The fixture uses independently allocated slices and
+removes its temporary daemons, stores, account and receiver on exit. This
+procedure covers explicit first starts. Helper replacement, reconnect and
+automated lifecycle recovery remain open.
