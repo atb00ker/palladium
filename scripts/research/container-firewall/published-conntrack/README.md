@@ -1,0 +1,52 @@
+# Passive conntrack observation for a published UDP service
+
+Use the [published-services fixture](../../../../docs/rootful-flows.md#reproduce)
+in a fresh, disposable Debian 13 QEMU guest with Podman 5.4.2 and Netavark.
+Keep the existing pinned image, standalone guard driver, and private
+dual-stack `pd131` receiver. Disconnect external networking. The guest host
+must have no IPv4 or IPv6 default route. The receiver namespace can still
+route over the private fixture link.
+
+Build the two observation artifacts with clang, Linux UAPI and libbpf 1.5
+headers on x86-64. The BPF object uses the zone-aware 16-byte conntrack
+kfunc ABI tested on Debian `6.12.122+deb13-amd64`.
+
+```sh
+cd scripts/research/container-firewall/published-conntrack
+clang-19 -O2 -g -Wall -Werror -target bpf -I/usr/include/x86_64-linux-gnu \
+  -c observe.bpf.c -o pd138-observe-ct.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror observe.c -lbpf -o pd138-observe-ct
+```
+
+Copy the driver and existing fixture files at their repository-relative
+paths. Install the two build outputs in the guest as root.
+
+```sh
+sudo install -o root -g root -m755 pd138-observe-ct /usr/lib/palladium/pd138-observe-ct
+sudo install -o root -g root -m644 pd138-observe-ct.bpf.o /usr/lib/palladium/pd138-observe-ct.bpf.o
+```
+
+From the copied repository root, run one permitted Podman first-start trial
+as the ordinary guest verifier with passwordless sudo.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/probe.py --disposable-offline-guest
+```
+
+The probe checks the exact workload cgroup and both sides of the veth before
+observing it. It keeps the original guard, fixture traffic and nftables
+counters. TCX returns `TCX_NEXT`. The cgroup observer returns `1` under the
+original multi-attach guard. The observation links expire when the loader
+exits and have no persistent pins.
+
+The IPv4 UDP request, socket delivery, reply and independent send must have
+the expected tuples and order. The three socket observations must share one
+nonzero cookie. The reverse of the translated request must identify the
+reply direction of a confirmed zone 0 DNAT entry with the exact original
+and reply tuples. The same lookup in zone 1 must miss. The existing fixture
+also checks that both sends reached the peer under the permitted policy.
+This measurement creates no reply exception.
+
+Discard the guest after either result. A timeout or a missing observation
+leaves this configuration unverified.

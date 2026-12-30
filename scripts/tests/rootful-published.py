@@ -7,7 +7,7 @@ import secrets
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(
@@ -77,7 +77,7 @@ def observe():
         measure.run("sudo", "nft", "delete", "table", "inet", name)
 
 
-def attempt(fields, phase):
+def attempt(fields, phase, observer=None):
     nonce = fields["NONCE"]
     container = fields["CONTAINER"]
     runtime = ["sudo", fields["ENGINE"]]
@@ -109,7 +109,8 @@ def attempt(fields, phase):
             if time.monotonic() > deadline:
                 raise RuntimeError("Missing service listener")
             time.sleep(0.5)
-        with observe() as snapshot:
+        observations = observer(fields) if observer is not None else nullcontext()
+        with observe() as snapshot, observations as verify_observations:
             before = hook_stats(nonce)
             replies = json.loads(
                 measure.run(
@@ -125,6 +126,8 @@ def attempt(fields, phase):
                 )
             )
             counts = snapshot()
+            if verify_observations is not None:
+                verify_observations(counts)
             attempts = measure.delta(hook_stats(nonce), before)
         print(
             fields["ENGINE"],
@@ -188,7 +191,7 @@ def verify(allowed, proxy6, replies, counts, attempts, events):
             raise RuntimeError("Unexpected UDP egress decisions")
 
 
-def trial(engine, side):
+def trial(engine, side, *, phases=("first", "restart"), observer=None):
     nonce = secrets.token_hex(16)
     unit = f"palladium{nonce}.slice"
     measure.run("sudo", "systemctl", "start", unit)
@@ -222,8 +225,8 @@ def trial(engine, side):
     }
     try:
         measure.run(*driver(fields, "install"))
-        for phase in ("first", "restart"):
-            attempt(fields, phase)
+        for phase in phases:
+            attempt(fields, phase, observer)
     finally:
         measure.run("sudo", engine, "rm", "-f", container)
         measure.run(*driver(fields, "retire"))
