@@ -1,6 +1,6 @@
 # Reproduce the container egress experiment
 
-Read [ADR 002](../../../docs/adr/002-container-enforcement.md) for the scope, packet paths and results. These programs only test a fixed set of destinations. They make no changes to Palladium.
+Read [ADR 002](../../../docs/adr/002-container-enforcement.md) for the scope, packet paths and results. The traffic experiments use fixed destinations. Use a separate disposable guest for the Docker guard recovery test.
 
 ## Guest
 
@@ -126,3 +126,53 @@ runtime and bridge fields. Large inspection fields are fingerprinted in
 root-only fixture state. The state also records resource identities for
 cleanup. The comparison measures stability and replacement drift so a future
 restore design can evaluate these fields.
+
+## Recover an Empty Docker Guard After Reboot
+
+Use a fresh, isolated [QEMU guest](#guest) solely for this test. Never run the
+fixture on a host or in an existing deployment. Keep exclusive control of
+Docker, the filesystem and all launches. Only the system Docker engine and its
+local store are needed. The test writes inventory, approvals, attempts and
+kernel pins and creates two containers. Discard the whole guest after success
+or failure. Do not repair, remove or reuse its records.
+
+1. Copy this directory into the guest. Install the Palladium guard object
+   from the [guard test](../../../docs/container-guard.md#reproduce-the-isolated-test)
+   and the matching [rootful runtime](../../../docs/rootful-launch.md#reproduce-in-a-disposable-guest)
+   and inventory binaries at `/usr/lib/palladium/egress.o`,
+   `/usr/lib/palladium/palladium-rootful` and `/usr/bin/palladium-inventory`.
+   Use root-owned files and a root-owned `/etc/palladium` directory, writable
+   only by root. Leave the inventory and restore paths absent.
+2. Use Debian 13 with systemd, bpftool, cgroup v2 and bpffs mounted on each
+   boot. Start Docker 26 at `/run/docker.sock` with systemd cgroups, overlay2
+   and the extra `palladium` runtime. Keep the default runtime unchanged.
+   Load the pinned image and create the system `pd131` bridge from the
+   [Docker phase](#docker-phase). Start with no containers or pins. Skip
+   the traffic trials and disconnect external networking.
+3. From a root shell in the copied directory, opt in once and prepare the test.
+
+   ```sh
+   mkdir -m 700 /root/pd138-docker-proof
+   python3 -B docker_guard_recovery.py --disposable-guest prepare
+   ```
+
+4. Require the first `PASS`. Reboot the guest from its console. Once Docker
+   and bpffs are ready, return to the same directory as root and run the
+   second stage.
+
+   ```sh
+   python3 -B docker_guard_recovery.py --disposable-guest after-reboot
+   ```
+
+The first case models a controlled interruption before a Docker request using
+a synthetic attempt for a newly created subject. The second uses a real failed
+supervised start with a missing executable. Both must refuse same-boot recovery
+and preserve their original attempts through reboot. A failed launch can
+change sealed Docker metadata, so only the controlled case tests successful
+[guard recovery](../../../docs/rootful-launch.md#recover-only-the-empty-docker-guard).
+
+The second `PASS` requires a changed boot ID, refusal with missing staging or a
+stale boot ID, and a single egress hook matching the pinned program on the
+empty slice. Duplicate installation and ordinary launch must fail. Both
+subjects must remain stopped with unchanged attempts and no launch records.
+This test cannot prove that Docker has no queued requests or authorize a retry.
