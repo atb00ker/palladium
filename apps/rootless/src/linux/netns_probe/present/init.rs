@@ -2,6 +2,7 @@
 mod origin;
 
 use std::io::{Read, Write, stdin, stdout};
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -12,14 +13,14 @@ use serde_json::json;
 
 use crate::linux::broker::verify_stopped;
 use crate::linux::incarnation::Broker;
-use crate::linux::netns_probe::present::init::origin::{Callback, Listener, pending};
+use crate::linux::netns_probe::present::init::origin::{Callback, Foreign, Listener, pending};
 use crate::linux::netns_probe::present::mounts::{MountMode, MountProof};
 use crate::linux::netns_probe::present::{Presented, open_owner_path, present};
 use crate::linux::netns_probe::reservation::{Reservation, Subject};
 use crate::linux::netns_probe::{Process, Request, file_id, members};
 use crate::linux::peer::Peer;
 use crate::linux::protocol::{Channel, Frame, Reply};
-use crate::linux::store::{Assignment, read};
+use crate::linux::store::{Assignment, Plan, read};
 use crate::linux::{Engine, full_id};
 
 #[derive(Deserialize)]
@@ -29,6 +30,36 @@ struct Selection {
     target: String,
     container: String,
     listener: u32,
+    foreign: Option<u32>,
+}
+
+// Each line is a separate driver step. Also accept EOF after the original
+// positive fixture's JSON selection. Do not wait indefinitely on a dead driver.
+fn message(seconds: u64) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut bytes = Vec::new();
+    let mut source = stdin().lock();
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now()).unwrap();
+        let wait = Timespec::try_from(remaining).unwrap();
+        assert_eq!(
+            poll(&mut [PollFd::new(&source, PollFlags::IN)], Some(&wait)).unwrap(),
+            1
+        );
+        let mut block = [0; 1024];
+        let used = source.read(&mut block).unwrap();
+        bytes.extend_from_slice(&block[..used]);
+        assert!(bytes.len() <= 4096);
+        if used == 0 || bytes.ends_with(b"\n") {
+            return bytes;
+        }
+    }
+}
+
+fn announce(marker: &str) {
+    let mut writer = stdout().lock();
+    writeln!(writer, "{marker}").unwrap();
+    writer.flush().unwrap();
 }
 
 fn select(reservation: &Reservation<'_>, views: &Presented<'_>) -> Selection {
@@ -45,19 +76,40 @@ fn select(reservation: &Reservation<'_>, views: &Presented<'_>) -> Selection {
     });
     writeln!(stdout().lock(), "PALLADIUM_RESERVED {evidence}").unwrap();
     stdout().flush().unwrap();
-    let mut bytes = Vec::new();
-    stdin().lock().take(4097).read_to_end(&mut bytes).unwrap();
-    assert!(bytes.len() <= 4096);
-    let selection: Selection = serde_json::from_slice(&bytes).unwrap();
+    let selection: Selection = serde_json::from_slice(&message(75)).unwrap();
     assert!(full_id(&selection.container) && full_id(&selection.target));
     assert_eq!(selection.instance, "pause-proof");
     selection
 }
 
-fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) {
+fn callback(broker: &Broker, wire: &UnixStream, plan: &Plan) -> (Channel, Peer, String, Callback) {
+    let mut watch = [
+        PollFd::new(&broker.listener, PollFlags::IN),
+        PollFd::new(wire, PollFlags::IN),
+    ];
+    let wait = Timespec {
+        tv_sec: 25,
+        tv_nsec: 0,
+    };
+    assert_eq!(poll(&mut watch, Some(&wait)).unwrap(), 1);
+    assert_eq!(watch[0].revents(), PollFlags::IN, "missing create callback");
+    let channel =
+        Channel::open(accept_with(&broker.listener, SocketFlags::CLOEXEC).unwrap()).unwrap();
+    let peer = Peer::new(&channel, plan.owner_uid).unwrap();
+    let Frame::Create { id: actual, bundle } = channel.receive().unwrap() else {
+        panic!("Expected a single create");
+    };
+    assert_eq!(actual, plan.container_id);
+    assert_eq!(bundle, plan.runtime().bundle());
+    let origin = Callback::pin(&channel);
+    (channel, peer, bundle, origin)
+}
+
+fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, negative: bool) {
     let selected = select(&reservation, views);
+    assert_eq!(selected.foreign.is_some(), negative);
     let uid = request.uid;
-    let broker = Broker::bind(uid).unwrap();
+    let broker = Broker::fresh(uid).unwrap();
     let assignment = Assignment::open(uid, &selected.container).unwrap();
     let plan = &assignment.plan;
     assert_eq!(plan.engine, Engine::Podman);
@@ -65,6 +117,7 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) 
     assert_eq!(plan.nonce, reservation.nonce());
     assignment.require_idle().unwrap();
     let api = Listener::pin(uid, selected.listener);
+    let foreign = selected.foreign.map(|pid| Foreign::pin(uid, pid, &api));
     let mut wire = api.connect(request, views);
     verify_stopped(plan, &selected.instance).unwrap();
     let subject = Subject {
@@ -90,39 +143,60 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) 
     api.alone();
     check(&wire);
     pending(&wire);
+    if negative {
+        announce("PALLADIUM_FREEZE");
+        assert_eq!(message(12), b"FROZEN\n");
+        api.stopped();
+        api.alone();
+        check(&wire);
+        pending(&wire);
+    }
     // Exactly one request on the verified session. The response is pending
     // while the engine waits for our authenticated wrapper to finish create.
     let id = &plan.container_id;
     write!(wire, "POST /v5.4.2/libpod/containers/{id}/init HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-    let mut watch = [
-        PollFd::new(&broker.listener, PollFlags::IN),
-        PollFd::new(&wire, PollFlags::IN),
-    ];
-    let wait = Timespec {
-        tv_sec: 25,
-        tv_nsec: 0,
-    };
-    assert_eq!(poll(&mut watch, Some(&wait)).unwrap(), 1);
-    assert_eq!(watch[0].revents(), PollFlags::IN, "missing create callback");
-    let channel =
-        Channel::open(accept_with(&broker.listener, SocketFlags::CLOEXEC).unwrap()).unwrap();
-    let peer = Peer::new(&channel, uid).unwrap();
-    let Frame::Create { id: actual, bundle } = channel.receive().unwrap() else {
-        panic!("Expected a single create");
-    };
-    assert_eq!(&actual, id);
-    assert_eq!(bundle, plan.runtime().bundle());
-    let origin = Callback::pin(&channel);
+    if negative {
+        api.stopped();
+        pending(&wire);
+        announce("PALLADIUM_PENDING");
+    }
+    let (channel, peer, bundle, origin) = callback(&broker, &wire, plan);
     let before_reply = || {
         check(&wire);
-        origin.check(request, views, &api);
         assert_eq!(file_id(&peer.file(&path, OFlags::PATH).unwrap()), network);
         peer.check().unwrap();
         pending(&wire);
+        origin.matches(request, views, &api)
     };
     let (_, original) = plan.reserved_config(&peer, &bundle).unwrap();
     views.verify(&bound.reservation);
-    before_reply();
+    if !before_reply() {
+        // The ordinary origin predicate rejected this callback. Prove it came
+        // from the exact other listener before counting a negative trial.
+        foreign
+            .as_ref()
+            .expect("foreign API scope")
+            .confirm(request, views, &origin);
+        api.stopped();
+        pending(&wire);
+        drop(channel);
+        // No callback can obtain a reply during resume. Retain the broker
+        // lock, assignment lock and empty-parent guard for the delayed request.
+        drop(broker.listener);
+        announce("PALLADIUM_FOREIGN_REFUSED");
+        let mut response = Vec::new();
+        (&wire).take(16_385).read_to_end(&mut response).unwrap();
+        assert!(response.len() <= 16_384 && response.starts_with(b"HTTP/1.1 500 "));
+        api.check(request, views, &wire);
+        assignment.recheck().unwrap();
+        assignment.require_idle().unwrap();
+        views.verify(&bound.reservation);
+        drop(permit);
+        let _still_empty = guard.admit().unwrap();
+        announce("PALLADIUM_LATE_REFUSED");
+        return;
+    }
+    assert!(!negative, "unexpected origin accepted");
     channel.send(&Reply::Create).unwrap();
     let Frame::Created { state } = channel.receive().unwrap() else {
         panic!("Expected created state");
@@ -143,7 +217,7 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) 
         init.check();
     };
     verify_child();
-    before_reply();
+    assert!(before_reply(), "callback changed API scope");
     // Complete OCI create only. No .created publication and no second accept.
     channel.send(&Reply::Created).unwrap();
     drop(channel);
@@ -152,6 +226,19 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) 
     assert!(response.len() <= 4096 && response.ends_with(b"\r\n\r\n"));
     assert!(response.starts_with(b"HTTP/1.1 204 No Content\r\n"));
     check(&wire);
+    origin.retained(request, views, &api);
+    let group = format!(
+        "/user.slice/user-{uid}.slice/user@{uid}.service/{}/libpod-{id}.scope/container",
+        plan.slice()
+    );
+    assert_eq!(init.text("cgroup"), format!("0::{group}\n"));
+    let status = init.text("status");
+    let parent = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .unwrap();
+    assert_eq!(parent.trim(), origin.parent.to_string());
+    init.check();
     origin.retained(request, views, &api);
     let pidfile = format!("/run/user/{uid}/containers/overlay-containers/{id}/userdata/conmon.pid");
     let file = open_owner_path(views.keeper, &pidfile);
@@ -171,5 +258,15 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>) 
 #[test]
 #[ignore = "requires a disposable QEMU guest with a dedicated direct Podman API and installed wrapper"]
 fn guarded_podman_init() {
-    present(MountMode::HostSlave, once);
+    present(MountMode::HostSlave, |request, reservation, views| {
+        once(request, reservation, views, false)
+    });
+}
+
+#[test]
+#[ignore = "requires two same-owner direct Podman APIs in a disposable guest"]
+fn refuses_foreign_init() {
+    present(MountMode::HostSlave, |request, reservation, views| {
+        once(request, reservation, views, true)
+    });
 }
