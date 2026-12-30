@@ -487,3 +487,164 @@ fn stopped_verification_rejects_rewritten_socket_spelling() {
         rewritten.target_id(binding.target_key()).unwrap()
     );
 }
+
+#[test]
+fn explicit_rootful_scope_requires_the_named_engine_owner_and_literal_socket() {
+    for (name, engine, socket) in [
+        ("docker", Runtime::Docker, "/run/docker.sock"),
+        ("podman", Runtime::Podman, "/run/podman/podman.sock"),
+    ] {
+        let mut valid = entry();
+        valid["runtime"] = name.into();
+        valid["socket"] = socket.into();
+        valid["owner_uid"] = 0.into();
+        let original = "a".repeat(64);
+        let mut stopped = inspect(&original);
+        stopped["State"]["Status"] = json!("created");
+        stopped["State"]["Pid"] = json!(0);
+        let rows = [row(stopped)];
+        let target = config(valid.clone()).instances[0]
+            .reconcile(Some(&rows), 0)
+            .unwrap()
+            .remove(0)
+            .target
+            .id;
+        let args = [
+            "--verify-rootful-stopped-binding",
+            name,
+            "a",
+            &target,
+            &original,
+        ]
+        .map(std::ffi::OsString::from);
+        let Mode::VerifyStopped(binding) = crate::mode(&args).unwrap() else {
+            panic!()
+        };
+        assert!(binding.scope == Scope::Rootful(engine));
+        let instance = binding.select(config(valid.clone())).unwrap();
+        assert!(
+            instance
+                .verifies_stopped(binding.target, binding.container, &rows)
+                .unwrap()
+        );
+        for (field, value) in [
+            (
+                "runtime",
+                json!(if engine == Runtime::Docker {
+                    "podman"
+                } else {
+                    "docker"
+                }),
+            ),
+            ("id", json!("different")),
+            ("socket", json!(socket.replace("/run/", "/run//"))),
+            ("socket", json!(socket.replace("/run/", "/run/./"))),
+            ("socket", json!("/run/custom.sock")),
+        ] {
+            let mut other = valid.clone();
+            other[field] = value;
+            assert!(binding.select(config(other)).is_err());
+        }
+        let mut rootless = valid.clone();
+        rootless["owner_uid"] = json!(1001);
+        rootless["socket"] = json!("/run/user/1001/engine.sock");
+        assert!(binding.select(config(rootless.clone())).is_err());
+        let generic =
+            ["--verify-stopped-binding", "a", &target, &original].map(std::ffi::OsString::from);
+        let Mode::VerifyStopped(generic) = crate::mode(&generic).unwrap() else {
+            panic!()
+        };
+        assert!(generic.scope == Scope::Configured);
+        assert!(generic.select(config(rootless)).is_ok());
+    }
+}
+
+#[test]
+fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
+    for args in [
+        "--verify-rootful-stopped-binding a target id",
+        "--verify-rootful-stopped-binding custom a target id",
+        "--verify-rootful-stopped-binding Docker a target id",
+        "--verify-rootful-stopped-binding podman a target id extra",
+        "--verify-stopped-binding docker a target id",
+    ] {
+        let args = args
+            .split_ascii_whitespace()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        assert!(crate::mode(&args).is_err());
+    }
+}
+
+#[test]
+fn rootful_preflight_rejects_world_writable_socket_without_changing_generic_reads() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let config = mock_config(&socket, Runtime::Podman);
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let pinned = endpoint::Endpoint::pin(&config.instances[0]).unwrap();
+    assert_eq!(
+        pinned.identity().unwrap(),
+        pinned
+            .identity_for(Scope::Rootful(Runtime::Podman))
+            .unwrap()
+    );
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(
+        pinned
+            .identity_for(Scope::Rootful(Runtime::Podman))
+            .is_err()
+    );
+    assert!(pinned.identity().is_ok());
+}
+
+#[test]
+fn rootful_preflight_rejects_mismatched_or_ambiguous_live_engines() {
+    for (engine, other) in [
+        (Runtime::Docker, Runtime::Podman),
+        (Runtime::Podman, Runtime::Docker),
+    ] {
+        let wrong = responses(other, &"a".repeat(64)).remove(0).1;
+        let ambiguous =
+            json!({"Components":[{"Name":"Engine"},{"Name":"Podman Engine"}]}).to_string();
+        for body in [wrong, ambiguous] {
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("socket");
+            let server = serve(&socket, vec![("/version".into(), body)]);
+            let config = mock_config(&socket, engine);
+            let result = runtime().block_on(runtime::snapshot_in(
+                &config.instances[0],
+                Scope::Rootful(engine),
+            ));
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn explicit_scope_accepts_one_expected_engine_among_non_engine_components() {
+    for engine in [Runtime::Docker, Runtime::Podman] {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("socket");
+        let mut replies = responses(engine, &"a".repeat(64));
+        let mut version: Value = serde_json::from_str(&replies[0].1).unwrap();
+        version["Components"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"Name":"containerd"}));
+        replies[0].1 = version.to_string();
+        let server = serve(&socket, replies);
+        let config = mock_config(&socket, engine);
+        let snapshot = runtime()
+            .block_on(runtime::snapshot_in(
+                &config.instances[0],
+                Scope::Rootful(engine),
+            ))
+            .unwrap();
+        assert_eq!(snapshot.rows.len(), 1);
+        server.join().unwrap();
+    }
+}

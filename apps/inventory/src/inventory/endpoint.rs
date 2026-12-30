@@ -14,6 +14,7 @@ use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::inventory::Scope;
 use crate::inventory::config::{Instance, open};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(6);
@@ -38,7 +39,14 @@ impl<'a> Endpoint<'a> {
     }
 
     pub fn identity(&self) -> io::Result<(u64, u64, i64, i64)> {
+        self.identity_for(Scope::Configured)
+    }
+
+    pub(super) fn identity_for(&self, scope: Scope) -> io::Result<(u64, u64, i64, i64)> {
         let meta = self.socket.metadata()?;
+        if matches!(scope, Scope::Rootful(_)) && meta.mode() & 0o002 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
     }
 

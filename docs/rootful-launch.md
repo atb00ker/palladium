@@ -10,7 +10,7 @@ The test uses one approved bridge, an overlay image, no additional mounts or dev
 
 Only select this runtime explicitly on disposable managed containers. Keep the system's normal runtime as the default. The fixture uses no in-container helper. It exercises no existing deployments, published services or application firewall settings.
 
-## One explicit start
+## One explicit start without enrollment
 
 1. A trusted host supervisor creates an empty slice and a stopped container, then approves its full ID, image digest, engine, verified target, network, fresh parent nonce, policy generation and address rule. The fixture uses synthetic targets. It writes the [assignment](../scripts/tests/rootful-guard.py) to `/run/palladium-rootful/<id>.json` as root with mode `0600` under a root-only `0700` directory. This is transient test state. A production supervisor still needs independent confirmed storage and verified inventory binding.
 2. The supervisor calls `palladium-rootful install <id>` once. The adapter checks the stopped container using a fixed client and a pinned root-owned local Unix socket with a root peer. It verifies the configured engine, runtime, placement, network and isolation options before installing a dedicated guard.
@@ -24,12 +24,12 @@ The launch mutex is the assignment file lock. The supervisor must serialize assi
 
 ## Experimental empty guard restore
 
-This opt-in Docker experiment stages an explicitly enrolled assignment and restores an empty guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the independently approved assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. Configured inventory has no trusted stopped target-to-full-ID binding exposed to this adapter. The supervisor must establish that binding before approval. All commands leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
+This opt-in Docker experiment stages an explicitly enrolled assignment and restores an empty guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the independently approved assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. Configured inventory has no trusted stopped target-to-full-ID binding exposed to this adapter. The supervisor must establish that binding before approval. The four restore commands below leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
 
 Provision `/etc/palladium/rootful-restore` and `/run/palladium-rootful` as root with mode `0700`. The persistent files are root-owned with mode `0600`. The restore commands serialize per container ID on a separate persistent `<full-id>.lock` file. Keep that lock in place while any restore operation may run. Boot-local launch operations continue to lock the transient assignment inode.
 
 - `seal-restore <full-id>` checks the stopped container, verifies the existing empty guard and writes an exclusive, durable intent to `/etc/palladium/rootful-restore/<full-id>.json`. The record stores the complete binding, image ID, exact assignment digest and a digest of inspected metadata. The metadata includes the Docker engine ID, server version, cgroup and storage settings, custom runtime registration, container name and creation time, container and host configuration, and the bridge ID and settings. The fingerprint excludes live peer lists and engine counters. The file contains no container environment or command values.
-- `enroll-restore <full-id>` checks the existing v1 seal against the exact locked assignment and current stopped Docker metadata, then publishes the raw assignment bytes to `/etc/palladium/rootful-restore/<full-id>.assignment`. It refuses to overwrite an existing enrollment.
+- `enroll-restore <full-id>` checks the existing v1 seal against the exact locked assignment and current stopped Docker metadata, then publishes the raw assignment bytes to `/etc/palladium/rootful-restore/<full-id>.assignment`. It refuses to overwrite an existing enrollment. Enrollment disables plain `arm` for this subject. Use [supervised start](#experimental-supervised-start) for an explicit Docker start after enrollment.
 - `stage-restore <full-id>` requires the persistent assignment and a current v1 seal. With Docker available, it revalidates the stopped container and publishes the exact assignment bytes to `/run/palladium-rootful/<full-id>.json`. An idle existing assignment with identical bytes can be reused. A divergent file, a launch record or an interrupted staging file blocks staging.
 - `restore-guard <full-id>` requires the durable seal and an exact match to the current assignment and stopped metadata. It calls the same kernel installer used by `install`, which refuses any preexisting pin directory, occupied parent or existing attachment. The adapter then verifies the empty attachment and rechecks the intent, assignment and stopped metadata before returning success.
 
@@ -117,6 +117,46 @@ test ! -e "/run/palladium-rootful/$id.created"
 ```
 
 Use a fresh fixture for each additional drift check. Before restore, rename the stopped container, remove and recreate it under its original name, or start a harmless transient host service in the dedicated slice. Require a failed restore and no new pins. The release acceptance of [#138](https://github.com/atb00ker/palladium/issues/138) remains open, including Podman restore, a production supervisor with configured inventory binding, active-flow and policy transitions, and reboot and daemon-recovery coverage.
+
+## Experimental supervised start
+
+Use this command only for the exact Docker v1 enrollment above. It requires the same trusted host, exclusive administrator control of lifecycle operations, a stopped subject, matching seal, staged assignment and verified empty guard. Use the same binary for the administrator and OCI callbacks. Keep the supervisor and Docker runtime in the same host PID namespace with access to each other's root-owned process descriptors. A Docker invocation from a second administrator can race for the same subject's one-use permit. The experiment assumes the supervisor owns that engine operation exclusively.
+
+In the disposable guest, continue the post-reboot example after the empty guard checks. The command starts the workload once. The sample image runs `/bin/true`, which may already have exited by the time Docker reports the result.
+
+```sh
+refuses arm
+"$runtime" supervised-start "$id"
+test ! -e "/etc/palladium/rootful-restore/$id.attempt"
+for phase in armed created started; do
+    test ! -e "/run/palladium-rootful/$id.$phase"
+done
+docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id"
+```
+
+The supervisor holds the per-container restore lock and an exclusive lock on a new root-only `<id>.attempt` file across both OCI phases. It syncs the attempt before issuing one ticket. Each callback checks the original supervisor descriptor and lock, fresh attempt nonce, assignment inode and bytes, seal, enrollment, engine socket and deadline. It also checks the guard and placement. Only the supervised OCI start waits for runtime success and produces a boot-local `.started` receipt.
+
+After Docker returns successfully, the supervisor requires that receipt, a changed start time and a verified guard. It reports `running` only after matching the init PID, process inode, cgroup path and cgroup inode. It reports `exited` for a clean, finished exit with no live PID. If the init disappears during placement observation, the supervisor can inspect the same start once more for a clean exit. It never retries the start. The result describes that observation only.
+
+An interrupted or uncertain launch can leave a durable attempt marker and boot-local tickets. The marker blocks subsequent launches and restore commands, including after reboot. A timeout does not stop Docker or the workload. Inhibit all starts and have the trusted administrator stop and drain that exact subject, resolve outstanding engine requests, inspect the guard and reconcile the records before any further use. Preserve existing pins. Discard disposable fixtures after failure. The command supplies no continuous monitoring, automatic stop on guard loss or automatic recovery. Changes to Docker metadata can invalidate a previously accepted v1 seal.
+
+### Inspect a blocked attempt
+
+As root, run `palladium-rootful attempt-status <full-id>` to inspect one supervised Docker subject. The first word of the output is a status code. Exit zero means the command printed its observation. No result authorizes a retry or the removal of any file.
+
+| Code | What to check |
+| --- | --- |
+| `no_marker` | No attempt marker was visible in the protected restore directory. Check the actual workload separately. |
+| `busy` | Another operation holds a required lock. Inspect again when it completes. |
+| `records_unverified` | Check the restore directory, existing lock and attempt record for unsafe, incomplete or changed state. |
+| `armed_record`, `created_record`, `started_record` | A boot-local phase file remains. Its presence does not establish a valid permit, a live process or a completed launch. |
+| `assignment_unverified` | Inspect boot-local records and the exact enrolled assignment. Reboot can remove the boot-local copy. |
+| `docker_unverified`, `seal_unverified`, `guard_unverified` | Check the reported prerequisite before any administrative reconciliation. A changed Docker configuration can invalidate the v1 seal. |
+| `quiescence_unproven` | The stopped Docker subject, enrollment, seal and empty guard match. The engine may still have queued work. Keep starts inhibited. |
+
+The command checks existing files under nonblocking locks. It never acquires the attempt lock used to prove supervisor liveness. It creates no records, consumes no tickets, changes no pins and issues no lifecycle command. It stops at the first missing prerequisite. It cannot detect every concurrent change.
+
+The current attempt record stores only a nonce. A future recovery format would need to durably bind the attempt to the originating boot ID, exact subject, policy generation and fingerprints of the approved assignment and seal before issuing a permit. Recovery would need independent evidence that the earlier wrappers and Docker requests cannot still execute, such as a verified new boot with all starts inhibited. It would also require a fresh exact stopped binding, matching seal and enrollment, no outstanding tickets, a verified empty guard and a durable record of reconciliation before permitting a separate explicit start. Existing nonce-only records cannot supply that evidence.
 
 ## Reproduce in a disposable guest
 

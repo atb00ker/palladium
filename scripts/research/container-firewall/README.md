@@ -85,3 +85,44 @@ Run one command at a time. Run `python3 -B -m unittest` for the unprivileged che
 - `interface.py` deliberately measures a different case. An initial IPv6 SYN to an unserved test port must reach the receiver. The harness checks that it traversed guest FORWARD on a rootful bridge or guest OUTPUT on a helper path. It then attaches a drop rule to a verified rootful veth, if present, and repeats the connection. The rootful trial requires a positive drop count and unchanged receiver and forwarding counters. The rootless trial requires a second arrival through OUTPUT. Run without other link changes to avoid ambiguous observations.
 
 Discard the guest after the run. Preparation leaves two test links, the receiver namespace and service, temporary slice holders and guest kernel pins until shutdown. Save only aggregate results. A failed trial or a missing prerequisite leaves that configuration unverified.
+
+## Stopped rootful Podman metadata across restart and reboot
+
+Run this observation only in the disposable QEMU guest with rootful Podman,
+Netavark, systemd cgroups and the pinned image already loaded in Podman's root
+store. Install the experimental adapter at
+`/usr/lib/palladium/palladium-rootful` as described in the
+[rootful launch fixture](../../../docs/rootful-launch.md). The probe creates a
+dedicated bridge, slice and stopped test container. It uses no receiver, guard
+installation, launch approval or OCI start.
+
+From the copied `scripts/research/container-firewall` directory, run the
+first two stages as root, then reboot the guest.
+
+```sh
+systemctl start podman.socket
+python3 -B podman-restore-fields.py --disposable-guest prepare
+python3 -B podman-restore-fields.py --disposable-guest restart
+systemctl reboot
+```
+
+The restart stage restarts the Podman API service. It compares two observations
+in the same OS boot and requires a changed service invocation. After reboot,
+return to the copied directory and run the final comparison and cleanup.
+
+```sh
+systemctl start podman.socket
+python3 -B podman-restore-fields.py --disposable-guest after-reboot
+python3 -B podman-restore-fields.py --disposable-guest cleanup
+```
+
+The reboot stage checks for a new OS boot before comparing the original stopped
+container. It then removes that fixture container and creates a stopped
+replacement with the same name, image, bridge and launch options. The report
+prints only equality results and field names, including absent fields. It
+compares Docker v1 restore counterparts where Podman exposes them, including
+container identity, creation, config, host config, endpoint, storage, OCI
+runtime and bridge fields. Large inspection fields are fingerprinted in
+root-only fixture state. The state also records resource identities for
+cleanup. The comparison measures stability and replacement drift so a future
+restore design can evaluate these fields.

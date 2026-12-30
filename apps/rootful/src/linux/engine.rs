@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::process::Stdio;
 
 use rustix::fs::OFlags;
 use rustix::net::{
@@ -32,6 +33,25 @@ impl Endpoint {
         };
         options.extend_from_slice(args);
         runtime::inspect(program, &options)
+    }
+
+    pub(crate) fn start(&self, id: &str) -> Result<(), Error> {
+        if self.engine != Engine::Docker {
+            return Err(Error::Engine);
+        }
+        self.recheck()?;
+        let status = runtime::command("/usr/bin/timeout")
+            .args(["--kill-after=1", "120", "/usr/bin/docker", "--host"])
+            .arg(format!("unix://{}", self.path))
+            .args(["start", "--", id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(Error::Runtime);
+        }
+        self.recheck()
     }
 
     pub(crate) fn recheck(&self) -> Result<(), Error> {
@@ -95,13 +115,21 @@ impl Plan {
         Ok(socket.identity())
     }
 
-    pub(crate) fn inspect_at(&self, socket: &Endpoint) -> Result<Value, Error> {
+    pub(crate) fn record(&self, socket: &Endpoint) -> Result<Value, Error> {
         let Value::Array(records) =
             socket.inspect(&["inspect", "--type=container", &self.container_id])?
         else {
             return Err(Error::Engine);
         };
         let [record]: [Value; 1] = records.try_into().map_err(|_| Error::Engine)?;
+        if record["Id"] != self.container_id {
+            return Err(Error::Engine);
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn inspect_at(&self, socket: &Endpoint) -> Result<Value, Error> {
+        let record = self.record(socket)?;
         self.check_container(&record)?;
         Ok(record)
     }

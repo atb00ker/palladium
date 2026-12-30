@@ -89,6 +89,29 @@ a stopped lifecycle state and no process. A changed ID or an ambiguous Compose
 slot requires explicit reconciliation. The launcher still needs to verify
 placement, the guard and its own admission immediately before startup.
 
+### Require a specific rootful engine
+
+For a deployment that requires rootful Podman, name the expected engine
+explicitly. Substitute `docker` for a rootful Docker deployment.
+
+```sh
+sudo palladium-inventory --verify-rootful-stopped-binding podman "$PALLADIUM_INSTANCE" "$PALLADIUM_TARGET" "$CONTAINER_ID"
+```
+
+This applies the same stopped binding checks and additionally requires the
+named runtime, UID 0 for the configured owner, socket and peer, and the exact
+socket path `/run/podman/podman.sock` or `/run/docker.sock` for that runtime.
+It rejects world-writable sockets and requires exactly one matching engine
+among the Docker and Podman engine components in the version response.
+The generic check above continues to accept configured rootless instances
+and custom socket paths.
+
+A zero exit status confirms only this observation. A nonzero status means
+the check failed. The command writes no enrollment or recovery records.
+It cannot prove that the engine or its storage survived a restart unchanged.
+A socket can outlive an API service process, and its inode can change after
+a reboot. This check grants no authority to restore a guard or start a workload.
+
 ## Verification
 
 Run `cargo test --locked -p palladium-inventory` for the Unix socket fixtures and reconciliation tests. A disposable Debian 13 guest with Docker 26.1.5 and Podman 5.4.2 exercised the four local endpoints. The same image and name appeared under four separate targets. The watcher observed rootless Docker start and stop, and loss and restoration of the rootful Podman socket. Running as a non-root account was refused.

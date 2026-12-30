@@ -4,6 +4,7 @@ mod config;
 mod endpoint;
 mod runtime;
 mod stream;
+mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -14,7 +15,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
-use crate::inventory::config::{Binding, Config, Instance, Runtime, Slot, full_id, identifier};
+pub(crate) use crate::inventory::config::Runtime;
+use crate::inventory::config::{Binding, Config, Instance, Slot};
+pub(crate) use crate::inventory::verify::{Scope, StoppedBinding};
 
 const CONFIG: &str = "/etc/palladium/firewall-inventory.json";
 const PERIOD: Duration = Duration::from_secs(30);
@@ -341,37 +344,11 @@ async fn inspect(watch: bool) -> io::Result<()> {
     }
 }
 
-async fn verify_stopped_binding(instance: &str, target: &str, container: &str) -> io::Result<()> {
-    let invalid = || io::Error::from(io::ErrorKind::PermissionDenied);
-    if !identifier(instance) || !full_id(target) || !full_id(container) {
-        return Err(invalid());
-    }
-    let configured = || {
-        Config::read(Path::new(CONFIG))?
-            .instances
-            .into_iter()
-            .find(|entry| entry.id == instance)
-            .ok_or_else(invalid)
-    };
-    let approved = configured()?;
-    let snapshot = runtime::snapshot(&approved).await?;
-    if !approved.verifies_stopped(target, container, &snapshot.rows)?
-        || !approved.same_configuration(&configured()?)
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 pub(crate) enum Mode<'a> {
     Once,
     Watch,
     Stream,
-    VerifyStopped {
-        instance: &'a str,
-        target: &'a str,
-        container: &'a str,
-    },
+    VerifyStopped(StoppedBinding<'a>),
 }
 
 pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
@@ -383,11 +360,7 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         Mode::Once => runtime.block_on(inspect(false)),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run()),
-        Mode::VerifyStopped {
-            instance,
-            target,
-            container,
-        } => runtime.block_on(verify_stopped_binding(instance, target, container)),
+        Mode::VerifyStopped(binding) => runtime.block_on(binding.verify()),
     };
     result.map_err(|error| {
         format!(
