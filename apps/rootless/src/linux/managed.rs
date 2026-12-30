@@ -2,6 +2,7 @@
 //! refuse Create and Start locally even when host enrollment state is gone.
 mod barrier;
 mod docker;
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::managed::barrier::Barrier;
 use crate::linux::managed::docker::Docker;
+use crate::linux::managed::identity::{Evidence, Ipam};
 use crate::linux::peer::{Identity, identity, open, trusted};
 use crate::linux::store::{Plan, boot, private, read};
 use crate::linux::{Engine, broker, full_id, incarnation};
@@ -66,6 +68,33 @@ struct Approval {
     image_id: String,
     network: String,
     plan: Plan,
+    #[serde(
+        default,
+        deserialize_with = "Ipam::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ipam: Option<Ipam>,
+}
+
+impl Approval {
+    fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        // Decode the original bytes for duplicate checks. Serde also accepts
+        // positional structs, so require JSON objects throughout the v2 plan.
+        let approval: Self = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+        Ipam::validate(approval.version, approval.ipam.as_ref())?;
+        if approval.version == 2 {
+            let value: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+            require(
+                value.is_object()
+                    && value["ipam"].is_object()
+                    && value["plan"].is_object()
+                    && value["plan"]["target"].is_object()
+                    && value["plan"]["rule"].is_object(),
+            )?;
+        }
+        Ok(approval)
+    }
 }
 
 fn require(condition: bool) -> Result<(), Error> {
@@ -173,6 +202,8 @@ struct Record<'a> {
     wrapper_digest: [u8; 32],
     inventory_digest: [u8; 32],
     parent: Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<Evidence>,
 }
 
 pub(super) fn enroll(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
@@ -186,11 +217,10 @@ pub(super) fn enroll(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
     let source = private(&path)?;
     source.try_lock().map_err(|_| Error::Approval)?;
     let bytes = read(&source, 64 * 1024)?;
-    let approval: Approval = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
+    let approval = Approval::parse(&bytes)?;
     let plan = &approval.plan;
     require(
-        approval.version == 1
-            && approval.instance == instance
+        approval.instance == instance
             && full_id(&approval.image_id)
             && plan.engine == Engine::Docker,
     )?;
@@ -220,11 +250,18 @@ pub(super) fn enroll(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
         require(executable(MANAGED)? == (managed, digest) && executable(WRAPPER)?.1 == digest)?;
         docker.verify(uid, &plan.home, managed)
     };
-    check()?;
-    docker.observe(&approval, gid)?;
-    check()?;
+    let observe = || {
+        check()?;
+        let snapshot = docker.observe(&approval, gid)?;
+        check()?;
+        Ok::<_, Error>(snapshot)
+    };
+    let snapshot = observe()?;
+    if approval.version == 2 {
+        require(snapshot.is_some() && observe()? == snapshot)?;
+    }
     let record = serde_json::to_vec(&Record {
-        version: 1,
+        version: approval.version,
         inhibited: true,
         boot_id: boot()?,
         approval: &approval,
@@ -233,15 +270,16 @@ pub(super) fn enroll(uid: u32, id: &str, instance: &str) -> Result<(), Error> {
         wrapper_digest: digest,
         inventory_digest: Sha256::digest(&config).into(),
         parent: identity(&group.metadata()?),
+        identity: snapshot
+            .clone()
+            .map(|value| Evidence::new(plan.generation, &bytes, value)),
     })
     .map_err(|_| Error::Approval)?;
     let held = barrier.persist(&record)?;
     barrier.verify(&held, &record)?;
     guard.install_pinned(&group)?;
     // No permit is written. Keep the guard installed even on readback failure.
-    check()?;
-    docker.observe(&approval, gid)?;
-    check()?;
+    require(observe()? == snapshot)?;
     let _empty = guard.admit()?;
     barrier.verify(&held, &record)
 }

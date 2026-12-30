@@ -1,6 +1,9 @@
-//! Private status-only check for the local inhibited-enrollment command.
+//! Private stopped check for the local inhibited-enrollment command.
 //! The caller holds the daemon pidfd and socket across this entire observation.
-use std::io::{self, Read};
+mod snapshot;
+
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use rustix::process::{geteuid, getuid};
@@ -9,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::inventory::config::{Config, Runtime, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
+use crate::inventory::runtime::inhibited_docker::snapshot::Snapshot;
 use crate::inventory::runtime::{
     MAX_INSPECT_BYTES, MAX_VERSION_BYTES, SNAPSHOT_LIMIT, Version, decode,
 };
@@ -54,6 +58,8 @@ struct Subject {
     network: String,
     home: String,
     slice: String,
+    #[serde(default, deserialize_with = "Snapshot::present")]
+    snapshot: Option<Snapshot>,
 }
 
 fn require(condition: bool) -> io::Result<()> {
@@ -73,13 +79,26 @@ pub(in crate::inventory) async fn verify() -> io::Result<()> {
     let mut bytes = Vec::new();
     io::stdin().take(4097).read_to_end(&mut bytes)?;
     require(bytes.len() <= 4096)?;
-    let subject: Subject = serde_json::from_slice(&bytes)?;
+    let subject = Subject::parse(&bytes)?;
     tokio::time::timeout(SNAPSHOT_LIMIT, subject.verify())
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 impl Subject {
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let subject: Self = serde_json::from_slice(bytes)?;
+        if subject.snapshot.is_some() {
+            let value: Value = serde_json::from_slice(bytes)?;
+            require(
+                value.is_object()
+                    && value["snapshot"].is_object()
+                    && value["snapshot"]["ipam"].is_object(),
+            )?;
+        }
+        Ok(subject)
+    }
+
     async fn get(&self, endpoint: &Endpoint<'_>, path: &str, limit: usize) -> io::Result<Vec<u8>> {
         Ok(endpoint
             .get_with_peer(path, limit, |peer| {
@@ -110,6 +129,11 @@ impl Subject {
                     "none" | "host" | "bridge" | "default"
                 ),
         )?;
+        let reply = self
+            .snapshot
+            .as_ref()
+            .map(|request| request.channel(io::stdin().as_fd()))
+            .transpose()?;
         let scope = Scope::Rootless(Runtime::Docker, self.uid);
         let binding = StoppedBinding {
             scope,
@@ -146,11 +170,15 @@ impl Subject {
                 .filter(|name| matches!(*name, "Engine" | "Podman Engine"))
                 .eq(["Engine"]),
         )?;
-        let info = self.get(&endpoint, "/info", MAX_INSPECT_BYTES).await?;
-        self.runtime(&serde_json::from_slice(&info)?)?;
+        let info: Value =
+            serde_json::from_slice(&self.get(&endpoint, "/info", MAX_INSPECT_BYTES).await?)?;
+        self.runtime(&info)?;
         let network = format!("/networks/{}", self.network);
-        let bridge: Value =
-            serde_json::from_slice(&self.get(&endpoint, &network, MAX_INSPECT_BYTES).await?)?;
+        let bytes = self.get(&endpoint, &network, MAX_INSPECT_BYTES).await?;
+        let bridge: Value = match &self.snapshot {
+            Some(snapshot) => snapshot.bridge(&bytes)?,
+            None => serde_json::from_slice(&bytes)?,
+        };
         require(
             bridge["Name"] == self.network
                 && bridge["Driver"] == "bridge"
@@ -170,11 +198,16 @@ impl Subject {
             observed.slot.is_none()
                 && instance.verifies_stopped(&self.target, &self.container, &[observed])?,
         )?;
-        self.profile(&serde_json::from_slice(&bytes)?)?;
+        let row: Value = serde_json::from_slice(&bytes)?;
+        self.profile(&row)?;
         require(
             instance.same_configuration(&configured()?)
                 && Endpoint::pin(&instance)?.identity_for(scope)? == socket,
-        )
+        )?;
+        if let Some(mut channel) = reply {
+            channel.write_all(self.snapshot(&info, &bridge, &row)?.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn runtime(&self, info: &Value) -> io::Result<()> {
@@ -269,6 +302,173 @@ impl Subject {
 mod tests {
     use super::*;
 
+    fn snapshot_request() -> Snapshot {
+        serde_json::from_str(include_str!("../../../tests/fixtures/docker-snapshot.json")).unwrap()
+    }
+
+    fn pools() -> Value {
+        json!({"IPAM":{"Driver":"default","Options":{},"Config":[
+            {"Subnet":"192.0.2.128/25","Gateway":"192.0.2.161"},
+            {"Subnet":"2001:db8:40::/56","Gateway":"2001:db8:40::8"}
+        ]}})
+    }
+
+    #[test]
+    fn private_snapshot_rejects_positional_structs_and_duplicates() {
+        let snapshot: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/docker-snapshot.json"))
+                .unwrap();
+        let ipam = &snapshot["ipam"];
+        let mut subject = json!({
+            "uid":1000, "gid":1000, "pid":321, "socket":[3,4], "instance":"local",
+            "target":"a".repeat(64), "container":"b".repeat(64), "image_id":"c".repeat(64),
+            "network":"private", "home":"/home/managed","slice":"dedicated.slice"
+        });
+        let accepted = |value: &Value| Subject::parse(&serde_json::to_vec(value).unwrap()).is_ok();
+        assert!(accepted(&subject));
+        let mut positional = json!([
+            1000,
+            1000,
+            321,
+            [3, 4],
+            "local",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "private",
+            "/home/managed",
+            "dedicated.slice"
+        ]);
+        assert!(accepted(&positional));
+        positional.as_array_mut().unwrap().push(snapshot.clone());
+        assert!(!accepted(&positional));
+        subject["snapshot"] = snapshot.clone();
+        assert!(accepted(&subject));
+        let duplicate = subject.to_string().replace(
+            r#""controller":123"#,
+            r#""controller":123,"controller":123"#,
+        );
+        assert!(Subject::parse(duplicate.as_bytes()).is_err());
+        subject["snapshot"] = json!([2, 123, ipam]);
+        assert!(!accepted(&subject));
+        subject["snapshot"] = snapshot.clone();
+        subject["snapshot"]["ipam"] = json!([
+            ipam["ipv4_subnet"],
+            ipam["ipv4_gateway"],
+            ipam["ipv6_subnet"],
+            ipam["ipv6_gateway"]
+        ]);
+        assert!(!accepted(&subject));
+    }
+
+    #[test]
+    fn only_a_private_root_controller_can_receive_a_digest() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (pair, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(snapshot_request().channel(pair.as_fd()).is_err());
+        let ordinary = std::fs::File::open("/dev/null").unwrap();
+        assert!(snapshot_request().channel(ordinary.as_fd()).is_err());
+    }
+
+    #[test]
+    fn exact_ipam_values_and_shape_are_required() {
+        let request = snapshot_request();
+        let accepted = |value: &Value| request.bridge(&serde_json::to_vec(value).unwrap()).is_ok();
+        assert!(accepted(&pools()));
+        assert!(!accepted(&json!([pools()["IPAM"]])));
+        for (path, value) in [
+            ("/IPAM", json!(["default", {}, pools()["IPAM"]["Config"]])),
+            ("/IPAM/Config/0", json!(["192.0.2.128/25", "192.0.2.161"])),
+            (
+                "/IPAM/Config/1",
+                json!(["2001:db8:40::/56", "2001:db8:40::8"]),
+            ),
+            ("/IPAM/Driver", json!("other")),
+            ("/IPAM/Options", Value::Null),
+            ("/IPAM/Options", json!({"flag":"yes"})),
+            ("/IPAM/Config/0/Gateway", json!("192.0.2.162")),
+            ("/IPAM/Config/1/Subnet", json!("2001:db8:40::/64")),
+            ("/IPAM/Config/1/Gateway", Value::Null),
+            ("/IPAM/Config", json!([])),
+        ] {
+            let mut changed = pools();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(!accepted(&changed), "{path}");
+        }
+        let mut changed = pools();
+        changed["IPAM"]["Config"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("Gateway");
+        assert!(!accepted(&changed));
+        let mut changed = pools();
+        changed["IPAM"]["Config"][0]["IPRange"] = json!("");
+        assert!(!accepted(&changed));
+        let mut changed = pools();
+        changed["IPAM"]["Extra"] = Value::Null;
+        assert!(!accepted(&changed));
+        let mut changed = pools();
+        changed["IPAM"]["Config"].as_array_mut().unwrap().reverse();
+        assert!(!accepted(&changed));
+        let duplicate = pools()
+            .to_string()
+            .replace(r#""Options":{}"#, r#""Options":{},"Options":{}"#);
+        assert!(request.bridge(duplicate.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn digest_binds_settings_and_selected_subject_without_returning_values() {
+        let subject = subject();
+        let mut row = profile(&subject);
+        row["Id"] = json!(subject.container);
+        row["Name"] = json!("/managed");
+        row["Created"] = json!("2026-01-02T03:04:05Z");
+        row["Args"] = json!(["private-argument"]);
+        row["Path"] = json!("/bin/true");
+        row["Config"]["Env"] = json!(["PRIVATE=private-value"]);
+        row["NetworkSettings"]["Networks"]["private"]["NetworkID"] = json!("");
+        let mut bridge = pools();
+        bridge["Id"] = json!("d".repeat(64));
+        let mut info = json!({"ID":"dedicated","ServerVersion":"26.1.5","Driver":"overlay2",
+            "CgroupDriver":"systemd","CgroupVersion":"2","DockerRootDir":"/home/managed/.local/share/docker",
+            "Runtimes":{RUNTIME:{"path":WRAPPER}}});
+        let digest = subject.snapshot(&info, &bridge, &row).unwrap();
+        assert!(full_id(&digest));
+        info["SystemTime"] = json!("later");
+        assert_eq!(digest, subject.snapshot(&info, &bridge, &row).unwrap());
+        for path in [
+            "/ID",
+            "/ServerVersion",
+            "/Driver",
+            "/Runtimes/palladium-managed/path",
+        ] {
+            let mut changed = info.clone();
+            *changed.pointer_mut(path).unwrap() = json!("different");
+            assert_ne!(digest, subject.snapshot(&changed, &bridge, &row).unwrap());
+        }
+        for path in [
+            "/Created",
+            "/Config/Env/0",
+            "/Path",
+            "/Args/0",
+            "/HostConfig/Runtime",
+            "/Image",
+            "/Name",
+        ] {
+            let mut changed = row.clone();
+            *changed.pointer_mut(path).unwrap() = json!("different");
+            assert_ne!(digest, subject.snapshot(&info, &bridge, &changed).unwrap());
+        }
+        bridge["Id"] = json!("e".repeat(64));
+        assert_ne!(digest, subject.snapshot(&info, &bridge, &row).unwrap());
+        row["NetworkSettings"]["Networks"]["private"]["NetworkID"] = json!("d".repeat(64));
+        assert!(subject.snapshot(&info, &bridge, &row).is_err());
+    }
+
     fn subject() -> Subject {
         Subject {
             uid: 1000,
@@ -282,6 +482,7 @@ mod tests {
             network: "private".into(),
             home: "/home/managed".into(),
             slice: "test.slice".into(),
+            snapshot: None,
         }
     }
 

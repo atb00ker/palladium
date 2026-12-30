@@ -182,6 +182,13 @@ The stopped runtime measurements used Debian 13 Docker package
   address or CIDR policy and its nonzero generation. Provisioning this
   file reserves the owner against manual broker and assignment operations.
 
+For a fresh enrollment, set `version` to `2` to also record the observed
+Docker identity. Include an `ipam` object with four canonical strings,
+`ipv4_subnet`, `ipv4_gateway`, `ipv6_subnet` and `ipv6_gateway`. Each
+gateway must be in its approved CIDR. Specify both gateways when creating
+the bridge. Docker must report the default IPAM driver, empty options and
+exactly those two subnet and gateway pairs in IPv4 then IPv6 order.
+
 Run `/usr/lib/palladium/palladium-rootless enroll-inhibited <uid> <full-id> <instance>`
 as host root. The command locks the owner and plan. It pins dockerd,
 RootlessKit, the socket and parent, then checks the inventory and runtime
@@ -191,6 +198,23 @@ It repeats the stopped checks and verifies the empty guarded parent.
 Success leaves the barrier in place. A partial write, an existing record
 or uncertainty blocks further enrollment. Preserve all records and pins
 for inspection. No command clears or adopts a prior barrier.
+
+Version 2 requires two matching observations before the write and one
+after guard installation. The record binds the generation, a hash of the
+exact approval file, the pinned store device and inode, and a digest of
+the engine settings, runtime alias, bridge and selected container. It
+keeps command arguments and environment values out of the record. The
+device and inode alone cannot establish storage identity across boots.
+Existing version 1 records remain valid for inhibition only. Neither
+version supports migration or automatic resume.
+
+In two Debian reboot experiments the bridge ID stayed the same while
+its reported IPAM settings changed. The second showed that Docker omitted
+both gateways before reboot and reported the first host in each subnet
+afterwards. With explicit gateways in the third experiment all 14 recorded
+identity fields matched across boots. Starts stayed inhibited throughout.
+The experiment restarted the owner daemon without reinstalling a guard
+or launching a container.
 
 ### Additional Host Supervision Requirements
 
