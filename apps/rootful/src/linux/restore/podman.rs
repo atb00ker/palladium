@@ -1,5 +1,7 @@
 //! A comparison cannot establish continuity. An administrator can copy or roll back a store.
 mod installation;
+mod launch;
+mod origin;
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -13,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
+pub(crate) use crate::linux::restore::podman::launch::{callback, labelled, start};
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};

@@ -1,0 +1,297 @@
+//! Single explicit first launch. A durable attempt is never consumed or reset,
+//! even when both runtime phases and the supervisor report success.
+mod phases;
+mod proof;
+
+use std::io::Read;
+use std::process::{Child, Stdio};
+use std::time::Duration;
+
+use rustix::fs::{OFlags, fcntl_setfl};
+use serde_json::Value;
+
+use crate::linux::engine::Endpoint;
+use crate::linux::restore::IntentStore;
+use crate::linux::restore::podman::launch::phases::Journal;
+pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
+use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
+use crate::linux::restore::podman::origin::{Controller, PODMAN, Process};
+use crate::linux::restore::podman::{Source, anchors, compare, fingerprint};
+use crate::linux::restore::record::boot_id;
+use crate::linux::store::{self, Assignment, RestoreDirectory};
+use crate::linux::{Error, Plan, runtime};
+
+fn local(plan: &Plan) -> Result<Value, Error> {
+    let Value::Array(values) = runtime::inspect(
+        PODMAN,
+        &[
+            "--remote=false",
+            "inspect",
+            "--type=container",
+            &plan.container_id,
+        ],
+    )?
+    else {
+        return Err(Error::Engine);
+    };
+    let [container]: [Value; 1] = values.try_into().map_err(|_| Error::Engine)?;
+    Ok(container)
+}
+
+fn fresh(container: &Value) -> Result<(), Error> {
+    let state = &container["State"];
+    if state["Status"] != "created"
+        || !matches!(state["StartedAt"].as_str(), Some("0001-01-01T00:00:00Z"))
+    {
+        return Err(Error::Engine);
+    }
+    Ok(())
+}
+
+// Podman 5.4.2's InspectContainerConfig.UnmarshalJSON turns a nil
+// Entrypoint into []string{}. Require that exact asymmetric observation.
+// The approved socket fingerprint always uses its original representation.
+fn local_projection(
+    mut local: Value,
+    local_info: &Value,
+    remote: &Value,
+    remote_info: &Value,
+) -> Result<Value, Error> {
+    let entry = local
+        .pointer_mut("/Config/Entrypoint")
+        .ok_or(Error::Engine)?;
+    if local_info["version"]["Version"] != "5.4.2"
+        || remote_info["version"]["Version"] != "5.4.2"
+        || !entry.is_null()
+        || !matches!(remote.pointer("/Config/Entrypoint"), Some(Value::Array(items)) if items.is_empty())
+    {
+        return Err(Error::Engine);
+    }
+    *entry = Value::Array(Vec::new());
+    Ok(local)
+}
+
+fn inspect(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {
+    plan.verify_stopped()?;
+    let remote = plan.inspect_at(socket)?;
+    fresh(&remote)?;
+    let remote_info = socket.inspect(&["info", "--format=json"])?;
+    let expected = fingerprint(
+        plan,
+        &remote,
+        &remote_info,
+        &socket.inspect(&["network", "inspect", "--", &plan.network])?,
+    )?;
+    let local = local(plan)?;
+    plan.check_container(&local)?;
+    fresh(&local)?;
+    let local_info = runtime::inspect(PODMAN, &["--remote=false", "info", "--format=json"])?;
+    let projected = local_projection(local, &local_info, &remote, &remote_info)?;
+    if fingerprint(
+        plan,
+        &projected,
+        &local_info,
+        &runtime::inspect(
+            PODMAN,
+            &["--remote=false", "network", "inspect", "--", &plan.network],
+        )?,
+    )? != expected
+    {
+        return Err(Error::Engine);
+    }
+    socket.recheck()?;
+    Ok(expected)
+}
+
+fn wait(child: &mut Child, id: &str, deadline: u64) -> Result<(), Error> {
+    loop {
+        if store::seconds()? >= deadline {
+            return Err(Error::Pending);
+        }
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(Error::Runtime);
+            }
+            let output = child.stdout.take().ok_or(Error::Runtime)?;
+            fcntl_setfl(&output, OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+            let mut bytes = Vec::new();
+            output.take(66).read_to_end(&mut bytes)?;
+            if bytes != format!("{id}\n").as_bytes() {
+                return Err(Error::Runtime);
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn dispatch(
+    staged: Assignment,
+    journal: &Journal<'_>,
+    attempt: &Attempt,
+    file: &std::fs::File,
+) -> Result<Client, Error> {
+    let plan = &staged.plan;
+    let id = plan.container_id.clone();
+    let guard = plan.guard()?;
+    let admission = guard.admit()?;
+    attempt.verify(&staged)?;
+    attempt.controller.exclusive(&id)?;
+    let mut child = runtime::command(PODMAN)
+        .args([
+            "--remote=false",
+            "--runtime-flag",
+            &format!("palladium-request={}", attempt.label),
+            "start",
+            &id,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The assignment stays locked until this child is registered. An early
+    // callback cannot acquire that lock and is denied.
+    let result = (|| {
+        let client = Client::new(file, attempt, Process::observe(child.id())?)?;
+        journal.register(client)?;
+        drop(admission);
+        drop(staged);
+        wait(&mut child, &id, attempt.deadline)?;
+        Ok(client)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
+    if boot != boot_id()? {
+        return Err(Error::Approval);
+    }
+    let (controller, _pinned_group) = Controller::claim(id)?;
+    let store = IntentStore::existing(IntentStore::directory()?, id)?;
+    let anchors = anchors()?;
+    let source = Source::open(&store, id, &anchors)?;
+    let staged = Assignment::open(id)?;
+    let directory = RestoreDirectory::open(store::ROOT)?;
+    let journal = Journal::new(&directory, id);
+    let result = format!("{id}.podman-result");
+    if staged.bytes()? != source.bytes
+        || !store.directory.absent(&result)?
+        || !store.directory.absent(&format!(".{result}.pending"))?
+    {
+        return Err(Error::Restore);
+    }
+    journal.require(0)?;
+    let socket = source.plan.engine.endpoint()?;
+    let approved = binding(&staged)?;
+    let admission = source.guard.admit()?;
+    for _ in 0..2 {
+        compare(&store, id, || {
+            source.snapshot(|plan| inspect(plan, &socket))
+        })?;
+        if binding(&staged)? != approved || boot != boot_id()? {
+            return Err(Error::Approval);
+        }
+    }
+    controller.verify(id)?;
+    controller.exclusive(id)?;
+    journal.require(0)?;
+    source.recheck()?;
+    let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller)?;
+    drop(admission);
+    let supervise = || {
+        let client = dispatch(staged, &journal, &attempt, &file)?;
+        let current = Assignment::open(id)?;
+        let receipt = journal.outcome(client)?;
+        receipt.running(&source.plan, &local(&source.plan)?)?;
+        receipt.running(&source.plan, &source.plan.record(&socket)?)?;
+        store.directory.publish(&result, &encode(&receipt)?, || {
+            socket.recheck()?;
+            source.guard.verify()?;
+            store.recheck_lock()?;
+            attempt.verify(&current)
+        })
+    };
+    supervise().map_err(|_| Error::Pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn projects_only_the_local_null_entrypoint() {
+        let version = json!({"version":{"Version":"5.4.2"}});
+        let local = json!({"Config":{"Entrypoint":null,"Cmd":["first"]},"extra":null});
+        let remote = json!({"Config":{"Entrypoint":[],"Cmd":["second"]}});
+        let original = serde_json::to_vec(&remote).unwrap();
+        let projected = local_projection(local, &version, &remote, &version).unwrap();
+        assert_eq!(
+            projected,
+            json!({"Config":{"Entrypoint":[],"Cmd":["first"]},"extra":null})
+        );
+        assert_ne!(projected, remote);
+        assert_eq!(serde_json::to_vec(&remote).unwrap(), original);
+    }
+
+    #[test]
+    fn requires_both_explicit_entrypoints_in_the_observed_direction() {
+        let version = json!({"version":{"Version":"5.4.2"}});
+        let local = json!({"Config":{"Entrypoint":null}});
+        let remote = json!({"Config":{"Entrypoint":[]}});
+        let project =
+            |left: &Value, right: &Value| local_projection(left.clone(), &version, right, &version);
+        assert!(project(&remote, &local).is_err());
+        assert!(project(&local, &local).is_err());
+        assert!(project(&remote, &remote).is_err());
+        for invalid in [
+            json!({}),
+            json!({"Config":{}}),
+            json!({"Config":{"Entrypoint":""}}),
+            json!({"Config":{"Entrypoint":["command"]}}),
+        ] {
+            assert!(project(&invalid, &remote).is_err());
+            assert!(project(&local, &invalid).is_err());
+            assert!(project(&invalid, &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn requires_both_exact_engine_versions() {
+        let version = json!({"version":{"Version":"5.4.2"}});
+        let local = json!({"Config":{"Entrypoint":null}});
+        let remote = json!({"Config":{"Entrypoint":[]}});
+        for other in [
+            json!({}),
+            json!({"version":{}}),
+            json!({"version":{"Version":null}}),
+            json!({"version":{"Version":"5.4.2-dev"}}),
+            json!({"version":{"Version":"5.4.3"}}),
+        ] {
+            assert!(local_projection(local.clone(), &version, &remote, &other).is_err());
+            assert!(local_projection(local.clone(), &other, &remote, &version).is_err());
+            assert!(local_projection(local.clone(), &other, &remote, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn excludes_restarts_and_unknown_history() {
+        let mut container =
+            json!({"State":{"StartedAt":"0001-01-01T00:00:00Z","Status":"created"}});
+        fresh(&container).unwrap();
+        for status in ["exited", "configured", "running", "stopped"] {
+            container["State"]["Status"] = json!(status);
+            assert!(fresh(&container).is_err());
+        }
+        container["State"]["Status"] = json!("created");
+        for started in [Value::Null, json!(""), json!("2026-03-01T00:00:00Z")] {
+            container["State"]["StartedAt"] = started;
+            assert!(fresh(&container).is_err());
+        }
+    }
+}

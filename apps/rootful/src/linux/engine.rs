@@ -134,7 +134,7 @@ impl Plan {
         Ok(record)
     }
 
-    fn check_container(&self, record: &Value) -> Result<(), Error> {
+    pub(crate) fn check_container(&self, record: &Value) -> Result<(), Error> {
         let host = &record["HostConfig"];
         let state = &record["State"];
         let config = &record["Config"];

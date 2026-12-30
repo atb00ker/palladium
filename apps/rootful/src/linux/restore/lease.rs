@@ -116,8 +116,7 @@ fn restore_directory() -> Result<Option<RestoreDirectory>, Error> {
 
 impl Assignment {
     pub(crate) fn require_no_attempt(&self) -> Result<(), Error> {
-        if self.plan.engine == Engine::Docker
-            && let Some(directory) = restore_directory()?
+        if let Some(directory) = restore_directory()?
             && !directory.absent(&marker(&self.plan.container_id))?
         {
             return Err(Error::Pending);

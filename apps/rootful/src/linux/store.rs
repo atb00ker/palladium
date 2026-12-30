@@ -15,7 +15,7 @@ use crate::linux::{Error, Plan, full_id};
 pub(super) const ROOT: &str = "/run/palladium-rootful";
 pub(super) const MAX_ASSIGNMENT: u64 = 64 * 1024;
 const MAX_TICKET: u64 = 2048;
-const WINDOW_SECONDS: u64 = 120;
+pub(super) const WINDOW_SECONDS: u64 = 120;
 
 pub(crate) fn open(path: &str, flags: OFlags) -> io::Result<File> {
     Ok(openat2(
@@ -176,7 +176,7 @@ fn private(path: &str) -> Result<File, Error> {
     Ok(file)
 }
 
-fn seconds() -> Result<u64, Error> {
+pub(super) fn seconds() -> Result<u64, Error> {
     fs::read_to_string("/proc/uptime")?
         .split_once('.')
         .and_then(|(whole, _)| whole.parse().ok())

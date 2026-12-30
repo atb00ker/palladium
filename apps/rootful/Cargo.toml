@@ -11,7 +11,7 @@ license.workspace = true
 palladium-firewall.workspace = true
 palladium-firewall-guard = { path = "../../packages/firewall-guard" }
 palladium-firewall-oci = { path = "../../packages/firewall-oci" }
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["event", "net"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
