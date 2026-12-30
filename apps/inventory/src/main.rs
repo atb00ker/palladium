@@ -11,6 +11,13 @@ const DIAGNOSE_PODMAN_STOPPED: &str = "--diagnose-rootless-podman-stopped";
 ))]
 const VERIFY_PODMAN_PROFILE: &str = "--verify-rootless-podman-profile";
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "research-podman-stopped-profile",
+    debug_assertions
+))]
+const PREFLIGHT_PODMAN_PROFILE: &str = "--preflight-rootless-podman-profile";
+
 #[cfg(target_os = "linux")]
 const VERIFY_PODMAN_RUNNING: &str = "--verify-rootful-podman-running-binding";
 
@@ -28,6 +35,8 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [] => Mode::Once,
         #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
         [arg] if arg == VERIFY_PODMAN_PROFILE => Mode::VerifyPodmanProfile,
+        #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
+        [arg] if arg == PREFLIGHT_PODMAN_PROFILE => Mode::PreflightPodmanProfile,
         [arg] if arg == "--verify-inhibited-docker" => Mode::InhibitedDocker,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
@@ -117,7 +126,7 @@ fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| {
         #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
-        if arg == VERIFY_PODMAN_PROFILE {
+        if arg == VERIFY_PODMAN_PROFILE || arg == PREFLIGHT_PODMAN_PROFILE {
             return true;
         }
         arg == DIAGNOSE_PODMAN_STOPPED || arg == "--verify-inhibited-docker"

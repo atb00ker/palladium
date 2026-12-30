@@ -2,13 +2,13 @@ use std::io;
 
 use serde_json::{Value, json};
 
-use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Subject, require};
+use crate::inventory::runtime::podman_stopped::profile::{MANAGED, Setup, Subject, require};
 use crate::inventory::runtime::podman_stopped::{VERSION, verify_native_row};
 
 const LABEL: &str = "org.palladium.fixture.inventory";
 const ZERO_START: &str = "0001-01-01T00:00:00Z";
 
-impl Subject {
+impl Setup {
     pub(super) fn graph_root(&self) -> String {
         format!("{}/.local/share/containers/storage", self.home)
     }
@@ -18,7 +18,7 @@ impl Subject {
     }
 }
 
-pub(super) fn info(subject: &Subject, bytes: &[u8]) -> io::Result<Vec<String>> {
+pub(super) fn info(subject: &Setup, bytes: &[u8], containers: u8) -> io::Result<Vec<String>> {
     let report: Value = serde_json::from_slice(bytes)?;
     let version = &report["version"];
     let host = &report["host"];
@@ -40,7 +40,7 @@ pub(super) fn info(subject: &Subject, bytes: &[u8]) -> io::Result<Vec<String>> {
             && store["graphRoot"] == subject.graph_root()
             && store["runRoot"] == subject.run_root()
             && store["imageStore"]["number"] == 1
-            && store["containerStore"]["number"] == 1,
+            && store["containerStore"]["number"] == containers,
     )?;
     let raw = host["security"]["capabilities"]
         .as_str()

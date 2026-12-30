@@ -65,8 +65,12 @@ fn bounded_private_request_only() {
 #[test]
 fn require_one_conventional_protected_binding() {
     let request = parse(subject().to_string().as_bytes()).unwrap();
-    let check =
-        |value: &Value| request.select(Config::parse(value.to_string().as_bytes()).unwrap());
+    let check = |value: &Value| {
+        request.validate()?.select(
+            Config::parse(value.to_string().as_bytes()).unwrap(),
+            &Check::Stopped(&request),
+        )
+    };
     check(&config()).unwrap();
     for (key, value) in [
         ("socket", json!("/run/user/1141/other.sock")),
@@ -107,7 +111,10 @@ fn require_exact_native_headers_once() {
 
 #[test]
 fn exact_native_info_and_caps() {
-    let request = parse(subject().to_string().as_bytes()).unwrap();
+    let request = parse(subject().to_string().as_bytes())
+        .unwrap()
+        .validate()
+        .unwrap();
     let caps = (0..11)
         .map(|id| format!("CAP_{id}"))
         .collect::<Vec<_>>()
@@ -117,8 +124,14 @@ fn exact_native_info_and_caps() {
         "cgroupManager":"systemd","cgroupVersion":"v2","ociRuntime":null,"conmon":null},
         "store":{"graphRoot":request.graph_root(),"runRoot":request.run_root(),"imageStore":{"number":1},
         "containerStore":{"number":1}}});
-    let check = |row: &Value| fields::info(&request, row.to_string().as_bytes());
+    let check = |row: &Value| fields::info(&request, row.to_string().as_bytes(), 1);
     assert_eq!(check(&info).unwrap().len(), 11);
+    let preflight = |row: &Value| fields::info(&request, row.to_string().as_bytes(), 0);
+    assert!(preflight(&info).is_err());
+    let mut empty = info.clone();
+    empty["store"]["containerStore"]["number"] = json!(0);
+    preflight(&empty).unwrap();
+    assert!(check(&empty).is_err());
     for (path, value) in [
         ("/version/Version", json!("5.4.3")),
         ("/version/APIVersion", json!("5.4.1")),

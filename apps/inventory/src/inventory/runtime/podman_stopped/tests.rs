@@ -287,3 +287,14 @@ fn native_list_refuses_extra_rows_or_missing_and_invalid_evidence() {
         );
     }
 }
+
+#[test]
+fn preflight_requires_an_explicit_research_build() {
+    let flag = std::ffi::OsString::from("--preflight-rootless-podman-profile");
+    let selection = crate::mode(std::slice::from_ref(&flag));
+    #[cfg(not(all(feature = "research-podman-stopped-profile", debug_assertions)))]
+    assert!(selection.is_err());
+    #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
+    assert!(matches!(selection, Ok(Mode::PreflightPodmanProfile)));
+    assert!(crate::mode(&[flag, "extra".into()]).is_err());
+}

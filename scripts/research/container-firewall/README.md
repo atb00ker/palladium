@@ -272,6 +272,26 @@ It compares the protected binding and pinned listener with the measured
 Linux amd64 fixture, including its label and `/bin/true` command.
 A match grants no permission to start a workload.
 
+The same debug feature adds a private, root-only
+`--preflight-rootless-podman-profile` check before a container ID exists.
+It requires one conventional Podman instance for the owner with no bindings,
+an empty parent, two empty native lists and one approved local image.
+The disposable Podman 5.4.2 fixture returned matching image data twice.
+The check uses only GET requests. Podman's sync list can reconcile state
+and emit an event. Success describes those observations only. It creates
+no binding, enrollment record, guard or permission to launch.
+
+The root harness supplies a single-link `root:root` file with mode `0600`
+on read-only standard input, limited to 4096 bytes. Its JSON holds
+`version` 1, `setup`, `image_digest` and `image_config_digest`.
+The setup object contains `uid`, `gid`, listener `pid`, `socket` (device,
+inode and ctime in seconds and nanoseconds), `parent` (device and inode),
+`instance`, `image_id`, `home` and `slice`. The image ID is lowercase hex.
+The manifest digest includes its `sha256:` prefix. The image config digest
+is lowercase SHA-256 hex over compact UTF-8 JSON with keys `Cmd`, `Env`
+and `WorkingDir` in that order. The harness must retain the original
+listener, socket and parent through the check.
+
 ```sh
 cargo test --locked --offline -p palladium-inventory stopped_profile_mode
 cargo test --locked --offline -p palladium-inventory --features research-podman-stopped-profile podman_stopped
