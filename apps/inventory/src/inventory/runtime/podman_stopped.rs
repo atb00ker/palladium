@@ -1,19 +1,107 @@
-//! Offline proof of the narrow stopped-list predicate. A live caller would
-//! need a trusted `Config::read` and the response from the exact pinned API.
+//! An operator diagnostic for one pinned Podman 5.4.2 service.
+
+mod listener;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::marker::PhantomData;
 use std::path::Path;
-use std::process::Command;
-use std::{fmt, io};
+use std::{fmt, fs, io};
 
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
 
-use crate::inventory::config::{Config, Runtime, full_id, identifier};
-use crate::inventory::runtime::MAX_LIST_BYTES;
-use crate::inventory::{Scope, StoppedBinding};
+use crate::inventory::config::{Config, Instance, Runtime, full_id, identifier};
+use crate::inventory::endpoint::Endpoint;
+use crate::inventory::runtime::podman_stopped::listener::Listener;
+use crate::inventory::runtime::{MAX_LIST_BYTES, MAX_VERSION_BYTES};
+use crate::inventory::{CONFIG, Scope, StoppedBinding};
+
+const VERSION: &str = "5.4.2";
+const NATIVE_LIST: &str =
+    "/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true";
+
+pub(crate) struct PodmanStopped<'a> {
+    pub binding: StoppedBinding<'a>,
+    pub gid: u32,
+    pub pid: i32,
+}
+
+impl PodmanStopped<'_> {
+    pub(crate) async fn diagnose(&self) -> io::Result<()> {
+        use rustix::process::{geteuid, getuid};
+
+        if !getuid().is_root()
+            || !geteuid().is_root()
+            || !fs::read_to_string("/proc/self/uid_map")?
+                .split_whitespace()
+                .eq(["0", "0", "4294967295"])
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let binding = &self.binding;
+        let configured = || binding.select(Config::read(Path::new(CONFIG))?);
+        let approved = configured()?;
+        binding_matches(binding, &approved)?;
+
+        let endpoint = Endpoint::pin(&approved)?;
+        let socket = endpoint.identity_for(binding.scope)?;
+        let listener = Listener::pin(approved.owner_uid, self.gid, self.pid)?;
+        let verify_endpoint = || {
+            if Endpoint::pin(&approved)?.identity_for(binding.scope)? != socket {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            listener.verify_socket(&approved.socket, socket)
+        };
+
+        verify_endpoint()?;
+        let version = endpoint
+            .get_with_peer("/version", MAX_VERSION_BYTES, |peer| {
+                listener.verify_peer(peer)
+            })
+            .await?;
+        verify_endpoint()?;
+        verify_version(&version)?;
+        let list = endpoint
+            .get_with_peer(NATIVE_LIST, MAX_LIST_BYTES, |peer| {
+                listener.verify_peer(peer)
+            })
+            .await?;
+        verify_endpoint()?;
+        verify_native_row(binding.container, &list)?;
+        if !approved.same_configuration(&configured()?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        verify_endpoint()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ApiVersion {
+    version: String,
+    components: Vec<Named<EngineVersion>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EngineVersion {
+    name: String,
+    version: Option<String>,
+}
+
+fn verify_version(bytes: &[u8]) -> io::Result<()> {
+    let Named(api): Named<ApiVersion> = serde_json::from_slice(bytes)?;
+    let engines = api.components.iter().filter_map(|Named(component)| {
+        matches!(component.name.as_str(), "Podman Engine" | "Engine")
+            .then_some((component.name.as_str(), component.version.as_deref()))
+    });
+    if api.version != VERSION || !engines.eq([("Podman Engine", Some(VERSION))]) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -28,33 +116,29 @@ struct NativeRow {
     labels: BTreeMap<String, String>,
 }
 
-struct NativeObject(NativeRow);
+struct Named<T>(T);
 
-impl<'de> Deserialize<'de> for NativeObject {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor;
+        struct ObjectVisitor<T>(PhantomData<T>);
 
-        impl<'de> Visitor<'de> for ObjectVisitor {
-            type Value = NativeObject;
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Named<T>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a native Podman row object")
+                formatter.write_str("a JSON object")
             }
 
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                NativeRow::deserialize(MapAccessDeserializer::new(map)).map(NativeObject)
+                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
             }
         }
 
-        deserializer.deserialize_map(ObjectVisitor)
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
     }
 }
 
-fn verify_native_list(
-    request: &StoppedBinding<'_>,
-    config: Config,
-    bytes: &[u8],
-) -> io::Result<()> {
+fn binding_matches(request: &StoppedBinding<'_>, instance: &Instance) -> io::Result<()> {
     if !matches!(request.scope, Scope::Rootless(Runtime::Podman, _))
         || !identifier(request.instance)
         || !full_id(request.target)
@@ -62,7 +146,6 @@ fn verify_native_list(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let instance = request.select(config)?;
     let binding = instance
         .bindings
         .iter()
@@ -71,12 +154,15 @@ fn verify_native_list(
     if instance.target_id(binding.target_key())? != request.target {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(())
+}
 
+fn verify_native_row(container: &str, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_LIST_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let [NativeObject(row)]: [NativeObject; 1] = serde_json::from_slice(bytes)?;
-    if row.id != request.container
+    let [Named(row)]: [Named<NativeRow>; 1] = serde_json::from_slice(bytes)?;
+    if row.id != container
         || row.state != "created"
         || row.pid != 0
         || !row.pod.is_empty()
@@ -92,206 +178,8 @@ fn verify_native_list(
     Ok(())
 }
 
-const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const FIXTURE_CONFIG: &str = "/run/palladium-rootless/native-stopped-binding.json";
-
 #[test]
 #[ignore = "requires root in the disposable offline QEMU Podman inventory fixture"]
 fn stock_native_list_matches_protected_binding() {
-    assert!(rustix::process::getuid().is_root() && rustix::process::geteuid().is_root());
-    let vm = Command::new("/usr/bin/systemd-detect-virt")
-        .arg("--vm")
-        .output()
-        .expect("detect guest virtualization");
-    assert!(
-        vm.status.success() && vm.stdout == b"qemu\n",
-        "Expected a QEMU guest"
-    );
-
-    let approved = Config::read(Path::new(FIXTURE_CONFIG)).expect("read protected fixture config");
-    let [instance] = approved.instances.as_slice() else {
-        panic!("Expected one configured fixture instance");
-    };
-    let [binding] = instance.bindings.as_slice() else {
-        panic!("Expected one configured fixture binding");
-    };
-    assert!(instance.id == "pause-proof" && binding.deployment == "reservation-proof");
-    let target = configured_target(&approved);
-    let expected = StoppedBinding {
-        scope: Scope::Rootless(Runtime::Podman, instance.owner_uid),
-        instance: &instance.id,
-        target: &target,
-        container: &binding.container_id,
-    };
-    let mut raw = Vec::new();
-    io::stdin()
-        .lock()
-        .take((MAX_LIST_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .expect("read private native response");
-    assert!(
-        verify_native_list(&expected, approved.clone(), &raw).is_ok(),
-        "Native response did not match the protected stopped binding"
-    );
-
-    let [mut row]: [Value; 1] = serde_json::from_slice(&raw)
-        .unwrap_or_else(|_| panic!("Could not copy the verified native row"));
-    row["Id"] = json!(if expected.container == ID { OTHER } else { ID });
-    let changed = serde_json::to_vec(&[row])
-        .unwrap_or_else(|_| panic!("Could not encode the changed native row"));
-    assert_eq!(
-        verify_native_list(&expected, approved.clone(), &changed)
-            .expect_err("Accepted a changed native container ID")
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-}
-
-fn instance() -> Value {
-    json!({
-        "id": "podman-owner", "runtime": "podman", "owner_uid": 1001,
-        "socket": "/run/user/1001/podman/podman.sock",
-        "bindings": [{"deployment": "worker", "container_id": ID}]
-    })
-}
-
-fn config(instance: &Value) -> Config {
-    Config::parse(
-        json!({"version":1, "instances":[instance]})
-            .to_string()
-            .as_bytes(),
-    )
-    .unwrap()
-}
-
-fn request(target: &str) -> StoppedBinding<'_> {
-    StoppedBinding {
-        scope: Scope::Rootless(Runtime::Podman, 1001),
-        instance: "podman-owner",
-        target,
-        container: ID,
-    }
-}
-
-fn configured_target(config: &Config) -> String {
-    config.instances[0]
-        .reconcile(None, 0)
-        .unwrap()
-        .remove(0)
-        .target
-        .id
-}
-
-fn native_row() -> Value {
-    json!({
-        "Id": ID, "State": "created", "Pid": 0, "Pod": "", "PodName": "",
-        "IsInfra": false, "Exited": false, "Labels": {}, "Names": ["worker"]
-    })
-}
-
-#[test]
-fn native_created_row_matches_the_existing_configured_target() {
-    let config = config(&instance());
-    let target = configured_target(&config);
-    let mut renamed = native_row();
-    renamed["Names"] = json!(["renamed-worker"]);
-    let list = json!([renamed]).to_string();
-    assert!(verify_native_list(&request(&target), config, list.as_bytes()).is_ok());
-}
-
-#[test]
-fn native_list_requires_the_exact_configured_rootless_binding() {
-    let approved = instance();
-    let target = configured_target(&config(&approved));
-    let list = json!([native_row()]).to_string();
-    let verify = |request: &StoppedBinding<'_>, instance: &Value| {
-        verify_native_list(request, config(instance), list.as_bytes())
-    };
-    let mut check = request(&target);
-    for scope in [
-        Scope::Configured,
-        Scope::Rootful(Runtime::Podman),
-        Scope::Rootless(Runtime::Docker, 1001),
-        Scope::Rootless(Runtime::Podman, 1002),
-    ] {
-        check.scope = scope;
-        assert!(verify(&check, &approved).is_err());
-    }
-    assert!(verify(&request(OTHER), &approved).is_err());
-    assert!(verify(&request("not-a-target-id"), &approved).is_err());
-    for (pointer, value) in [
-        ("/id", json!("same-owner-other-instance")),
-        ("/socket", json!("/run/user/1001/podman//podman.sock")),
-        ("/bindings/0/container_id", json!(OTHER)),
-    ] {
-        let mut changed = approved.clone();
-        *changed.pointer_mut(pointer).unwrap() = value;
-        assert!(verify(&request(&target), &changed).is_err());
-    }
-    let mut compose = approved;
-    compose["bindings"][0]["compose"] = json!({"project":"a", "service":"b", "replica":1});
-    let compose_target = configured_target(&config(&compose));
-    assert!(verify(&request(&compose_target), &compose).is_err());
-}
-
-#[test]
-fn native_list_refuses_extra_rows_or_missing_and_invalid_evidence() {
-    let config = config(&instance());
-    let target = configured_target(&config);
-    let verify =
-        |list: &str| verify_native_list(&request(&target), config.clone(), list.as_bytes());
-    let valid = native_row();
-    let mut other = valid.clone();
-    other["Id"] = json!(OTHER);
-    assert!(verify("[]").is_err());
-    assert_eq!(
-        verify(&" ".repeat(MAX_LIST_BYTES + 1)).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert!(verify(&json!([valid, valid]).to_string()).is_err());
-    assert!(verify(&json!([valid, other]).to_string()).is_err());
-    let positional = json!([[ID, "created", 0, "", "", false, false, {}]]);
-    assert!(verify(&positional.to_string()).is_err());
-    let duplicate = format!(
-        "[{{\"Pid\":0,{}]",
-        valid.to_string().trim_start_matches('{')
-    );
-    assert!(verify(&duplicate).is_err());
-    for field in valid
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|key| *key != "Names")
-    {
-        let mut missing = valid.clone();
-        missing.as_object_mut().unwrap().remove(field);
-        assert!(
-            verify(&json!([missing]).to_string()).is_err(),
-            "missing {field}"
-        );
-    }
-    for (field, value) in [
-        ("Id", json!(OTHER)),
-        ("Id", json!("aaaaaaaaaaaa")),
-        ("State", json!("exited")),
-        ("State", json!("running")),
-        ("State", json!("configured")),
-        ("Pid", json!(1)),
-        ("Pid", json!("0")),
-        ("Pod", json!(OTHER)),
-        ("PodName", json!("other-pod")),
-        ("IsInfra", json!(true)),
-        ("Exited", json!(true)),
-        ("Labels", Value::Null),
-        ("Labels", json!({"com.docker.compose.project":"a"})),
-        ("Labels", json!({"io.podman.compose.project":"a"})),
-    ] {
-        let mut changed = valid.clone();
-        changed[field] = value;
-        assert!(
-            verify(&json!([changed]).to_string()).is_err(),
-            "invalid {field}"
-        );
-    }
+    tests::check_stock_response();
 }

@@ -290,6 +290,26 @@ The trusted supervisor must keep membership stable during admission.
 [podman-netns]: https://github.com/podman-container-tools/podman/blob/v5.4.2/vendor/github.com/containers/common/pkg/netns/netns_linux.go#L223-L257
 [go-thread-exit]: https://github.com/golang/go/blob/go1.24.4/src/runtime/proc.go#L1901-L1923
 
+### Diagnose a Stopped Rootless Podman Binding
+
+Run the diagnostic as host root for a direct Podman 5.4.2 service bound to
+`/run/user/<uid>/podman/podman.sock`. Use the host PID of the Podman process
+that opened the listener. For a direct systemd service, get it from
+`systemctl show --property=MainPID --value "$direct_podman_unit"`. Use the
+UID and GID the service runs with, and the instance name, opaque target and
+full container ID from the protected inventory binding.
+
+```sh
+palladium-inventory --diagnose-rootless-podman-stopped \
+  "$owner_uid" "$owner_gid" "$listener_pid" "$instance" "$target" "$container_id"
+```
+
+Exit status `0` confirms that the named binding matched the sole native
+list row for a stopped, non-pod, non-Compose container in `created` state
+with PID zero. Any other status indicates refusal. The command prints no
+inventory data. Podman's sync list can reconcile its stored state and emit
+an event. Use this status only for stopped-binding diagnostics.
+
 ### Namespace Construction Probe
 
 Build the ignored probe with `cargo test --locked -p palladium-rootless --no-run`.

@@ -2,10 +2,13 @@
 mod inventory;
 
 #[cfg(target_os = "linux")]
-fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
-    use crate::inventory::{Mode, Runtime, Scope, StoppedBinding};
+const DIAGNOSE_PODMAN_STOPPED: &str = "--diagnose-rootless-podman-stopped";
 
-    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID]";
+#[cfg(target_os = "linux")]
+fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
+    use crate::inventory::{Mode, PodmanStopped, Runtime, Scope, StoppedBinding};
+
+    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --diagnose-rootless-podman-stopped OWNER_UID OWNER_GID LISTENER_PID INSTANCE TARGET FULL_ID]";
     let runtime = |engine: &std::ffi::OsStr| match engine.to_str() {
         Some("docker") => Ok(Runtime::Docker),
         Some("podman") => Ok(Runtime::Podman),
@@ -15,6 +18,19 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [] => Mode::Once,
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
+        [arg, uid, gid, pid, instance, target, container] if arg == DIAGNOSE_PODMAN_STOPPED => {
+            let uid = uid.to_str().and_then(|uid| uid.parse().ok()).ok_or(USAGE)?;
+            Mode::DiagnosePodmanStopped(PodmanStopped {
+                binding: StoppedBinding {
+                    scope: Scope::Rootless(Runtime::Podman, uid),
+                    instance: instance.to_str().ok_or(USAGE)?,
+                    target: target.to_str().ok_or(USAGE)?,
+                    container: container.to_str().ok_or(USAGE)?,
+                },
+                gid: gid.to_str().and_then(|gid| gid.parse().ok()).ok_or(USAGE)?,
+                pid: pid.to_str().and_then(|pid| pid.parse().ok()).ok_or(USAGE)?,
+            })
+        }
         [options @ .., instance, target, container] => {
             let scope = match options {
                 [arg] if arg == "--verify-stopped-binding" => Scope::Configured,
@@ -43,10 +59,17 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
 
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), String> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == DIAGNOSE_PODMAN_STOPPED)
+    {
+        let accepted = mode(&args).is_ok_and(|mode| inventory::run(mode).is_ok());
+        std::process::exit(i32::from(!accepted));
+    }
     if !rustix::process::geteuid().is_root() {
         return Err("Only a local administrator can inspect runtime endpoints.".into());
     }
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     inventory::run(mode(&args)?)
 }
 
