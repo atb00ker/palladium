@@ -19,14 +19,16 @@ pub(crate) enum Error {
     Operation,
     #[error("The rootless admission peer could not be verified.")]
     Peer,
+    #[error("The rootless admission connection closed before the expected message.")]
+    Closed,
     #[error("The host assignment or one-use approval is missing or stale.")]
     Approval,
     #[error("The exact stopped rootless inventory binding could not be verified.")]
     RecoveryBinding,
     #[error("The workload requires an unsupported isolation configuration.")]
     Isolation,
-    #[error("The initial process is outside its approved placement.")]
-    Placement,
+    #[error("The initial process is outside its approved placement ({0}).")]
+    Placement(&'static str),
     #[error("The unprivileged runtime command failed.")]
     Runtime,
     #[error("A required local resource is unavailable: {0}.")]

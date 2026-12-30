@@ -156,7 +156,7 @@ fn create(
         return Err(Error::Operation);
     };
     if state.bundle != bundle {
-        return Err(Error::Placement);
+        return Err(Error::Placement("created OCI bundle"));
     }
     let (document, current) = plan
         .config(peer, bundle, ticket.endpoint.as_ref())
@@ -189,9 +189,12 @@ fn start(
     // Remove the one-use permit before any approval can reach the wrapper.
     let ticket = assignment.consume("created", broker)?;
     let (document, digest) = plan.config(peer, &state.bundle, ticket.endpoint.as_ref())?;
-    if ticket.prepared.as_ref() != Some(&plan.prepared(peer, state, &document, digest)?) {
-        return Err(Error::Placement);
-    }
+    let prepared = plan.prepared(peer, state, &document, digest)?;
+    ticket
+        .prepared
+        .as_ref()
+        .ok_or(Error::Placement("missing created placement"))?
+        .verify(&prepared)?;
     plan.guard()?.verify()?;
     peer.check()?;
     ticket.check(&assignment, broker)?;

@@ -8,6 +8,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -653,7 +654,7 @@ def broker_journal_boundary(account):
     return unit, pid, cursor
 
 
-def fresh_approval_refusal(boundary):
+def broker_messages(boundary):
     unit, pid, cursor = boundary
     lines = run(
         "journalctl",
@@ -665,10 +666,21 @@ def fresh_approval_refusal(boundary):
         f"_SYSTEMD_UNIT={unit}",
         f"_PID={pid}",
     )
-    return any(
-        json.loads(line).get("MESSAGE") == MISSING_APPROVAL
-        for line in lines.splitlines()
-    )
+    return [json.loads(line).get("MESSAGE", "") for line in lines.splitlines()]
+
+
+def fresh_approval_refusal(boundary):
+    return MISSING_APPROVAL in broker_messages(boundary)
+
+
+def report_admission_refusal(boundary):
+    try:
+        run("journalctl", "--sync")
+        for message in broker_messages(boundary):
+            if isinstance(message, str) and message.startswith("Palladium admission: "):
+                print(message, file=sys.stderr, flush=True)
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+        print("Could not read the selected broker journal", file=sys.stderr, flush=True)
 
 
 def reject_unarmed(engine, instance, other):
@@ -714,7 +726,12 @@ def launch(engine, instance, other):
     _, other_side, _, other_nonce = other
     before = counters(side), guard_counts(nonce)
     foreign = counters(other_side), guard_counts(other_nonce)
-    reply = json.loads(engine_run(account, engine, "start", "-a", container))
+    boundary = broker_journal_boundary(account)
+    try:
+        reply = json.loads(engine_run(account, engine, "start", "-a", container))
+    except RuntimeError:
+        report_admission_refusal(boundary)
+        raise
     seen = delta(counters(side), before[0])
     counted = delta(guard_counts(nonce), before[1])
     check(

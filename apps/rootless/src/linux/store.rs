@@ -150,7 +150,7 @@ pub(crate) struct DockerEndpoint {
     process: Identity,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prepared {
     pub(crate) bundle: String,
@@ -159,6 +159,32 @@ pub(crate) struct Prepared {
     pub(crate) netns: Identity,
     pub(crate) mountns: Identity,
     pub(crate) userns: Identity,
+}
+
+impl Prepared {
+    pub(crate) fn verify(&self, current: &Self) -> Result<(), Error> {
+        let Self {
+            bundle,
+            config,
+            process,
+            netns,
+            mountns,
+            userns,
+        } = self;
+        for (matches, component) in [
+            (bundle == &current.bundle, "OCI bundle"),
+            (config == &current.config, "OCI configuration"),
+            (process == &current.process, "init process"),
+            (netns == &current.netns, "init network namespace"),
+            (mountns == &current.mountns, "wrapper mount namespace"),
+            (userns == &current.userns, "wrapper user namespace"),
+        ] {
+            if !matches {
+                return Err(Error::Placement(component));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -347,6 +373,29 @@ fn verify_assignment(current: &File, lock: &File, digest: [u8; 32]) -> Result<()
 mod tests {
     use super::*;
 
+    fn prepared() -> Prepared {
+        Prepared {
+            bundle: "/bundle".into(),
+            config: [1; 32],
+            process: [1; 3],
+            netns: [1; 2],
+            mountns: [1; 2],
+            userns: [1; 2],
+        }
+    }
+
+    #[test]
+    fn reports_a_changed_mount_namespace_at_start() {
+        let recorded = prepared();
+        let mut current = prepared();
+        recorded.verify(&current).unwrap();
+        current.mountns = [3; 2];
+        assert!(matches!(
+            recorded.verify(&current),
+            Err(Error::Placement("wrapper mount namespace"))
+        ));
+    }
+
     fn assignment() -> Assignment {
         Assignment {
             path: "/nonexistent-palladium-test-assignment".into(),
@@ -403,14 +452,7 @@ mod tests {
                 .check_obsolete(&assignment, current, "created")
                 .is_err()
         );
-        ticket.prepared = Some(Prepared {
-            bundle: "/bundle".into(),
-            config: [1; 32],
-            process: [1; 3],
-            netns: [1; 2],
-            mountns: [1; 2],
-            userns: [1; 2],
-        });
+        ticket.prepared = Some(prepared());
         assert!(
             ticket
                 .check_obsolete(&assignment, current, "created")

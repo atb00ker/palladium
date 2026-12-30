@@ -177,13 +177,14 @@ impl Runtime<'_> {
         if !status.success() || read? as u64 > MAX_STATE {
             return Err(Error::Runtime);
         }
-        let state: State = serde_json::from_slice(&bytes).map_err(|_| Error::Placement)?;
+        let state: State =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Placement("OCI state"))?;
         if state.id != self.id
             || state.status != "created"
             || state.pid <= 1
             || !self.accepts_bundle(&state.bundle)
         {
-            return Err(Error::Placement);
+            return Err(Error::Placement("OCI state"));
         }
         Ok(state)
     }

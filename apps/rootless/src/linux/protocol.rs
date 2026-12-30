@@ -26,7 +26,7 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn for_oci(&self) -> Result<serde_json::Value, Error> {
-        serde_json::to_value(self).map_err(|_| Error::Placement)
+        serde_json::to_value(self).map_err(|_| Error::Placement("OCI state"))
     }
 }
 
@@ -110,15 +110,19 @@ impl Channel {
             &mut control,
             RecvFlags::CMSG_CLOEXEC,
         )?;
-        if frame.bytes == 0
-            || frame
-                .flags
-                .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+        if frame
+            .flags
+            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
         {
             return Err(Error::Peer);
         }
         let mut messages = control.drain();
-        if !matches!(messages.next(), Some(RecvAncillaryMessage::ScmCredentials(found)) if found == self.credential)
+        let credential = messages.next();
+        if frame.bytes == 0 && credential.is_none() {
+            return Err(Error::Closed);
+        }
+        if frame.bytes == 0
+            || !matches!(credential, Some(RecvAncillaryMessage::ScmCredentials(found)) if found == self.credential)
             || messages.next().is_some()
         {
             return Err(Error::Peer);
@@ -159,6 +163,15 @@ mod tests {
         receiver.credential.pid = Pid::INIT;
         sender.send(&Reply::Go).unwrap();
         assert!(matches!(receiver.receive::<Reply>(), Err(Error::Peer)));
+    }
+
+    #[test]
+    fn reports_closed_channels_separately_from_peer_refusals() {
+        let (sender, receiver) = pair();
+        send(&sender.fd, &[], SendFlags::NOSIGNAL).unwrap();
+        assert!(matches!(receiver.receive::<Reply>(), Err(Error::Peer)));
+        drop(sender);
+        assert!(matches!(receiver.receive::<Reply>(), Err(Error::Closed)));
     }
 
     #[test]
