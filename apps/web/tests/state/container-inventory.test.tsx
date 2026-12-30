@@ -62,7 +62,9 @@ describe("container inventory", () => {
     const render = (inventory: Inventory | null) =>
       renderToStaticMarkup(<ContainerInventory inventory={inventory} />);
     expect(render(null)).toContain("Loading container inventory");
-    expect(render({ kind: "available", containers: [] })).toContain("No containers discovered");
+    const empty = render({ kind: "available", containers: [] });
+    expect(empty).toContain("No containers discovered");
+    expect(empty).not.toContain("Find a Container");
     expect(render({ kind: "unavailable" })).toContain("Container inventory is unavailable");
     expect(render({ kind: "permission" })).toContain("Permission to read container inventory");
   });
@@ -95,6 +97,8 @@ describe("container inventory", () => {
         }}
       />
     );
+    expect(html).toContain('type="search"');
+    expect(html).toContain('aria-label="Find a Container"');
     expect(html.match(/>worker</g)).toHaveLength(2);
     expect(html).toContain("Unsupported · First packet protection unverified");
     expect(html).toContain("Offline · Runtime unavailable");
