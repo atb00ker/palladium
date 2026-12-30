@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::linux::restore::IntentStore;
 use crate::linux::restore::lease::Attempt;
+use crate::linux::restore::record::Record;
 use crate::linux::store::{self, Assignment};
 use crate::linux::{Error, Plan};
 
@@ -121,7 +122,8 @@ impl Assignment {
         let admission = guard.admit()?;
         self.recheck()?;
         self.require_idle()?;
-        let attempt = Attempt::begin(&store.directory, &id, self.identity()?)?;
+        let record = Record::new(&self.plan, self.digest(), &seal)?;
+        let attempt = Attempt::begin(&store.directory, &id, self.identity()?, &record)?;
         // Never unlink an unresolved attempt on drop. A timeout does not cancel
         // the engine's work, and a later callback must fail after the owner dies.
         let result = (|| {

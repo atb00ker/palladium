@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use rustix::fs::OFlags;
 
 use crate::linux::Error;
+use crate::linux::restore::record::{MAX_RECORD, Record};
 use crate::linux::restore::{IntentStore, endpoint, lease, require_no_tickets};
 use crate::linux::store::{self, RestoreDirectory};
 
@@ -64,7 +65,8 @@ impl Status {
 struct Pending {
     store: IntentStore,
     file: File,
-    nonce: [u8; 32],
+    bytes: Vec<u8>,
+    record: Option<Record>,
 }
 
 impl Pending {
@@ -81,15 +83,24 @@ impl Pending {
         let store = IntentStore::from_locked(directory, id, lock)?;
         // Never take the attempt lock. The callback checks that lock for liveness.
         let file = store.completed(&marker)?;
-        let nonce = store::read(&file, 32)?
-            .try_into()
-            .map_err(|_| Error::Restore)?;
-        Ok(Some(Self { store, file, nonce }))
+        let bytes = store::read(&file, MAX_RECORD)?;
+        // Nonce-only records are observable but can never prove a boot or an approval.
+        let record = if bytes.len() == 32 {
+            None
+        } else {
+            Some(Record::parse(id, &bytes)?)
+        };
+        Ok(Some(Self {
+            store,
+            file,
+            bytes,
+            record,
+        }))
     }
 
     fn recheck(&self, id: &str) -> Result<(), Error> {
         self.store
-            .recheck(&lease::marker(id), &self.file, 32, &self.nonce)
+            .recheck(&lease::marker(id), &self.file, MAX_RECORD, &self.bytes)
     }
 }
 
@@ -111,7 +122,8 @@ fn phase(transient: &RestoreDirectory, id: &str) -> Result<Option<Status>, Error
     Ok(found)
 }
 
-fn verify(store: &IntentStore, transient: &RestoreDirectory, id: &str) -> Result<Status, Error> {
+fn verify(pending: &Pending, transient: &RestoreDirectory, id: &str) -> Result<Status, Error> {
+    let store = &pending.store;
     if let Some(record) = phase(transient, id)? {
         return Ok(record);
     }
@@ -144,6 +156,11 @@ fn verify(store: &IntentStore, transient: &RestoreDirectory, id: &str) -> Result
         Err(Error::Restore) => return Ok(Status::Seal),
         Err(_) => return Ok(Status::Docker),
     };
+    if let Some(record) = &pending.record
+        && record.check(&plan, digest, &seal).is_err()
+    {
+        return Ok(Status::Records);
+    }
     let Ok(_guard) = plan.guard()?.admit() else {
         return Ok(Status::Guard);
     };
@@ -175,7 +192,7 @@ fn inspect(directory: RestoreDirectory, root: &str, id: &str) -> Status {
         Err(_) => return Status::Records,
     };
     let status = RestoreDirectory::open(root)
-        .and_then(|transient| verify(&pending.store, &transient, id))
+        .and_then(|transient| verify(&pending, &transient, id))
         .unwrap_or(Status::Assignment);
     if pending.recheck(id).is_err() {
         return Status::Records;
@@ -196,6 +213,8 @@ pub(crate) fn report(id: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::linux::restore::tests::TestDirectory;
+    use crate::linux::restore::{Intent, Seal};
+    use crate::linux::{Engine, fixture};
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -267,5 +286,46 @@ mod tests {
         assert_eq!(inspect(), Status::Assignment);
         fs::write(temp.0.join(&marker), b"short").unwrap();
         assert_eq!(inspect(), Status::Records);
+    }
+
+    #[test]
+    fn versioned_snapshot_preserves_the_barrier() {
+        let temp = TestDirectory::new();
+        let transient = TestDirectory::new();
+        let directory = temp.protected();
+        let plan = fixture(Engine::Docker);
+        let id = &plan.container_id;
+        let store = IntentStore::lock(temp.protected(), id).unwrap();
+        let intent = Intent::new(&plan, [1; 32], [2; 32]);
+        let bytes = serde_json::to_vec(&intent).unwrap();
+        directory.publish(&store.seal, &bytes, || Ok(())).unwrap();
+        let file = store.completed(&store.seal).unwrap();
+        let seal = Seal {
+            file,
+            bytes,
+            intent,
+        };
+        let record = Record::new(&plan, [1; 32], &seal).unwrap();
+        let marker = lease::marker(id);
+        let bytes = serde_json::to_vec(&record).unwrap();
+        directory.publish(&marker, &bytes, || Ok(())).unwrap();
+        let observe = || inspect(temp.protected(), transient.0.to_str().unwrap(), id);
+        assert_eq!(observe(), Status::Busy);
+        drop(store);
+        assert_eq!(observe(), Status::Assignment);
+        transient
+            .protected()
+            .publish(&format!("{id}.created"), b"ticket", || Ok(()))
+            .unwrap();
+        assert_eq!(observe(), Status::Created);
+        let path = temp.0.join(marker);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(IntentStore::lock(temp.protected(), id).is_err());
+        for malformed in [b"{}".to_vec(), vec![b' '; 4097]] {
+            fs::write(&path, &malformed).unwrap();
+            assert_eq!(observe(), Status::Records);
+            assert_eq!(fs::read(&path).unwrap(), malformed);
+            assert!(IntentStore::lock(temp.protected(), id).is_err());
+        }
     }
 }
