@@ -1,4 +1,6 @@
+mod inventory;
 pub(super) mod lease;
+mod record;
 mod start;
 pub(super) mod status;
 
@@ -21,7 +23,7 @@ const DIRECTORY: &str = "/etc/palladium/rootful-restore";
 const MAX_INTENT: u64 = 4096;
 const VERSION: u32 = 1;
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
     version: u32,
@@ -51,6 +53,7 @@ impl Intent {
     }
 
     fn current(plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Self, Error> {
+        plan.verify_stopped()?;
         let container = plan.inspect_at(socket)?;
         let info = socket.inspect(&["info", "--format", "{{json .}}"])?;
         let network = socket.inspect(&["network", "inspect", "--", &plan.network])?;
@@ -217,11 +220,16 @@ impl IntentStore {
             return Err(Error::Restore);
         }
         self.recheck(&self.seal, &file, MAX_INTENT, &bytes)?;
-        Ok(Seal { file, bytes })
+        Ok(Seal {
+            file,
+            bytes,
+            intent: expected,
+        })
     }
 }
 
 struct Seal {
+    intent: Intent,
     file: File,
     bytes: Vec<u8>,
 }

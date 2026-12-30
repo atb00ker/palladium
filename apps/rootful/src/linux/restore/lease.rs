@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
@@ -7,6 +7,7 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::linux::restore::record::Record;
 use crate::linux::restore::{DIRECTORY, MAX_INTENT};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error};
@@ -14,7 +15,7 @@ use crate::linux::{Engine, Error};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Lease {
-    nonce: [u8; 32],
+    record: [u8; 32],
     marker: (u64, u64),
     owner: u32,
     descriptor: i32,
@@ -26,9 +27,13 @@ pub(super) fn marker(id: &str) -> String {
     format!("{id}.attempt")
 }
 
-fn approval(directory: &RestoreDirectory, id: &str) -> Result<[u8; 32], Error> {
+fn approval(directory: &RestoreDirectory, id: &str, record: &Record) -> Result<[u8; 32], Error> {
     let mut digest = Sha256::new();
-    for (suffix, limit) in [("json", MAX_INTENT), ("assignment", store::MAX_ASSIGNMENT)] {
+    let (seal, assignment) = record.fingerprints();
+    for (suffix, limit, expected) in [
+        ("json", MAX_INTENT, seal),
+        ("assignment", store::MAX_ASSIGNMENT, assignment),
+    ] {
         let name = format!("{id}.{suffix}");
         if !directory.absent(&format!(".{name}.pending"))? {
             return Err(Error::Approval);
@@ -37,7 +42,10 @@ fn approval(directory: &RestoreDirectory, id: &str) -> Result<[u8; 32], Error> {
         let (device, inode) = store::identity(&file)?;
         digest.update(device.to_ne_bytes());
         digest.update(inode.to_ne_bytes());
-        digest.update(Sha256::digest(store::read(&file, limit)?));
+        if <[u8; 32]>::from(Sha256::digest(store::read(&file, limit)?)) != expected {
+            return Err(Error::Approval);
+        }
+        digest.update(expected);
     }
     Ok(digest.finalize().into())
 }
@@ -61,12 +69,12 @@ fn authorize(
     };
 
     let attempt = directory.private(&name, OFlags::RDONLY)?;
+    let record = Record::current(id, &attempt, lease.record)?;
     let owner = std::fs::metadata(format!("/proc/{}/fd/{}", lease.owner, lease.descriptor))?;
     if assignment != lease.assignment
         || (owner.dev(), owner.ino()) != lease.marker
-        || approval(directory, id)? != lease.approval
+        || approval(directory, id, &record)? != lease.approval
         || store::identity(&attempt)? != lease.marker
-        || store::read(&attempt, 32)? != lease.nonce
         || !matches!(attempt.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     {
         return Err(Error::Approval);
@@ -100,6 +108,9 @@ impl Assignment {
                 Err(Error::Approval)
             };
         }
+        if self.plan.instance.is_some() && lease.is_none() {
+            return Err(Error::Approval);
+        }
         let Some(directory) = restore_directory()? else {
             return if lease.is_none() {
                 Ok(())
@@ -121,18 +132,18 @@ impl Attempt {
         directory: &RestoreDirectory,
         id: &str,
         assignment: (u64, u64),
+        record: &Record,
     ) -> Result<Self, Error> {
-        let approval = approval(directory, id)?;
-        let mut nonce = [0; 32];
-        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let approval = approval(directory, id, record)?;
+        let bytes = serde_json::to_vec(record).map_err(|_| Error::Approval)?;
         let mut file =
             directory.private(&marker(id), OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
         file.try_lock().map_err(|_| Error::Approval)?;
-        file.write_all(&nonce)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         directory.sync()?;
         let lease = Lease {
-            nonce,
+            record: Sha256::digest(&bytes).into(),
             owner: std::process::id(),
             descriptor: file.as_raw_fd(),
             approval,
@@ -145,11 +156,10 @@ impl Attempt {
     pub(super) fn finish(self, directory: &RestoreDirectory, id: &str) -> Result<(), Error> {
         let name = marker(id);
         let marker = directory.private(&name, OFlags::RDONLY)?;
-        if store::identity(&marker)? != store::identity(&self.file)?
-            || store::read(&marker, 32)? != self.lease.nonce
-        {
+        if store::identity(&marker)? != store::identity(&self.file)? {
             return Err(Error::Approval);
         }
+        Record::current(id, &marker, self.lease.record)?;
         directory.remove(&name)
     }
 }
@@ -157,8 +167,36 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linux::restore::IntentStore;
+    use crate::linux::fixture;
     use crate::linux::restore::tests::TestDirectory;
+    use crate::linux::restore::{Intent, IntentStore, Seal};
+
+    fn record(directory: &RestoreDirectory, id: &str) -> Record {
+        let digest = Sha256::digest(b"assignment").into();
+        let plan = fixture(Engine::Docker);
+        let file = directory
+            .private(&format!("{id}.json"), OFlags::RDONLY)
+            .unwrap();
+        let bytes = store::read(&file, MAX_INTENT).unwrap();
+        let seal = Seal {
+            intent: serde_json::from_slice(&bytes).unwrap(),
+            bytes,
+            file,
+        };
+        Record::new(&plan, digest, &seal).unwrap()
+    }
+
+    fn enroll(directory: &RestoreDirectory, id: &str) {
+        let plan = fixture(Engine::Docker);
+        let intent = Intent::new(&plan, Sha256::digest(b"assignment").into(), [2; 32]);
+        let seal = serde_json::to_vec(&intent).unwrap();
+        directory
+            .publish(&format!("{id}.json"), &seal, || Ok(()))
+            .unwrap();
+        directory
+            .publish(&format!("{id}.assignment"), b"assignment", || Ok(()))
+            .unwrap();
+    }
 
     #[test]
     fn only_a_live_matching_attempt_can_use_an_enrollment() {
@@ -167,24 +205,20 @@ mod tests {
         let id = "b".repeat(64);
         let identity = (1, 2);
         authorize(&directory, &id, identity, None).unwrap();
-        directory
-            .publish(&format!("{id}.json"), b"seal", || Ok(()))
-            .unwrap();
-        directory
-            .publish(&format!("{id}.assignment"), b"assignment", || Ok(()))
-            .unwrap();
+        enroll(&directory, &id);
         assert!(authorize(&directory, &id, identity, None).is_err());
-        let attempt = Attempt::begin(&directory, &id, identity).unwrap();
+        let attempt = Attempt::begin(&directory, &id, identity, &record(&directory, &id)).unwrap();
         let lease = attempt.lease;
         authorize(&directory, &id, identity, Some(lease)).unwrap();
         assert!(authorize(&directory, &id, (1, 3), Some(lease)).is_err());
         let wrong = Lease {
-            nonce: [0; 32],
+            record: [0; 32],
             ..lease
         };
         assert!(authorize(&directory, &id, identity, Some(wrong)).is_err());
-        assert!(Attempt::begin(&directory, &id, identity).is_err());
+        assert!(Attempt::begin(&directory, &id, identity, &record(&directory, &id)).is_err());
         for suffix in ["json", "assignment"] {
+            let original = std::fs::read(temp.0.join(format!("{id}.{suffix}"))).unwrap();
             let mut file = directory
                 .private(&format!("{id}.{suffix}"), OFlags::WRONLY)
                 .unwrap();
@@ -194,17 +228,12 @@ mod tests {
             let mut file = directory
                 .private(&format!("{id}.{suffix}"), OFlags::WRONLY | OFlags::TRUNC)
                 .unwrap();
-            file.write_all(if suffix == "json" {
-                b"seal"
-            } else {
-                b"assignment"
-            })
-            .unwrap();
+            file.write_all(&original).unwrap();
             authorize(&directory, &id, identity, Some(lease)).unwrap();
         }
         drop(attempt);
         assert!(authorize(&directory, &id, identity, Some(lease)).is_err());
-        assert!(Attempt::begin(&directory, &id, identity).is_err());
+        assert!(Attempt::begin(&directory, &id, identity, &record(&directory, &id)).is_err());
         assert!(IntentStore::lock(temp.protected(), &id).is_err());
     }
 
@@ -213,16 +242,48 @@ mod tests {
         let temp = TestDirectory::new();
         let directory = temp.protected();
         let id = "b".repeat(64);
-        directory
-            .publish(&format!("{id}.json"), b"seal", || Ok(()))
-            .unwrap();
-        directory
-            .publish(&format!("{id}.assignment"), b"assignment", || Ok(()))
-            .unwrap();
-        let attempt = Attempt::begin(&directory, &id, (1, 2)).unwrap();
+        enroll(&directory, &id);
+        let attempt = Attempt::begin(&directory, &id, (1, 2), &record(&directory, &id)).unwrap();
         let old = attempt.lease;
         attempt.finish(&directory, &id).unwrap();
-        let _next = Attempt::begin(&directory, &id, (1, 2)).unwrap();
+        let _next = Attempt::begin(&directory, &id, (1, 2), &record(&directory, &id)).unwrap();
         assert!(authorize(&directory, &id, (1, 2), Some(old)).is_err());
+    }
+
+    #[test]
+    fn altered_record_blocks_callbacks_and_completion() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        enroll(&directory, &id);
+        let record = record(&directory, &id);
+        let path = temp.0.join(marker(&id));
+        let attempt = Attempt::begin(&directory, &id, (1, 2), &record).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(original, serde_json::to_vec(&record).unwrap());
+        let mut changed = original.clone();
+        changed.push(b' ');
+        std::fs::write(&path, &changed).unwrap();
+        assert!(authorize(&directory, &id, (1, 2), Some(attempt.lease)).is_err());
+        assert!(attempt.finish(&directory, &id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        assert!(IntentStore::lock(temp.protected(), &id).is_err());
+    }
+
+    #[test]
+    fn drift_before_publication_refuses_lease() {
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        enroll(&directory, &id);
+        let record = record(&directory, &id);
+        for suffix in ["json", "assignment"] {
+            let path = temp.0.join(format!("{id}.{suffix}"));
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"changed").unwrap();
+            assert!(Attempt::begin(&directory, &id, (1, 2), &record).is_err());
+            assert!(directory.absent(&marker(&id)).unwrap());
+            std::fs::write(&path, original).unwrap();
+        }
     }
 }

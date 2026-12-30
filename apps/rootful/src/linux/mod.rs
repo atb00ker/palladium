@@ -53,6 +53,7 @@ enum Engine {
 #[serde(deny_unknown_fields)]
 struct Plan {
     engine: Engine,
+    instance: Option<String>,
     target: Target,
     container_id: String,
     image_id: String,
@@ -198,6 +199,7 @@ impl Assignment {
 fn fixture(engine: Engine) -> Plan {
     Plan {
         engine,
+        instance: Some("docker-main".into()),
         target: Target {
             kind: palladium_firewall::contract::v2::WorkloadKind::Container,
             id: "a".repeat(64),

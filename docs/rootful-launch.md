@@ -24,7 +24,7 @@ The launch mutex is the assignment file lock. The supervisor must serialize assi
 
 ## Experimental empty guard restore
 
-This opt-in Docker experiment stages an explicitly enrolled assignment and restores an empty guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the independently approved assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. Configured inventory has no trusted stopped target-to-full-ID binding exposed to this adapter. The supervisor must establish that binding before approval. The four restore commands below leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
+This opt-in Docker experiment stages an explicitly enrolled assignment and restores an empty guard for one exact stopped container on a dedicated local bridge. The host supervisor supplies the independently approved assignment, fixed runtime registration, existing full container ID and the same dedicated empty systemd slice. The assignment must name a configured inventory `instance` and the opaque container target for a [rootful Docker binding](container-inventory.md#require-a-specific-rootful-engine). The adapter runs the fixed `/usr/bin/palladium-inventory --verify-rootful-stopped-binding docker` check before sealing and on each stopped seal verification. A missing verifier, an unbound target or an assignment without an instance blocks the operation. A Docker assignment naming an instance cannot use plain `arm`. The four restore commands below leave the container stopped and issue zero launch permits. This experiment provides no automatic boot ordering and has no API or policy integration.
 
 Provision `/etc/palladium/rootful-restore` and `/run/palladium-rootful` as root with mode `0700`. The persistent files are root-owned with mode `0600`. The restore commands serialize per container ID on a separate persistent `<full-id>.lock` file. Keep that lock in place while any restore operation may run. Boot-local launch operations continue to lock the transient assignment inode.
 
@@ -35,7 +35,7 @@ Provision `/etc/palladium/rootful-restore` and `/run/palladium-rootful` as root 
 
 The seal, enrollment and staged assignment are published exclusively after syncing the file, then the containing directory is synced. Interrupted publication can leave a root-only `.pending` file. If a command fails or the enrollment becomes stale, inhibit starts before reconciling persistent records, the boot-local assignment, and the actual pins, cgroup and attachment. The experiment leaves any created pins in place for reconciliation.
 
-Use the following procedure only in a disposable guest with the existing rootful Docker runtime configuration, preloaded guard image with ID `1acc583eae14dc672aeab2274861c1283ed5a631556b4417169588d4328a7f7a`, `pd131` bridge, bpffs mount and installed egress object. Use a root shell in that guest. This fixture uses a synthetic approved target.
+Use the following procedure only in a disposable guest with the existing rootful Docker runtime configuration, preloaded guard image with ID `1acc583eae14dc672aeab2274861c1283ed5a631556b4417169588d4328a7f7a`, `pd131` bridge, bpffs mount and installed egress object. Use a root shell in that guest. Install the matching inventory binary at `/usr/bin/palladium-inventory` first. Use a fresh guest without an existing inventory configuration. The example creates an exclusive configuration for this disposable subject only.
 
 ```sh
 set -eu
@@ -54,11 +54,21 @@ id=$(docker create --pull=never --name "palladium-restore-$nonce" \
 umask 077
 python3 - "$id" "$image" "$nonce" > "/run/palladium-rootful/$id.json" <<'PY'
 import json
+import subprocess
 import sys
 
 container, image, nonce = sys.argv[1:]
-print(json.dumps(dict(engine="docker", container_id=container, image_id=image,
-    target=dict(kind="container", id="a" * 64), nonce=list(bytes.fromhex(nonce)),
+instance = "docker-main"
+binding = dict(deployment="restore-proof", container_id=container)
+engine = dict(id=instance, runtime="docker", socket="/run/docker.sock",
+              owner_uid=0, bindings=[binding])
+with open("/etc/palladium/firewall-inventory.json", "x") as config:
+    json.dump(dict(version=1, instances=[engine]), config)
+report = json.loads(subprocess.check_output(["/usr/bin/palladium-inventory"]))
+target, = [row["target"] for row in report["workloads"]
+           if row["instance"] == instance and row["reason"] == "container_stopped"]
+print(json.dumps(dict(engine="docker", instance=instance, container_id=container, image_id=image,
+    target=target, nonce=list(bytes.fromhex(nonce)),
     network="pd131", generation=1, rule=dict(mode="block", sites=[]))))
 PY
 printf '%s\n' "$id" > "$proof/id"
@@ -134,7 +144,7 @@ done
 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id"
 ```
 
-The supervisor holds the per-container restore lock and an exclusive lock on a new root-only `<id>.attempt` file across both OCI phases. It syncs the attempt before issuing one ticket. Each callback checks the original supervisor descriptor and lock, fresh attempt nonce, assignment inode and bytes, seal, enrollment, engine socket and deadline. It also checks the guard and placement. Only the supervised OCI start waits for runtime success and produces a boot-local `.started` receipt.
+The supervisor holds the per-container restore lock and an exclusive lock on a new root-only `<id>.attempt` file across both OCI phases. Before issuing one ticket it syncs the versioned attempt and its directory. The record contains the Linux boot ID, a fresh nonce, the configured instance, the approved v1 intent and the SHA-256 digest of the exact seal bytes. The intent includes the full container and image IDs, opaque target, parent nonce, policy generation and digests of the assignment bytes and inspected metadata. Each callback checks the complete record digest, current boot, original supervisor descriptor and lock, assignment inode and bytes, seal, enrollment, engine socket and deadline. It also checks the guard and placement. Only the supervised OCI start waits for runtime success and produces a boot-local `.started` receipt.
 
 After Docker returns successfully, the supervisor requires that receipt, a changed start time and a verified guard. It reports `running` only after matching the init PID, process inode, cgroup path and cgroup inode. It reports `exited` for a clean, finished exit with no live PID. If the init disappears during placement observation, the supervisor can inspect the same start once more for a clean exit. It never retries the start. The result describes that observation only.
 
@@ -156,7 +166,7 @@ As root, run `palladium-rootful attempt-status <full-id>` to inspect one supervi
 
 The command checks existing files under nonblocking locks. It never acquires the attempt lock used to prove supervisor liveness. It creates no records, consumes no tickets, changes no pins and issues no lifecycle command. It stops at the first missing prerequisite. It cannot detect every concurrent change.
 
-The current attempt record stores only a nonce. A future recovery format would need to durably bind the attempt to the originating boot ID, exact subject, policy generation and fingerprints of the approved assignment and seal before issuing a permit. Recovery would need independent evidence that the earlier wrappers and Docker requests cannot still execute, such as a verified new boot with all starts inhibited. It would also require a fresh exact stopped binding, matching seal and enrollment, no outstanding tickets, a verified empty guard and a durable record of reconciliation before permitting a separate explicit start. Existing nonce-only records cannot supply that evidence.
+Status can still observe a nonce-only marker and any outstanding phase file. A legacy marker cannot validate a lease. Neither a changed boot ID nor a stopped observation rules out queued work on the current boot. All unresolved markers continue to inhibit starts, staging and guard restoration. Explicit recovery still requires independent proof that starts are inhibited and queued requests cannot run. A recovery operation must hold the restore lock while rechecking the exact stopped binding, enrollment and seal, ruling out all outstanding tickets, restoring and verifying an empty guard, and durably recording reconciliation before it can release the marker. Starting would remain a separate explicit operation.
 
 ## Reproduce in a disposable guest
 
