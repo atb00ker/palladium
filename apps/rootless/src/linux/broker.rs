@@ -2,12 +2,13 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use palladium_firewall_guard::Guard;
 use rustix::net::{SocketFlags, accept_with};
 
 use crate::linux::incarnation::{self, Broker, Generation};
 use crate::linux::peer::{self, Peer};
 use crate::linux::protocol::{Channel, Frame, Reply, State};
-use crate::linux::store::{Assignment, Plan};
+use crate::linux::store::{Assignment, Plan, Prepared};
 use crate::linux::{Engine, Error, ROOT, WRAPPER, owner};
 
 const INVENTORY: &str = "/usr/bin/palladium-inventory";
@@ -127,6 +128,14 @@ fn handle(channel: &Channel, uid: u32, broker: Generation) -> Result<(), Error> 
     }
 }
 
+fn verify_guard(engine: Engine, guard: &Guard, prepared: &Prepared) -> Result<(), Error> {
+    match engine {
+        Engine::Docker => guard.verify()?,
+        Engine::Podman => guard.verify_rootless_podman(prepared.process[2])?,
+    }
+    Ok(())
+}
+
 fn create(
     channel: &Channel,
     peer: &Peer,
@@ -164,12 +173,12 @@ fn create(
     if current != original {
         return Err(Error::Isolation);
     }
-    ticket.prepared = Some(
-        plan.prepared(peer, &state, &document, current)
-            .map_err(|error| error.resource("created placement"))?,
-    );
+    let prepared = plan
+        .prepared(peer, &state, &document, current)
+        .map_err(|error| error.resource("created placement"))?;
     drop(permit);
-    guard.verify()?;
+    verify_guard(plan.engine, &guard, &prepared)?;
+    ticket.prepared = Some(prepared);
     peer.check()?;
     ticket.check(&assignment, broker)?;
     assignment
@@ -195,7 +204,7 @@ fn start(
         .as_ref()
         .ok_or(Error::Placement("missing created placement"))?
         .verify(&prepared)?;
-    plan.guard()?.verify()?;
+    verify_guard(plan.engine, &plan.guard()?, &prepared)?;
     peer.check()?;
     ticket.check(&assignment, broker)?;
     channel.send(&Reply::Go)

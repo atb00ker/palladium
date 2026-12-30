@@ -130,7 +130,7 @@ impl Group {
         let metadata = file.metadata()?;
         if metadata.dev() != self.file.metadata()?.dev()
             || metadata.ino() != inode
-            || metadata.uid() != 0
+            || metadata.uid() != self.owner_uid
         {
             return Err(Error::Mismatch);
         }

@@ -16,7 +16,7 @@ use palladium_firewall::contract::v2::{Rule, Target, WorkloadKind};
 use sha2::{Digest, Sha256};
 
 use crate::group::Group;
-use crate::kernel::Pins;
+use crate::kernel::{Egress, Pins};
 use crate::policy::Policy;
 use crate::redundant::Redundant;
 
@@ -177,11 +177,23 @@ impl Guard {
     /// Snapshot of the direct rootful Podman guard and the effective egress
     /// program on its fixed init cgroup. The caller verifies the live init.
     pub fn verify_podman_init(&self, inode: u64) -> Result<u64, Error> {
-        if self.redundant
-            || self.binding.owner_uid != 0
-            || !matches!(self.binding.engine, Engine::Podman)
-            || inode == 0
-        {
+        if self.binding.owner_uid != 0 {
+            return Err(Error::InvalidIdentity);
+        }
+        self.podman_egress(inode, Egress::Sole)
+    }
+
+    /// Require the direct guard on a delegated Podman init. Ancestor filters
+    /// can also be effective on the owner's cgroup hierarchy.
+    pub fn verify_rootless_podman(&self, inode: u64) -> Result<(), Error> {
+        if self.binding.owner_uid == 0 {
+            return Err(Error::InvalidIdentity);
+        }
+        self.podman_egress(inode, Egress::Required).map(|_| ())
+    }
+
+    fn podman_egress(&self, inode: u64, mode: Egress) -> Result<u64, Error> {
+        if self.redundant || !matches!(self.binding.engine, Engine::Podman) || inode == 0 {
             return Err(Error::InvalidIdentity);
         }
         let group = Group::open(&self.binding)?;
@@ -190,9 +202,9 @@ impl Guard {
         let id = &self.binding.container_id;
         let child = group.podman_init(id, inode)?;
         let program = pins.verified_id(&group.file, &self.policy)?;
-        kernel::verify_effective(&child, program)?;
+        kernel::verify_effective(&child, program, mode)?;
         group::private_directory(&pins.directory)?;
-        if pins.verified_id(&group.file, &self.policy)? != program {
+        if mode == Egress::Sole && pins.verified_id(&group.file, &self.policy)? != program {
             return Err(Error::Mismatch);
         }
         group.podman_init(id, inode)?;
@@ -262,6 +274,23 @@ mod tests {
         for guard in [docker, redundant, rootless] {
             assert!(matches!(
                 guard.verify_podman_init(7),
+                Err(Error::InvalidIdentity)
+            ));
+        }
+    }
+
+    #[test]
+    fn delegated_check_rejects_other_bindings_and_missing_child() {
+        let (mut binding, rule) = fixture();
+        let docker = Guard::new(binding.clone(), &rule).unwrap();
+        binding.engine = Engine::Podman;
+        let redundant = Guard::new_redundant(binding.clone(), &rule).unwrap();
+        let delegated = Guard::new(binding.clone(), &rule).unwrap();
+        binding.owner_uid = 0;
+        let rootful = Guard::new(binding, &rule).unwrap();
+        for (guard, inode) in [(docker, 7), (redundant, 7), (rootful, 7), (delegated, 0)] {
+            assert!(matches!(
+                guard.verify_rootless_podman(inode),
                 Err(Error::InvalidIdentity)
             ));
         }
