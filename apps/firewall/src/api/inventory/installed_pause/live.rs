@@ -3,7 +3,7 @@ mod trial;
 
 use std::fs;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::Instant;
 
 use palladium_firewall::contract::v2::ErrorCode;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::inventory::installed_pause::live::trial::Trial;
 use crate::api::inventory::installed_pause::peer::Connection;
+use crate::api::inventory::installed_pause::supervisor::Supervisor;
 use crate::api::inventory::installed_pause::{
     BOOT, Mode, Probe, invalid, refused, remaining, token,
 };
@@ -19,7 +20,7 @@ use crate::api::inventory::{
     Binding, Coverage, Endpoint, Frame, Inventory, Reason, Runtime, Stream, View, WATCH_DEADLINE,
 };
 use crate::sessions::new_token;
-use crate::state::{Enforcer, Shared};
+use crate::state::{Enforcer, Shared, State};
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -122,27 +123,56 @@ impl Probe {
             nonce: token(&new_token()?)?,
         };
         let mut exchange = LiveExchange::install(shared, &request, frame, deadline)?;
-        if self.mode == Mode::Trial {
+        if matches!(self.mode, Mode::Trial | Mode::Acknowledgment) {
             recheck(&connection)?;
             exchange.stage(shared)?;
             recheck(&connection)?;
             self.lease.require_contention()?;
         }
+        let supervisor = (self.mode == Mode::Acknowledgment)
+            .then(|| Supervisor::contend(&request, deadline))
+            .transpose()?;
+        if supervisor.is_some() {
+            recheck(&connection)?;
+            self.lease.require_contention()?;
+        }
         release(&mut connection, &request, deadline)?;
-        self.lease.acquire_after_release(deadline)?;
         recheck(&connection)?;
         let next_nonce = token(&new_token()?)?;
         if next_nonce == [0; 16] || next_nonce == request.nonce {
             return Err(invalid("offline challenge nonce was not fresh"));
         }
         request.nonce = next_nonce;
+        let writer = match supervisor {
+            Some(supervisor) => Some(supervisor.acquire(&request)?),
+            None => {
+                self.lease.acquire_after_release(deadline)?;
+                None
+            }
+        };
+        let fenced = |connection: &Connection| -> io::Result<()> {
+            recheck(connection)?;
+            if let Some(writer) = &writer {
+                writer.check()?;
+            }
+            Ok(())
+        };
+        fenced(&connection)?;
         let frame = receive_evidence(&mut connection, &request, deadline)?;
-        recheck(&connection)?;
+        fenced(&connection)?;
         let offline = exchange.install_offline(shared, &request, frame)?;
-        recheck(&connection)?;
+        fenced(&connection)?;
+        if let Some(writer) = &writer {
+            drop(exchange.check_offline(shared, &offline)?);
+            writer.acknowledge(&offline.report.revision)?;
+            fenced(&connection)?;
+        }
         exchange.finish(shared, &offline)?;
         // The worker has no resume path. Close before dropping the exclusive FD.
         drop(connection);
+        if let Some(writer) = writer {
+            writer.finish()?;
+        }
         drop(self);
         Ok(())
     }
@@ -351,7 +381,11 @@ impl LiveExchange {
         Ok(())
     }
 
-    fn finish<E: Enforcer>(self, shared: &Shared<E>, offline: &View) -> io::Result<()> {
+    fn check_offline<'a, E: Enforcer>(
+        &self,
+        shared: &'a Shared<E>,
+        offline: &View,
+    ) -> io::Result<MutexGuard<'a, State<E>>> {
         let state = shared
             .try_lock()
             .map_err(|_| refused("installed State is unavailable"))?;
@@ -362,6 +396,11 @@ impl LiveExchange {
             ));
         }
         self.require_invalidated(&state.inventory, offline)?;
+        Ok(state)
+    }
+
+    fn finish<E: Enforcer>(self, shared: &Shared<E>, offline: &View) -> io::Result<()> {
+        let state = self.check_offline(shared, offline)?;
         let mut current = state
             .inventory
             .0

@@ -37,7 +37,7 @@ pub(in crate::api::inventory) struct Held {
     pub(in crate::api::inventory) generation: u64,
 }
 
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::api::inventory) struct Request {
     pub(in crate::api::inventory) version: u8,

@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use std::thread;
@@ -119,7 +120,9 @@ fn selected(bytes: &[u8], mode: ProbeMode) -> io::Result<(u32, SourceSet, String
     let owner = instance.owner_uid;
     let socket = match mode {
         ProbeMode::Offline => format!("/run/user/{owner}/lab-podman.sock"),
-        ProbeMode::Live | ProbeMode::Trial => format!("/run/user/{owner}/podman/podman.sock"),
+        ProbeMode::Live | ProbeMode::Trial | ProbeMode::Acknowledgment => {
+            format!("/run/user/{owner}/podman/podman.sock")
+        }
     };
     if config.version != 1
         || owner == 0
@@ -181,7 +184,7 @@ impl Lease {
                 flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
                 None
             }
-            ProbeMode::Live | ProbeMode::Trial => {
+            ProbeMode::Live | ProbeMode::Trial | ProbeMode::Acknowledgment => {
                 let marker = Self::entry(&directory, LIVE_MARKER)?;
                 let expected = format!("{subject}\n");
                 if read(&marker, expected.len() as u64)? != expected.as_bytes() {
@@ -201,6 +204,10 @@ impl Lease {
             owner,
             sources: vec![source],
         })
+    }
+
+    pub(super) fn descriptor(&self) -> i32 {
+        self.lock.as_raw_fd()
     }
 
     pub(super) fn require_contention(&self) -> io::Result<()> {

@@ -253,7 +253,7 @@ impl Worker {
                 "--stream-pause-exchange-fixture {} --hold-for-verifier",
                 self.owner
             ),
-            Mode::Live | Mode::Trial => {
+            Mode::Live | Mode::Trial | Mode::Acknowledgment => {
                 format!("--stream-pause-live-exchange-fixture {}", self.owner)
             }
         };

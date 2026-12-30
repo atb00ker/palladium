@@ -729,6 +729,31 @@ success if recovery remains pending. The intent has no effective container
 coverage. This checks State rollback only. It grants no launch authority
 and makes no claim about packet enforcement.
 
+### Acknowledge Rollback Under a Separate Lease Holder
+
+Repeat the trial in a fresh disposable no-NIC QEMU guest with the same
+worker, `state-live` marker and empty policy checks. Name the sole daemon
+override `pause-ack-state-fixture.conf` in the same directory. Replace the
+test name in its final `ExecStart` with
+`api::inventory::installed_pause::installed_rollback_ack`. Require successful
+exit and the line
+`PASS installed State acknowledged rollback while the separate supervisor child held the exclusive lease`.
+Discard the guest.
+
+The test starts a separate root supervisor child from the same test
+executable inside the daemon's service confinement. A private socket pair
+carries challenges and replies under one deadline. Both processes check
+kernel credentials, process identity, executable and service cgroup. The
+child first verifies contention during sequence 1. After the worker replies
+`Released`, the child acquires the exclusive lease. The daemon checks the
+child's descriptor and whole-file write lock in procfs around sequence 2,
+rollback and acknowledgment. Missing ownership evidence fails the test.
+
+The daemon acknowledges the offline revision only after the trial rollback
+checks pass. The child echoes the acknowledgment and holds the lease through
+worker disconnect. This fixture adds no external supervisor service, public
+writer, generation change, resume path or launch authority.
+
 ## Docker phase
 
 Start the system Docker daemon. Start a separate user Docker service with the matching Moby `dockerd-rootless.sh`, `Delegate=yes`, `DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--ipv6`, slirp4netns and `--exec-opt native.cgroupdriver=systemd`. Docker 26 needed `--experimental --ip6tables=true` on the user daemon. Use systemd cgroups in both engines. Retain the same fixture if the guest stayed up. After a reboot, run the preparation and counter initialization again before testing.
