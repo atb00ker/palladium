@@ -216,6 +216,16 @@ impl Controller {
             && valid_invocation(&self.invocation)
     }
 
+    // The local Podman child has exited. The live supervisor and the
+    // conmon recorded during create must be the only remaining members.
+    pub(super) fn active_monitor(&self, id: &str, monitor: Process) -> Result<(), Error> {
+        if self.owner.pid != std::process::id() || monitor.pid == self.owner.pid {
+            return Err(Error::Approval);
+        }
+        monitor.verify(id, CONMON)?;
+        check_members(id, &[self.owner.pid, monitor.pid])
+    }
+
     pub(super) fn completed(&self, id: &str, monitor: Process) -> Result<(), Error> {
         let text = service_output(id, ",ExecMainPID,ExecMainStatus,Result,SubState")?;
         if exited(id, self.owner.pid, &text)? != self.invocation

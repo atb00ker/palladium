@@ -144,6 +144,14 @@ impl<'a> Journal<'a> {
     }
     pub(super) fn outcome(&self, client: Client) -> Result<Receipt, Error> {
         self.require(5)?;
+        for phase in ["armed", "created", "started"] {
+            if !self
+                .directory
+                .absent(&format!(".{}.{phase}.pending", self.id))?
+            {
+                return Err(Error::Approval);
+            }
+        }
         let created = self.created(client)?;
         if self.read::<Receipt>("start")? != created || self.read::<Receipt>("started")? != created
         {
@@ -328,6 +336,12 @@ mod tests {
         assert!(journal.outcome(current).is_err());
         journal.write("started", &receipt).unwrap();
         assert_eq!(journal.outcome(current).unwrap(), receipt);
+        for phase in ["armed", "created", "started"] {
+            let name = format!(".test.{phase}.pending");
+            directory.publish(&name, b"", || Ok(())).unwrap();
+            assert!(journal.outcome(current).is_err());
+            directory.remove(&name).unwrap();
+        }
         assert!(journal.outcome(client(43)).is_err());
         directory.remove(&journal.name("started")).unwrap();
         journal

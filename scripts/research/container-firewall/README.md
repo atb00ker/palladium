@@ -342,10 +342,13 @@ python3 -B podman_supervised_start.py --disposable-guest
 The fixture provisions test approvals for one new sleeping subject. It requires
 ordinary arming and direct supervisor calls to fail, then starts the dedicated
 system service once. It checks the main process exit, the persistent attempt,
-both phase receipts and the supervisor result. The supervisor verifies the
-parent guard. The fixture independently checks the live init's PID, proc inode
-and cgroup against the receipt and uses `bpftool` to verify that the child's
-only effective egress program matches the original pin. Repeated direct
+both phase receipts and the supervisor result. Before publishing that result,
+the supervisor checks the parent guard and the effective egress program on
+the running init's scope twice. After supervisor exit and before running the
+status command, the fixture independently verifies the surviving conmon,
+the init's PID, proc inode, network namespace and cgroup against the receipt.
+It uses `bpftool` to check that the child's only effective egress program
+matches the original pin. Repeated direct
 requests and guard installation must fail without changing the attempt or
 result. This test does not restart the controller or measure packet delivery.
 
