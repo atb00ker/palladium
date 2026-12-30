@@ -24,6 +24,29 @@ CONFIRMED_SITE = "192.0.2.31"
 TRIAL_SITE = "192.0.2.32"
 
 
+def stock_unit(unit, rpm_guest):
+    unit_path = Path("/usr/lib/systemd/system") / unit
+    fragment = Path(run("systemctl", "show", "--property=FragmentPath", "--value", unit).stdout.strip())
+    drop_ins = run("systemctl", "show", "--property=DropInPaths", "--value", unit).stdout.split()
+    require(fragment.samefile(unit_path), f"Unexpected installed unit fragment for {unit}")
+    if not drop_ins:
+        return
+
+    vendor = Path("/usr/lib/systemd/system/service.d/10-timeout-abort.conf")
+    require(rpm_guest and drop_ins == [str(vendor)],
+            f"Unexpected systemd drop-ins for {unit}: {drop_ins}")
+    attributes = vendor.lstat()
+    require(vendor.is_file() and not vendor.is_symlink() and attributes.st_uid == 0
+            and not attributes.st_mode & 0o022,
+            "The Fedora systemd drop-in is not protected")
+    owner = run("rpm", "-qf", "--qf", "%{NAME}", vendor).stdout
+    files = run("rpm", "-qf", "--qf", "[%{FILENAMES}\t%{FILEDIGESTS}\n]", vendor).stdout.splitlines()
+    with vendor.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(owner.strip() == "systemd" and f"{vendor}\t{digest}" in files,
+            "The Fedora systemd drop-in differs from its vendor package")
+
+
 def install_helper(archive, expected_digest):
     require(os.getuid() == os.geteuid() == 0
             and run("systemd-detect-virt", "--vm").stdout.strip() == "qemu"
@@ -50,11 +73,7 @@ def install_helper(archive, expected_digest):
         require(status.returncode == 1 and not status.stdout, "The guest already has a Palladium package record")
     run(*install, archive)
     for unit in (package.FIREWALL, package.WEB):
-        unit_path = Path("/usr/lib/systemd/system") / unit
-        fragment = Path(run("systemctl", "show", "--property=FragmentPath", "--value", unit).stdout.strip())
-        require(fragment.samefile(unit_path)
-                and not run("systemctl", "show", "--property=DropInPaths", "--value", unit).stdout.strip(),
-                "Expected an installed service without overrides")
+        stock_unit(unit, rpm_guest=archive.suffix == ".rpm")
     require(run("systemctl", "is-active", "--quiet", package.FIREWALL, check=False).returncode != 0,
             "A fresh helper install started the firewall")
 
