@@ -52,6 +52,7 @@ h2 {
 }
 section,
 dialog,
+#rules,
 #activity {
   background: #fff;
   color: inherit;
@@ -72,7 +73,8 @@ form {
 }
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
   background: transparent;
@@ -86,6 +88,7 @@ button {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
+textarea:focus-visible,
 summary:focus-visible {
   outline: 3px solid #3276dd;
   outline-offset: 2px;
@@ -106,21 +109,47 @@ button:disabled {
 #message:empty {
   display: none;
 }
-#activity-message {
+#activity-message,
+#rules-message {
   margin: 0;
 }
 #activity-message:not(:empty) {
   margin-top: 0.65rem;
 }
-#activity {
+#activity,
+#rules {
   margin-top: 0.75rem;
 }
-#activity summary {
+#activity summary,
+#rules summary {
   cursor: pointer;
   font-weight: 650;
 }
-#activity[open] summary {
+#activity[open] summary,
+#rules[open] summary {
   margin-bottom: 0.75rem;
+}
+#rules-entries {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  overflow-wrap: anywhere;
+}
+#rules-entries li {
+  padding: 0.4rem 0;
+}
+#rule-target,
+#rule-editor-message {
+  overflow-wrap: anywhere;
+}
+#rule-notice:empty,
+#rule-editor-message:empty {
+  display: none;
+}
+#rules-trial-actions[hidden] {
+  display: none;
+}
+.rule-details {
+  display: block;
 }
 #activity-filters {
   display: flex;
@@ -167,7 +196,8 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 .activity-meta,
-.activity-destination {
+.activity-destination,
+.rule-details {
   color: #485774;
   font-size: 0.875rem;
 }
@@ -184,6 +214,7 @@ button:disabled {
   }
   section,
   dialog,
+  #rules,
   #activity {
     background: #1c283b;
     border-color: #445775;
@@ -192,7 +223,8 @@ button:disabled {
     border-color: #445775;
   }
   .activity-meta,
-  .activity-destination {
+  .activity-destination,
+  .rule-details {
     color: #b6c3d9;
   }
   .danger,

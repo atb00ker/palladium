@@ -52,6 +52,10 @@ class Element {
     this.open = false;
   }
 
+  focus() {
+    this.focused = true;
+  }
+
   get valueAsNumber() {
     return Number(this.value);
   }
@@ -80,7 +84,7 @@ const page = (entries, older = null, changes = "view:1") => ({
   changes_cursor: changes,
 });
 
-function web({ capabilities = reader, role = "reader", api, auth, BroadcastChannel }) {
+function web({ capabilities = reader, role = "reader", api, auth, status, BroadcastChannel }) {
   const elements = new Map(
     Array.from(html.matchAll(/\bid="([^"]+)"([^>]*)>/g), ([, id, attributes]) => {
       const element = new Element();
@@ -96,6 +100,10 @@ function web({ capabilities = reader, role = "reader", api, auth, BroadcastChann
   element("activity-settings-form").reset = () => {
     element("activity-retention").value = "";
     element("activity-allowed").checked = false;
+  };
+  element("rule-form").reset = () => {
+    element("rule-mode").value = "allow";
+    element("rule-sites").value = "";
   };
   const document = Object.assign(new Element(), {
     getElementById: element,
@@ -113,7 +121,7 @@ function web({ capabilities = reader, role = "reader", api, auth, BroadcastChann
       "auth/session": () => (auth ? auth() : { csrf: "test-csrf", role }),
       "firewall/capabilities": () =>
         typeof capabilities === "function" ? capabilities() : capabilities,
-      "firewall/status": () => ({ on: true, enforcing: true }),
+      "firewall/status": () => (status ? status() : { on: true, enforcing: true }),
     };
     const result = await (routes[path]?.() ?? api(path, body));
     return { ok: !result.http, status: result.http ?? 200, json: async () => result };
@@ -129,9 +137,9 @@ function web({ capabilities = reader, role = "reader", api, auth, BroadcastChann
       tick = callback;
     },
   });
-  const open = () => {
-    element("activity").open = true;
-    element("activity").emit("toggle");
+  const open = (id = "activity") => {
+    element(id).open = true;
+    element(id).emit("toggle");
   };
   return {
     element,
@@ -143,6 +151,449 @@ function web({ capabilities = reader, role = "reader", api, auth, BroadcastChann
     rows: () => element("activity-entries").text,
   };
 }
+
+const rulesAccess = {
+  permissions: ["policy.read", "status.read"],
+  operations: ["rules", "status"],
+};
+const rulesStatus = {
+  rules_revision: "rules:1",
+  status_revision: "status:1",
+  on: true,
+  enforcing: true,
+};
+const ruleAdmin = {
+  permissions: [...rulesAccess.permissions, "policy.manage", "destinations.read"],
+  operations: [...rulesAccess.operations, "validate", "apply", "remove", "confirm", "rollback"],
+};
+const ruleTarget = { kind: "application", id: "/usr/bin/browser" };
+const trial = { revision: "pending:original", deadline: "2032-01-02T03:04:05Z", effective: true };
+const rulesPage = (id, fields = {}, stamp = rulesStatus) => ({
+  rules_revision: stamp.rules_revision,
+  status_revision: stamp.status_revision,
+  rules: [
+    {
+      target: { kind: "application", id },
+      saved_mode: "limit",
+      effective_mode: "block",
+      coverage: "active",
+      pending: true,
+      sites: ["saved-private.test"],
+      effective_sites: ["effective-private.test"],
+      ...fields,
+    },
+    { target: { kind: "container", id: "private-container" }, saved_mode: "allow" },
+  ],
+});
+
+async function ruleBrowser({ api, state, capabilities = ruleAdmin, role = "administrator", auth }) {
+  const ui = web({
+    capabilities,
+    role,
+    auth,
+    status: () => state.status,
+    api: (path, body) =>
+      path === "firewall/rules"
+        ? rulesPage(ruleTarget.id, { pending: false, ...state.row }, state.status)
+        : api(path, body),
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  const editor = () =>
+    ui.element("rules-entries").children[0]?.children.find((child) => child.text === "Edit Rule");
+  return {
+    ...ui,
+    editor,
+    posts: () => ui.requests.filter((item) => item.options.method === "POST"),
+  };
+}
+
+test("previews and tries the exact revised application rule, then confirms its own receipt", async () => {
+  const state = { status: rulesStatus };
+  const ui = await ruleBrowser({
+    state,
+    api(path) {
+      if (path === "firewall/validate") return { can_activate: true };
+      if (path === "firewall/apply") {
+        state.status = {
+          ...rulesStatus,
+          status_revision: "status:pending",
+          pending: { ...trial, confirmable: true },
+        };
+        return { ...state.status, pending: trial };
+      }
+      assert.equal(path, "firewall/confirm");
+      state.status = {
+        ...rulesStatus,
+        rules_revision: "rules:confirmed",
+        status_revision: "status:confirmed",
+      };
+      state.row = {
+        saved_mode: "except",
+        effective_mode: "except",
+        sites: ["example.test", "192.0.2.0/24"],
+      };
+      return state.status;
+    },
+  });
+  ui.editor().emit("click");
+  assert.equal(ui.element("rule-sites").value, "saved-private.test");
+  ui.element("rule-mode").value = "except";
+  ui.element("rule-sites").value = "example.test\n 192.0.2.0/24 ";
+  ui.element("apply-rule").emit("click");
+  assert.equal(ui.posts().length, 0);
+  ui.element("rule-form").emit("submit");
+  await setImmediate();
+  assert.equal(ui.element("apply-rule").disabled, false);
+  ui.element("rule-sites").value = "different.test";
+  ui.element("apply-rule").emit("click");
+  assert.equal(ui.posts().length, 1);
+  ui.element("rule-sites").value = "example.test\n 192.0.2.0/24 ";
+  ui.element("apply-rule").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("rules-deadline").dateTime, trial.deadline);
+  assert.equal(ui.element("rules-trial-actions").hidden, false);
+  assert.equal(ui.element("rule-editor").open, false);
+  assert.equal(ui.element("rules-summary").focused, true);
+  ui.document.hidden = true;
+  ui.document.emit("visibilitychange");
+  assert.equal(ui.element("rules-trial-actions").hidden, true);
+  assert.equal(ui.element("rules-deadline").textContent, "");
+  ui.document.hidden = false;
+  ui.document.emit("visibilitychange");
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  assert.equal(ui.element("rules-deadline").dateTime, trial.deadline);
+  ui.element("confirm-rule").emit("click");
+  await setImmediate();
+  const fields = {
+    target: ruleTarget,
+    expected_revision: "rules:1",
+    expected_incarnation: null,
+    rule: { mode: "except", sites: ["example.test", "192.0.2.0/24"] },
+  };
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [
+      { op: "validate", ...fields },
+      { op: "apply", ...fields },
+      { op: "confirm", pending_revision: trial.revision },
+    ]
+  );
+  for (const { options } of ui.posts())
+    assert.equal(options.headers["X-Palladium-CSRF"], "test-csrf");
+  assert.deepEqual(
+    ui.requests
+      .slice(ui.requests.findIndex(({ path }) => path === "firewall/confirm") - 2)
+      .slice(0, 3)
+      .map(({ path }) => path),
+    ["auth/session", "firewall/status", "firewall/confirm"]
+  );
+  assert.match(ui.element("rules-entries").text, /Saved: Everything Except These Sites/);
+  assert.equal(ui.element("rule-notice").textContent, "Application rule saved.");
+});
+
+test("tries removal without a preview and lets its authenticated owner roll back", async () => {
+  const state = { status: rulesStatus };
+  const ui = await ruleBrowser({
+    state,
+    api(path) {
+      if (path === "firewall/remove") {
+        state.status = {
+          ...rulesStatus,
+          status_revision: "status:degraded",
+          pending: { ...trial, confirmable: false, effective: false },
+        };
+        return { ...state.status, pending: trial };
+      }
+      assert.equal(path, "firewall/rollback");
+      state.status = {
+        ...rulesStatus,
+        rules_revision: "rules:restored",
+        status_revision: "status:restored",
+      };
+      return state.status;
+    },
+  });
+  ui.editor().emit("click");
+  ui.element("remove-rule").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("confirm-rule").disabled, true);
+  ui.element("confirm-rule").emit("click");
+  assert.equal(ui.posts().length, 1);
+  ui.element("rollback-rule").emit("click");
+  await setImmediate();
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [
+      {
+        op: "remove",
+        target: ruleTarget,
+        expected_revision: "rules:1",
+        expected_incarnation: null,
+      },
+      { op: "rollback", pending_revision: trial.revision },
+    ]
+  );
+  assert.equal(ui.posts()[1].options.headers["X-Palladium-CSRF"], "test-csrf");
+  assert.equal(ui.element("rule-notice").textContent, "Application rule trial rolled back.");
+});
+
+test("withholds edits from readers, malformed rows and unowned trials", async () => {
+  const pending = { ...rulesStatus, pending: { ...trial, confirmable: true } };
+  for (const setup of [
+    { state: { status: pending } },
+    { state: { status: { ...rulesStatus, pending: { ...pending.pending, deadline: "later" } } } },
+    { state: { status: rulesStatus, row: { sites: null } } },
+    { state: { status: rulesStatus }, capabilities: rulesAccess, role: "reader" },
+  ]) {
+    const ui = await ruleBrowser({
+      ...setup,
+      api(path) {
+        assert.fail(path);
+      },
+    });
+    assert.equal(ui.editor(), undefined);
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    ui.element("confirm-rule").emit("click");
+    ui.element("rollback-rule").emit("click");
+    assert.equal(ui.posts().length, 0);
+    assert.doesNotMatch(ui.element("rules-entries").text, /private\.test/);
+  }
+});
+
+test("trusts the daemon on expiry and never adopts an unverified trial receipt", async () => {
+  for (const stage of ["expire", "alter deadline", "malformed receipt"]) {
+    const state = { status: rulesStatus };
+    const ui = await ruleBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/remove") {
+          state.status = {
+            ...rulesStatus,
+            status_revision: "status:pending",
+            pending: { ...trial, confirmable: true },
+          };
+          const pending = stage === "malformed receipt" ? { ...trial, deadline: "soon" } : trial;
+          return { ...state.status, pending };
+        }
+        assert.equal(path, "firewall/confirm");
+        assert.equal(stage, "expire");
+        state.status = {
+          ...rulesStatus,
+          rules_revision: "rules:expired",
+          status_revision: "status:expired",
+        };
+        return { http: 409, error: { code: "confirmation_expired" } };
+      },
+    });
+    ui.editor().emit("click");
+    ui.element("remove-rule").emit("click");
+    await setImmediate();
+    if (stage === "alter deadline") state.status.pending.deadline = "2032-01-02T03:04:06Z";
+    ui.element("confirm-rule").emit("click");
+    await setImmediate();
+    ui.tick();
+    await setImmediate();
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body.op),
+      stage === "expire" ? ["remove", "confirm"] : ["remove"]
+    );
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    assert.doesNotMatch(ui.element("rule-notice").textContent, /rule saved/);
+  }
+});
+
+test("requires a fresh review after a stale preview or a competing write", async () => {
+  for (const refusedByWrite of [false, true]) {
+    const state = { status: rulesStatus };
+    const ui = await ruleBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/validate") return { can_activate: true };
+        assert.equal(path, "firewall/apply");
+        state.status = {
+          ...rulesStatus,
+          status_revision: "status:other",
+          pending: { ...trial, confirmable: true },
+        };
+        return { http: 409, error: { code: "change_pending" } };
+      },
+    });
+    ui.editor().emit("click");
+    ui.element("rule-form").emit("submit");
+    await setImmediate();
+    if (!refusedByWrite) state.status = { ...rulesStatus, rules_revision: "rules:other" };
+    ui.element("apply-rule").emit("click");
+    await setImmediate();
+    ui.tick();
+    await setImmediate();
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body.op),
+      refusedByWrite ? ["validate", "apply"] : ["validate"]
+    );
+    assert.equal(ui.element("rule-editor").open, false);
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    assert.match(ui.element("rule-notice").textContent, /Review the current/);
+  }
+});
+
+test("aborts a hidden draft and drops a delayed trial response after disconnect or session replacement", async () => {
+  for (const end of ["hidden", "offline", "replaced"]) {
+    const state = { status: rulesStatus };
+    let csrf = "test-csrf";
+    let reply;
+    const ui = await ruleBrowser({
+      state,
+      auth: () => ({ csrf, role: "administrator" }),
+      api(path) {
+        if (path === "firewall/validate" && end !== "hidden") return { can_activate: true };
+        return new Promise((resolve) => {
+          reply = resolve;
+        });
+      },
+    });
+    ui.editor().emit("click");
+    ui.element("rule-form").emit("submit");
+    await setImmediate();
+    if (end !== "hidden") ui.element("apply-rule").emit("click");
+    await setImmediate();
+    const pending = ui.posts().at(-1);
+    if (end === "hidden") {
+      ui.document.hidden = true;
+      ui.document.emit("visibilitychange");
+    } else if (end === "offline") {
+      ui.window.emit("offline");
+    } else {
+      csrf = "replacement-csrf";
+      ui.tick();
+      await setImmediate();
+    }
+    assert.equal(pending.options.signal.aborted, true);
+    reply({ ...rulesStatus, can_activate: true, pending: trial });
+    await setImmediate();
+    assert.equal(ui.element("rule-editor").open, false);
+    assert.equal(ui.element("rule-sites").value, "");
+    assert.equal(ui.element("rules-trial-actions").hidden, true);
+    assert.equal(ui.element("rules-entries").text, "");
+    assert.equal(ui.posts().length, end === "hidden" ? 1 : 2);
+  }
+});
+
+test("shows only authorized application rules and uses the evaluated mode", async () => {
+  const setup = (capabilities) =>
+    web({ capabilities, status: () => rulesStatus, api: () => rulesPage("/usr/bin/browser") });
+  const denied = setup({ ...rulesAccess, permissions: ["status.read"] });
+  const unsupported = setup({ ...rulesAccess, operations: ["status"] });
+  const ui = setup(rulesAccess);
+  await setImmediate();
+  assert.equal(denied.element("rules").hidden, true);
+  assert.equal(unsupported.element("rules").hidden, true);
+  assert.equal(ui.element("rules").hidden, false);
+  assert.ok(!ui.requests.some(({ path }) => path === "firewall/rules"));
+  ui.open("rules");
+  await setImmediate();
+  const { text } = ui.element("rules-entries");
+  assert.match(text, /\/usr\/bin\/browser.*Saved: Only These Sites.*Effective: Block Everything/);
+  assert.match(text, /Pending Change/);
+  assert.doesNotMatch(text, /private-container|private\.test/);
+  const [read] = ui.requests.filter(({ path }) => path === "firewall/rules");
+  assert.equal(read.options.cache, "no-store");
+  assert.equal(read.options.method, undefined);
+  assert.ok(!ui.requests.some(({ path }) => path === "firewall/workloads"));
+});
+
+test("publishes Rules only when both revision markers match Status", async () => {
+  let status = rulesStatus;
+  let page = rulesPage("skewed-status", {}, { ...rulesStatus, status_revision: "status:0" });
+  const ui = web({ capabilities: rulesAccess, status: () => status, api: () => page });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  assert.equal(ui.element("rules-entries").text, "");
+  page = rulesPage("skewed-rules", {}, { ...rulesStatus, rules_revision: "rules:0" });
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.element("rules-entries").text, "");
+
+  page = rulesPage("verified");
+  ui.tick();
+  await setImmediate();
+  assert.match(ui.element("rules-entries").text, /verified.*Effective: Block Everything/);
+  const rows = ui.element("rules-entries").children;
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.element("rules-entries").children, rows);
+
+  status = { ...rulesStatus, status_revision: "status:2", on: false };
+  page = rulesPage("verified", {}, status);
+  ui.tick();
+  await setImmediate();
+  assert.match(ui.element("rules-entries").text, /verified.*Effective: Inactive/);
+
+  status = { http: 409, error: { code: "stale_revision" } };
+  ui.tick();
+  await setImmediate();
+  assert.equal(ui.element("rules-entries").text, "");
+  assert.equal(ui.element("rules").hidden, false);
+});
+
+test("purges Rules on tab hide and starts a fresh read when reopened", async () => {
+  let page = rulesPage("old-rules");
+  const ui = web({ capabilities: rulesAccess, status: () => rulesStatus, api: () => page });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  assert.match(ui.element("rules-entries").text, /old-rules/);
+  ui.document.hidden = true;
+  ui.document.emit("visibilitychange");
+  assert.equal(ui.element("rules-entries").text, "");
+  assert.equal(ui.element("rules").open, false);
+  assert.equal(ui.element("rules").hidden, true);
+
+  page = rulesPage("fresh-rules");
+  ui.document.hidden = false;
+  ui.document.emit("visibilitychange");
+  await setImmediate();
+  assert.equal(ui.element("rules").hidden, false);
+  assert.equal(ui.element("rules-entries").text, "");
+  ui.open("rules");
+  await setImmediate();
+  assert.match(ui.element("rules-entries").text, /fresh-rules/);
+});
+
+test("ignores a late Rules reply after disconnect or session replacement", async () => {
+  for (const disconnect of [false, true]) {
+    let csrf = "test-csrf";
+    let finish;
+    const ui = web({
+      capabilities: rulesAccess,
+      auth: () => ({ csrf, role: "reader" }),
+      status: () => rulesStatus,
+      api: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    await setImmediate();
+    ui.open("rules");
+    await setImmediate();
+    const { options } = ui.requests.find(({ path }) => path === "firewall/rules");
+    if (disconnect) {
+      ui.window.emit("offline");
+      assert.equal(options.signal.aborted, true);
+    } else {
+      csrf = "new-session";
+    }
+    finish(rulesPage("late-rules"));
+    await setImmediate();
+    assert.equal(ui.element("rules-entries").text, "");
+    assert.equal(ui.element("rules").hidden, true);
+    assert.equal(ui.element("sign-in").hidden, false);
+  }
+});
 
 test("uses the advertised Activity grant and suppresses destinations for readers", async () => {
   const futureTarget = connection("unsupported", { target: { kind: "container", id: "unknown" } });
