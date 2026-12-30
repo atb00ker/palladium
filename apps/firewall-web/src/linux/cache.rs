@@ -50,16 +50,29 @@ impl Versions {
         let policy: CachePolicy =
             serde_json::from_value(capabilities.get("cache")?.clone()).ok()?;
         let revisions = &capabilities["revisions"];
-        let value = |field: &str| revisions[field].as_str().map(Box::<str>::from);
+        let value = |field: &str| {
+            revisions[field]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(Box::<str>::from)
+        };
+        let permissions = capabilities["permissions"].as_array()?;
+        let granted = |grant| {
+            permissions
+                .iter()
+                .any(|permission| permission.as_str() == Some(grant))
+        };
         let status = || value("status_revision");
         let (resource, filter, revision) = match operation {
             v2::Operation::Status {} => {
-                let activity = value("activity_sequence")
-                    .zip(value("activity_generation"))
-                    .map(|(sequence, generation)| ActivityRevision {
-                        generation,
-                        sequence,
-                    });
+                let activity = if granted("activity.read") {
+                    Some(ActivityRevision {
+                        generation: value("activity_generation")?,
+                        sequence: value("activity_sequence")?,
+                    })
+                } else {
+                    None
+                };
                 (
                     Resource::Status,
                     "status",
@@ -81,17 +94,13 @@ impl Versions {
                     Revision::Rules {
                         rules: value("rules_revision")?,
                         status: status()?,
-                        inventory: value("inventory_revision"),
+                        inventory: inventory_revision(revisions)?.map(Box::from),
                     },
                 )
             }
             _ => return None,
         };
-        let permissions = capabilities["permissions"].as_array()?;
-        let projection = if permissions
-            .iter()
-            .any(|grant| grant.as_str() == Some("destinations.read"))
-        {
+        let projection = if granted("destinations.read") {
             Projection::Destinations
         } else {
             Projection::Redacted
@@ -116,8 +125,44 @@ impl Versions {
         })
     }
 
+    pub fn matches_reply(&self, reply: &Value) -> bool {
+        let matches = |field, expected: &str| reply[field].as_str() == Some(expected);
+        match &self.revision {
+            Revision::Status { status, activity } => {
+                matches("status_revision", status)
+                    && match activity {
+                        Some(activity) => {
+                            matches("activity_generation", &activity.generation)
+                                && matches("activity_sequence", &activity.sequence)
+                        }
+                        None => {
+                            reply.get("activity_generation").is_none()
+                                && reply.get("activity_sequence").is_none()
+                        }
+                    }
+            }
+            Revision::Rules {
+                rules,
+                status,
+                inventory,
+            } => {
+                matches("rules_revision", rules)
+                    && matches("status_revision", status)
+                    && inventory_revision(reply) == Some(inventory.as_deref())
+            }
+            Revision::Activity(_) => false,
+        }
+    }
+
     fn live(&self) -> Option<LiveRead<'_>> {
         LiveRead::verified(&self.key, &self.revision, &self.policy)
+    }
+}
+
+fn inventory_revision(fields: &Value) -> Option<Option<&str>> {
+    match fields.get("inventory_revision") {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_str().filter(|value| !value.is_empty()).map(Some),
     }
 }
 
@@ -155,10 +200,10 @@ impl Cache {
         current: Option<&Versions>,
         value: Option<&Value>,
     ) -> bool {
-        let result = if let Some((live, bytes)) = current
-            .and_then(Versions::live)
-            .zip(value.and_then(|value| serde_json::to_vec(value).ok()))
-        {
+        let bytes = value
+            .filter(|value| initial.matches_reply(value))
+            .and_then(|value| serde_json::to_vec(value).ok());
+        let result = if let Some((live, bytes)) = current.and_then(Versions::live).zip(bytes) {
             self.reads
                 .finish(&initial.key, id, live, bytes, Instant::now())
         } else {
@@ -186,22 +231,73 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
+    use palladium_firewall::cache::Projection;
     use palladium_firewall::contract::v2::{self, CachePolicy};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::linux::cache::{Cache, Read, Versions};
+    use crate::linux::credentials::Role;
+
+    fn capabilities(permissions: &[v2::Grant], revisions: Value) -> Value {
+        json!({
+            "device": "host",
+            "grant_generation": "g1",
+            "permissions": permissions,
+            "cache": CachePolicy { generation: "c1".into(), ..CachePolicy::default() },
+            "revisions": revisions,
+        })
+    }
+
+    #[test]
+    fn intermediate_inventory_reply_cancels_the_flight_even_after_inventory_returns() {
+        let version = Versions::from_capabilities(
+            &capabilities(
+                &[v2::Grant::PolicyRead],
+                json!({
+                    "rules_revision": "r1", "status_revision": "s1", "inventory_revision": "a"
+                }),
+            ),
+            "session",
+            "reader",
+            &v2::Operation::Workloads {},
+        )
+        .unwrap();
+        let mut cache = Cache::default();
+        let Read::Fetch(id) = cache.begin(&version, false) else {
+            panic!("expected leader");
+        };
+        let Read::Wait(waiter) = cache.begin(&version, false) else {
+            panic!("expected waiter");
+        };
+        let mut payload = json!({
+            "rules_revision": "r1", "status_revision": "s1", "inventory_revision": "b",
+            "workloads": []
+        });
+        assert!(!cache.finish(&version, &id, Some(&version), Some(&payload)));
+        assert!(waiter.has_changed().is_err());
+        assert!(waiter.borrow().is_none());
+
+        let Read::Fetch(id) = cache.begin(&version, false) else {
+            panic!("expected a fresh fetch after cancellation");
+        };
+        let Read::Wait(waiter) = cache.begin(&version, false) else {
+            panic!("expected fresh waiter");
+        };
+        payload["inventory_revision"] = json!("a");
+        assert!(cache.finish(&version, &id, Some(&version), Some(&payload)));
+        let received = waiter.borrow().clone().unwrap();
+        let Read::Hit(cached) = cache.begin(&version, false) else {
+            panic!("expected the fresh result to be cached");
+        };
+        assert_eq!(cached, received);
+        assert_eq!(serde_json::from_slice::<Value>(&cached).unwrap(), payload);
+    }
 
     #[test]
     fn delayed_reply_is_rejected_by_leader_and_waiter_after_revision_change() {
         let version = |status| {
             Versions::from_capabilities(
-                &json!({
-                    "device": "host",
-                    "grant_generation": "g1",
-                    "permissions": ["status.read"],
-                    "cache": CachePolicy { generation: "c1".into(), ..CachePolicy::default() },
-                    "revisions": {"status_revision": status}
-                }),
+                &capabilities(&[v2::Grant::StatusRead], json!({"status_revision": status})),
                 "session",
                 "reader",
                 &v2::Operation::Status {},
@@ -220,9 +316,94 @@ mod tests {
             &initial,
             &id,
             Some(&version("s2")),
-            Some(&json!({"on": true}))
+            Some(&json!({"on": true, "status_revision": "s1"}))
         ));
         assert!(waiter.borrow().is_none());
         assert!(matches!(cache.begin(&version("s2"), false), Read::Fetch(_)));
+    }
+
+    #[test]
+    fn rules_and_workloads_require_their_present_markers_and_allow_unavailable_inventory() {
+        let version = |operation: &v2::Operation, revisions| {
+            Versions::from_capabilities(
+                &capabilities(&[v2::Grant::PolicyRead], revisions),
+                "session",
+                "reader",
+                operation,
+            )
+        };
+        for operation in [v2::Operation::Rules {}, v2::Operation::Workloads {}] {
+            let missing = json!({"rules_revision": "r1", "status_revision": "s1"});
+            let mut null = missing.clone();
+            null["inventory_revision"] = Value::Null;
+            let mut malformed = missing.clone();
+            malformed["inventory_revision"] = json!(1);
+            let mut present = missing.clone();
+            present["inventory_revision"] = json!("a");
+            let no_inventory = version(&operation, missing.clone()).unwrap();
+            assert!(no_inventory.matches_reply(&missing));
+            assert!(no_inventory.matches_reply(&null));
+            assert!(!no_inventory.matches_reply(&malformed));
+            assert!(!no_inventory.matches_reply(&present));
+            assert!(version(&operation, malformed).is_none());
+            let with_inventory = version(&operation, present.clone()).unwrap();
+            assert!(with_inventory.matches_reply(&present));
+            assert!(!with_inventory.matches_reply(&missing));
+            assert!(!with_inventory.matches_reply(&null));
+            for field in ["rules_revision", "status_revision", "inventory_revision"] {
+                let mut mismatch = present.clone();
+                mismatch[field] = json!("different");
+                assert!(!with_inventory.matches_reply(&mismatch));
+                mismatch.as_object_mut().unwrap().remove(field);
+                assert!(!with_inventory.matches_reply(&mismatch));
+            }
+        }
+    }
+
+    #[test]
+    fn status_matches_activity_markers_only_for_the_authorized_projection() {
+        let version = |permissions: &[v2::Grant], revisions| {
+            Versions::from_capabilities(
+                &capabilities(permissions, revisions),
+                "session",
+                "reader",
+                &v2::Operation::Status {},
+            )
+        };
+        let status = json!({"status_revision": "s1"});
+        let activity = json!({
+            "status_revision": "s1", "activity_sequence": "2", "activity_generation": "a1"
+        });
+        for (role, projection) in [
+            (Role::Reader, Projection::Redacted),
+            (Role::Administrator, Projection::Destinations),
+        ] {
+            let grants = role.grants();
+            let authorized = version(&grants, activity.clone()).unwrap();
+            assert!(authorized.key.projection == projection);
+            assert!(authorized.matches_reply(&activity));
+            assert!(!authorized.matches_reply(&status));
+            for field in [
+                "status_revision",
+                "activity_sequence",
+                "activity_generation",
+            ] {
+                let mut mismatch = activity.clone();
+                mismatch[field] = json!("different");
+                assert!(!authorized.matches_reply(&mismatch));
+                mismatch.as_object_mut().unwrap().remove(field);
+                assert!(version(&grants, mismatch.clone()).is_none());
+                assert!(!authorized.matches_reply(&mismatch));
+            }
+        }
+        let mut manage_only = status.clone();
+        manage_only["activity_generation"] = json!("a1");
+        let redacted = version(
+            &[v2::Grant::StatusRead, v2::Grant::ActivityManage],
+            manage_only,
+        )
+        .unwrap();
+        assert!(redacted.matches_reply(&status));
+        assert!(!redacted.matches_reply(&activity));
     }
 }
