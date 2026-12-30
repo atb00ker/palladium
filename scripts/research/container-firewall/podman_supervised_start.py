@@ -246,7 +246,7 @@ def public_read(pid, operation, deadline=None):
     return reply["result"]
 
 
-def public_sample(pid, target, deadline=None, *, watcher=None, offline=False):
+def public_sample(pid, target, deadline=None, *, watcher=None, offline_reason=None):
     def revisions(result):
         return tuple(result.get(key) for key in REVISIONS)
 
@@ -279,8 +279,8 @@ def public_sample(pid, target, deadline=None, *, watcher=None, offline=False):
     check(not any(rule["target"] == target for rule in rules["rules"]),
           "Private enrollment unexpectedly appeared in public rules")
     if row["coverage"] == "offline" and row["incarnation"] is None:
-        if offline:
-            check(row["reason"] == "runtime_offline", "Expected the selected Podman endpoint to be offline")
+        if offline_reason is not None:
+            check(row["reason"] == offline_reason, "Unexpected reason for the offline Podman workload")
             return stamps, None
         return None
     incarnation = row["incarnation"]
@@ -289,7 +289,7 @@ def public_sample(pid, target, deadline=None, *, watcher=None, offline=False):
     check(row["coverage"] == "unsupported" and row["reason"] == "first_packet_unverified"
           and reported_watcher and reported_watcher == stamps[0].partition(":")[0] and re.fullmatch("[0-9a-f]{64}", stamp),
           "Expected unsupported coverage on the live enrolled public workload")
-    return None if offline else (stamps, incarnation)
+    return (stamps, incarnation) if offline_reason is None else None
 
 
 def wait_public_sample(pid, target):
@@ -402,14 +402,20 @@ def pin_endpoint():
         os.close(descriptor)
 
 
-def verify_remote(descriptor, endpoint, subject, init, deadline):
+def remote_record(descriptor, endpoint, subject, deadline):
     url = f"unix:///proc/{os.getpid()}/fd/{descriptor}"
     record, = json.loads(run("/usr/bin/podman", "--remote", "--url", url,
                              "inspect", "--type=container", subject, timeout=min(10, remaining(deadline))))
-    state = record["State"]
-    check(record["Id"] == subject and state["Pid"] == init and state["Running"] is True,
-          "Remote Podman inspection did not find the original live init")
     check(identity(SOCKET) == endpoint, "Podman API socket changed during inspection")
+    check(record["Id"] == subject, "Remote Podman inspection did not find the original container")
+    return record
+
+
+def verify_remote(descriptor, endpoint, subject, init, deadline):
+    state = remote_record(descriptor, endpoint, subject, deadline)["State"]
+    check(state["Pid"] == init and state["Running"] is True,
+          "Remote Podman inspection did not find the original live init")
+    return state
 
 
 def launch_evidence(nonce):
@@ -434,7 +440,8 @@ def cycle_podman(pid, target, watcher, policy, saved, deadline, verify):
                     timeout=min(UNIT_TIMEOUT, remaining(outage_deadline)))
         check(state.split() == ["inactive", "inactive"], "Expected both Podman API units to be inactive")
         outage, _ = wait_inventory(
-            lambda: public_sample(pid, target, outage_deadline, watcher=watcher, offline=True), outage_deadline
+            lambda: public_sample(pid, target, outage_deadline, watcher=watcher, offline_reason="runtime_offline"),
+            outage_deadline,
         )
         check(outage[1:] == policy and policy_sample(pid, outage_deadline) == saved,
               "Rules, status or confirmed policy changed during the Podman API outage")
@@ -523,11 +530,15 @@ def missing_pin(nonce):
         unavailable.rename(pin)
 
 
-def observe_guard(subject, deadline):
-    reply = subprocess.run(
+def observe_init(subject, deadline):
+    return subprocess.run(
         [ADAPTER, "podman-observe-init", subject], env=ENV, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=min(10, remaining(deadline)), check=False,
     )
+
+
+def observe_guard(subject, deadline):
+    reply = observe_init(subject, deadline)
     if reply.returncode == 0 and not reply.stderr and reply.stdout.startswith("init_guard_observed "):
         return True
     check(reply.returncode == 1 and not reply.stdout and reply.stderr.startswith("Palladium: guard_unverified "),
@@ -581,6 +592,79 @@ def guard_window(pid, subject, target, public, deadline, receipt, program, evide
         check(fresh.sample() is True and window.until is None, "Fresh evidence revived an invalid observation")
 
 
+def natural_exit(pid, subject, target, public, deadline, receipt, program):
+    assignment = staged_assignment(subject)
+    rule = assignment["rule"]
+    check(assignment["target"] == target and rule == {"mode": "block", "sites": []},
+          "Expected the original restrictive assignment")
+    nonce = bytes(assignment["nonce"]).hex()
+    parent = f"palladium{nonce}.slice"
+    parent_path = CGROUP / parent
+    parent_id = identity(parent_path)
+    evidence = launch_evidence(nonce)
+    saved = policy_sample(pid, deadline)
+    check("pending" not in saved[1] and "reason" not in saved[1], "Expected no pending policy trial")
+    stamps, incarnation = public
+    watcher = stamps[0].partition(":")[0]
+    init = receipt["process"][0]
+    monitor = receipt["monitor"]["pid"]
+
+    def execute(*args):
+        return run(*args, timeout=min(10, remaining(deadline)))
+
+    def stopped_sample():
+        return public_sample(pid, target, deadline, watcher=watcher, offline_reason="container_stopped")
+
+    with ExitStack() as stack:
+        descriptor, endpoint = stack.enter_context(pin_endpoint())
+        held = select.poll()
+        handles = {}
+        for process in (init, monitor, pid):
+            handle = os.pidfd_open(process)
+            stack.callback(os.close, handle)
+            held.register(handle, select.POLLIN)
+            handles[process] = handle
+        started = verify_remote(descriptor, endpoint, subject, init, deadline)["StartedAt"]
+        check(isinstance(started, str) and started and not started.startswith("0001-"),
+              "Expected the enrolled init's start time")
+        check(public_sample(pid, target, deadline, watcher=watcher) == public, "Original public incarnation changed")
+        validate_block(pid, target, rule, stamps[1], incarnation, deadline)
+        check(observe_guard(subject, deadline), "Expected a positive private snapshot before exit")
+        verify_monitor(f"palladium-podman-{subject}.service", receipt)
+        verify_child(subject, parent, receipt, program, deadline=deadline)
+        check(not held.poll(0) and pinned(parent, nonce, execute=execute) == program,
+              "Original process or guard changed before exit")
+
+        # The existing sleep command finishes on its own. Only wait on its held process handle.
+        init_exit = select.poll()
+        init_exit.register(handles[init], select.POLLIN)
+        events = dict(init_exit.poll(max(1, int(remaining(deadline) * 1000))))
+        check(events.get(handles[init], 0) & select.POLLIN, "The original init did not exit before the deadline")
+        stopped, _ = wait_inventory(stopped_sample, deadline)
+        check(stopped[0] != stamps[0] and stopped[1:] == stamps[1:],
+              "Expected a fresh stopped observation with the same rules and status")
+        local, = json.loads(podman("inspect", "--type=container", subject, timeout=min(10, remaining(deadline))))
+        remote = remote_record(descriptor, endpoint, subject, deadline)
+        for record in (local, remote):
+            state = record["State"]
+            check(record["Id"] == subject and state["Status"] in ("stopped", "exited")
+                  and state["Running"] is False and state["Pid"] == 0 and state["ExitCode"] == 0
+                  and state["StartedAt"] == started,
+                  "Expected natural completion of the same supervised container")
+        observation = observe_init(subject, deadline)
+        check(observation.returncode == 1 and not observation.stdout
+              and observation.stderr.startswith("Palladium: init_unverified "),
+              "Expected private observation to refuse after the original init exited")
+        validate_block(pid, target, rule, stamps[1], incarnation, deadline, error="stale_target")
+        check(stopped_sample() == (stopped, None) and policy_sample(pid, deadline) == saved,
+              "Stopped inventory or confirmed policy changed after exit")
+        check(handles[pid] not in dict(held.poll(0)) and identity(SOCKET) == endpoint
+              and identity(parent_path) == parent_id and pinned(parent, nonce, execute=execute) == program
+              and "populated 0" in (parent_path / "cgroup.events").read_text().splitlines()
+              and launch_evidence(nonce) == evidence, "Exit changed the installed daemon, parent guard or records")
+    remaining(deadline)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
@@ -589,6 +673,7 @@ def main():
     restart.add_argument("--guard-window", action="store_true", help="test terminal private observation loss")
     restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
+    restart.add_argument("--natural-exit", action="store_true", help="observe natural exit of the supervised init")
     args = parser.parse_args()
     if args.guard_window and not args.installed_status:
         parser.error("--guard-window requires --installed-status")
@@ -596,6 +681,8 @@ def main():
         parser.error("--inventory-restart requires --installed-status")
     if args.engine_restart and not args.installed_status:
         parser.error("--engine-restart requires --installed-status")
+    if args.natural_exit and not args.installed_status:
+        parser.error("--natural-exit requires --installed-status")
     require_guest()
     if args.engine_restart:
         require_podman_units()
@@ -610,15 +697,17 @@ def main():
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)
     program = pinned(parent, nonce)
-    run(ADAPTER, "podman-observe-init", subject, refused=True)
-    run(ADAPTER, "arm", subject, refused=True)
-    run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
+    if not args.natural_exit:
+        run(ADAPTER, "podman-observe-init", subject, refused=True)
+        run(ADAPTER, "arm", subject, refused=True)
+        run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
     check(not os.path.lexists(attempt) and not os.path.lexists(result)
           and set(STAGED.iterdir()) == {STAGED / f"{subject}.json"}
           and "populated 0" in (CGROUP / parent / "cgroup.events").read_text().splitlines(),
           "Direct request changed the stopped fixture")
     unit = f"palladium-podman-{subject}.service"
-    inventory_deadline = time.monotonic() + 120
+    requested_at = time.monotonic()
+    inventory_deadline = requested_at + 120
     run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
         "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
     owner = wait_result(unit, result)
@@ -633,6 +722,10 @@ def main():
     if pid is not None:
         check(public_sample(pid, target) == public, "Public view changed during private observation")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
+    if args.natural_exit:
+        natural_exit(pid, subject, target, public, requested_at + 200, receipt, program)
+        print("PASS natural Podman exit invalidated the live incarnation and kept the empty parent guard and records")
+        return
     run(ADAPTER, "arm", subject, refused=True)
     run(ADAPTER, "podman-install-guard", boot, subject, refused=True)
     run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)

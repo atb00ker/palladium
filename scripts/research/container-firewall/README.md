@@ -1247,6 +1247,26 @@ network namespace, child cgroup, effective egress program, pins and launch
 records without changing them or issuing another start. Discard the guest
 after either outcome.
 
+### Check a Natural Exit After Supervised Podman Start
+
+Use the fresh offline installed-status guest and add `--natural-exit` to
+the fixture command. The only supervised start runs the existing 140-second
+sleep. Require a positive private snapshot, the original effective child
+program and an unsupported live public incarnation before the fixture waits
+on the held init process handle. Let the workload finish naturally within
+the 200-second trial deadline.
+
+Local and remote Podman must report the original full ID and start time,
+zero exit code and no running init. The same installed watcher must report
+the original target as `offline` / `container_stopped` with a null
+incarnation. Validate must return `stale_target` for the old incarnation,
+and private observation must return `init_unverified`. Require the same
+parent cgroup and pinned egress program on the now-empty parent. The launch
+records, Rules, Status and confirmed policy export must match the baseline.
+This fixture samples the transition through normal completion and leaves
+the original records and guard in place. Discard the guest after either
+outcome.
+
 ### Check a stopped Podman replacement in installed Workloads
 
 Use a fresh disposable Debian 13 QEMU guest with no NIC, only loopback and
