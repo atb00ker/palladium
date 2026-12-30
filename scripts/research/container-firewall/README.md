@@ -147,8 +147,12 @@ or failure. Do not repair, remove or reuse its records.
    boot. Start Docker 26 at `/run/docker.sock` with systemd cgroups, overlay2
    and the extra `palladium` runtime. Keep the default runtime unchanged.
    Load the pinned image and create the system `pd131` bridge from the
-   [Docker phase](#docker-phase). Start with no containers or pins. Skip
-   the traffic trials and disconnect external networking.
+   [Docker phase](#docker-phase). Restart Docker in the disposable guest
+   once after creating the bridge, before creating or enrolling either
+   subject. A newly created dual-stack bridge's reported IPAM configuration
+   can change on the first daemon reload. Recovery requires the exact
+   approved observation. Start with no containers or pins. Skip the
+   traffic trials and disconnect external networking.
 3. From a root shell in the copied directory, opt in once and prepare the test.
 
    ```sh
