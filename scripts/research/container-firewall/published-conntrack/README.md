@@ -48,5 +48,26 @@ and reply tuples. The same lookup in zone 1 must miss. The existing fixture
 also checks that both sends reached the peer under the permitted policy.
 This measurement creates no reply exception.
 
+## Observe excluded UDP sends
+
+Use the same artifacts and guest to run both first-start policies with a
+userspace receipt marker enabled in the fixture. The marker records the
+socket's own `SO_COOKIE` and monotonic time immediately after `recvfrom`.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/shadow.py --disposable-offline-guest
+```
+
+The kernel observer must report both egress attempts even when the installed
+guard denies them. The driver joins their cookie to the userspace receipt
+and replays one candidate with a one-second observation window after the
+socket calls finish. The exact reverse-tuple send consumes the candidate.
+The subsequent send to the extra port has no remaining candidate. The
+permitted control must deliver both
+sends. The excluded policy must return `EPERM` for both sends, with neither
+packet observed at the peer. The original published harness checks the
+actual guard and forwarding counts for each policy.
+
 Discard the guest after either result. A timeout or a missing observation
 leaves this configuration unverified.

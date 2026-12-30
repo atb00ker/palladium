@@ -58,7 +58,7 @@ def workload(container, nonce, pid):
     return "/sys/fs/cgroup" + parent, "/sys/fs/cgroup" + cgroup[3:], outer["ifindex"], ipv4
 
 
-def verify_packets(output, ipv4, counts):
+def verify_packets(output, ipv4, counts, allowed):
     rows = [line.split() for line in output.splitlines()]
     require([int(row[0]) for row in rows] == list(range(4)) and all(int(row[1]) == 1 for row in rows),
             f"Expected one observation per hook and send tuple: {rows}")
@@ -73,11 +73,12 @@ def verify_packets(output, ipv4, counts):
         (CLIENT, source_port, ipv4, SERVICE), (CLIENT, source_port, ipv4, SERVICE),
         (ipv4, SERVICE, CLIENT, source_port), (ipv4, SERVICE, CLIENT, EXTRA),
     ], f"The independent send did not differ from the reverse translated tuple: {packets}")
-    require(len(counts) == 14 and counts[2:5] == [1, 1, 1],
-            f"The independent nftables observation did not confirm one DNAT request, one reply and one new datagram: {counts}")
+    forwarded = int(allowed)
+    require(len(counts) == 14 and counts[2:5] == [1, forwarded, forwarded],
+            f"The independent nftables observation did not match the installed policy: {counts}")
     print(f"Observed translated UDP request on exact host veth with socket cookie {cookies[1]} "
           f"on delivery and both sends, echo port {source_port}, independent port {EXTRA}", flush=True)
-    return source_port
+    return times, cookies, packets
 
 
 def as_tuple(row):
@@ -85,11 +86,12 @@ def as_tuple(row):
     return source, int(source_port), dest, int(dest_port), int(family), int(protocol), int(direction)
 
 
-def verify(output, ipv4, counts):
+def verify(output, ipv4, counts, allowed=True):
     packets, separator, last = output.rpartition("\nct ")
     fields = last.split()
     require(separator and len(fields) == 21, "Missing the exact kernel conntrack record")
-    peer_port = verify_packets(packets, ipv4, counts)
+    times, cookies, tuples = verify_packets(packets, ipv4, counts, allowed)
+    peer_port = tuples[0][1]
     error, wrong_zone, read_failed, direction, zone, zone_dir, status = map(int, fields[:7])
     require((error, wrong_zone, read_failed, direction, zone, zone_dir) == (
         0, -errno.ENOENT, 0, REPLY, 0, ZONE_BOTH,
@@ -102,10 +104,11 @@ def verify(output, ipv4, counts):
             and reply == (ipv4, SERVICE, CLIENT, peer_port, socket.AF_INET, socket.IPPROTO_UDP, REPLY),
             f"Conntrack did not report the exact original DNAT and reverse translated tuple: {original}, {reply}")
     print(f"PASS exact kernel DNAT entry in zone 0, reply-direction lookup, zone 1 miss, status {status:#x}", flush=True)
+    return times, cookies, tuples
 
 
 @contextmanager
-def observe(fields):
+def observe(fields, check=verify):
     container, nonce = fields["CONTAINER"], fields["NONCE"]
     pid = int(host("podman", "inspect", "--format", "{{.State.Pid}}", container))
     pidfd = os.pidfd_open(pid)
@@ -128,7 +131,7 @@ def observe(fields):
                         "The workload or host veth changed during observation")
                 require(host("bpftool", "-j", "cgroup", "show", parent) == guard,
                         "The installed parent guard changed during observation")
-                verify(output, ipv4, counts)
+                check(output, ipv4, counts)
 
             yield finish
         finally:
@@ -140,10 +143,7 @@ def observe(fields):
         os.close(pidfd)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
-    parser.parse_args()
+def guest_fixture():
     fixture_path = Path(__file__).resolve().parents[3] / "tests/rootful-published.py"
     fixture = runpy.run_path(str(fixture_path))
     fixture["measure"].check_guest()
@@ -154,6 +154,14 @@ def main():
         info = Path(path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,
                 f"Expected a protected root-owned test artifact: {path}")
+    return fixture
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
+    parser.parse_args()
+    fixture = guest_fixture()
     fixture["trial"]("podman", 0, phases=("first",), observer=observe)
     print("PASS unchanged published fixture and correlated passive kernel observations", flush=True)
 
