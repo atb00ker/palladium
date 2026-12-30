@@ -1,3 +1,4 @@
+mod init;
 mod mounts;
 pub(super) mod shared;
 mod stopped;
@@ -80,12 +81,16 @@ struct Presented<'a> {
 
 impl Presented<'_> {
     fn verify(&self, reservation: &Reservation<'_>) {
+        self.verify_view(reservation);
+        assert!(members(file_id(self.network)).unwrap().is_empty());
+    }
+
+    fn verify_view(&self, reservation: &Reservation<'_>) {
         let path = reservation.path();
         assert_eq!(
             file_id(&open_owner_path(self.keeper, &path)),
             file_id(self.network)
         );
-        assert!(members(file_id(self.network)).unwrap().is_empty());
         let unchanged = peer::open(&path, OFlags::RDONLY | OFlags::NONBLOCK).unwrap();
         reservation.verify_placeholder(&unchanged).unwrap();
         assert_eq!(

@@ -270,7 +270,7 @@ impl Assignment {
         Ok(storage)
     }
 
-    fn recheck(&self) -> Result<(), Error> {
+    pub(super) fn recheck(&self) -> Result<(), Error> {
         Self::directory()?;
         let current = private(&self.phase("json"))?;
         verify_assignment(&current, &self.lock, self.digest)

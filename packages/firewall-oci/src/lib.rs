@@ -54,7 +54,7 @@ impl Expected<'_> {
                 .is_some_and(|nonce| lower_hex(nonce, 32))
     }
 
-    fn namespaces(&self, linux: &Value) -> bool {
+    fn namespaces(&self, linux: &Value, reserved: Option<&str>) -> bool {
         let Some(entries) = linux["namespaces"].as_array() else {
             return false;
         };
@@ -67,6 +67,12 @@ impl Expected<'_> {
                 return false;
             }
             if kind == "network" && self.engine == Engine::Podman {
+                if let Some(path) = reserved {
+                    if entry["path"] != path {
+                        return false;
+                    }
+                    continue;
+                }
                 let prefix = match self.owner_uid {
                     0 => "/run/netns/netns-".to_owned(),
                     uid => format!("/run/user/{uid}/netns/netns-"),
@@ -96,6 +102,28 @@ impl Expected<'_> {
     /// The Podman netns path is checked for its owner and shape here. The
     /// adapter still has to verify the identity of the selected namespace.
     pub fn isolate(&self, document: &Value) -> Result<(), Error> {
+        self.check(document, None)
+    }
+
+    /// Guest probe only. The caller must independently verify a live reservation.
+    #[cfg(any(test, feature = "reservation-probe"))]
+    pub fn isolate_reserved(&self, document: &Value, nonce: [u8; 16]) -> Result<(), Error> {
+        let token: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        if self.engine != Engine::Podman
+            || matches!(self.owner_uid, 0 | 65534 | u32::MAX)
+            || nonce == [0; 16]
+            || self.slice != format!("palladium{token}.slice")
+        {
+            return Err(Error::Isolation);
+        }
+        let path = format!(
+            "/run/palladium-rootless/netns/{}/{token}/net",
+            self.owner_uid
+        );
+        self.check(document, Some(&path))
+    }
+
+    fn check(&self, document: &Value, reserved: Option<&str>) -> Result<(), Error> {
         let driver = match self.engine {
             Engine::Docker => "docker",
             Engine::Podman => "libpod",
@@ -104,7 +132,7 @@ impl Expected<'_> {
         let linux = &document["linux"];
         if !self.valid()
             || linux["cgroupsPath"] != format!("{}:{driver}:{}", self.slice, self.container_id)
-            || !self.namespaces(linux)
+            || !self.namespaces(linux, reserved)
             || process["noNewPrivileges"] != true
             || process["capabilities"].as_object().is_none_or(|caps| {
                 caps.values()
@@ -171,6 +199,25 @@ mod tests {
         let mut devices = doc.clone();
         devices["linux"]["devices"] = json!([{"path":"/dev/test"}]);
         assert!(expected.isolate(&devices).is_err());
+    }
+
+    #[test]
+    fn only_probe_accepts_exact_reserved_owner_and_slice() {
+        let (mut expected, mut doc) = docker();
+        let nonce = [0x11; 16];
+        expected.engine = Engine::Podman;
+        expected.owner_uid = 1000;
+        doc["linux"]["cgroupsPath"] = json!(format!("{SLICE}:libpod:{ID}"));
+        doc["linux"]["namespaces"][0]["path"] =
+            json!("/run/palladium-rootless/netns/1000/11111111111111111111111111111111/net");
+        assert!(expected.isolate(&doc).is_err());
+        expected.isolate_reserved(&doc, nonce).unwrap();
+        assert!(expected.isolate_reserved(&doc, [0x22; 16]).is_err());
+        expected.owner_uid = 1001;
+        assert!(expected.isolate_reserved(&doc, nonce).is_err());
+        expected.owner_uid = 1000;
+        doc["process"]["noNewPrivileges"] = json!(false);
+        assert!(expected.isolate_reserved(&doc, nonce).is_err());
     }
 
     #[test]

@@ -47,6 +47,32 @@ impl Plan {
         bundle: &str,
         endpoint: Option<&DockerEndpoint>,
     ) -> Result<(Value, [u8; 32]), Error> {
+        self.checked_config(peer, bundle, endpoint, |expected, document| {
+            expected.isolate(document)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserved_config(
+        &self,
+        peer: &Peer,
+        bundle: &str,
+    ) -> Result<(Value, [u8; 32]), Error> {
+        self.checked_config(peer, bundle, None, |expected, document| {
+            expected.isolate_reserved(document, self.nonce)
+        })
+    }
+
+    fn checked_config(
+        &self,
+        peer: &Peer,
+        bundle: &str,
+        endpoint: Option<&DockerEndpoint>,
+        isolate: impl FnOnce(
+            &palladium_firewall_oci::Expected<'_>,
+            &Value,
+        ) -> Result<(), palladium_firewall_oci::Error>,
+    ) -> Result<(Value, [u8; 32]), Error> {
         const MAX_SPEC: u64 = 2 * 1024 * 1024;
         if !self.runtime().accepts_bundle(bundle) {
             return Err(Error::Isolation);
@@ -70,7 +96,7 @@ impl Plan {
         }
         let bytes = read(&file, MAX_SPEC)?;
         let document = serde_json::from_slice(&bytes).map_err(|_| Error::Isolation)?;
-        self.expected(&self.slice(), bundle).isolate(&document)?;
+        isolate(&self.expected(&self.slice(), bundle), &document)?;
         self.config_paths(peer, bundle, &document, endpoint)?;
         Ok((document, Sha256::digest(bytes).into()))
     }
