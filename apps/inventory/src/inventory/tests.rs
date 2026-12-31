@@ -198,13 +198,14 @@ pub(super) fn serve_checked(
                 }
             }
             before_reply();
-            write!(
-                socket,
+            // Queue the terminating chunk with the body. A bounded client can
+            // close immediately after receiving the oversized body.
+            let reply = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
                 body.len(),
                 body
-            )
-            .unwrap();
+            );
+            socket.write_all(reply.as_bytes()).unwrap();
         }
     })
 }
@@ -443,7 +444,14 @@ fn oversized_chunked_reply_is_bounded() {
     let handle = serve(&socket, vec![("/version".into(), "X".repeat(600))]);
     let config = mock_config(&socket, Runtime::Docker);
     let endpoint = endpoint::Endpoint::pin(&config.instances[0]).unwrap();
-    assert!(runtime().block_on(endpoint.get("/version", 512)).is_err());
+    let error = runtime()
+        .block_on(endpoint.get("/version", 512))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(
+        error.get_ref().map(ToString::to_string).as_deref(),
+        Some("length limit exceeded")
+    );
     handle.join().unwrap();
 }
 
