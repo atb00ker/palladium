@@ -14,6 +14,7 @@ fixture-watcher-exchange = ["fixture-watcher-pause", "rustix/net"]
 fixture-watcher-resume = ["fixture-watcher-exchange"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+palladium-firewall.workspace = true
 palladium-firewall-inventory = { path = "../../packages/firewall-inventory" }
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true

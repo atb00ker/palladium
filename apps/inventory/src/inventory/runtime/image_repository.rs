@@ -1,8 +1,8 @@
 //! Read-only repository evidence for one container on a configured engine.
 use std::io::{self, Write};
-use std::net::Ipv6Addr;
 use std::path::Path;
 
+use palladium_firewall::image_repository::named_reference;
 use palladium_firewall_inventory::{MAX_INSPECT_BYTES, SNAPSHOT_LIMIT, select};
 use serde::Deserialize;
 use serde_json::json;
@@ -34,124 +34,18 @@ struct Image {
     repo_digests: Option<Vec<String>>,
 }
 
-struct Named<'a> {
-    repository: String,
-    digest: Option<&'a str>,
-}
-
 fn image_id(value: &str) -> Option<&str> {
     let id = value.strip_prefix("sha256:").unwrap_or(value);
     full_id(id).then_some(id)
-}
-
-fn repository_component(mut part: &str) -> bool {
-    loop {
-        let rest = part
-            .trim_start_matches(|byte: char| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-        if rest.len() == part.len() {
-            return false;
-        }
-        if rest.is_empty() {
-            return true;
-        }
-        part = match rest.as_bytes()[0] {
-            b'.' => &rest[1..],
-            b'_' => rest.strip_prefix("__").unwrap_or(&rest[1..]),
-            b'-' => rest.trim_start_matches('-'),
-            _ => return false,
-        };
-    }
-}
-
-fn registry(value: &str) -> Option<String> {
-    let (host, port) = if let Some(address) = value.strip_prefix('[') {
-        let (address, port) = address.split_once(']')?;
-        let host = format!("[{}]", address.parse::<Ipv6Addr>().ok()?);
-        let port = if port.is_empty() {
-            None
-        } else {
-            Some(port.strip_prefix(':')?)
-        };
-        (host, port)
-    } else {
-        let (host, port) = value
-            .split_once(':')
-            .map_or((value, None), |(host, port)| (host, Some(port)));
-        if !host.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        }) {
-            return None;
-        }
-        (host.to_ascii_lowercase(), port)
-    };
-    if let Some(port) = port {
-        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
-        return Some(format!("{host}:{port}"));
-    }
-    Some(if host == "index.docker.io" {
-        "docker.io".into()
-    } else {
-        host
-    })
-}
-
-fn named(value: &str, docker_default: bool) -> Option<Named<'_>> {
-    if value.len() > 512 || image_id(value).is_some() || value.starts_with("sha256:") {
-        return None;
-    }
-    let (name, digest) = if let Some((name, digest)) = value.split_once('@') {
-        full_id(digest.strip_prefix("sha256:")?).then_some((name, Some(digest)))?
-    } else {
-        (value, None)
-    };
-    let tail = name.rsplit('/').next()?;
-    let name = if let Some((_, tag)) = tail.split_once(':') {
-        if !(1..=128).contains(&tag.len())
-            || !tag.bytes().next()?.is_ascii_alphanumeric() && !tag.starts_with('_')
-            || !tag
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-        {
-            return None;
-        }
-        name.strip_suffix(tag)?.strip_suffix(':')?
-    } else {
-        name
-    };
-    let explicit = name.split_once('/').filter(|(host, _)| {
-        host.contains('.') || host.contains(':') || host.eq_ignore_ascii_case("localhost")
-    });
-    let (host, path) = match explicit {
-        Some((host, path)) => (registry(host)?, path),
-        None if docker_default => ("docker.io".into(), name),
-        None => return None,
-    };
-    if !path.split('/').all(repository_component) {
-        return None;
-    }
-    let repository = if host == "docker.io" && !path.contains('/') {
-        format!("{host}/library/{path}")
-    } else {
-        format!("{host}/{path}")
-    };
-    Some(Named { repository, digest })
 }
 
 fn resolve(runtime: Runtime, container: &ContainerImage, image: &Image) -> Option<String> {
     if image_id(&container.image)? != image_id(&image.id)? {
         return None;
     }
-    let reference = named(&container.config.image, runtime == Runtime::Docker)?;
+    let reference = named_reference(&container.config.image, runtime == Runtime::Docker)?;
     let confirmed = image.repo_digests.as_ref()?.iter().any(|entry| {
-        named(entry, runtime == Runtime::Docker).is_some_and(|evidence| {
+        named_reference(entry, runtime == Runtime::Docker).is_some_and(|evidence| {
             evidence.repository == reference.repository
                 && evidence.digest.is_some()
                 && reference
@@ -159,7 +53,7 @@ fn resolve(runtime: Runtime, container: &ContainerImage, image: &Image) -> Optio
                     .is_none_or(|expected| evidence.digest == Some(expected))
         })
     });
-    confirmed.then_some(reference.repository)
+    confirmed.then(|| String::from(reference.repository))
 }
 
 async fn inspect(instance: &Instance, container: &str) -> io::Result<String> {
@@ -322,7 +216,13 @@ mod tests {
             ),
         ];
         for (name, docker_default, repository) in cases {
-            assert_eq!(named(name, docker_default).unwrap().repository, repository);
+            assert_eq!(
+                named_reference(name, docker_default)
+                    .unwrap()
+                    .repository
+                    .as_str(),
+                repository
+            );
         }
     }
 
