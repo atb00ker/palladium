@@ -1992,7 +1992,7 @@ test("prioritizes manual status refresh over a background poll", async () => {
   assert.equal(ui.element("status").textContent, "Firewall Off");
 });
 
-test("shows only authorized application rules and uses the evaluated mode", async () => {
+test("shows authorized rules and uses the evaluated application mode", async () => {
   const setup = (capabilities) =>
     web({ capabilities, status: () => rulesStatus, api: () => rulesPage("/usr/bin/browser") });
   const denied = setup({ ...rulesAccess, permissions: ["status.read"] });
@@ -2013,6 +2013,39 @@ test("shows only authorized application rules and uses the evaluated mode", asyn
   assert.equal(read.options.cache, "no-store");
   assert.equal(read.options.method, undefined);
   assert.ok(!ui.requests.some(({ path }) => path === "firewall/workloads"));
+});
+
+test("shows saved container rules without exposing an editor or claiming enforcement", async () => {
+  const id = "b".repeat(64);
+  const snapshot = rulesPage("/usr/bin/browser", { pending: false });
+  snapshot.rules.push({
+    target: { kind: "container", id },
+    saved_mode: "allow",
+    effective_mode: null,
+    coverage: "unsupported",
+    pending: false,
+    sites: [],
+  });
+  const ui = web({
+    capabilities: ruleAdmin,
+    role: "administrator",
+    status: () => rulesStatus,
+    api: () => snapshot,
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  const [app, container] = ui.element("rules-entries").children;
+  assert.match(app.text, /Edit Rule/);
+  const [title, details, disclosure] = container.children;
+  assert.equal(title.text, "Container");
+  assert.equal(details.text, "Saved: Allow Everything · Effective: Unavailable");
+  assert.equal(disclosure.open, false);
+  assert.deepEqual(
+    disclosure.children.map(({ text }) => text),
+    ["Workload ID", id]
+  );
+  assert.doesNotMatch(container.text, /Edit Rule|private-container/);
 });
 
 test("publishes Rules only when both revision markers match Status", async () => {
