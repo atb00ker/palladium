@@ -23,6 +23,8 @@ classify() (
       packages/firewall-android/*) go=true ;;
       spec/firewall/*) rust=true go=true ;;
       apps/dca/package.json) rust=true web=true ;;
+      apps/rootful/*.rs|apps/rootful/Cargo.toml|apps/rootless/*.rs|apps/rootless/Cargo.toml|\
+      apps/inventory/*.rs|apps/inventory/Cargo.toml) rust=true ;;
       apps/ctl/*|apps/dca/*|apps/firewall/*|apps/helper/*|apps/host/*|packages/*|scripts/tests/*|\
       Cargo.lock|Cargo.toml|rust-toolchain.toml|rustfmt.toml|Makefile)
         rust=true ;;
