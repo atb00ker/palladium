@@ -1056,6 +1056,14 @@ def peer_stamp(sibling, network, deadline):
     return pid, state["StartedAt"], identity(proc), identity(proc / "ns/net"), (proc / "cgroup").read_text(), str(address)
 
 
+def signal_original_owner(owner_fd, owner_proc, owner_directory, poll, deadline):
+    check(identity(owner_proc) == owner_directory and (owner_proc / "exe").samefile(ADAPTER),
+          "Held owner no longer matches the original trusted owner")
+    check(not poll.poll(0), "A held process exited before owner loss")
+    check(remaining(deadline) > 30, "Insufficient time to observe the bounded stop-post")
+    signal.pidfd_send_signal(owner_fd, signal.SIGKILL)
+
+
 def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
     assignment = staged_assignment(subject)
     network = assignment["network"]
@@ -1125,10 +1133,9 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
         check(identity(Path(f"/proc/{init}/ns/pid")) == receipt["pid_namespace"]
               and receipt["pid_namespace"] != identity(Path("/proc/self/ns/pid"))
               and verify_remote(descriptor, endpoint, subject, init, deadline)["StartedAt"] == completion["started_at"]
-              and pinned(parent, nonce, execute=execute) == program and not poll.poll(0),
+              and pinned(parent, nonce, execute=execute) == program,
               "Original guarded init or owner changed before the loss")
-        check(remaining(deadline) > 30, "Insufficient time to observe the bounded stop-post")
-        signal.pidfd_send_signal(owner_fd, signal.SIGKILL)
+        signal_original_owner(owner_fd, owner_proc, controller["owner"]["directory"], poll, deadline)
         await_stop_post(unit, owner, invocation, post, deadline)
         exits = dict(poll.poll(0))
         check(exits.get(owner_fd, 0) & select.POLLIN and exits.get(init_fd, 0) & select.POLLIN and peer_fd not in exits,
