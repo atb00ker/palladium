@@ -27,9 +27,31 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
             .is_some_and(|networks| networks.len() == 1 && networks.contains_key(&plan.network))
 }
 
-pub(super) fn running(plan: &Plan, receipt: &Receipt, socket: &Endpoint) -> Result<Value, Error> {
-    let (_, remote) = running_records(plan, receipt, socket)?;
-    Ok(remote)
+pub(super) fn running_start(
+    plan: &Plan,
+    receipt: &Receipt,
+    socket: &Endpoint,
+) -> Result<OnceCell<String>, Error> {
+    let (local, remote) = running_records(plan, receipt, socket)?;
+    let start = OnceCell::new();
+    observe_start(&start, &local, &remote)?;
+    Ok(start)
+}
+
+pub(super) fn verify_running(
+    plan: &Plan,
+    receipt: &Receipt,
+    socket: &Endpoint,
+    start: &OnceCell<String>,
+) -> Result<Value, Error> {
+    checked_binding(
+        start,
+        running_records(plan, receipt, socket)?,
+        |started_at| {
+            plan.verify_podman_running(receipt.process[0], started_at, socket.identity())?;
+            socket.recheck()
+        },
+    )
 }
 
 fn running_records(
@@ -63,6 +85,15 @@ fn observe_start<'a>(
         return Err(INIT);
     }
     Ok(started_at)
+}
+
+fn checked_binding(
+    start: &OnceCell<String>,
+    (local, remote): (Value, Value),
+    verify: impl FnOnce(&str) -> Result<(), Error>,
+) -> Result<Value, Error> {
+    verify(observe_start(start, &local, &remote)?)?;
+    Ok(remote)
 }
 
 fn check_process(plan: &Plan, receipt: &Receipt, pid: u32) -> Result<(), Error> {
@@ -109,13 +140,7 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
         plan,
         &receipt,
         &plan.guard()?,
-        || {
-            let (local, remote) = running_records(plan, &receipt, &socket)?;
-            let started_at = observe_start(&start, &local, &remote)?;
-            plan.verify_podman_running(receipt.process[0], started_at, socket.identity())?;
-            socket.recheck()?;
-            Ok(remote)
-        },
+        || verify_running(plan, &receipt, &socket, &start),
         || controller.completed(id, receipt.monitor),
         || {
             records()?;
@@ -197,10 +222,16 @@ mod tests {
 
     #[test]
     fn inconsistent_observations_leave_only_a_pending_result() {
+        use crate::linux::restore::podman::launch::check_deadline;
         use crate::linux::restore::tests::TestDirectory;
         use std::cell::RefCell;
 
-        let expected = ["live", "guard", "live", "guard", "records"];
+        let expected = [
+            "inspect", "binding", "init", "guard", "inspect", "binding", "init", "guard",
+            "records", "deadline",
+        ];
+        let started_at = "2026-01-01T00:00:00Z";
+        let sample = json!({"State":{"StartedAt":started_at}});
         for fail_at in 0..=expected.len() {
             let root = TestDirectory::new();
             let directory = root.protected();
@@ -216,14 +247,34 @@ mod tests {
                 }
                 Ok(())
             };
+            let start = OnceCell::from(started_at.to_owned());
             let name = "test.podman-result";
             let result = directory.publish(name, b"receipt", || {
                 stable(
-                    || step("live").map(|_| Value::Null),
+                    || {
+                        step("inspect")?;
+                        let record = checked_binding(
+                            &start,
+                            (sample.clone(), sample.clone()),
+                            |observed| {
+                                assert_eq!(observed, started_at);
+                                step("binding")
+                            },
+                        )?;
+                        step("init")?;
+                        Ok(record)
+                    },
                     || step("guard").map(|_| 91),
                     || step("records"),
-                )
-                .map(|_| ())
+                )?;
+                let deadline = 9;
+                let now = if fail_at == expected.len() {
+                    deadline
+                } else {
+                    deadline - 1
+                };
+                calls.borrow_mut().push("deadline");
+                check_deadline(now, deadline)
             });
             assert_eq!(
                 std::fs::read(root.0.join("test.attempt")).unwrap(),
@@ -235,8 +286,14 @@ mod tests {
                 directory.absent(".test.podman-result.pending").unwrap(),
                 fail_at == 0
             );
-            if fail_at == 0 {
-                assert_eq!(*calls.borrow(), expected);
+            let completed = if fail_at == 0 {
+                expected.len()
+            } else {
+                fail_at
+            };
+            assert_eq!(calls.borrow().as_slice(), &expected[..completed]);
+            if fail_at == expected.len() {
+                assert!(matches!(result, Err(Error::Pending)));
             }
         }
     }
@@ -287,7 +344,12 @@ mod tests {
             observe_start(&seen, &first, &first).unwrap(),
             "2026-01-01T00:00:00Z"
         );
-        assert!(observe_start(&seen, &later, &later).is_err());
+        assert!(
+            checked_binding(&seen, (later.clone(), later), |_| {
+                panic!("a changed start stamp must not reach the inventory verifier")
+            })
+            .is_err()
+        );
         assert!(observe_start(&seen, &first, &first).is_ok());
     }
 }
