@@ -297,15 +297,19 @@ function renderContainerRow(container) {
     details.textContent = text;
     row.append(details);
   }
+  row.append(workloadIdDisclosure(container.id));
+  return row;
+}
+
+function workloadIdDisclosure(workloadId) {
   const disclosure = document.createElement("details");
   disclosure.className = "rule-details";
   const summary = document.createElement("summary");
   summary.textContent = "Workload ID";
   const id = document.createElement("code");
-  id.textContent = container.id;
+  id.textContent = workloadId;
   disclosure.append(summary, id);
-  row.append(disclosure);
-  return row;
+  return disclosure;
 }
 
 function renderContainers(inventory, remaining) {
@@ -552,8 +556,27 @@ function savedApplicationTargets(snapshot, status) {
   return { version, apps, hasContainers };
 }
 
+function renderRuleRow(entry, status, canEdit) {
+  const target = entry?.target;
+  if (typeof target?.id !== "string" || !target.id) return null;
+  const container = target.kind === "container";
+  if (container ? !/^[0-9a-f]{64}$/.test(target.id) : target.kind !== "application") return null;
+
+  const row = document.createElement("li");
+  const title = document.createElement("strong");
+  title.textContent = container ? "Container" : target.id;
+  const details = document.createElement("span");
+  details.className = "rule-details";
+  const saved = ruleMode(entry.saved_mode, "None");
+  const effective = container && status.on ? "Unavailable" : effectiveRuleMode(entry, status);
+  details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
+  row.append(title, details);
+  if (container) row.append(workloadIdDisclosure(target.id));
+  else if (canEdit) addRuleEditor(row, entry, status);
+  return row;
+}
+
 function renderRules(snapshot, status) {
-  const rows = [];
   const canEdit = ruleIdle(status) && !visibleRulesHavePendingChanges;
   applicationTargets =
     canEdit && (canManageRules || canImportRules)
@@ -561,23 +584,11 @@ function renderRules(snapshot, status) {
       : null;
   byId("add-rule").hidden = !canManageRules || !applicationTargets;
   byId("import-rules").hidden = !importReady(status);
-  for (const entry of snapshot.rules) {
-    const target = entry?.target;
-    if (target?.kind !== "application" || typeof target.id !== "string" || !target.id) continue;
-    const row = document.createElement("li");
-    const app = document.createElement("strong");
-    app.textContent = target.id;
-    const details = document.createElement("span");
-    details.className = "rule-details";
-    const saved = ruleMode(entry.saved_mode, "None");
-    const effective = effectiveRuleMode(entry, status);
-    details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
-    row.append(app, details);
-    if (canEdit && canManageRules) addRuleEditor(row, entry, status);
-    rows.push(row);
-  }
+  const rows = snapshot.rules
+    .map((entry) => renderRuleRow(entry, status, canEdit && canManageRules))
+    .filter(Boolean);
   byId("rules-entries").replaceChildren(...rows);
-  byId("rules-message").textContent = rows.length ? "" : "No application rules.";
+  byId("rules-message").textContent = rows.length ? "" : "No firewall rules.";
 }
 
 function clearRules(message = "") {
@@ -649,7 +660,7 @@ async function loadRules(current, status, manual, load) {
     if (connectionEnded(error)) {
       view(null, sessionEnded);
     } else {
-      clearRules("Could not load application rules. Retrying…");
+      clearRules("Could not load firewall rules. Retrying…");
     }
   } finally {
     if (rulesLoad === load) rulesLoad = null;
