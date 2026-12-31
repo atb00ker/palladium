@@ -107,11 +107,16 @@ fn inspect(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {
     Ok(expected)
 }
 
+fn check_deadline(now: u64, deadline: u64) -> Result<(), Error> {
+    if now >= deadline {
+        return Err(Error::Pending);
+    }
+    Ok(())
+}
+
 fn wait(child: &mut Child, id: &str, deadline: u64) -> Result<(), Error> {
     loop {
-        if store::seconds()? >= deadline {
-            return Err(Error::Pending);
-        }
+        check_deadline(store::seconds()?, deadline)?;
         if let Some(status) = child.try_wait()? {
             if !status.success() {
                 return Err(Error::Runtime);
@@ -210,7 +215,7 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
         let client = dispatch(staged, &journal, &attempt, &file)?;
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
-        status::running(&source.plan, &receipt, &socket)?;
+        let start = status::running_start(&source.plan, &receipt, &socket)?;
         let active = || {
             attempt.verify(&current)?;
             attempt.controller.active_monitor(id, receipt.monitor)
@@ -220,7 +225,7 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
                 &source.plan,
                 &receipt,
                 &source.guard,
-                || status::running(&source.plan, &receipt, &socket),
+                || status::verify_running(&source.plan, &receipt, &socket, &start),
                 active,
                 || {
                     if journal.outcome(client)? != receipt {
@@ -230,7 +235,8 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
                     store.recheck_lock()?;
                     active()
                 },
-            )
+            )?;
+            check_deadline(store::seconds()?, attempt.deadline)
         })
     };
     supervise().map_err(|_| Error::Pending)
