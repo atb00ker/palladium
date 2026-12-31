@@ -1,5 +1,6 @@
 //! Single explicit first launch. A durable attempt is never consumed or reset,
 //! even when both runtime phases and the supervisor report success.
+mod owner_stop;
 mod phases;
 mod proof;
 mod recovery;
@@ -15,12 +16,13 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
+pub(crate) use crate::linux::restore::podman::launch::owner_stop::stop_post;
 use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
 use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
 pub(crate) use crate::linux::restore::podman::launch::status::report;
-use crate::linux::restore::podman::origin::{Controller, PODMAN, Process};
+use crate::linux::restore::podman::origin::{Controller, Mode, PODMAN, Process};
 use crate::linux::restore::podman::{Source, anchors, compare, fingerprint};
 use crate::linux::restore::record::boot_id;
 use crate::linux::restore::{IntentStore, pidfd};
@@ -188,23 +190,33 @@ struct LiveRun {
 }
 
 pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
-    launch(id, boot).map(drop)
+    launch(id, boot, None).map(drop)
 }
 
 pub(crate) fn start_managed(id: &str, boot: &str) -> Result<(), Error> {
-    let live = launch(id, boot)?;
+    managed(id, boot, None)
+}
+
+pub(crate) fn start_with_stop(id: &str, boot: &str) -> Result<(), Error> {
+    managed(id, boot, Some(Mode::StopOnOwnerDeath))
+}
+
+fn managed(id: &str, boot: &str, mode: Option<Mode>) -> Result<(), Error> {
+    let live = launch(id, boot, mode)?;
     pidfd::wait_for_init_exit(&live.processes.init, &live.processes.monitor)?;
-    live.controller.verify(id).map_err(|_| Error::Lifetime)?;
+    live.controller
+        .verify(id, boot, mode)
+        .map_err(|_| Error::Lifetime)?;
     writeln!(io::stdout().lock(), "The original Podman init exited.")?;
     Ok(())
 }
 
 // The caller gets only non-transaction lifetime handles after publication.
-fn launch(id: &str, boot: &str) -> Result<LiveRun, Error> {
+fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     if boot != boot_id()? {
         return Err(Error::Approval);
     }
-    let (controller, service_group) = Controller::claim(id)?;
+    let (controller, service_group) = Controller::claim(id, boot, mode)?;
     let store = IntentStore::existing(IntentStore::directory()?, id)?;
     let anchors = anchors()?;
     let source = Source::open(&store, id, &anchors)?;
@@ -231,16 +243,17 @@ fn launch(id: &str, boot: &str) -> Result<LiveRun, Error> {
             return Err(Error::Approval);
         }
     }
-    controller.verify(id)?;
+    controller.verify(id, boot, mode)?;
     controller.exclusive(id)?;
     journal.require(0)?;
     source.recheck()?;
-    let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller)?;
+    let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller, mode)?;
     drop(admission);
     let supervise = || {
         let client = dispatch(staged, &journal, &attempt, &file, program)?;
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
+        receipt.require_mode(mode)?;
         let completion = status::Completion::capture(&source.plan, receipt, &socket, program)?;
         let active = || {
             attempt.verify(&current)?;

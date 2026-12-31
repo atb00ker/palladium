@@ -1,5 +1,7 @@
 //! Only a dedicated system service may own a launch. The visible flag correlates
 //! calls but cannot identify either the supervisor or the detached conmon.
+mod profile;
+
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
@@ -12,6 +14,14 @@ use serde::{Deserialize, Serialize};
 use crate::linux::restore::pidfd::{alive, pin};
 use crate::linux::runtime::{self, ADAPTER_RUNTIME};
 use crate::linux::{Error, store};
+
+pub(super) use crate::linux::restore::podman::origin::profile::StopCause;
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Mode {
+    StopOnOwnerDeath,
+}
 
 pub(super) const PODMAN: &str = "/usr/bin/podman";
 pub(super) const CONMON: &str = "/usr/bin/conmon";
@@ -237,15 +247,15 @@ impl Controller {
         check_members(id, &[monitor.pid])
     }
 
-    pub(super) fn claim(id: &str) -> Result<(Self, File), Error> {
+    pub(super) fn claim(id: &str, boot: &str, mode: Option<Mode>) -> Result<(Self, File), Error> {
         let owner = Process::observe(std::process::id())?;
         let group = controller(id)?;
         let result = Self {
             owner,
             group: store::identity(&group)?,
-            invocation: service(id, owner.pid)?,
+            invocation: Self::active_invocation(id, boot, owner.pid, mode)?,
         };
-        result.verify(id)?;
+        result.verify(id, boot, mode)?;
         result.exclusive(id)?;
         Ok((result, group))
     }
@@ -254,17 +264,51 @@ impl Controller {
         check_members(id, &[self.owner.pid])
     }
 
-    pub(super) fn verify(&self, id: &str) -> Result<(), Error> {
-        self.owner.verify(id, ADAPTER_RUNTIME)?;
+    fn active_invocation(
+        id: &str,
+        boot: &str,
+        pid: u32,
+        mode: Option<Mode>,
+    ) -> Result<String, Error> {
+        match mode {
+            Some(Mode::StopOnOwnerDeath) => profile::running(id, boot, pid),
+            None => service(id, pid),
+        }
+    }
+
+    fn verify_host(id: &str, process: Process) -> Result<(), Error> {
+        process.verify(id, ADAPTER_RUNTIME)?;
         if !fs::read_to_string("/proc/self/uid_map")?
             .split_whitespace()
             .eq(["0", "0", "4294967295"])
-            || service(id, self.owner.pid)? != self.invocation
+        {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, id: &str, boot: &str, mode: Option<Mode>) -> Result<(), Error> {
+        Self::verify_host(id, self.owner)?;
+        if Self::active_invocation(id, boot, self.owner.pid, mode)? != self.invocation
             || store::identity(&controller(id)?)? != self.group
         {
             return Err(Error::Approval);
         }
         Process::observe(std::process::id())?.verify(id, ADAPTER_RUNTIME)
+    }
+
+    pub(super) fn stop_post(&self, id: &str, boot: &str) -> Result<StopCause, Error> {
+        let control = std::process::id();
+        if self.owner.pid == control || getppid().map(|pid| pid.as_raw_nonzero().get()) != Some(1) {
+            return Err(Error::Approval);
+        }
+        Self::verify_host(id, Process::observe(control)?)?;
+        let (invocation, cause) = profile::stopping(id, boot, self.owner.pid, control)?;
+        if invocation != self.invocation || store::identity(&controller(id)?)? != self.group {
+            return Err(Error::Approval);
+        }
+        check_members(id, &[control])?;
+        Ok(cause)
     }
 }
 

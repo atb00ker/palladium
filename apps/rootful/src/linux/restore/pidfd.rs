@@ -1,7 +1,9 @@
+use std::time::{Duration, Instant};
+
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::io::{self, Errno};
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use crate::linux::Error;
 
@@ -40,10 +42,11 @@ pub(super) fn wait_for_init_exit(init: &OwnedFd, monitor: &OwnedFd) -> Result<()
     })
 }
 
+fn exited(events: PollFlags) -> bool {
+    events.contains(PollFlags::IN) && (events - (PollFlags::IN | PollFlags::HUP)).is_empty()
+}
+
 fn wait_for_exit(mut read: impl FnMut() -> io::Result<[PollFlags; 2]>) -> Result<(), Error> {
-    let exited = |events: PollFlags| {
-        events.contains(PollFlags::IN) && (events - (PollFlags::IN | PollFlags::HUP)).is_empty()
-    };
     loop {
         match read() {
             Err(Errno::INTR) => continue,
@@ -55,13 +58,51 @@ fn wait_for_exit(mut read: impl FnMut() -> io::Result<[PollFlags; 2]>) -> Result
     }
 }
 
+pub(super) fn kill_and_wait(init: &OwnedFd) -> Result<(), Error> {
+    let budget = Duration::from_secs(5);
+    let start = Instant::now();
+    alive(init)?;
+    pidfd_send_signal(init, Signal::KILL).map_err(std::io::Error::from)?;
+    wait_after_signal(
+        budget,
+        || start.elapsed(),
+        |timeout| {
+            let mut handles = [PollFd::new(init, PollFlags::IN)];
+            poll(&mut handles, Some(timeout))?;
+            Ok(handles[0].revents())
+        },
+    )
+}
+
+fn wait_after_signal(
+    budget: Duration,
+    elapsed: impl Fn() -> Duration,
+    mut read: impl FnMut(&Timespec) -> io::Result<PollFlags>,
+) -> Result<(), Error> {
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Err(Error::OwnerStop);
+        }
+        let timeout = Timespec::try_from(remaining).map_err(|_| Error::OwnerStop)?;
+        match read(&timeout) {
+            Err(Errno::INTR) => continue,
+            Ok(events) if exited(events) => return Ok(()),
+            _ => return Err(Error::OwnerStop),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
     use rustix::event::PollFlags;
     use rustix::io::Errno;
 
     use crate::linux::Error;
-    use crate::linux::restore::pidfd::wait_for_exit;
+    use crate::linux::restore::pidfd::{wait_after_signal, wait_for_exit};
 
     #[test]
     fn observes_init_exit_with_surviving_monitor_after_interrupt() {
@@ -89,6 +130,33 @@ mod tests {
         assert!(matches!(
             wait_for_exit(|| Err(Errno::IO)),
             Err(Error::Lifetime)
+        ));
+    }
+
+    #[test]
+    fn signal_wait_keeps_the_same_deadline_after_interrupt() {
+        let seconds = Cell::new(0);
+        let wait = wait_after_signal(
+            Duration::from_secs(5),
+            || Duration::from_secs(seconds.get()),
+            |timeout| {
+                assert_eq!(timeout.tv_sec, 5);
+                seconds.set(5);
+                Err(Errno::INTR)
+            },
+        );
+        assert!(matches!(wait, Err(Error::OwnerStop)));
+    }
+
+    #[test]
+    fn signal_wait_requires_exit_readiness() {
+        let wait =
+            |events| wait_after_signal(Duration::from_secs(5), || Duration::ZERO, |_| Ok(events));
+        assert!(wait(PollFlags::IN | PollFlags::HUP).is_ok());
+        assert!(matches!(wait(PollFlags::empty()), Err(Error::OwnerStop)));
+        assert!(matches!(
+            wait(PollFlags::IN | PollFlags::ERR),
+            Err(Error::OwnerStop)
         ));
     }
 }

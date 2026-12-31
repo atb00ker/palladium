@@ -16,11 +16,14 @@ use sha2::{Digest, Sha256};
 use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
 pub(crate) use crate::linux::restore::podman::launch::{
-    callback, labelled, recover, report, start, start_managed,
+    callback, labelled, recover, report, start, start_managed, start_with_stop, stop_post,
 };
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};
+
+pub(crate) const OWNER_START: &str = "podman-managed-start-with-stop";
+pub(crate) const OWNER_STOP: &str = "podman-managed-stop-post";
 
 const GRAPH_ROOT: &str = "/var/lib/containers/storage";
 const ANCHOR: &str = "store-id";
