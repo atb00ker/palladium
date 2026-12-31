@@ -8,6 +8,34 @@ Research decision for [#131](https://github.com/atb00ker/palladium/issues/131). 
 
 Use a host-managed cgroup v2 egress program on a dedicated, precreated parent for each restricted workload. Require a trusted launch path that places every workload process under that parent before it can originate traffic. Make this a prerequisite for each engine and network mode. A late start event cannot supply this ordering.
 
+### Image repository policy
+
+The implementation in [#130](https://github.com/atb00ker/palladium/issues/130)
+will select container rules by canonical image repository on Docker and
+Podman. A rule for `docker.io/atb00ker/palladium` applies to each verified
+workload from that repository across image updates, container renames and
+recreation. The registry and full repository path are part of the key.
+
+| Runtime observation | Repository policy |
+| --- | --- |
+| Docker resolved `atb00ker/palladium:v1` to Docker Hub | `docker.io/atb00ker/palladium` |
+| Podman resolved `docker.io/atb00ker/palladium:v2` | `docker.io/atb00ker/palladium` |
+| A verified digest reference under `docker.io/atb00ker/palladium` | `docker.io/atb00ker/palladium` |
+| `registry.example/atb00ker/palladium:v2` | `registry.example/atb00ker/palladium` |
+| A short name with no trusted repository resolution | Unresolved |
+
+The host must corroborate the resolved repository and exact image before
+applying the policy. A mutable local tag, a matching digest in another
+repository, or workload-supplied metadata cannot establish that match.
+An unresolved identity cannot authorize a managed start.
+
+Keep the individual workload binding for launch admission, placement, recovery
+and Activity. Two containers from one repository share a policy and retain
+separate workload records. Version the policy and backup formats before
+migrating saved per-container rules. Preview the broader scope, require
+confirmation and surface conflicts when existing rules for one repository
+differ. Preserve the previous confirmed configuration for rollback.
+
 A bridge interface is useful for independent observation. In the rootful trials the veth appeared between create and start. Installing a filter after the first connection blocked the next attempt but could do nothing about the initial SYN. Rootless forwarding also loses the original socket identity before the host's ordinary output chain can classify it. A UID, forwarding process, container address, interface name or engine alone cannot bind a policy.
 
 ## Packet paths
