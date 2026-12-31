@@ -49,7 +49,7 @@ enum Coverage {
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Reason {
+pub(crate) enum Reason {
     FirstPacketUnverified,
     ContainerStopped,
     RuntimeOffline,
@@ -244,12 +244,14 @@ impl View {
         })
     }
 
-    pub fn has_live_binding(&self, target: &Target) -> bool {
-        self.report.workloads.iter().any(|workload| {
-            workload.target == *target
-                && matches!(workload.reason, Reason::FirstPacketUnverified)
-                && workload.incarnation.is_some()
-        })
+    pub fn rule_observation(&self, target: &Target) -> Option<(bool, Reason)> {
+        let row = self
+            .report
+            .workloads
+            .iter()
+            .find(|row| row.target == *target)?;
+        let live = matches!(row.reason, Reason::FirstPacketUnverified) && row.incarnation.is_some();
+        Some((live, row.reason))
     }
 
     fn eligible_since(&self, target: &Target, incarnation: Option<&str>) -> Option<u64> {

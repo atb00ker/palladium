@@ -686,14 +686,16 @@ impl<E: Enforcer> State<E> {
                 kind: WorkloadKind::Container,
                 id: id.clone(),
             };
-            let live = inventory
+            let observation = inventory
                 .as_ref()
-                .is_some_and(|view| view.has_live_binding(&target));
+                .and_then(|view| view.rule_observation(&target));
+            let live = observation.is_some_and(|(live, _)| live);
             rules.push(json!({
                 "target": target,
                 "saved_mode": saved.map(|rule| rule.mode),
                 "effective_mode": null,
                 "coverage": if live { "unsupported" } else { "offline" },
+                "reason": observation.map(|(_, reason)| reason),
                 "pending": saved != staged,
             }));
         }
@@ -1505,6 +1507,7 @@ pub(crate) mod tests {
             restarted.api_rules(true)["rules"][1]["effective_mode"],
             Value::Null
         );
+        assert_eq!(restarted.api_rules(true)["rules"][1]["reason"], Value::Null);
         remove_directory(restarted, directory);
     }
 
@@ -1867,7 +1870,16 @@ pub(crate) mod tests {
             .api_container_change(candidate, vec![live], "owner", owner, true, || true)
             .unwrap();
 
+        let rule = &state.api_rules(false)["rules"][0];
+        assert_eq!(rule["coverage"], "unsupported");
+        assert_eq!(rule["reason"], "first_packet_unverified");
+        assert_eq!(rule["effective_mode"], Value::Null);
+        assert!(rule.get("sites").is_none());
+
         publish(frame(2, "online", "container_stopped", "a"));
+        let rule = &state.api_rules(false)["rules"][0];
+        assert_eq!(rule["coverage"], "offline");
+        assert_eq!(rule["reason"], "container_stopped");
         let binding = inventory.snapshot().unwrap().bind(&target, None).unwrap();
         let candidate = state.container_candidate(id.clone(), None).unwrap();
         let trial = state
