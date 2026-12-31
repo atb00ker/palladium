@@ -17,6 +17,7 @@ use crate::linux::{Engine, Error, Plan};
 const RECORDS: Error = Error::Observation("records_unverified");
 const INIT: Error = Error::Observation("init_unverified");
 const GUARD: Error = Error::Observation("guard_unverified");
+const FRESHNESS_SECONDS: u64 = 15;
 
 fn matches_image_network(plan: &Plan, record: &Value) -> bool {
     record["Image"]
@@ -195,16 +196,31 @@ pub(super) fn verify_live(
     pidfd::alive(&monitor).map_err(|_| INIT)
 }
 
-pub(crate) fn report(id: &str) -> Result<(), Error> {
-    let read = || {
-        let store = IntentStore::existing(IntentStore::directory()?, id)?;
-        let staged = Assignment::open(id)?;
-        observe(&store, &staged)
-    };
+fn observe_fresh(
+    mut clock: impl FnMut() -> Result<u64, Error>,
+    read: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let started = clock();
+    // Preserve the original observation error even if the first clock read failed.
     read().map_err(|error| match error {
         Error::Pending => Error::Observation("busy"),
         Error::Observation(_) => error,
         _ => RECORDS,
+    })?;
+    let started = started.map_err(|_| INIT)?;
+    let deadline = started.checked_add(FRESHNESS_SECONDS).ok_or(INIT)?;
+    let finished = clock().map_err(|_| INIT)?;
+    if finished < started || finished >= deadline {
+        return Err(INIT);
+    }
+    Ok(())
+}
+
+pub(crate) fn report(id: &str) -> Result<(), Error> {
+    observe_fresh(store::seconds, || {
+        let store = IntentStore::existing(IntentStore::directory()?, id)?;
+        let staged = Assignment::open(id)?;
+        observe(&store, &staged)
     })?;
     writeln!(
         io::stdout().lock(),
@@ -219,6 +235,76 @@ mod tests {
 
     use super::*;
     use crate::linux::fixture;
+
+    #[test]
+    fn freshness_covers_the_entire_read_and_expires_at_the_deadline() {
+        use std::cell::Cell;
+
+        for (finished, fresh) in [
+            (100, true),
+            (114, true),
+            (115, false),
+            (116, false),
+            (99, false),
+        ] {
+            let clock = Cell::new(100);
+            let reads = Cell::new(0);
+            let result = observe_fresh(
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(clock.get())
+                },
+                || {
+                    assert_eq!(reads.get(), 1);
+                    // Time spent in the original observations counts against one window.
+                    clock.set(finished);
+                    Ok(())
+                },
+            );
+            assert_eq!(reads.get(), 2);
+            if fresh {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Error::Observation("init_unverified"))));
+            }
+        }
+    }
+
+    #[test]
+    fn freshness_rejects_invalid_clocks_and_deadline_overflow() {
+        for samples in [
+            [Err(Error::Approval), Ok(100)],
+            [Ok(100), Err(Error::Approval)],
+            [Ok(u64::MAX - 14), Ok(u64::MAX)],
+        ] {
+            let mut clock = samples.into_iter();
+            let result = observe_fresh(|| clock.next().unwrap(), || Ok(()));
+            assert!(matches!(result, Err(Error::Observation("init_unverified"))));
+        }
+    }
+
+    #[test]
+    fn observation_errors_keep_precedence_over_clock_errors() {
+        use std::cell::Cell;
+
+        for (error, expected) in [
+            (Error::Pending, "busy"),
+            (Error::Approval, "records_unverified"),
+            (GUARD, "guard_unverified"),
+            (INIT, "init_unverified"),
+        ] {
+            let reads = Cell::new(0);
+            let result = observe_fresh(
+                || {
+                    reads.set(reads.get() + 1);
+                    Err(Error::Approval)
+                },
+                || Err(error),
+            );
+            assert!(matches!(result, Err(Error::Observation(code)) if code == expected));
+            assert_eq!(reads.get(), 1);
+        }
+    }
 
     #[test]
     fn inconsistent_observations_leave_only_a_pending_result() {
