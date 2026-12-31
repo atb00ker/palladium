@@ -361,6 +361,16 @@ administrator must provision the exact protected binding before using the
 stopped verifier. Preserve interrupted files and the intent on any failure.
 Do not retry or infer successful creation from an intent alone.
 
+For an opt-in empty guard attachment, use plan version 2 with the
+operation `trusted-system-podman-create-and-guard` and an explicit
+`guard_rule` object. The rule supports the guard's IPv4 and IPv6 address
+and CIDR modes. The controller validates it before persisting intent,
+then installs the guard only after verifying the stopped container. It
+checks the original parent and stopped identity again before publishing
+a version 2 receipt with `guard_installed: true`. Starts stay inhibited.
+If the attachment or readback fails, retain the intent and any pins for
+manual reconciliation. Native verification of version 2 remains pending.
+
 Run these tests without an engine or a VM.
 
 ```sh

@@ -114,6 +114,11 @@ impl Admission {
 }
 
 impl Guard {
+    /// Validate the address rule before a supervisor commits a workload operation.
+    pub fn validate_rule(rule: &Rule) -> Result<(), Error> {
+        Policy::compile(rule).map(drop)
+    }
+
     pub fn new(binding: Binding, rule: &Rule) -> Result<Self, Error> {
         if binding.target.kind != WorkloadKind::Container
             || !full_id(&binding.target.id)

@@ -70,6 +70,10 @@ pub(super) struct Pins {
 }
 
 impl Pins {
+    pub(super) fn parent(&self) -> &File {
+        &self.group.file
+    }
+
     pub(super) fn pin(subject: &Setup) -> io::Result<Self> {
         let uid = subject.uid;
         let runtime = format!("/run/user/{uid}");
