@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import Button from "@web/components/Button/Button";
+import { MODES } from "@web/components/Firewall/RuleEditor";
+import type { FirewallMode } from "@web/state/FirewallProvider";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 type ContainerRow = {
@@ -10,6 +12,7 @@ type ContainerRow = {
   owner_uid: number;
   coverage: "offline" | "unsupported";
   reason: keyof typeof reasons;
+  saved_mode?: FirewallMode;
 };
 
 export type Inventory =
@@ -267,6 +270,7 @@ function ContainerList({ rows }: { rows: ContainerRow[] }) {
               </div>
               <p className="hint">
                 {coverageLabel(row.coverage)} · {reasons[row.reason]}
+                {row.saved_mode && ` · Saved: ${MODES[row.saved_mode]}`}
               </p>
             </li>
           ))}
