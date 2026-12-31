@@ -193,7 +193,7 @@ fn acknowledgment_requires_installation_and_successful_rollback() {
             snapshot_frame(1, "first_packet_unverified", "a"),
         );
         let bind = |row: &Workload| {
-            live.bind(&row.target, live.incarnation(row).as_deref())
+            live.bind(&row.target, row.public_incarnation.as_deref())
                 .unwrap()
         };
         let first = bind(&live.report.workloads[0]);

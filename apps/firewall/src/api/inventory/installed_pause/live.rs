@@ -171,7 +171,7 @@ impl Probe {
         fenced(&connection)?;
         if let Some(current) = &writer {
             drop(exchange.check_offline(shared, &offline)?);
-            let ack = current.acknowledge(&offline.report.revision)?;
+            let ack = current.acknowledge(&offline.report.source_revision)?;
             fenced(&connection)?;
             if self.mode == Mode::Resume {
                 let writer = writer.ok_or_else(|| refused("missing resume supervisor"))?;
@@ -253,8 +253,9 @@ impl LiveExchange {
                 "live worker did not report the exact unsupported Podman target",
             ));
         }
-        let incarnation = baseline
-            .incarnation(row)
+        let incarnation = row
+            .public_incarnation
+            .as_deref()
             .ok_or_else(|| refused("missing live incarnation"))?;
         let state = shared
             .try_lock()
@@ -282,7 +283,7 @@ impl LiveExchange {
             .filter(|view| same_fresh_view(view, &baseline))
             .ok_or_else(|| refused("installed live inventory is missing or stale"))?;
         let binding = installed
-            .bind(&row.target, Some(&incarnation))
+            .bind(&row.target, Some(incarnation))
             .map_err(|_| refused("installed live target was not bindable"))?;
         if !Binding::current(std::slice::from_ref(&binding), &state.inventory) {
             return Err(refused("installed live binding is not current"));
@@ -351,7 +352,7 @@ impl LiveExchange {
             }
             let offline = self.stream.ingest(frame, Instant::now())?;
             if !Arc::ptr_eq(&offline.watcher, &self.baseline.watcher)
-                || offline.report.revision == self.baseline.report.revision
+                || offline.report.source_revision == self.baseline.report.source_revision
                 || Arc::ptr_eq(&offline.report, &self.baseline.report)
             {
                 return Err(refused("offline evidence did not refresh the same watcher"));

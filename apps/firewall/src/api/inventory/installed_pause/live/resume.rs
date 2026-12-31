@@ -102,8 +102,8 @@ impl LiveExchange {
             return Err(invalid("expected a single resumed container"));
         };
         if !Arc::ptr_eq(&fresh.watcher, &offline.watcher)
-            || report.revision == offline.report.revision
-            || report.revision == self.baseline.report.revision
+            || report.source_revision == offline.report.source_revision
+            || report.source_revision == self.baseline.report.source_revision
             || report.endpoints.len() != 1
             || !matches!(
                 report.endpoints.get(&before.instance),
@@ -120,7 +120,7 @@ impl LiveExchange {
             )
             || after.incarnation.is_none()
             || after.incarnation == before.incarnation
-            || after.eligible_since != Some(3)
+            || after.observed_since != Some(3)
         {
             return Err(refused(
                 "resumed snapshot did not start a new incarnation for the original target",
@@ -152,12 +152,13 @@ impl LiveExchange {
             .snapshot()
             .filter(|view| same_fresh_view(view, fresh))
             .ok_or_else(|| refused("resumed inventory is missing or stale"))?;
-        let incarnation = current
-            .incarnation(&current.report.workloads[0])
+        let incarnation = current.report.workloads[0]
+            .public_incarnation
+            .as_deref()
             .ok_or_else(|| refused("missing resumed incarnation"))?;
         let target = &self.binding.target;
         let new = current
-            .bind(target, Some(&incarnation))
+            .bind(target, Some(incarnation))
             .map_err(|_| refused("new binding is not eligible"))?;
         if !Binding::current(std::slice::from_ref(&new), &state.inventory)
             || Binding::current(std::slice::from_ref(&self.binding), &state.inventory)

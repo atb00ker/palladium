@@ -39,7 +39,7 @@ fn only_the_exact_offline_view_can_be_replaced_by_a_new_incarnation() {
         let mut expected = Some(offline.clone());
         match case {
             "wrong sequence" => *sequence = 4,
-            "old revision" => report.revision = "c".repeat(64),
+            "old revision" => report.source_revision = "c".repeat(64),
             "old incarnation" => report.workloads[0].incarnation = Some("b".repeat(64)),
             "wrong target" => report.workloads[0].target.id = "9".repeat(64),
             "unknown current" => expected = None,
@@ -53,11 +53,9 @@ fn only_the_exact_offline_view_can_be_replaced_by_a_new_incarnation() {
         if case == "success" {
             let fresh = result.unwrap();
             assert!(Arc::ptr_eq(&fresh.watcher, &offline.watcher));
+            let row = fresh.workloads().next().unwrap();
             let new = fresh
-                .bind(
-                    &exchange.binding.target,
-                    Some(&format!("watcher:{}", "f".repeat(64))),
-                )
+                .bind(&exchange.binding.target, row["incarnation"].as_str())
                 .unwrap();
             assert_eq!(new.eligible_since, 3);
             assert!(!Binding::current(
