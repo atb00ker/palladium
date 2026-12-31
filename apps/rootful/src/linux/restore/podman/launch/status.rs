@@ -92,13 +92,13 @@ impl Completion {
         )
     }
 
-    pub(super) fn verify_stopped(&self, plan: &Plan, socket: &Endpoint) -> Result<(), Error> {
+    pub(super) fn stopped_finish(&self, plan: &Plan, socket: &Endpoint) -> Result<String, Error> {
         let remote = plan.inspect_at(socket)?;
         let local = local(plan)?;
         plan.check_container(&local)?;
-        stopped_state(&self.started_at, &local, &remote)?;
-        plan.verify_stopped()?;
-        socket.recheck()
+        let finished = stopped_state(&self.started_at, &local, &remote)?;
+        socket.recheck()?;
+        Ok(finished.to_owned())
     }
 }
 
@@ -131,7 +131,7 @@ fn agreed_start<'a>(local: &Value, remote: &'a Value) -> Result<&'a str, Error> 
     Ok(started_at)
 }
 
-fn stopped_state(original: &str, local: &Value, remote: &Value) -> Result<(), Error> {
+fn stopped_state<'a>(original: &str, local: &Value, remote: &'a Value) -> Result<&'a str, Error> {
     let local_state = &local["State"];
     let remote_state = &remote["State"];
     let finished = remote_state["FinishedAt"].as_str().ok_or(INIT)?;
@@ -144,7 +144,7 @@ fn stopped_state(original: &str, local: &Value, remote: &Value) -> Result<(), Er
     {
         return Err(INIT);
     }
-    Ok(())
+    Ok(finished)
 }
 
 fn checked_binding(

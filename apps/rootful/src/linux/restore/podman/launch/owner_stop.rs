@@ -29,6 +29,19 @@ fn process_absent(error: &Error) -> bool {
         if source.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()))
 }
 
+fn verify_original_exit(
+    observe_exit: impl Fn() -> Result<String, Error>,
+    check_authority: impl FnOnce() -> Result<(), Error>,
+    check_absence: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let finished = observe_exit()?;
+    check_authority()?;
+    if observe_exit()? != finished {
+        return Err(Error::OwnerStop);
+    }
+    check_absence()
+}
+
 fn stop_original(id: &str, boot: &str) -> Result<Outcome, Error> {
     if boot_id()? != boot {
         return Err(Error::OwnerStop);
@@ -59,12 +72,20 @@ fn stop_original(id: &str, boot: &str) -> Result<Outcome, Error> {
             let init = match pidfd::pin(pid) {
                 Err(error) if process_absent(&error) => {
                     let socket = plan.engine.endpoint()?;
-                    completion.verify_stopped(plan, &socket)?;
-                    check_authority()?;
-                    socket.recheck()?;
-                    if !matches!(pidfd::pin(pid), Err(error) if process_absent(&error)) {
-                        return Err(Error::OwnerStop);
-                    }
+                    verify_original_exit(
+                        || completion.stopped_finish(plan, &socket),
+                        || {
+                            plan.verify_stopped()?;
+                            check_authority()
+                        },
+                        || {
+                            socket.recheck()?;
+                            if !matches!(pidfd::pin(pid), Err(error) if process_absent(&error)) {
+                                return Err(Error::OwnerStop);
+                            }
+                            Ok(())
+                        },
+                    )?;
                     return Ok(Outcome::AlreadyExited);
                 }
                 result => result?,
@@ -100,6 +121,23 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn a_changed_finish_during_authority_recheck_is_unresolved() {
+        let finished = Cell::new("original");
+        let result = verify_original_exit(
+            || Ok(finished.get().to_owned()),
+            || {
+                finished.set("changed");
+                Ok(())
+            },
+            || panic!("changed exit must not be reported as verified"),
+        );
+        assert!(matches!(result, Err(Error::OwnerStop)));
+        assert!(
+            verify_original_exit(|| Ok(finished.get().to_owned()), || Ok(()), || Ok(()),).is_ok()
+        );
+    }
 
     #[test]
     fn never_signals_after_lost_target_or_control_evidence() {
