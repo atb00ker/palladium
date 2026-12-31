@@ -17,6 +17,9 @@
 #ifdef PD138_IPV6
 #define ADDRESS_FAMILY AF_INET6
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct6.bpf.o"
+#elif defined(PD138_REQUEST_COOKIE)
+#define ADDRESS_FAMILY AF_INET
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-request-cookie.bpf.o"
 #elif defined(PD138_PROVENANCE)
 #define ADDRESS_FAMILY AF_INET
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-provenance.bpf.o"
@@ -97,9 +100,17 @@ static int dump_requests(const struct bpf_object *object)
     }
     for (__u32 index = 0; index < log.count; index++) {
         const struct request_sample *sample = &log.samples[index];
-        printf("request %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
+        printf("request %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u"
+#ifdef PD138_REQUEST_COOKIE
+               " %" PRIu64
+#endif
+               "\n",
                sample->handoff, sample->kind, (uint64_t)sample->time_ns, (uint64_t)sample->listener,
-               (uint64_t)sample->child, sample->client_isn, sample->server_isn);
+               (uint64_t)sample->child, sample->client_isn, sample->server_isn
+#ifdef PD138_REQUEST_COOKIE
+               , (uint64_t)sample->request_cookie
+#endif
+        );
     }
     return 0;
 }

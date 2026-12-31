@@ -121,7 +121,10 @@ def verify(output, service, counts, allowed=True, *, family=4):
     return times, cookies, tuples
 
 
-def observer_path(family, tcp, provenance):
+def observer_path(family, tcp, provenance, request_cookie=False):
+    if request_cookie:
+        require(provenance and tcp and family == 4, "Request cookies require IPv4 TCP provenance")
+        return "/usr/lib/palladium/pd138-observe-request-cookie"
     if provenance:
         require(tcp and family == 4, "Request tracing requires the IPv4 TCP fixture")
         return "/usr/lib/palladium/pd138-observe-provenance"
@@ -132,7 +135,7 @@ def observer_path(family, tcp, provenance):
 
 
 @contextmanager
-def observe(fields, check=None, *, family=4, tcp=False, provenance=False):
+def observe(fields, check=None, *, family=4, tcp=False, provenance=False, request_cookie=False):
     container, nonce = fields["CONTAINER"], fields["NONCE"]
     pid = int(host("podman", "inspect", "--format", "{{.State.Pid}}", container))
     pidfd = os.pidfd_open(pid)
@@ -141,7 +144,7 @@ def observe(fields, check=None, *, family=4, tcp=False, provenance=False):
         parent, group, veth, service = checked
         guard = host("bpftool", "-j", "cgroup", "show", parent)
         observer = subprocess.Popen(
-            ["sudo", "-n", observer_path(family, tcp, provenance), str(veth), group],
+            ["sudo", "-n", observer_path(family, tcp, provenance, request_cookie), str(veth), group],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
@@ -157,8 +160,8 @@ def observe(fields, check=None, *, family=4, tcp=False, provenance=False):
                         "The installed parent guard changed during observation")
                 if check is None:
                     verify(output, service, counts, family=family)
-                else:
-                    check(output, service, counts)
+                    return None
+                return check(output, service, counts)
 
             yield finish
         finally:
@@ -170,7 +173,7 @@ def observe(fields, check=None, *, family=4, tcp=False, provenance=False):
         os.close(pidfd)
 
 
-def guest_fixture(family=4, *, tcp=False, provenance=False):
+def guest_fixture(family=4, *, tcp=False, provenance=False, request_cookie=False):
     fixture_path = Path(__file__).resolve().parents[3] / "tests/rootful-published.py"
     fixture = runpy.run_path(str(fixture_path))
     fixture["measure"].check_guest()
@@ -181,7 +184,7 @@ def guest_fixture(family=4, *, tcp=False, provenance=False):
         links = [link.resolve(strict=True) for link in Path("/sys/class/net").iterdir()]
         require(links and all(link.parent == Path("/sys/devices/virtual/net") for link in links),
                 "Use the isolated guest without a network adapter for request tracing")
-    loader = observer_path(family, tcp, provenance)
+    loader = observer_path(family, tcp, provenance, request_cookie)
     for path in (loader, loader + ".bpf.o"):
         info = Path(path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022,

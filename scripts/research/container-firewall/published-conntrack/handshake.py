@@ -22,6 +22,13 @@ class Segment(NamedTuple):
     payload: int
 
 
+class RequestLineage(NamedTuple):
+    listener: int
+    client_port: int
+    request: int
+    child: int
+
+
 def read_segments(rows):
     hooks = ([], [], [])
     for line in rows.splitlines():
@@ -59,39 +66,50 @@ def check_accept(accepts, listener, syn, synack, forwarded, sends):
     print(f"PASS third ACK and accept on listener {listener}, echo on child {cookie}", flush=True)
 
 
-def check_requests(rows, delivered, sends, forwarded, accepts, listener, allowed):
+def check_requests(rows, delivered, sends, forwarded, accepts, listener, allowed, *, request_cookie=False):
     attempts = []
     handoffs = []
     for line in rows:
-        label, handoff, kind, when, parent, child, client, server = line.split()
+        label, handoff, kind, when, parent, child, client, server, *cookie_column = line.split()
         require(label == "request" and handoff in ("0", "1") and kind == "0"
                 and int(parent) == listener and int(client) == delivered[0].sequence,
                 "Unexpected request, listener or SYN-ACK type")
+        require(len(cookie_column) == int(request_cookie), "Unexpected request cookie field")
+        cookie = int(cookie_column[0]) if request_cookie else None
+        if request_cookie:
+            require(0 < cookie < 1 << 64 and cookie != listener, "Missing or ambiguous request cookie")
         if handoff == "1":
-            handoffs.append((int(when), int(child), int(server)))
+            handoffs.append((int(when), int(child), int(server), cookie))
         else:
             require(child == "0", "Unexpected child at SYN-ACK construction")
-            attempts.append((int(when), int(server)))
+            attempts.append((int(when), int(server), cookie))
     replies = [packet for packet in sends if packet.flags == SYN | ACK]
     previous = delivered[0].time
-    for (when, server), packet in zip(attempts, replies, strict=True):
+    for (when, server, _), packet in zip(attempts, replies, strict=True):
         require(previous < when < packet.time and server == packet.sequence,
                 "The kernel request did not precede the matching SYN-ACK")
         previous = packet.time
+    lineage = None
     if allowed:
         require(len(handoffs) == 1, "Missing or duplicate owned TCP request handoff")
-        [(when, child, server)] = handoffs
+        [(when, child, server, cookie)] = handoffs
         [receipt] = accepts
         require(forwarded[1].time < when < int(receipt[1]) and child == int(receipt[3])
                 and server == replies[0].sequence,
                 "The owned request handoff did not match the acknowledged request and accepted child")
+        if request_cookie:
+            require(attempts[0][2] == cookie == child,
+                    "The accepted child did not inherit the original request cookie")
+            lineage = RequestLineage(listener, delivered[0].path[1], cookie, child)
     else:
         require(not handoffs, "Unexpected owned request handoff under exclusion")
     print(f"PASS kernel listener {listener}, {len(attempts)} SYN-ACK constructions, "
           f"{len(handoffs)} owned request handoffs", flush=True)
+    return lineage
 
 
-def verify_handshake(output, service, counts, logs, allowed, *, provenance=False):
+def verify_handshake(output, service, counts, logs, allowed, *, provenance=False, request_cookie=False):
+    require(not request_cookie or provenance, "Request cookies require TCP provenance")
     rows, separator, last = output.rpartition("\nct ")
     require(separator, "Missing the initial SYN conntrack record")
     forwarded, delivered, sends = read_segments(rows)
@@ -139,7 +157,9 @@ def verify_handshake(output, service, counts, logs, allowed, *, provenance=False
                     "No preceding listener SYN for the excluded response attempt")
         print(f"PASS {len(sends)} SYN-ACK attempts on listener {listener}, no third ACK or accept", flush=True)
     if provenance:
-        check_requests(requests, delivered, sends, forwarded, accepts, listener, allowed)
+        return check_requests(requests, delivered, sends, forwarded, accepts, listener, allowed,
+                              request_cookie=request_cookie)
+    return None
 
 
 def main():
