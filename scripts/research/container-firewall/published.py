@@ -14,10 +14,88 @@ EXTRA = PORT + 1
 INTERNAL = 28152
 PROXY6 = "fdff:26::1"
 SO_COOKIE = getattr(socket, "SO_COOKIE", 57)  # Linux UAPI on the fixture architecture.
+EDGE = "172.27.0.70"
+APP = "172.27.0.80"
+APP_PORT = 28153
+ALTERNATE = "198.51.100.2"
 
 
 def socket_cookie(sock):
     return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, SO_COOKIE, 8), sys.byteorder)
+
+
+def tcp_request(address, port, source=None):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        if source is not None:
+            conn.bind((source, 0))
+        cookie = socket_cookie(conn)
+        stage = "connect"
+        try:
+            conn.connect((address, port))
+            stage = "response"
+            conn.sendall(b"ok")
+            reply = conn.recv(2, socket.MSG_WAITALL)
+            return ("reply" if reply == b"ok" else "unexpected"), cookie
+        except TimeoutError:
+            return f"{stage} timeout", cookie
+
+
+def listen(address, port):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((address, port))
+    listener.listen()
+    return listener
+
+
+def serve_active_receiver():
+    with selectors.DefaultSelector() as events, listen(CLIENTS[0], EXTRA) as client, listen(ALTERNATE, EXTRA) as alternate:
+        for listener in (client, alternate):
+            events.register(listener, selectors.EVENT_READ)
+        print("ready", flush=True)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            for key, _ in events.select(1):
+                conn, _ = key.fileobj.accept()
+                with conn:
+                    conn.settimeout(2)
+                    if conn.recv(2, socket.MSG_WAITALL) == b"ok":
+                        conn.sendall(b"ok")
+
+
+def serve_role(role):
+    pending = []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGUSR1, lambda *_: pending.append(CLIENTS[0]))
+    signal.signal(signal.SIGUSR2, lambda *_: pending.append(ALTERNATE))
+    edge = role == "edge"
+    address, port = (EDGE, INTERNAL) if edge else (APP, APP_PORT)
+    with selectors.DefaultSelector() as events, listen(address, port) as listener:
+        events.register(listener, selectors.EVENT_READ)
+        parent = socket_cookie(listener)
+        print("listener", parent, time.monotonic_ns(), flush=True)
+        print("ready", flush=True)
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            if pending:
+                destination = pending.pop(0)
+                result, cookie = tcp_request(destination, EXTRA)
+                print("active", destination, cookie, result, flush=True)
+            for _ in events.select(0.1):
+                conn, peer = listener.accept()
+                with conn:
+                    print("accept", time.monotonic_ns(), parent, socket_cookie(conn),
+                          *conn.getsockname(), *peer, flush=True)
+                    conn.settimeout(2)
+                    if conn.recv(2, socket.MSG_WAITALL) != b"ok":
+                        continue
+                    if edge:
+                        result, cookie = tcp_request(APP, APP_PORT, EDGE)
+                        print("backend", cookie, result, flush=True)
+                        if result != "reply":
+                            continue
+                    conn.sendall(b"ok")
 
 
 def serve(mark_receive=False, mark_tcp=False):
@@ -105,5 +183,11 @@ def probe():
 if __name__ == "__main__":
     if sys.argv[1] in ("serve", "serve-shadow", "serve-tcp"):
         serve(mark_receive=sys.argv[1] == "serve-shadow", mark_tcp=sys.argv[1] == "serve-tcp")
+    elif sys.argv[1] in ("edge", "app"):
+        serve_role(sys.argv[1])
+    elif sys.argv[1] == "active-receiver":
+        serve_active_receiver()
+    elif sys.argv[1] == "edge-client":
+        print(json.dumps(tcp_request(HOSTS[0], PORT, CLIENTS[0])), flush=True)
     else:
         probe()

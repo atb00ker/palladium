@@ -24,6 +24,33 @@ fn redundant_host_guard() {
     run(true);
 }
 
+fn role(
+    engine: Engine,
+    owner_uid: u32,
+    redundant: bool,
+) -> (&'static str, Mode, &'static [&'static str]) {
+    match std::env::var("PD_GUARD_PUBLISHED_ROLE").as_deref() {
+        Ok(role) => {
+            assert!(!redundant && owner_uid == 0 && matches!(engine, Engine::Podman));
+            match role {
+                "edge-permit" => ("a", Mode::Limit, &["172.27.0.80", "10.211.0.2"][..]),
+                "edge-exclude" => ("b", Mode::Limit, &["172.27.0.80"][..]),
+                "app" => ("c", Mode::Limit, &["172.27.0.70", "198.51.100.2"][..]),
+                _ => panic!("unknown published fixture role"),
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {
+            let sites = &["10.211.0.0/24", "fdab::2"][..];
+            match field("SIDE").as_str() {
+                "0" => ("0", Mode::Limit, sites),
+                "1" => ("1", Mode::Except, sites),
+                _ => panic!("unknown side"),
+            }
+        }
+        Err(error) => panic!("invalid published fixture role: {error}"),
+    }
+}
+
 fn run(redundant: bool) {
     assert!(
         Command::new("/usr/bin/systemd-detect-virt")
@@ -33,25 +60,22 @@ fn run(redundant: bool) {
     );
     assert!(std::path::Path::new("/run/pd131").is_dir());
     let owner_uid: u32 = field("OWNER").parse().unwrap();
-    let side = field("SIDE");
+    let engine = match field("ENGINE").as_str() {
+        "docker" => Engine::Docker,
+        "podman" => Engine::Podman,
+        _ => panic!("unknown engine"),
+    };
+    let (target, mode, sites) = role(engine, owner_uid, redundant);
     let rule = Rule {
-        mode: match side.as_str() {
-            "0" => Mode::Limit,
-            "1" => Mode::Except,
-            _ => panic!("unknown side"),
-        },
-        sites: vec!["10.211.0.0/24".into(), "fdab::2".into()],
+        mode,
+        sites: sites.iter().map(|site| (*site).into()).collect(),
     };
     let binding = Binding {
-        engine: match field("ENGINE").as_str() {
-            "docker" => Engine::Docker,
-            "podman" => Engine::Podman,
-            _ => panic!("unknown engine"),
-        },
+        engine,
         owner_uid,
         target: Target {
             kind: WorkloadKind::Container,
-            id: side.repeat(64),
+            id: target.repeat(64),
         },
         container_id: field("CONTAINER"),
         nonce: u128::from_str_radix(&field("NONCE"), 16)
