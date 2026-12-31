@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use crate::inventory::config::{Config, Instance, Runtime, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
 use crate::inventory::runtime::{Snapshot, api, decode, snapshot_in, verify_engine};
-use crate::inventory::{CONFIG, Reconcile, Scope, digest};
+use crate::inventory::{CONFIG, ImageRepository, Reconcile, Scope, digest};
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -145,21 +145,17 @@ async fn inspect_stopped(instance: &Instance, container: &str, target: &str) -> 
     Ok(repository)
 }
 
-pub(in crate::inventory) async fn report(
-    instance: &str,
-    container: &str,
-    target: Option<&str>,
-) -> io::Result<()> {
+pub(in crate::inventory) async fn report(request: ImageRepository<'_>) -> io::Result<()> {
+    let ImageRepository {
+        scope,
+        instance,
+        container,
+        target,
+    } = request;
     if !identifier(instance) || !full_id(container) || target.is_some_and(|id| !full_id(id)) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let configured = || {
-        select(
-            Config::read(Path::new(CONFIG))?,
-            Scope::Configured,
-            instance,
-        )
-    };
+    let configured = || select(Config::read(Path::new(CONFIG))?, scope, instance);
     let approved = configured()?;
     let repository = timeout(SNAPSHOT_LIMIT, async {
         match target {

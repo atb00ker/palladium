@@ -35,8 +35,15 @@ pub(crate) fn admin(action: &str, uid: u32, id: &str) -> Result<(), Error> {
     match action {
         "install" => Ok(guard.install()?),
         "arm" => {
+            let broker = incarnation::active(uid)?;
+            let endpoint = assignment.plan.endpoint()?;
+            assignment.plan.verify_image_repository()?;
             let _reservation = guard.admit()?;
-            assignment.arm(incarnation::active(uid)?)
+            if incarnation::active(uid)? != broker || assignment.plan.endpoint()? != endpoint {
+                return Err(Error::Approval);
+            }
+            assignment.recheck()?;
+            assignment.arm(broker, endpoint)
         }
         "disarm" => assignment.disarm(),
         "retire" => {
@@ -155,6 +162,7 @@ fn create(
         .map_err(|error| error.resource("pre-create validation"))?;
     let guard = plan.guard()?;
     let permit = guard.admit()?;
+    plan.verify_confirmed_image_rule()?;
     peer.check()?;
     ticket.check(&assignment, broker)?;
     channel.send(&Reply::Create)?;
@@ -205,6 +213,7 @@ fn start(
         .ok_or(Error::Placement("missing created placement"))?
         .verify(&prepared)?;
     verify_guard(plan.engine, &plan.guard()?, &prepared)?;
+    plan.verify_confirmed_image_rule()?;
     peer.check()?;
     ticket.check(&assignment, broker)?;
     channel.send(&Reply::Go)

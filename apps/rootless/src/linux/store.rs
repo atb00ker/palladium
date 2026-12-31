@@ -9,6 +9,7 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::linux::image_policy::ImageAssignment;
 use crate::linux::incarnation::Generation;
 use crate::linux::peer::{self, Identity, identity, open};
 use crate::linux::{Engine, Error, ROOT, full_id, owner};
@@ -63,6 +64,8 @@ pub(crate) struct Plan {
     pub(crate) nonce: [u8; 16],
     pub(crate) generation: u64,
     pub(crate) rule: Rule,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_policy: Option<ImageAssignment>,
 }
 
 impl Plan {
@@ -278,7 +281,11 @@ impl Assignment {
         verify_assignment(&current, &self.lock, self.digest)
     }
 
-    pub(crate) fn arm(&self, broker: Generation) -> Result<(), Error> {
+    pub(crate) fn arm(
+        &self,
+        broker: Generation,
+        endpoint: Option<DockerEndpoint>,
+    ) -> Result<(), Error> {
         self.require_idle()?;
         self.save(
             "armed",
@@ -287,7 +294,7 @@ impl Assignment {
                 boot: boot()?,
                 broker,
                 deadline: seconds()?.checked_add(ARM_SECONDS).ok_or(Error::Approval)?,
-                endpoint: self.plan.endpoint()?,
+                endpoint,
                 prepared: None,
             },
         )

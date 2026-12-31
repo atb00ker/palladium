@@ -5,6 +5,7 @@
 #![cfg(target_os = "linux")]
 
 mod group;
+mod image_policy;
 mod kernel;
 mod policy;
 mod redundant;
@@ -16,6 +17,7 @@ use palladium_firewall::contract::v2::{Rule, Target, WorkloadKind};
 use sha2::{Digest, Sha256};
 
 use crate::group::Group;
+pub use crate::image_policy::verify_confirmed_image_rule;
 use crate::kernel::{Egress, Pins};
 use crate::policy::Policy;
 use crate::redundant::Redundant;
@@ -28,6 +30,8 @@ pub enum Error {
     InvalidIdentity,
     #[error("The address policy is inconsistent or too large.")]
     InvalidPolicy,
+    #[error("The assignment does not match a confirmed image policy.")]
+    UnconfirmedImagePolicy,
     #[error("This guard requires explicit IP addresses or CIDRs.")]
     UnsupportedSite,
     #[error("The local guard installation is missing or unsafe.")]

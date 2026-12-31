@@ -1,4 +1,5 @@
 mod broker;
+mod image_policy;
 mod incarnation;
 mod isolation;
 mod managed;

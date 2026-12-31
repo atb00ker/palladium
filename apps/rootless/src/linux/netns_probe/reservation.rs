@@ -326,6 +326,7 @@ pub(super) fn fixture_plan(owner_uid: u32, nonce: [u8; 16]) -> Plan {
         container_id: "b".repeat(64),
         nonce,
         generation: 1,
+        image_policy: None,
         rule: Rule {
             mode: RuleMode::Block,
             sites: Vec::new(),

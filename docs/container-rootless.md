@@ -74,6 +74,25 @@ runtime identities fail admission. The guard makes address and CIDR
 decisions. General workload peers, live guard changes, automated boot
 recovery and local API activation have separate acceptance checks.
 
+## Check a Confirmed Image Policy Before Arming
+
+In the experimental manual broker, an assignment can include an
+`image_policy` object with the configured `instance` and canonical
+`repository`, such as `docker.io/atb00ker/palladium`. Keep the assignment's
+`rule` identical to the confirmed address or CIDR rule in the local
+firewall. The host administrator and engine owner must both be trusted.
+
+Arming checks the exact stopped target through the selected owner's engine
+socket, then verifies the confirmed rule. The create and start checks
+recheck that rule before releasing their one-use permits. The engine's
+existing placement, peer and guard checks still apply. The broker refuses
+a disabled firewall, a pending change or a rule mismatch.
+
+This option uses the existing manual broker for a dedicated runtime. It
+does not make an inhibited enrollment startable or update a running
+guard. Recovery can discard a stale permit without granting a new start.
+Native acceptance is pending.
+
 ## Restart One Owner Broker
 
 For experimental same-boot recovery, use the trusted supervisor to inhibit

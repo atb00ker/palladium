@@ -403,6 +403,13 @@ async fn inspect(watch: bool) -> io::Result<()> {
     }
 }
 
+pub(crate) struct ImageRepository<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) instance: &'a str,
+    pub(crate) container: &'a str,
+    pub(crate) target: Option<&'a str>,
+}
+
 pub(crate) enum Mode<'a> {
     InhibitedDocker,
     #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
@@ -412,11 +419,7 @@ pub(crate) enum Mode<'a> {
     Once,
     Watch,
     Stream,
-    ImageRepository {
-        instance: &'a str,
-        container: &'a str,
-        target: Option<&'a str>,
-    },
+    ImageRepository(ImageRepository<'a>),
     #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
     PauseStream(u32),
     #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
@@ -447,13 +450,9 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         Mode::InhibitedDocker => runtime.block_on(runtime::inhibited_docker::verify()),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run(Inventory::default())),
-        Mode::ImageRepository {
-            instance,
-            container,
-            target,
-        } => runtime.block_on(runtime::image_repository::report(
-            instance, container, target,
-        )),
+        Mode::ImageRepository(request) => {
+            runtime.block_on(runtime::image_repository::report(request))
+        }
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         Mode::PauseStream(uid) => fixture_pause::Pause::installed(uid).and_then(|pause| {
             runtime.block_on(stream::run(Inventory {
