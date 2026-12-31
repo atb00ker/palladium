@@ -1960,6 +1960,38 @@ test("aborts a hidden draft and drops a delayed trial response after disconnect 
   }
 });
 
+test("prioritizes manual status refresh over a background poll", async () => {
+  const automatic = Promise.withResolvers();
+  const manual = Promise.withResolvers();
+  const responses = [rulesStatus, automatic.promise, manual.promise];
+  const ui = web({ status: () => responses.shift() ?? rulesStatus });
+  const statuses = () => ui.requests.filter(({ path }) => path === "firewall/status");
+  await setImmediate();
+  assert.equal(ui.element("status").textContent, "Firewall On");
+
+  ui.tick();
+  await setImmediate();
+  assert.equal(statuses().length, 2);
+  ui.element("refresh").emit("click");
+  await setImmediate();
+  assert.equal(statuses().length, 3);
+  assert.equal(statuses()[1].options.signal.aborted, true);
+  assert.equal(statuses()[2].options.headers["X-Palladium-Refresh"], "1");
+
+  ui.element("refresh").emit("click");
+  ui.tick();
+  await setImmediate();
+  assert.equal(statuses().length, 3);
+  assert.equal(statuses()[2].options.signal.aborted, false);
+
+  manual.resolve({ ...rulesStatus, on: false });
+  await setImmediate();
+  assert.equal(ui.element("status").textContent, "Firewall Off");
+  automatic.resolve(rulesStatus);
+  await setImmediate();
+  assert.equal(ui.element("status").textContent, "Firewall Off");
+});
+
 test("shows only authorized application rules and uses the evaluated mode", async () => {
   const setup = (capabilities) =>
     web({ capabilities, status: () => rulesStatus, api: () => rulesPage("/usr/bin/browser") });

@@ -1268,7 +1268,7 @@ function updateRuleButtons() {
 }
 
 function reconcileRules(message) {
-  refreshing?.abort();
+  refreshing?.controller.abort();
   refreshing = null;
   updateContainerStatus(null);
   clearRules("Checking application rules…");
@@ -1867,7 +1867,7 @@ window.addEventListener("offline", () => {
   if (session) view(null, sessionEnded);
 });
 function suspendReads() {
-  refreshing?.abort();
+  refreshing?.controller.abort();
   refreshing = null;
   resetReadAccess();
 }
@@ -1902,13 +1902,15 @@ function sameSession(current, confirmed) {
 }
 
 async function refresh(manual = false) {
-  if (!session || refreshing || document.hidden) return;
+  if (!session || document.hidden || (refreshing && (!manual || refreshing.manual))) return;
+  refreshing?.controller.abort();
   const current = session;
   const controller = new AbortController();
-  refreshing = controller;
+  const pending = { controller, manual };
+  refreshing = pending;
   try {
     const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
-    if (refreshing !== controller) return;
+    if (refreshing !== pending) return;
     if (!sameSession(current, confirmed)) {
       view(null, sessionEnded);
       return;
@@ -1920,7 +1922,7 @@ async function refresh(manual = false) {
       manual,
       controller.signal
     );
-    if (refreshing !== controller || document.hidden) return;
+    if (refreshing !== pending || document.hidden) return;
     const statusText = status.enforcing ? "Firewall On" : "Enforcement Unavailable";
     byId("status").textContent = status.on ? statusText : "Firewall Off";
     byId("message").textContent = "";
@@ -1930,10 +1932,10 @@ async function refresh(manual = false) {
     void refreshContainers();
     refreshRules(current, status, manual);
   } catch (error) {
-    if (refreshing !== controller) return;
+    if (refreshing !== pending) return;
     showStatusError(error);
   } finally {
-    if (refreshing === controller) refreshing = null;
+    if (refreshing === pending) refreshing = null;
   }
 }
 
