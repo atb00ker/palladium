@@ -182,3 +182,29 @@ object identity across reuse. These observations grant no permission.
 
 Discard the guest after either result. A timeout or a missing observation
 leaves this configuration unverified.
+
+## Measure published edge and separate app traffic
+
+Use the no-NIC request-correlation guest above with the provenance observer
+pair and the [guard test driver](../../../../docs/container-guard.md#reproduce-the-isolated-test)
+built from the same revision as this fixture. Keep the existing `pd131` receiver
+namespace and Podman bridge. Run the measurement with no other containers.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/edge_app.py --disposable-offline-guest
+```
+
+The synthetic edge publishes a single IPv4 TCP port and opens a separate
+connection to a guarded app on the same bridge. Before any published request,
+each original workload attempts ordinary TCP connections to both controlled
+receiver addresses in separate sampling intervals. A timeout counts as a
+denial only when the original workload's existing IPv4 TCP guard drop counter
+rises and the independent receiver sees zero SYNs. The trial verifies each
+workload's original init and distinct effective guard. A permitted publication
+must show the exact DNAT handshake and passive socket lineage as well as an
+independently observed app connection. Excluding the client from the edge
+policy must block both the
+published SYN-ACK and the edge's new outgoing connection to that client.
+The fixture uses the existing address guard and passive observation links. The
+launch interlock continues to refuse publication.

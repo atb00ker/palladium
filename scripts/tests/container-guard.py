@@ -46,9 +46,13 @@ def driver(fields, step):
 
 
 @contextmanager
-def admission(fields):
+def admission(fields, *, terse=False):
+    command = driver(fields, "admit")
+    if terse:
+        # Single-threaded libtest otherwise prefixes the readiness line.
+        command.extend(("--format", "terse"))
     with subprocess.Popen(
-        driver(fields, "admit"),
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
