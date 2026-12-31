@@ -172,6 +172,7 @@ impl Assignment {
         let before = started(&prior["State"])?;
         let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
         let admission = guard.admit()?;
+        self.plan.verify_image_repository()?;
         self.recheck()?;
         self.require_idle()?;
         let record = Record::new(&self.plan, self.digest(), &seal)?;

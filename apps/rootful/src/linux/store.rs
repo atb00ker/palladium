@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::linux::restore::lease::Lease;
-use crate::linux::{Engine, Error, Plan, full_id};
+use crate::linux::{Error, Plan, full_id};
 
 pub(super) const ROOT: &str = "/run/palladium-rootful";
 pub(super) const MAX_ASSIGNMENT: u64 = 64 * 1024;
@@ -163,9 +163,6 @@ pub(super) fn parse_assignment(id: &str, bytes: &[u8]) -> Result<(Plan, [u8; 32]
     let plan: Plan = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
     if plan.container_id != id || !full_id(&plan.image_id) {
         return Err(Error::Approval);
-    }
-    if plan.image_repository.is_some() && plan.engine != Engine::Podman {
-        return Err(Error::ImagePolicy);
     }
     Ok((plan, Sha256::digest(bytes).into()))
 }
