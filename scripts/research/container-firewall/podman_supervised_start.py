@@ -3,11 +3,13 @@
 import argparse
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
 import select
+import signal
 import socket
 import stat
 import struct
@@ -42,6 +44,14 @@ EGRESS_GATEWAY = "198.18.138.1"
 EGRESS_SUBJECT = "198.18.138.2"
 EGRESS_PEER = "198.18.138.3"
 EGRESS_PORT = 28138
+STOP_START = "podman-managed-start-with-stop"
+STOP_POST = "podman-managed-stop-post"
+STOP_MESSAGE = "The original Podman init exit was observed after owner loss."
+STOP_UNIT_PROPERTIES = {
+    "Type": "exec", "ExitType": "main", "RemainAfterExit": "no", "Restart": "no",
+    "Delegate": "no", "KillMode": "control-group", "KillSignal": "15", "FinalKillSignal": "9",
+    "SendSIGKILL": "yes", "SendSIGHUP": "no", "TimeoutStopUSec": "30s",
+}
 
 
 def podman(*args, **kwargs):
@@ -287,7 +297,7 @@ def verify_released_locks(subject, deadline):
                     time.sleep(min(0.05, remaining(deadline)))
 
 
-def verify_records(subject, boot, owner, attempt, result, program):
+def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_owner_death=False):
     private(attempt)
     private(result)
     record = json.loads(attempt.read_bytes())
@@ -302,7 +312,13 @@ def verify_records(subject, boot, owner, attempt, result, program):
                                 + program.to_bytes(8, "big")).digest()
     check(type(completion["program"]) is list and bytes(completion["program"]) == comparison,
           "Unexpected recorded guard comparison")
-    check(record["version"] == 2 and record["boot"] == boot and record["id"] == subject
+    version = 3 if stop_on_owner_death else 2
+    if stop_on_owner_death:
+        namespace = receipt.get("pid_namespace")
+        check(record.get("mode") == "stop_on_owner_death" and isinstance(namespace, list)
+              and len(namespace) == 2 and all(type(value) is int and value > 0 for value in namespace),
+              "Expected the v3 owner-loss evidence")
+    check(record["version"] == version and record["boot"] == boot and record["id"] == subject
           and record["instance"] == INSTANCE and record["controller"]["owner"]["pid"] == owner
           and all(len(bytes(value)) == 32 and any(value) for value in (
               record["approval"]["persistent"], record["approval"]["live"], record["checksum"]))
@@ -981,6 +997,151 @@ def natural_exit(pid, subject, target, public, deadline, completion, program, *,
     remaining(deadline)
 
 
+def stop_unit_state(unit, deadline):
+    fields = (*STOP_UNIT_PROPERTIES, "MainPID", "ExecMainPID", "ExecMainCode", "ExecMainStatus", "ControlPID",
+              "Result", "ActiveState", "SubState", "InvocationID", "NRestarts")
+    props = dict(line.split("=", 1) for line in run(
+        "systemctl", "show", "--all", unit, f"--property={','.join(fields)}", timeout=min(10, remaining(deadline)),
+    ).splitlines())
+    check(all(props.get(key) == value for key, value in STOP_UNIT_PROPERTIES.items()) and props["NRestarts"] == "0",
+          "Owner-loss unit profile changed")
+    return props
+
+
+def stop_command(unit, field, arguments, deadline):
+    bus = "org.freedesktop.systemd1"
+    # The fixture unit contains only the fixed prefix, a full lowercase hex ID and .service.
+    path = "/org/freedesktop/systemd1/unit/" + unit.replace("-", "_2d").replace(".", "_2e")
+    result = json.loads(run("busctl", "--system", "--json=short", "get-property", bus, path, f"{bus}.Service", field,
+                            timeout=min(10, remaining(deadline))))
+    check(result.get("type") == "a(sasasttttuii)" and isinstance(result.get("data"), list)
+          and len(result["data"]) == 1, "Expected one typed owner-loss unit command")
+    command, = result["data"]
+    check(len(command) == 10 and command[:3] == [ADAPTER, list(arguments), []], "Owner-loss unit command changed")
+    return command[3:]
+
+
+def await_stop_post(unit, owner, invocation, arguments, deadline):
+    while True:
+        state = stop_unit_state(unit, deadline)
+        _, started, _, finished, handler, code, status = stop_command(unit, "ExecStopPostEx", arguments, deadline)
+        if finished or code:
+            check(handler > 1 and handler != owner and 0 < started <= finished and (code, status) == (1, 0),
+                  "Expected successful completion of the exact post-stop handler")
+            if state["SubState"] == "failed":
+                check(state["ActiveState"] == "failed" and state["Result"] == "signal"
+                      and state["MainPID"] == state["ControlPID"] == "0" and state["ExecMainPID"] == str(owner)
+                      and state["ExecMainCode"] == "2" and state["ExecMainStatus"] == "9",
+                      "The original main process must be the one that failed by signal")
+                output = run("journalctl", "--quiet", "--no-pager", "--output=cat", f"_SYSTEMD_UNIT={unit}",
+                             f"_SYSTEMD_INVOCATION_ID={invocation}", f"_PID={handler}",
+                             timeout=min(10, remaining(deadline)))
+                if output:
+                    check(output == STOP_MESSAGE, "Post-stop did not report the exact init exit")
+                    return
+        time.sleep(min(0.1, remaining(deadline)))
+
+
+def peer_stamp(sibling, network, deadline):
+    record, = json.loads(podman("inspect", "--type=container", sibling, timeout=min(10, remaining(deadline))))
+    state = record["State"]
+    networks = record["NetworkSettings"]["Networks"]
+    pid = state["Pid"]
+    check(record["Id"] == sibling and state["Running"] is True and pid > 1
+          and set(networks) == {network}, "Expected the original ordinary bridge peer")
+    address = ipaddress.IPv4Address(networks[network]["IPAddress"])
+    check(address.is_private and not address.is_loopback and not address.is_unspecified,
+          "Expected the isolated bridge peer address")
+    proc = Path(f"/proc/{pid}")
+    return pid, state["StartedAt"], identity(proc), identity(proc / "ns/net"), (proc / "cgroup").read_text(), str(address)
+
+
+def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
+    assignment = staged_assignment(subject)
+    network = assignment["network"]
+    check(assignment["rule"] == {"mode": "block", "sites": []}, "Expected the restrictive sleeper assignment")
+    # Use only an ordinary receiver on the fixture bridge, without a host listener or counters.
+    sibling = podman("run", "-d", "--pull=never", f"--network={network}", "--cap-drop=ALL",
+                     "--security-opt=no-new-privileges", "--restart=no", IMAGE, "python", "-c",
+                     bridge_program(["0.0.0.0"], f"serve({EGRESS_PORT})"), timeout=10)
+    check(re.fullmatch("[0-9a-f]{64}", sibling) and sibling != subject, "Expected a distinct full sibling ID")
+    peer_deadline = time.monotonic() + 10
+    peer = peer_stamp(sibling, network, peer_deadline)
+
+    def reply():
+        return request(peer[-1], socket.SOCK_STREAM, EGRESS_PORT, client_hello()) == "reply"
+
+    while not reply():
+        time.sleep(min(0.05, remaining(peer_deadline)))
+    start = (ADAPTER, STOP_START, boot, subject)
+    post = (ADAPTER, STOP_POST, boot, subject)
+    # The subject's existing 140-second sleep cannot finish naturally in this trial window.
+    deadline = time.monotonic() + 100
+    run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=ExitType=main",
+        "--property=RemainAfterExit=no", "--property=Restart=no", "--property=Delegate=no",
+        "--property=KillMode=control-group", "--property=KillSignal=SIGTERM", "--property=FinalKillSignal=SIGKILL",
+        "--property=SendSIGKILL=yes", "--property=SendSIGHUP=no", "--property=TimeoutStopSec=30s",
+        f"--property=ExecStopPost={' '.join(post)}", *start, timeout=min(10, remaining(deadline)))
+    owner = wait_result(unit, result, deadline=deadline, live=True)
+    completion = verify_records(subject, boot, owner, attempt, result, program, stop_on_owner_death=True)
+    receipt = completion["receipt"]
+    init = receipt["process"][0]
+    peer_pid, _, _, peer_net, peer_cgroup, _ = peer
+    owner_proc = Path(f"/proc/{owner}")
+    controller = json.loads(attempt.read_bytes())["controller"]
+    invocation = controller["invocation"]
+    check(owner > 1 and len({owner, init, peer_pid}) == 3 and re.fullmatch("[0-9a-f]{32}", invocation)
+          and invocation != "0" * 32 and controller["owner"] == {"pid": owner, "directory": identity(owner_proc)}
+          and (owner_proc / "exe").samefile(ADAPTER), "Expected the exact trusted owner")
+    check(peer_net != receipt["network"] and peer_cgroup.startswith("0::/") and unit not in peer_cgroup
+          and parent not in peer_cgroup, "The sibling must be outside both controlled cgroups")
+    guard_parent = identity(CGROUP / parent)
+    evidence = launch_evidence(nonce)
+
+    def execute(*args):
+        return run(*args, timeout=min(10, remaining(deadline)))
+
+    with ExitStack() as held:
+        processes = []
+        poll = select.poll()
+        for pid in (owner, init, peer_pid):
+            handle = os.pidfd_open(pid)
+            held.callback(os.close, handle)
+            processes.append(handle)
+            poll.register(handle, select.POLLIN)
+        owner_fd, init_fd, peer_fd = processes
+        descriptor, endpoint = held.enter_context(pin_endpoint())
+        state = stop_unit_state(unit, deadline)
+        check(state["MainPID"] == state["ExecMainPID"] == str(owner) and state["ControlPID"] == "0"
+              and state["SubState"] == "running" and state["ActiveState"] == "active"
+              and state["InvocationID"] == invocation, "Expected the original live owner invocation")
+        check(stop_command(unit, "ExecStartEx", start, deadline)[4] == owner,
+              "Recorded service start did not name the live owner")
+        check(stop_command(unit, "ExecStopPostEx", post, deadline) == [0] * 7,
+              "The post-stop handler already ran")
+        verify_released_locks(subject, min(deadline, time.monotonic() + 10))
+        verify_monitor(unit, receipt, owner=owner)
+        verify_child(subject, parent, receipt, program, deadline=deadline, started_at=completion["started_at"])
+        check(identity(Path(f"/proc/{init}/ns/pid")) == receipt["pid_namespace"]
+              and receipt["pid_namespace"] != identity(Path("/proc/self/ns/pid"))
+              and verify_remote(descriptor, endpoint, subject, init, deadline)["StartedAt"] == completion["started_at"]
+              and pinned(parent, nonce, execute=execute) == program and not poll.poll(0),
+              "Original guarded init or owner changed before the loss")
+        check(remaining(deadline) > 30, "Insufficient time to observe the bounded stop-post")
+        signal.pidfd_send_signal(owner_fd, signal.SIGKILL)
+        await_stop_post(unit, owner, invocation, post, deadline)
+        exits = dict(poll.poll(0))
+        check(exits.get(owner_fd, 0) & select.POLLIN and exits.get(init_fd, 0) & select.POLLIN and peer_fd not in exits,
+              "Expected exits of only the original owner and private init")
+        check(peer_stamp(sibling, network, deadline) == peer and reply() and peer_fd not in dict(poll.poll(0)),
+              "Sibling process or bridge reply changed after owner loss")
+        check(identity(SOCKET) == endpoint and identity(CGROUP / parent) == guard_parent
+              and pinned(parent, nonce, execute=execute) == program and launch_evidence(nonce) == evidence,
+              "Owner loss changed the guard, original records or runtime endpoint")
+    remaining(deadline)
+    print("PASS verified Podman post-stop targeted the original private init and preserved the guard and sibling")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--disposable-guest", action="store_true", required=True)
@@ -991,6 +1152,7 @@ def main():
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     restart.add_argument("--natural-exit", action="store_true", help="observe natural exit of the supervised init")
     restart.add_argument("--managed-lifetime", action="store_true", help="observe the service lifetime of the managed init")
+    restart.add_argument("--managed-owner-loss", action="store_true", help="observe exact post-stop after managed owner loss")
     restart.add_argument("--bridge-egress", action="store_true", help="test the supervised init's first TCP attempts")
     parser.add_argument("--check-activity", action="store_true", help="compare scoped Activity across natural exit")
     args = parser.parse_args()
@@ -1007,6 +1169,9 @@ def main():
     if args.check_activity and not args.natural_exit:
         parser.error("--check-activity requires --natural-exit")
     require_guest()
+    if args.managed_owner_loss:
+        version = run("systemctl", "--version", timeout=UNIT_TIMEOUT).split("\n", 1)[0].split()
+        check(version[:2] == ["systemd", "257"], "Owner-loss fixture requires systemd 257")
     with ExitStack() as resources:
         run_fixture(args, resources)
 
@@ -1031,7 +1196,7 @@ def run_fixture(args, resources):
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)
     program = pinned(parent, nonce)
-    if not (args.natural_exit or args.managed_lifetime):
+    if not (args.natural_exit or args.managed_lifetime or args.managed_owner_loss):
         run(ADAPTER, "podman-observe-init", subject, refused=True)
         run(ADAPTER, "arm", subject, refused=True)
         run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
@@ -1040,6 +1205,9 @@ def run_fixture(args, resources):
           and "populated 0" in (CGROUP / parent / "cgroup.events").read_text().splitlines(),
           "Direct request changed the stopped fixture")
     unit = f"palladium-podman-{subject}.service"
+    if args.managed_owner_loss:
+        owner_loss(subject, boot, nonce, parent, program, unit, attempt, result)
+        return
     if receiver_counts is not None:
         receiver_before = receiver_counts()
         guard_before = tcp_guard_counts(nonce)
