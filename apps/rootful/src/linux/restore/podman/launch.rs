@@ -221,18 +221,17 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
         let client = dispatch(staged, &journal, &attempt, &file, program)?;
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
-        let start = status::running_start(&source.plan, &receipt, &socket)?;
+        let completion = status::Completion::capture(&source.plan, receipt, &socket, program)?;
         let active = || {
             attempt.verify(&current)?;
             attempt.controller.active_monitor(id, receipt.monitor)
         };
-        store.directory.publish(&result, &encode(&receipt)?, || {
+        store.directory.publish(&result, &encode(&completion)?, || {
             status::verify_live(
                 &source.plan,
-                &receipt,
+                &completion,
                 &source.guard,
-                Some(program),
-                || status::verify_running(&source.plan, &receipt, &socket, &start),
+                &socket,
                 active,
                 || {
                     if journal.outcome(client)? != receipt {

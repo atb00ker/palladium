@@ -1,9 +1,9 @@
 //! Live init checks shared with the supervisor. The status command reads
 //! completed records only and never acquires the launch lease.
-use std::cell::OnceCell;
 use std::io::{self, Write};
 
 use palladium_firewall_guard::{Guard, ProgramIdentity};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
@@ -18,6 +18,7 @@ const RECORDS: Error = Error::Observation("records_unverified");
 const INIT: Error = Error::Observation("init_unverified");
 const GUARD: Error = Error::Observation("guard_unverified");
 const FRESHNESS_SECONDS: u64 = 15;
+const RESULT_VERSION: u8 = 1;
 
 fn matches_image_network(plan: &Plan, record: &Value) -> bool {
     record["Image"]
@@ -28,31 +29,49 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
             .is_some_and(|networks| networks.len() == 1 && networks.contains_key(&plan.network))
 }
 
-pub(super) fn running_start(
-    plan: &Plan,
-    receipt: &Receipt,
-    socket: &Endpoint,
-) -> Result<OnceCell<String>, Error> {
-    let (local, remote) = running_records(plan, receipt, socket)?;
-    let start = OnceCell::new();
-    observe_start(&start, &local, &remote)?;
-    Ok(start)
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Completion {
+    version: u8,
+    receipt: Receipt,
+    started_at: String,
+    program: [u8; 32],
 }
 
-pub(super) fn verify_running(
-    plan: &Plan,
-    receipt: &Receipt,
-    socket: &Endpoint,
-    start: &OnceCell<String>,
-) -> Result<Value, Error> {
-    checked_binding(
-        start,
-        running_records(plan, receipt, socket)?,
-        |started_at| {
-            plan.verify_podman_running(receipt.process[0], started_at, socket.identity())?;
-            socket.recheck()
-        },
-    )
+impl Completion {
+    pub(super) fn capture(
+        plan: &Plan,
+        receipt: Receipt,
+        socket: &Endpoint,
+        program: ProgramIdentity,
+    ) -> Result<Self, Error> {
+        let (local, remote) = running_records(plan, &receipt, socket)?;
+        Ok(Self {
+            version: RESULT_VERSION,
+            receipt,
+            started_at: agreed_start(&local, &remote)?.to_owned(),
+            program: receipt.client.program_comparison(program),
+        })
+    }
+
+    fn from_record(bytes: &[u8]) -> Result<Self, Error> {
+        let result: Self = decode(bytes).map_err(|_| RECORDS)?;
+        if result.version != RESULT_VERSION || !valid_start(&result.started_at) {
+            return Err(RECORDS);
+        }
+        Ok(result)
+    }
+
+    fn verify_running(&self, plan: &Plan, socket: &Endpoint) -> Result<Value, Error> {
+        checked_binding(
+            &self.started_at,
+            running_records(plan, &self.receipt, socket)?,
+            |started_at| {
+                plan.verify_podman_running(self.receipt.process[0], started_at, socket.identity())?;
+                socket.recheck()
+            },
+        )
+    }
 }
 
 fn running_records(
@@ -72,28 +91,28 @@ fn running_records(
     Ok((local, remote))
 }
 
-fn observe_start<'a>(
-    original: &OnceCell<String>,
-    local: &Value,
-    remote: &'a Value,
-) -> Result<&'a str, Error> {
+fn valid_start(started_at: &str) -> bool {
+    (1..=64).contains(&started_at.len()) && !started_at.starts_with("0001-")
+}
+
+fn agreed_start<'a>(local: &Value, remote: &'a Value) -> Result<&'a str, Error> {
     let started_at = remote["State"]["StartedAt"].as_str().ok_or(INIT)?;
-    if local["State"]["StartedAt"] != started_at
-        || !(1..=64).contains(&started_at.len())
-        || started_at.starts_with("0001-")
-        || original.get_or_init(|| started_at.to_owned()) != started_at
-    {
+    if local["State"]["StartedAt"] != started_at || !valid_start(started_at) {
         return Err(INIT);
     }
     Ok(started_at)
 }
 
 fn checked_binding(
-    start: &OnceCell<String>,
+    original: &str,
     (local, remote): (Value, Value),
     verify: impl FnOnce(&str) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    verify(observe_start(start, &local, &remote)?)?;
+    let started_at = agreed_start(&local, &remote)?;
+    if started_at != original {
+        return Err(INIT);
+    }
+    verify(started_at)?;
     Ok(remote)
 }
 
@@ -122,7 +141,8 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     let result = format!("{id}.podman-result");
     let outcome = store.completed(&result)?;
     let raw = store::read(&outcome, 4096)?;
-    let receipt: Receipt = decode(&raw)?;
+    let completion = Completion::from_record(&raw)?;
+    let receipt = completion.receipt;
     let records = || {
         let controller = receipt
             .client
@@ -136,13 +156,11 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     };
     let controller = records()?;
     let socket = plan.engine.endpoint().map_err(|_| INIT)?;
-    let start = OnceCell::new();
     verify_live(
         plan,
-        &receipt,
+        &completion,
         &plan.guard()?,
-        None,
-        || verify_running(plan, &receipt, &socket, &start),
+        &socket,
         || controller.completed(id, receipt.monitor),
         || {
             records()?;
@@ -154,16 +172,15 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
 fn stable<T: Eq>(
     check: impl Fn() -> Result<Value, Error>,
     guard: impl Fn() -> Result<T, Error>,
-    expected: Option<T>,
+    expected: T,
     records: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Value, Error> {
     check().map_err(|_| INIT)?;
-    let observed = guard().map_err(|_| GUARD)?;
-    if expected.is_some_and(|expected| expected != observed) {
+    if guard().map_err(|_| GUARD)? != expected {
         return Err(GUARD);
     }
     let last = check().map_err(|_| INIT)?;
-    if guard().map_err(|_| GUARD)? != observed {
+    if guard().map_err(|_| GUARD)? != expected {
         return Err(GUARD);
     }
     records()?;
@@ -172,13 +189,13 @@ fn stable<T: Eq>(
 
 pub(super) fn verify_live(
     plan: &Plan,
-    receipt: &Receipt,
+    completion: &Completion,
     guard: &Guard,
-    program: Option<ProgramIdentity>,
-    inspect: impl Fn() -> Result<Value, Error>,
+    socket: &Endpoint,
     controller: impl Fn() -> Result<(), Error>,
     records: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let receipt = &completion.receipt;
     let pid = u32::try_from(receipt.process[0])
         .ok()
         .filter(|pid| *pid > 1)
@@ -187,15 +204,18 @@ pub(super) fn verify_live(
     let monitor = pidfd::pin(receipt.monitor.pid).map_err(|_| INIT)?;
     let last = stable(
         || {
-            let record = inspect()?;
+            let record = completion.verify_running(plan, socket)?;
             controller()?;
             check_process(plan, receipt, pid)?;
             pidfd::alive(&init)?;
             pidfd::alive(&monitor)?;
             Ok(record)
         },
-        || Ok(guard.verify_podman_init(receipt.process[2])?),
-        program,
+        || {
+            let program = guard.verify_podman_init(receipt.process[2])?;
+            Ok(receipt.client.program_comparison(program))
+        },
+        completion.program,
         records,
     )?;
     receipt.running(plan, &last).map_err(|_| INIT)?;
@@ -242,6 +262,47 @@ mod tests {
 
     use super::*;
     use crate::linux::fixture;
+    use crate::linux::restore::podman::launch::proof::encode;
+
+    fn completed() -> Completion {
+        let receipt = serde_json::from_value(json!({
+            "client": {"digest": vec![1; 32], "marker": [1, 2], "child": {"pid": 40, "directory": [1, 3]}},
+            "config": vec![2; 32], "process": [41, 2, 3], "network": [2, 4],
+            "monitor": {"pid": 42, "directory": [3, 4]},
+        })).unwrap();
+        Completion {
+            version: RESULT_VERSION,
+            receipt,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            program: [91; 32],
+        }
+    }
+
+    #[test]
+    fn completion_requires_the_canonical_versioned_evidence() {
+        let mut original = completed();
+        let bytes = encode(&original).unwrap();
+        let decoded = Completion::from_record(&bytes).unwrap();
+        assert_eq!(decoded.receipt, original.receipt);
+        assert_eq!(decoded.started_at, original.started_at);
+        assert_eq!(decoded.program, original.program);
+        assert_eq!(encode(&decoded).unwrap(), bytes);
+
+        let mut noncanonical = bytes.clone();
+        noncanonical.push(b'\n');
+        let legacy = encode(&original.receipt).unwrap();
+        original.version += 1;
+        let unsupported = encode(&original).unwrap();
+        original.version = RESULT_VERSION;
+        original.started_at = "0001-01-01T00:00:00Z".into();
+        let invalid_start = encode(&original).unwrap();
+        for input in [legacy, unsupported, noncanonical, invalid_start] {
+            assert!(matches!(
+                Completion::from_record(&input),
+                Err(Error::Observation("records_unverified"))
+            ));
+        }
+    }
 
     #[test]
     fn freshness_covers_the_entire_read_and_expires_at_the_deadline() {
@@ -340,14 +401,14 @@ mod tests {
                 }
                 Ok(())
             };
-            let start = OnceCell::from(started_at.to_owned());
             let name = "test.podman-result";
-            let result = directory.publish(name, b"receipt", || {
+            let evidence = encode(&completed()).unwrap();
+            let result = directory.publish(name, &evidence, || {
                 stable(
                     || {
                         step("inspect")?;
                         let record = checked_binding(
-                            &start,
+                            started_at,
                             (sample.clone(), sample.clone()),
                             |observed| {
                                 assert_eq!(observed, started_at);
@@ -358,7 +419,7 @@ mod tests {
                         Ok(record)
                     },
                     || step("guard").map(|_| 91),
-                    Some(91),
+                    91,
                     || step("records"),
                 )?;
                 let deadline = 9;
@@ -393,15 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn admitted_program_must_match_both_guard_samples_before_records() {
+    fn recorded_program_must_match_both_guard_samples_before_records() {
         use std::cell::{Cell, RefCell};
 
+        let evidence = Completion::from_record(&encode(&completed()).unwrap()).unwrap();
+        let original = evidence.program;
+        let different = [92; 32];
         let allowed = ["init", "guard", "init", "guard", "records"];
-        for (expected, programs, accepted, steps) in [
-            (Some(91), [91, 91], true, &allowed[..]),
-            (Some(91), [92, 92], false, &allowed[..2]),
-            (Some(91), [91, 92], false, &allowed[..4]),
-            (None, [92, 92], true, &allowed[..]),
+        for (programs, accepted, steps) in [
+            ([original, original], true, &allowed[..]),
+            ([different, different], false, &allowed[..2]),
+            ([original, different], false, &allowed[..4]),
         ] {
             let calls = RefCell::new(Vec::new());
             let sample = Cell::new(0);
@@ -416,7 +479,7 @@ mod tests {
                     sample.set(index + 1);
                     Ok(programs[index])
                 },
-                expected,
+                evidence.program,
                 || {
                     calls.borrow_mut().push("records");
                     Ok(())
@@ -432,21 +495,6 @@ mod tests {
             }
             assert_eq!(calls.borrow().as_slice(), steps);
         }
-    }
-
-    #[test]
-    fn changed_program_id_fails_even_when_both_guard_checks_succeed() {
-        let program = std::cell::Cell::new(91);
-        let result = stable(
-            || Ok(Value::Null),
-            || Ok(program.replace(92)),
-            None,
-            || panic!("a changed program cannot reach the final record checks"),
-        );
-        assert!(matches!(
-            result,
-            Err(Error::Observation("guard_unverified"))
-        ));
     }
 
     #[test]
@@ -467,26 +515,35 @@ mod tests {
     }
 
     #[test]
-    fn start_stamp_must_match_local_remote_and_both_samples() {
+    fn both_current_views_must_match_the_recorded_start_time() {
         let read = |stamp| json!({"State":{"StartedAt":stamp}});
         let zero = read("0001-01-01T00:00:00Z");
         let first = read("2026-01-01T00:00:00Z");
         let later = read("2026-01-01T00:00:01Z");
-        let seen = OnceCell::new();
-        assert!(observe_start(&seen, &zero, &zero).is_err());
-        assert!(observe_start(&seen, &Value::Null, &first).is_err());
-        assert!(observe_start(&seen, &first, &later).is_err());
-        assert!(seen.get().is_none());
-        assert_eq!(
-            observe_start(&seen, &first, &first).unwrap(),
-            "2026-01-01T00:00:00Z"
-        );
-        assert!(
-            checked_binding(&seen, (later.clone(), later), |_| {
+        assert!(agreed_start(&zero, &zero).is_err());
+        assert!(agreed_start(&Value::Null, &first).is_err());
+        assert!(agreed_start(&first, &later).is_err());
+        let original = agreed_start(&first, &first).unwrap();
+        let mut evidence = completed();
+        evidence.started_at = original.to_owned();
+        let recorded = Completion::from_record(&encode(&evidence).unwrap()).unwrap();
+        let verify = || {
+            checked_binding(
+                &recorded.started_at,
+                (first.clone(), first.clone()),
+                |observed| {
+                    assert_eq!(observed, original);
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(verify().unwrap(), first);
+        assert!(matches!(
+            checked_binding(&recorded.started_at, (later.clone(), later), |_| {
                 panic!("a changed start stamp must not reach the inventory verifier")
-            })
-            .is_err()
-        );
-        assert!(observe_start(&seen, &first, &first).is_ok());
+            }),
+            Err(Error::Observation("init_unverified"))
+        ));
+        assert_eq!(verify().unwrap(), first);
     }
 }
