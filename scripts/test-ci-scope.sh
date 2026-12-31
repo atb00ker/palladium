@@ -37,6 +37,12 @@ git mv apps/ctl/main.rs packages/domain/lib.rs
 commit
 expect push HEAD "$full"
 expect push "$(git rev-parse HEAD^)" 'true false false false'
+for app in rootful rootless inventory; do
+  mkdir -p "apps/$app/src/linux"
+  touch "apps/$app/src/linux/fixture.rs" "apps/$app/Cargo.toml"
+  commit
+  expect pull_request "$(git rev-parse HEAD^)" 'true false false false'
+done
 touch apps/web/index.tsx
 commit
 expect push "$(git rev-parse HEAD^)" 'false true false false'
