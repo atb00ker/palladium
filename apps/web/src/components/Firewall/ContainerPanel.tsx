@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import Button from "@web/components/Button/Button";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 type ContainerRow = {
   id: string;
@@ -30,15 +31,32 @@ const MAX_AGE_MS = 2 * REFRESH_MS;
 
 // A stalled IPC call can outlive a view. Keep only one request in flight across mounts.
 let isReading = false;
+const readingListeners = new Set<() => void>();
+
+function subscribeReading(listener: () => void) {
+  readingListeners.add(listener);
+  return () => {
+    readingListeners.delete(listener);
+  };
+}
+
+function getReading() {
+  return isReading;
+}
+
+function setReading(reading: boolean) {
+  isReading = reading;
+  for (const listener of readingListeners) listener();
+}
 
 async function fetchInventory(request: () => Promise<Inventory>): Promise<Inventory> {
-  isReading = true;
+  setReading(true);
   try {
     return await request();
   } catch {
     return { kind: "unavailable" };
   } finally {
-    isReading = false;
+    setReading(false);
   }
 }
 
@@ -49,15 +67,21 @@ export function observeContainerInventory(
 ) {
   let generation = 0;
   let closed = false;
+  let publishedKind: Inventory["kind"] | null = null;
   let deadline: number | null = null;
   let refreshTimer: ReturnType<typeof setTimeout>;
   let expiryTimer: ReturnType<typeof setTimeout>;
+
+  function show(result: Inventory | null) {
+    publishedKind = result?.kind ?? null;
+    publish(result);
+  }
 
   function expire() {
     ++generation;
     deadline = null;
     clearTimeout(expiryTimer);
-    publish({ kind: "unavailable" });
+    show({ kind: "unavailable" });
   }
 
   function armExpiry(until: number) {
@@ -95,7 +119,7 @@ export function observeContainerInventory(
     clearTimeout(expiryTimer);
     deadline = null;
     if (result.kind === "available") armExpiry(validUntil);
-    publish(result);
+    show(result);
   }
 
   function onVisibilityChange() {
@@ -103,34 +127,66 @@ export function observeContainerInventory(
     clearTimeout(refreshTimer);
     clearTimeout(expiryTimer);
     deadline = null;
-    publish(null);
+    show(null);
     if (!visibility.hidden) void read();
+  }
+
+  function retry() {
+    if (!isVisible() || isReading || publishedKind !== "unavailable") return;
+    clearTimeout(refreshTimer);
+    clearTimeout(expiryTimer);
+    deadline = null;
+    void read();
   }
 
   onVisibilityChange();
   visibility.addEventListener("visibilitychange", onVisibilityChange);
-  return () => {
+  function stop() {
     closed = true;
     clearTimeout(refreshTimer);
     clearTimeout(expiryTimer);
     visibility.removeEventListener("visibilitychange", onVisibilityChange);
-  };
+  }
+  return { retry, stop };
 }
 
 export function ContainerPanel() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
-  useEffect(() => observeContainerInventory(setInventory), []);
-  return <ContainerInventory inventory={inventory} />;
+  const reading = useSyncExternalStore(subscribeReading, getReading);
+  const observer = useRef<ReturnType<typeof observeContainerInventory> | null>(null);
+  useEffect(() => {
+    const active = observeContainerInventory(setInventory);
+    observer.current = active;
+    return active.stop;
+  }, []);
+  return (
+    <ContainerInventory
+      inventory={inventory}
+      reading={reading}
+      onRetry={() => observer.current?.retry()}
+    />
+  );
 }
 
-export function ContainerInventory({ inventory }: { inventory: Inventory | null }) {
+export function ContainerInventory({
+  inventory,
+  reading = false,
+  onRetry,
+}: {
+  inventory: Inventory | null;
+  reading?: boolean;
+  onRetry: () => void;
+}) {
+  const unavailableNote = reading
+    ? "Checking container inventory…"
+    : "Container inventory is unavailable.";
   const note =
     inventory === null
       ? "Loading container inventory…"
       : inventory.kind === "permission"
         ? "Permission to read container inventory was denied."
         : inventory.kind === "unavailable"
-          ? "Container inventory is unavailable."
+          ? unavailableNote
           : !inventory.containers.length
             ? "No containers discovered."
             : null;
@@ -141,6 +197,19 @@ export function ContainerInventory({ inventory }: { inventory: Inventory | null 
         <p className="hint" role="status">
           {note}
         </p>
+      )}
+      {inventory?.kind === "unavailable" && (
+        <Button
+          className="mt-2 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+          variant="white"
+          aria-label="Retry Container Inventory"
+          aria-disabled={reading}
+          onClick={() => {
+            if (!reading) onRetry();
+          }}
+        >
+          Retry
+        </Button>
       )}
       {inventory?.kind === "available" && inventory.containers.length > 0 && (
         <ContainerList rows={inventory.containers} />

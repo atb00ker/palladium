@@ -7,6 +7,95 @@ import {
 import { renderToStaticMarkup } from "react-dom/server";
 
 describe("container inventory", () => {
+  it("retries unavailable inventory immediately without overlapping a pending read", async () => {
+    rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const visibility = Object.assign(new EventTarget(), { hidden: false });
+    const unavailable: Inventory = { kind: "unavailable" };
+    const empty: Inventory = { kind: "available", containers: [] };
+    let finish!: (result: Inventory) => void;
+    const pending = new Promise<Inventory>((resolve) => {
+      finish = resolve;
+    });
+    const request = rs
+      .fn<() => Promise<Inventory>>()
+      .mockResolvedValueOnce(unavailable)
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue(empty);
+    const publish = rs.fn<(inventory: Inventory | null) => void>();
+    const observer = observeContainerInventory(publish, request, visibility);
+    try {
+      await rs.advanceTimersByTimeAsync(0);
+      expect(publish).toHaveBeenLastCalledWith(unavailable);
+      await rs.advanceTimersByTimeAsync(4_000);
+      observer.retry();
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(publish).toHaveBeenLastCalledWith(unavailable);
+      observer.retry();
+      expect(request).toHaveBeenCalledTimes(2);
+
+      finish(empty);
+      await rs.advanceTimersByTimeAsync(0);
+      expect(publish).toHaveBeenLastCalledWith(empty);
+      await rs.advanceTimersByTimeAsync(4_000);
+      expect(request).toHaveBeenCalledTimes(2);
+      await rs.advanceTimersByTimeAsync(4_000);
+      expect(request).toHaveBeenCalledTimes(3);
+    } finally {
+      observer.stop();
+      finish(empty);
+      rs.useRealTimers();
+    }
+  });
+
+  it("gives an idle retry a fresh deadline after a busy remount", async () => {
+    rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const visibility = Object.assign(new EventTarget(), { hidden: false });
+    const unavailable: Inventory = { kind: "unavailable" };
+    const empty: Inventory = { kind: "available", containers: [] };
+    let finishStalled!: (result: Inventory) => void;
+    const stalled = new Promise<Inventory>((resolve) => {
+      finishStalled = resolve;
+    });
+    let finishRetry!: (result: Inventory) => void;
+    const pending = new Promise<Inventory>((resolve) => {
+      finishRetry = resolve;
+    });
+    const previous = observeContainerInventory(
+      () => {},
+      () => stalled,
+      visibility
+    );
+    previous.stop();
+    const publish = rs.fn<(inventory: Inventory | null) => void>();
+    const request = rs.fn<() => Promise<Inventory>>().mockReturnValue(pending);
+    const observer = observeContainerInventory(publish, request, visibility);
+    try {
+      await rs.advanceTimersByTimeAsync(16_000);
+      expect(publish).toHaveBeenLastCalledWith(unavailable);
+      observer.retry();
+      expect(request).not.toHaveBeenCalled();
+      await rs.advanceTimersByTimeAsync(15_000);
+      finishStalled(empty);
+      await rs.advanceTimersByTimeAsync(0);
+      observer.retry();
+      expect(request).toHaveBeenCalledTimes(1);
+
+      // The previous deadline was one second away, but this read took only two seconds.
+      await rs.advanceTimersByTimeAsync(2_000);
+      finishRetry(empty);
+      await rs.advanceTimersByTimeAsync(0);
+      expect(publish).toHaveBeenLastCalledWith(empty);
+      observer.retry();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      observer.stop();
+      finishStalled(empty);
+      finishRetry(empty);
+      await rs.advanceTimersByTimeAsync(0);
+      rs.useRealTimers();
+    }
+  });
+
   it("expires rows during a stalled refresh and ignores its late success", async () => {
     rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const visibility = Object.assign(new EventTarget(), { hidden: false });
@@ -34,7 +123,7 @@ describe("container inventory", () => {
       .mockReturnValueOnce(stalled)
       .mockResolvedValue(sample);
     const publish = rs.fn<(inventory: Inventory | null) => void>();
-    const stop = observeContainerInventory(publish, request, visibility);
+    const observer = observeContainerInventory(publish, request, visibility);
     try {
       await rs.advanceTimersByTimeAsync(0);
       expect(publish).toHaveBeenLastCalledWith(sample);
@@ -43,6 +132,8 @@ describe("container inventory", () => {
       expect(publish).toHaveBeenLastCalledWith(sample);
       await rs.advanceTimersByTimeAsync(8_000);
       expect(publish).toHaveBeenLastCalledWith({ kind: "unavailable" });
+      observer.retry();
+      expect(request).toHaveBeenCalledTimes(2);
       await rs.advanceTimersByTimeAsync(24_000);
       expect(request).toHaveBeenCalledTimes(2);
       finish(sample);
@@ -52,26 +143,39 @@ describe("container inventory", () => {
       expect(request).toHaveBeenCalledTimes(3);
       expect(publish).toHaveBeenLastCalledWith(sample);
     } finally {
-      stop();
+      observer.stop();
       finish(sample);
       rs.useRealTimers();
     }
   });
 
   it("distinguishes empty, disconnected and denied results", () => {
-    const render = (inventory: Inventory | null) =>
-      renderToStaticMarkup(<ContainerInventory inventory={inventory} />);
+    const render = (inventory: Inventory | null, reading = false) =>
+      renderToStaticMarkup(
+        <ContainerInventory inventory={inventory} reading={reading} onRetry={() => {}} />
+      );
     expect(render(null)).toContain("Loading container inventory");
     const empty = render({ kind: "available", containers: [] });
     expect(empty).toContain("No containers discovered");
     expect(empty).not.toContain("Find a Container");
-    expect(render({ kind: "unavailable" })).toContain("Container inventory is unavailable");
-    expect(render({ kind: "permission" })).toContain("Permission to read container inventory");
+    const unavailable = render({ kind: "unavailable" });
+    expect(unavailable).toContain("Container inventory is unavailable");
+    expect(unavailable).toMatch(
+      /<button[^>]+ aria-label="Retry Container Inventory"[^>]*>Retry<\/button>/u
+    );
+    const checking = render({ kind: "unavailable" }, true);
+    expect(checking).toContain("Checking container inventory…");
+    expect(checking).toMatch(/<button[^>]+ aria-disabled="true"[^>]*>Retry<\/button>/u);
+    const denied = render({ kind: "permission" });
+    expect(denied).toContain("Permission to read container inventory");
+    expect(denied).not.toContain("Retry Container Inventory");
+    expect(empty).not.toContain("Retry Container Inventory");
   });
 
   it("shows separate same-name workloads and their actual levels of coverage", () => {
     const html = renderToStaticMarkup(
       <ContainerInventory
+        onRetry={() => {}}
         inventory={{
           kind: "available",
           containers: [
