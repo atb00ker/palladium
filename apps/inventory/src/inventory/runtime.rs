@@ -12,6 +12,7 @@ use crate::inventory::endpoint::Endpoint;
 use crate::inventory::verify::RunningBinding;
 use crate::inventory::{Observation, Scope, digest};
 
+pub(super) mod image_repository;
 pub(super) mod inhibited_docker;
 pub(super) mod podman_stopped;
 
@@ -243,19 +244,10 @@ pub(super) async fn snapshot_running(
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
-async fn collect(
-    instance: &Instance,
-    scope: Scope,
-    running: Option<&RunningBinding>,
-) -> io::Result<Snapshot> {
-    let endpoint = Endpoint::pin(instance)?;
-    let socket = endpoint.identity_for(scope)?;
-    if running.is_some_and(|expected| expected.socket != [socket.0, socket.1]) {
-        return Err(io::ErrorKind::NotConnected.into());
-    }
+async fn verify_engine(endpoint: &Endpoint<'_>, runtime: Runtime, scope: Scope) -> io::Result<()> {
     let version: Version =
         serde_json::from_slice(&endpoint.get("/version", MAX_VERSION_BYTES).await?)?;
-    let engine = match instance.runtime {
+    let engine = match runtime {
         Runtime::Docker => "Engine",
         Runtime::Podman => "Podman Engine",
     };
@@ -267,12 +259,26 @@ async fn collect(
     let matches_engine = match scope {
         Scope::Configured => engines.any(|name| name == engine),
         Scope::Rootful(expected) | Scope::Rootless(expected, _) => {
-            expected == instance.runtime && engines.eq([engine])
+            expected == runtime && engines.eq([engine])
         }
     };
     if !matches_engine {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(())
+}
+
+async fn collect(
+    instance: &Instance,
+    scope: Scope,
+    running: Option<&RunningBinding>,
+) -> io::Result<Snapshot> {
+    let endpoint = Endpoint::pin(instance)?;
+    let socket = endpoint.identity_for(scope)?;
+    if running.is_some_and(|expected| expected.socket != [socket.0, socket.1]) {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    verify_engine(&endpoint, instance.runtime, scope).await?;
     let base = api(instance.runtime);
     let list = endpoint
         .get(&format!("{base}/containers/json?all=1"), MAX_LIST_BYTES)

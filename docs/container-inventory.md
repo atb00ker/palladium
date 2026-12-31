@@ -77,6 +77,29 @@ The watcher checks the configuration and polls for event hints three seconds aft
 
 Runtime responses can include private data. The diagnostic omits socket paths, full runtime IDs, credentials, command lines, environment, addresses, raw labels and mounts from output. Keep snapshots local. A future supervised consumer must recheck the trusted configuration, live endpoint, binding and incarnation at admission, then verify the external guard and placement before startup under [ADR 002](adr/002-container-enforcement.md). A cached observation cannot authorize a launch.
 
+## Inspect an image repository
+
+Check repository evidence for one container on a configured instance as a
+local administrator.
+
+```sh
+sudo palladium-inventory --image-repository "$PALLADIUM_INSTANCE" "$CONTAINER_ID"
+```
+
+The command prints the canonical repository when the stored launch reference
+matches a repository digest on the container's exact image. For example,
+Docker's `atb00ker/palladium:v1` and Podman's
+`docker.io/atb00ker/palladium:v2` can both resolve to
+`docker.io/atb00ker/palladium`. A Podman reference must already identify a
+registry. The command uses the configured local runtime socket and looks up
+the image by immutable ID. All requests are local and read-only.
+
+A nonzero result means the local evidence was unavailable, changed, or did
+not establish a repository. A local tag alone cannot establish a match. A
+successful result supplies repository evidence for [image policy
+selection](adr/002-container-enforcement.md#image-repository-policy).
+The command is read-only and grants no approval to start a workload.
+
 ## Verify a stopped binding locally
 
 A local administrator can check an exact configured binding before preparing

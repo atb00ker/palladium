@@ -412,6 +412,10 @@ pub(crate) enum Mode<'a> {
     Once,
     Watch,
     Stream,
+    ImageRepository {
+        instance: &'a str,
+        container: &'a str,
+    },
     #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
     PauseStream(u32),
     #[cfg(all(feature = "fixture-watcher-exchange", debug_assertions))]
@@ -442,6 +446,10 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         Mode::InhibitedDocker => runtime.block_on(runtime::inhibited_docker::verify()),
         Mode::Watch => runtime.block_on(inspect(true)),
         Mode::Stream => runtime.block_on(stream::run(Inventory::default())),
+        Mode::ImageRepository {
+            instance,
+            container,
+        } => runtime.block_on(runtime::image_repository::report(instance, container)),
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         Mode::PauseStream(uid) => fixture_pause::Pause::installed(uid).and_then(|pause| {
             runtime.block_on(stream::run(Inventory {
