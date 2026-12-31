@@ -2235,10 +2235,110 @@ test("shows saved container rules without exposing an editor or claiming enforce
   assert.equal(details.text, "Saved: Allow Everything · Effective: Unavailable");
   assert.equal(disclosure.open, false);
   assert.deepEqual(
-    disclosure.children.map(({ text }) => text),
+    disclosure.children.slice(0, 2).map(({ text }) => text),
     ["Workload ID", id]
   );
   assert.doesNotMatch(container.text, /Edit Rule|private-container/);
+  assert.equal(disclosure.children[2].hidden, true);
+});
+
+const containerRemovalTarget = { kind: "container", id: "b".repeat(64) };
+const stoppedContainerRule = {
+  target: containerRemovalTarget,
+  saved_mode: "allow",
+  pending: false,
+  coverage: "offline",
+  reason: "container_stopped",
+};
+
+const containerRemovalButton = (ui) =>
+  ui.element("rules-entries").children[0].children[2].children[2];
+
+test("tries stopped or missing Allow Everything container rule removal with a timed receipt", async () => {
+  for (const [reason, action] of [
+    ["container_stopped", "confirm"],
+    ["missing_container", "rollback"],
+  ]) {
+    const before = { ...rulesStatus, inventory_revision: inventoryRevision };
+    const rule = { ...stoppedContainerRule, reason };
+    const state = { status: before, page: { ...before, rules: [rule] } };
+    const receipt = { ...trial, effective: false };
+    const ui = await ruleBrowser({
+      state,
+      api(path) {
+        if (path === "firewall/remove") {
+          state.status = {
+            ...before,
+            status_revision: "status:container-pending",
+            pending: { ...receipt, confirmable: true },
+          };
+          state.page = { ...state.status, rules: [{ ...rule, pending: true }] };
+          return { ...state.status, pending: receipt };
+        }
+        assert.equal(path, `firewall/${action}`);
+        state.status = {
+          ...before,
+          rules_revision: "rules:removed",
+          status_revision: "status:done",
+        };
+        state.page = { ...state.status, rules: action === "confirm" ? [] : [rule] };
+        return state.status;
+      },
+    });
+    const button = containerRemovalButton(ui);
+    assert.equal(button.hidden, false);
+    button.emit("click");
+    await setImmediate();
+    assert.deepEqual(ui.posts()[0].body, {
+      op: "remove",
+      target: containerRemovalTarget,
+      expected_revision: before.rules_revision,
+      expected_incarnation: null,
+    });
+    assert.equal(ui.element("rules-deadline").dateTime, receipt.deadline);
+    assert.equal(ui.element(`${action}-rule`).disabled, false);
+    ui.element(`${action}-rule`).emit("click");
+    await setImmediate();
+    assert.deepEqual(ui.posts()[1].body, { op: action, pending_revision: receipt.revision });
+    assert.equal(
+      ui.element("rule-notice").textContent,
+      action === "confirm" ? "Saved container rule removed." : "Container rule removal rolled back."
+    );
+  }
+});
+
+test("container rule removal rejects restrictive, live and unverified inventory rows", async () => {
+  const before = { ...rulesStatus, inventory_revision: inventoryRevision };
+  const invalidRevision = { ...before, inventory_revision: "invalid-inventory" };
+  for (const [status, rules] of [
+    [before, [{ ...stoppedContainerRule, saved_mode: "block" }]],
+    [before, [{ ...stoppedContainerRule, reason: "first_packet_unverified" }]],
+    [before, [{ ...stoppedContainerRule, coverage: "unsupported" }]],
+    [before, [{ ...stoppedContainerRule, reason: "runtime_offline" }]],
+    [before, [stoppedContainerRule, stoppedContainerRule]],
+    [invalidRevision, [stoppedContainerRule]],
+  ]) {
+    const state = { status, page: { ...status, rules } };
+    const ui = await ruleBrowser({ state, api: (path) => assert.fail(path) });
+    const button = containerRemovalButton(ui);
+    assert.notEqual(button?.hidden, false);
+    button?.emit("click");
+    await setImmediate();
+    assert.equal(ui.posts().length, 0);
+  }
+});
+
+test("container rule removal refuses inventory changes after review", async () => {
+  const before = { ...rulesStatus, inventory_revision: inventoryRevision };
+  const state = { status: before, page: { ...before, rules: [stoppedContainerRule] } };
+  const ui = await ruleBrowser({ state, api: (path) => assert.fail(path) });
+  const button = containerRemovalButton(ui);
+  assert.equal(button.hidden, false);
+  state.status = { ...before, inventory_revision: `${inventoryRevision.slice(0, -1)}b` };
+  button.emit("click");
+  await setImmediate();
+  assert.equal(ui.posts().length, 0);
+  assert.match(ui.element("rule-notice").textContent, /The firewall changed/);
 });
 
 test("refreshes container rule reasons after inventory changes without replacing application rows", async () => {

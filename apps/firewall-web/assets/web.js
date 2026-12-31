@@ -234,12 +234,18 @@ function projectContainer(row) {
   return { id, name, runtime, instance, owner, status, description };
 }
 
+function validInventoryRevision(revision) {
+  return (
+    typeof revision === "string" &&
+    revision.length === 101 &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/u.test(revision)
+  );
+}
+
 function projectContainers(snapshot, capabilities, stamp) {
   const revision = snapshot?.inventory_revision;
   if (
-    typeof revision !== "string" ||
-    revision.length !== 101 ||
-    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/u.test(revision) ||
+    !validInventoryRevision(revision) ||
     revision !== capabilities.revisions?.inventory_revision ||
     stamp !== rulesStamp(snapshot) ||
     stamp !== rulesStamp(capabilities.revisions) ||
@@ -469,6 +475,7 @@ function ownedRuleTrial(status) {
   const pending = pendingRule(status.pending);
   return pending?.revision === ruleReceipt.revision &&
     pending.deadline === ruleReceipt.deadline &&
+    (!ruleReceipt.containerRemoval || pending.effective === false) &&
     typeof pending.confirmable === "boolean"
     ? pending
     : null;
@@ -590,10 +597,17 @@ function renderRuleRow(entry, status, canEdit) {
   };
   row.append(title, details);
   if (container) {
-    containerRuleReasons.set(target.id, (reason) =>
-      showMode(status.on ? (containerReasons.get(reason) ?? "Unavailable") : "Inactive")
-    );
-    row.append(workloadIdDisclosure(target.id));
+    const disclosure = workloadIdDisclosure(target.id);
+    const removal =
+      canEdit && entry.pending === false && entry.saved_mode === "allow"
+        ? stoppedContainerRemoval(target.id, status, disclosure)
+        : null;
+    containerRuleReasons.set(target.id, (observation) => {
+      const reason = observation?.reason;
+      showMode(status.on ? (containerReasons.get(reason) ?? "Unavailable") : "Inactive");
+      removal?.(observation);
+    });
+    row.append(disclosure);
   } else {
     showMode(effectiveRuleMode(entry, status));
     if (canEdit) addRuleEditor(row, entry, status);
@@ -601,12 +615,65 @@ function renderRuleRow(entry, status, canEdit) {
   return row;
 }
 
+function stoppedContainerRemoval(id, status, disclosure) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Try Removing Saved Rule";
+  button.className = "legacy-rule-removal";
+  button.hidden = true;
+  const stamp = rulesStamp(status);
+  let inventory = null;
+  button.addEventListener("click", () => {
+    const reviewedInventory = inventory;
+    if (
+      !reviewedInventory ||
+      reviewedInventory !== visibleRulesInventory ||
+      stamp !== visibleRulesStamp ||
+      ruleDraft ||
+      importDraft ||
+      !ruleIdle(visibleRuleStatus)
+    )
+      return;
+    void runRuleAction(
+      "remove",
+      {
+        target: { kind: "container", id },
+        expected_revision: status.rules_revision,
+        expected_incarnation: null,
+      },
+      (latest) =>
+        inventory === reviewedInventory &&
+        visibleRulesStamp === stamp &&
+        ruleIdle(latest) &&
+        rulesStamp(latest) === stamp &&
+        latest.inventory_revision === reviewedInventory,
+      (result, current, before) =>
+        acknowledgeRuleTrial(result, current, before, { containerRemoval: true })
+    );
+  });
+  disclosure.append(button);
+  return (entry) => {
+    inventory =
+      entry?.saved_mode === "allow" &&
+      entry.pending === false &&
+      entry.coverage === "offline" &&
+      (entry.reason === "container_stopped" || entry.reason === "missing_container") &&
+      validInventoryRevision(visibleRulesInventory)
+        ? visibleRulesInventory
+        : null;
+    button.hidden = !inventory;
+  };
+}
+
 function showContainerRuleReasons(snapshot) {
   for (const show of containerRuleReasons.values()) show();
   if (!snapshot?.inventory_revision) return;
+  const seen = new Set();
   for (const entry of snapshot.rules) {
-    if (entry?.target?.kind === "container")
-      containerRuleReasons.get(entry.target.id)?.(entry.reason);
+    if (entry?.target?.kind !== "container") continue;
+    const id = entry.target.id;
+    containerRuleReasons.get(id)?.(seen.has(id) ? undefined : entry);
+    seen.add(id);
   }
 }
 
@@ -1679,6 +1746,7 @@ function acknowledgeRuleTrial(result, current, before, change = {}) {
   if (
     !rulesStamp(result) ||
     !pending ||
+    (change.containerRemoval && pending.effective) ||
     result.rules_revision !== before.rules_revision ||
     result.status_revision === before.status_revision ||
     (change.on !== undefined && pending.revision !== result.status_revision)
@@ -1695,20 +1763,25 @@ function acknowledgeRuleTrial(result, current, before, change = {}) {
   reconcileRules("");
 }
 
-function resolvedRuleMessage(op, { imported, imageChanged, imageEdited, on }) {
-  const kept = op === "confirm";
+function resolvedRuleMessage(op, { imported, imageChanged, imageEdited, on, containerRemoval }) {
+  const outcome = (saved, rolledBack) => (op === "confirm" ? saved : rolledBack);
   if (on !== undefined) {
-    if (!kept) return "Firewall trial rolled back.";
-    return on ? "Firewall turned on." : "Firewall turned off.";
+    return outcome(
+      on ? "Firewall turned on." : "Firewall turned off.",
+      "Firewall trial rolled back."
+    );
   }
-  if (imageEdited) return kept ? "Image rule saved." : "Image rule trial rolled back.";
+  if (imageEdited) return outcome("Image rule saved.", "Image rule trial rolled back.");
   if (imageChanged)
-    return kept
-      ? "Firewall rules imported. Current effect of image rules is unavailable."
-      : "Firewall rules import rolled back.";
+    return outcome(
+      "Firewall rules imported. Current effect of image rules is unavailable.",
+      "Firewall rules import rolled back."
+    );
   if (imported)
-    return kept ? "Application rules imported." : "Application rules import rolled back.";
-  return kept ? "Application rule saved." : "Application rule trial rolled back.";
+    return outcome("Application rules imported.", "Application rules import rolled back.");
+  if (containerRemoval)
+    return outcome("Saved container rule removed.", "Container rule removal rolled back.");
+  return outcome("Application rule saved.", "Application rule trial rolled back.");
 }
 
 function finishRule(op) {

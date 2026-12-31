@@ -57,6 +57,25 @@ Use `sudo palladium-firewall-web recover` to replace the administrator key and r
 The prior key and its sessions become invalid. Use
 `sudo palladium-firewall-web status` for current availability.
 
+## Manage Saved Container Rules
+
+Open **Rules** as an administrator. Use **Add Image Rule** to save a policy
+for a repository such as `docker.io/atb00ker/palladium`. Use the repository's
+edit control to change its access or review removal. Review the change, try
+it, and keep it before the trial expires. The previous rules return if the
+trial expires or you choose **Roll Back**. The key stays the same across tags,
+digests and container names. Check the enforcement status separately to
+see whether the firewall can apply the saved policy.
+
+Image editing and restore are available after legacy per-workload rules
+have been resolved. To remove a legacy **Allow Everything** rule, open its
+workload details. **Try Removing Saved Rule** appears when fresh inventory
+reports the workload stopped or missing. Review the workload identity,
+start the trial and confirm the removal. Try again after refreshing if the
+inventory changed. For other legacy rules, use the
+[migration preview](firewall-local-api.md#preview-a-migration-to-image-rules)
+to review their repository mappings and conflicts.
+
 ## Check Startup and Recovery
 
 After a reboot or package upgrade, check the firewall's boot setting,

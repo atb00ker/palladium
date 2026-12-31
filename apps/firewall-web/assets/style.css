@@ -197,6 +197,10 @@ button:disabled {
 .rule-details {
   display: block;
 }
+.legacy-rule-removal:not([hidden]) {
+  display: block;
+  margin-block-start: 0.5rem;
+}
 #activity-filters {
   display: flex;
   flex-wrap: wrap;
