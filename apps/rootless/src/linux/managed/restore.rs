@@ -11,7 +11,7 @@ use crate::linux::managed::{Record, require};
 use crate::linux::peer::Identity;
 use crate::linux::store::boot;
 
-fn valid_boot(boot: &str) -> bool {
+pub(super) fn valid_boot(boot: &str) -> bool {
     boot.len() == 36
         && boot.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',

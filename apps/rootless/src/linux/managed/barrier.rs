@@ -4,6 +4,8 @@ use std::os::unix::fs::MetadataExt;
 
 use rustix::fs::{Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with};
 
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+use crate::linux::managed::restore::valid_boot;
 use crate::linux::managed::{STATE, require};
 use crate::linux::peer::{identity, open};
 use crate::linux::store::read;
@@ -137,6 +139,18 @@ impl Barrier {
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn checkpoint(&self) -> Result<Self, Error> {
         self.sidecar("podman-stopped")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn restore_attempt(&self, boot: &str) -> Result<Self, Error> {
+        require(valid_boot(boot))?;
+        self.sidecar(&format!("podman-restore-attempt.{boot}"))
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn restore_receipt(&self, boot: &str) -> Result<Self, Error> {
+        require(valid_boot(boot))?;
+        self.sidecar(&format!("podman-restore-receipt.{boot}"))
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
@@ -320,6 +334,43 @@ mod tests {
         assert!(once().is_err());
         assert_eq!(fs::read(dir.join(&anchor.name)).unwrap(), b"intent");
         assert_eq!(fs::read(dir.join(&sidecar.pending)).unwrap(), b"partial");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    #[test]
+    fn restore_marks_are_distinct_per_boot_and_preserve_creation_evidence() {
+        let dir = std::env::temp_dir().join(format!("podman-restore-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let anchor = Barrier::at(File::open(&dir).unwrap(), 1141).unwrap();
+        anchor.persist(b"intent").unwrap();
+        let created = anchor.receipt().unwrap();
+        created.persist(b"created").unwrap();
+        let checkpoint = anchor.checkpoint().unwrap();
+        checkpoint.persist(b"stopped").unwrap();
+        for boot in ["", "../restore", "aaaaaaaa-aaaa-4aaa-8aaa-AAAAAAAAAAAA"] {
+            assert!(anchor.restore_attempt(boot).is_err());
+            assert!(anchor.restore_receipt(boot).is_err());
+        }
+
+        let boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let attempt = anchor.restore_attempt(boot).unwrap();
+        attempt.persist(b"attempt").unwrap();
+        assert!(attempt.persist(b"duplicate").is_err());
+        let receipt = anchor.restore_receipt(boot).unwrap();
+        receipt.persist(b"receipt").unwrap();
+        let next = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        anchor.restore_attempt(next).unwrap().fresh().unwrap();
+        anchor.restore_receipt(next).unwrap().fresh().unwrap();
+        for (mark, bytes) in [
+            (anchor, b"intent".as_slice()),
+            (created, b"created".as_slice()),
+            (checkpoint, b"stopped".as_slice()),
+            (attempt, b"attempt".as_slice()),
+            (receipt, b"receipt".as_slice()),
+        ] {
+            assert_eq!(fs::read(dir.join(mark.name)).unwrap(), bytes);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

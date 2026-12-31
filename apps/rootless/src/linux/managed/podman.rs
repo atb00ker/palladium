@@ -2,6 +2,7 @@
 //! A published intent is terminal even if no valid receipt ever arrives.
 mod launcher;
 mod request;
+mod restore;
 mod sources;
 
 use std::io;
@@ -39,6 +40,7 @@ fn guard_nonce(slice: &str) -> Result<[u8; 16], Error> {
 pub(in crate::linux) enum Action {
     Create,
     Recover,
+    Restore,
 }
 
 impl Action {
@@ -52,9 +54,15 @@ impl Action {
         if matches!(self, Self::Create) {
             barrier.fresh()?;
         }
-        barrier.receipt()?.fresh()?;
+        if !matches!(self, Self::Restore) {
+            barrier.receipt()?.fresh()?;
+        }
         let deadline = Instant::now() + LIMIT;
-        let sources = Sources::pin(owner, uid, instance, deadline)?;
+        let sources = if matches!(self, Self::Restore) {
+            Sources::pin_restore(owner, uid, instance, deadline)?
+        } else {
+            Sources::pin(owner, uid, instance, deadline)?
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -63,6 +71,7 @@ impl Action {
                 match self {
                     Self::Create => create(&sources, &barrier).await,
                     Self::Recover => recover(&sources, &barrier).await,
+                    Self::Restore => restore::run(&sources, &barrier).await,
                 }
             })
             .await
@@ -124,6 +133,13 @@ impl Checkpoint {
             .verify_stopped(&self.container_id, &self.deployment, NAME, label)
             .await?;
         require(target == self.target && created == self.created)
+    }
+
+    fn guarded_receipt(&self) -> Result<String, Error> {
+        let mut handoff = serde_json::to_value(self).map_err(|_| Error::Approval)?;
+        handoff["kind"] = json!("podman-stopped-receipt");
+        handoff["guard_installed"] = json!(true);
+        Ok(handoff.to_string())
     }
 }
 
@@ -294,10 +310,7 @@ async fn finish_guard(
     }
     record.verify_stopped(observed, label).await?;
     let _admission = guard.admit_pinned(observed.parent())?;
-    let mut handoff = serde_json::to_value(record).map_err(|_| Error::Approval)?;
-    handoff["kind"] = json!("podman-stopped-receipt");
-    handoff["guard_installed"] = json!(true);
-    let bytes = handoff.to_string();
+    let bytes = record.guarded_receipt()?;
     require(bytes.len() <= 4096)?;
     check()?;
     let published = receipt.persist_checked(bytes.as_bytes(), check)?;
