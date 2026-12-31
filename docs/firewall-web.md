@@ -100,6 +100,48 @@ container traffic is restricted. The local daemon currently refuses to activate
 restrictive container rules whose first packet protection is unverified.
 See the [local API](firewall-local-api.md#cli-parity) for the available operations.
 
+### Save an Image Repository Rule From SSH
+
+Use the fully qualified repository, such as `docker.io/atb00ker/palladium`.
+The key is shared by Docker and Podman. It stays the same across tags,
+digests and container names. A different registry has its own key.
+
+1. Read `rules`, export the confirmed policy with `export`, then read `rules`
+   again. Use the backup only if the `rules_revision` matches across both
+   reads. Keep an unchanged copy on the managed device for recovery.
+2. In a copy of the exported backup, add or update the repository under
+   `image_policy.image_rules`. Preserve all other repository, application
+   and container entries. For example, an image policy with one rule may
+   contain the following object as its `image_policy` field.
+
+   ```json
+   {
+     "version": 1,
+     "image_rules": {
+       "docker.io/atb00ker/palladium": {
+         "mode": "limit",
+         "sites": ["updates.example.org"]
+       }
+     }
+   }
+   ```
+
+3. Review the edited backup with `validate_replace`, using the same
+   `expected_revision` and any required `container_incarnations`. A changed
+   image policy reports `image_policy_effective: false`.
+4. Open a session and send `replace` with the reviewed revision, backup and
+   any required incarnations. Use `confirm` with the returned pending
+   revision and the same session before its deadline. Use `rollback` with
+   those same identifiers to discard the change. Close the session when done.
+5. Read `rules` and `export` again. After confirmation the repository appears
+   in `image_rules` with its saved mode. The export carries that rule in
+   `image_policy`. A null `effective_mode` and `unsupported` coverage mean
+   Palladium has saved the rule but cannot enforce it on containers yet.
+
+If a command reports a stale revision, start with a fresh export and review.
+For existing workload rules, use the
+[migration preview](firewall-local-api.md#preview-a-migration-to-image-rules).
+
 ### Package Verification
 
 The helper-only packages built in [PR #188](https://github.com/atb00ker/palladium/pull/188)
