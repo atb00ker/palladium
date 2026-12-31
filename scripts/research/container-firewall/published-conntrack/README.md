@@ -269,6 +269,10 @@ translated request, listener, SYN-ACK, passive child and received data. The
 test spends one SYN-ACK grant and one echo grant and matches a denied active
 SYN to the independent receiver check while the published connection is open.
 The edge must also reach the separately guarded app before it echoes.
+Before arming the reply exception, the same app must fail to reach the client
+and reach the alternate destination. The independent receiver and app guard
+counters verify both decisions, and the app's active socket cookies must differ
+from the observed edge sockets.
 
 The direct egress attachment lasts until the disposable parent is removed.
 This trial covers one ordinary exchange and leaves retransmissions, FIN and

@@ -230,7 +230,8 @@ def unverified_reply(client, status, link_status):
                         f"host_observations={host}, receiving_socket_observations={received}, {link})")
 
 
-def measured_reply(fixture, edge, loader, bound, app, app_pid, outside_counts, *, bridge, prior_link, read_link):
+def measured_reply(fixture, edge, loader, bound, app, app_pid, outside_counts, *,
+                   app_cookies, bridge, prior_link, read_link):
     _, group, veth, ingress = bound
     before = outside_counts()
     with receiver_counts(("nsenter", "-t", str(app_pid), "-n"), fixture["measure"],
@@ -271,13 +272,16 @@ def measured_reply(fixture, edge, loader, bound, app, app_pid, outside_counts, *
                 [during] = [row for row in edge_logs if row.startswith("during ")]
                 [upstream] = [row.split()[1:] for row in edge_logs if row.startswith("backend ")]
                 [app_receipt] = [row.split() for row in logs(app) if row.startswith("accept ")]
+                upstream_cookie = int(upstream[0])
                 require(during == f"during {active_cookie} connect timeout"
                         and active_cookie not in {lineage.listener, lineage.child} and outside_counts() == before,
                         "The independent receiver saw a new active flow or its denied SYN did not match")
-                require(upstream[1] == "reply" and int(upstream[0]) > 0
-                        and int(upstream[0]) not in {lineage.listener, lineage.child, active_cookie}
+                require(upstream[1] == "reply" and upstream_cookie > 0
+                        and upstream_cookie not in {lineage.listener, lineage.child, active_cookie}
                         and app_receipt[4:7] == [published.APP, str(published.APP_PORT), published.EDGE]
                         and backend()[0] > 0, "The separate guarded app did not receive the edge request")
+                require(app_cookies.isdisjoint({lineage.listener, lineage.child, active_cookie, upstream_cookie}),
+                        "An app egress socket matched a socket on the edge")
             except (RuntimeError, ValueError, TypeError, LookupError, subprocess.SubprocessError, OSError):
                 raise failure(client, status) from None
             print(proof.getvalue(), end="", flush=True)
@@ -303,14 +307,17 @@ def main():
                          mac_address=EDGE_MAC) as (edge, baseline_pid, baseline):
                 require(app_guard != baseline, "The original guard programs matched")
                 require_edge_link(link_sample(baseline_pid))
-                cookies = active(fixture, edge, counts, (False, False))
-                published_exchange(fixture, edge, app, app_pid, cookies, False, request_cookie=True)
+                baseline_cookies = active(fixture, edge, counts, (False, False))
+                published_exchange(fixture, edge, app, app_pid, baseline_cookies, False, request_cookie=True)
                 prior_link = require_edge_link(link_sample(baseline_pid))
             with trial_edge(fixture) as (edge, loader, variant, bound, read_link):
                 require(variant != app_guard and variant != baseline, "The variant reused a guard program")
+                app_cookies = active(fixture, app, counts, (False, True))
+                require(app_cookies.isdisjoint(baseline_cookies), "The app and baseline edge shared an active socket")
                 measured_reply(fixture, edge, loader, bound, app, app_pid, counts,
-                               bridge=bridge, prior_link=prior_link, read_link=read_link)
+                               app_cookies=app_cookies, bridge=bridge, prior_link=prior_link, read_link=read_link)
     print("PASS one published echo through the guarded app and denied active open to the same client", flush=True)
+    print("PASS guarded app denied the client and reached the alternate destination", flush=True)
 
 
 if __name__ == "__main__":
