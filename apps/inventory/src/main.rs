@@ -25,7 +25,7 @@ const VERIFY_PODMAN_RUNNING: &str = "--verify-rootful-podman-running-binding";
 fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
     use crate::inventory::{Mode, PodmanStopped, Runtime, Scope, StoppedBinding};
 
-    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --image-repository INSTANCE FULL_ID | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --diagnose-rootless-podman-stopped OWNER_UID OWNER_GID LISTENER_PID INSTANCE TARGET FULL_ID]";
+    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --image-repository INSTANCE FULL_ID [TARGET] | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --diagnose-rootless-podman-stopped OWNER_UID OWNER_GID LISTENER_PID INSTANCE TARGET FULL_ID]";
     let runtime = |engine: &std::ffi::OsStr| match engine.to_str() {
         Some("docker") => Ok(Runtime::Docker),
         Some("podman") => Ok(Runtime::Podman),
@@ -41,10 +41,18 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [arg] if arg == "--watch" => Mode::Watch,
         [arg] if arg == "--stream" => Mode::Stream,
         [arg] if arg == VERIFY_PODMAN_RUNNING => Mode::VerifyRunningPodman,
-        [arg, instance, container] if arg == "--image-repository" => Mode::ImageRepository {
-            instance: instance.to_str().ok_or(USAGE)?,
-            container: container.to_str().ok_or(USAGE)?,
-        },
+        [arg, instance, container, target @ ..]
+            if arg == "--image-repository" && target.len() <= 1 =>
+        {
+            Mode::ImageRepository {
+                instance: instance.to_str().ok_or(USAGE)?,
+                container: container.to_str().ok_or(USAGE)?,
+                target: target
+                    .first()
+                    .map(|value| value.to_str().ok_or(USAGE))
+                    .transpose()?,
+            }
+        }
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         [arg, uid] if arg == "--stream-pause-fixture" => {
             let uid = uid
