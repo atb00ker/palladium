@@ -206,6 +206,9 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --locked
 
+      - name: Run managed rootless Podman unit tests
+        run: cargo test --locked -p palladium-rootless -p palladium-firewall-inventory --features palladium-rootless/research-podman-create
+
       - name: Enforce dependency boundaries
         run: pnpm boundaries
 
