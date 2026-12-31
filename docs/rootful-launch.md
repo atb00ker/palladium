@@ -258,6 +258,8 @@ After the supervised service exits successfully, run `palladium-rootful podman-o
 
 Exit zero and `init_guard_observed` mean the supervisor result, phase records and current approval matched. The adapter checks the successful service invocation, surviving conmon, live init, image, assigned network name, OCI bundle, privilege fields, process and cgroup identities and network namespace. Two samples must also resolve the exact configured inventory target and full container ID through the pinned rootful Podman socket. Both samples compare the PID, start time and image with the matching local and remote Podman observations. The adapter checks the parent's direct program and frozen policy and compares the effective egress program on the init's actual child cgroup with that pin. The same program ID must be observed twice.
 
+The command samples host uptime before opening the records and after the final checks. A positive result requires both samples to fall within one 15-second freshness window. An expired window or invalid clock check reports `init_unverified`.
+
 A nonzero exit means protection was unverified. A busy restore lock reports `busy`. Record or approval failures report `records_unverified`, service, process or live binding mismatches report `init_unverified`, and guard inspection failures report `guard_unverified`. Keep starts inhibited and have the trusted operator reconcile the workload. Preserve records and pins.
 
 The observation samples current state. It cannot prove uninterrupted protection, packet delivery or the status of other processes or existing sockets. It grants no lifecycle authority and does not change public inventory status.
