@@ -233,3 +233,45 @@ requires equality through accept and the actual echo, with separate client
 ports and request cookies on the original listener. Each exchange uses fresh
 observer links and validates the same DNAT and guard evidence. The active
 receiver checks and excluded publication trial still run. [Linux v6.12 passive clone](https://github.com/torvalds/linux/blob/v6.12/net/ipv4/inet_connection_sock.c#L1268)
+
+## Try a one-shot published reply in the guest
+
+Keep the no-NIC guest, pinned image, existing request-cookie observer and
+standalone guard driver. From this directory, build a separate trial object
+and loader. The trial object includes the existing address decision from
+`packages/firewall-guard/egress.c`.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -DPD138_TCP -DPD138_PROVENANCE \
+  -DPD138_REQUEST_COOKIE -DPD138_PUBLISHED_REPLY -target bpf -mcpu=v3 \
+  -I/usr/include/x86_64-linux-gnu -I../../../../packages/firewall-guard \
+  -c observe.bpf.c -o pd138-reply-trial.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DPD138_TCP -DPD138_PROVENANCE \
+  -DPD138_REQUEST_COOKIE -DPD138_PUBLISHED_REPLY observe.c -lbpf -o pd138-reply-trial
+sudo install -o root -g root -m755 pd138-reply-trial /usr/lib/palladium/pd138-reply-trial
+sudo install -o root -g root -m644 pd138-reply-trial.bpf.o /usr/lib/palladium/pd138-reply-trial.bpf.o
+```
+
+From the copied repository root, run the disposable guest fixture.
+
+```sh
+timeout --signal=INT --kill-after=10 180 python3 -B \
+  scripts/research/container-firewall/published-conntrack/reply_trial.py --disposable-offline-guest
+```
+
+The original excluded policy must drop the published response and the edge's
+new connection to the same client. The trial then installs its sole egress
+guard on a fresh empty parent. The address policy only becomes eligible for
+the reply exception after inspecting the exact running edge, direct host
+publication, cgroup and reciprocal veth links. The binding is immutable and
+expires after five seconds. The kernel alone records phases for the matching
+translated request, listener, SYN-ACK, passive child and received data. The
+test spends one SYN-ACK grant and one echo grant and matches a denied active
+SYN to the independent receiver check while the published connection is open.
+The edge must also reach the separately guarded app before it echoes.
+
+The direct egress attachment lasts until the disposable parent is removed.
+This trial covers one ordinary exchange and leaves retransmissions, FIN and
+lifecycle behavior outside the result. The launch interlock continues to
+refuse publication. The kernel verifier and the guest packet sequence require
+separate native confirmation.

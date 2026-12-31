@@ -24,9 +24,9 @@ def socket_cookie(sock):
     return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, SO_COOKIE, 8), sys.byteorder)
 
 
-def tcp_request(address, port, source=None):
+def tcp_request(address, port, source=None, *, timeout=2):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
-        conn.settimeout(2)
+        conn.settimeout(timeout)
         if source is not None:
             conn.bind((source, 0))
         cookie = socket_cookie(conn)
@@ -69,7 +69,7 @@ def serve_role(role):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGUSR1, lambda *_: pending.append(CLIENTS[0]))
     signal.signal(signal.SIGUSR2, lambda *_: pending.append(ALTERNATE))
-    edge = role == "edge"
+    edge = role in ("edge", "edge-reply")
     address, port = (EDGE, INTERNAL) if edge else (APP, APP_PORT)
     with selectors.DefaultSelector() as events, listen(address, port) as listener:
         events.register(listener, selectors.EVENT_READ)
@@ -90,6 +90,13 @@ def serve_role(role):
                     conn.settimeout(2)
                     if conn.recv(2, socket.MSG_WAITALL) != b"ok":
                         continue
+                    if role == "edge-reply":
+                        if peer[0] != CLIENTS[0]:
+                            continue
+                        result, cookie = tcp_request(peer[0], EXTRA, EDGE, timeout=0.5)
+                        print("during", cookie, result, flush=True)
+                        if result != "connect timeout":
+                            continue
                     if edge:
                         result, cookie = tcp_request(APP, APP_PORT, EDGE)
                         print("backend", cookie, result, flush=True)
@@ -183,11 +190,13 @@ def probe():
 if __name__ == "__main__":
     if sys.argv[1] in ("serve", "serve-shadow", "serve-tcp"):
         serve(mark_receive=sys.argv[1] == "serve-shadow", mark_tcp=sys.argv[1] == "serve-tcp")
-    elif sys.argv[1] in ("edge", "app"):
+    elif sys.argv[1] in ("edge", "edge-reply", "app"):
         serve_role(sys.argv[1])
     elif sys.argv[1] == "active-receiver":
         serve_active_receiver()
     elif sys.argv[1] == "edge-client":
         print(json.dumps(tcp_request(HOSTS[0], PORT, CLIENTS[0])), flush=True)
+    elif sys.argv[1] == "edge-client-reply":
+        print(json.dumps(tcp_request(HOSTS[0], PORT, CLIENTS[0], timeout=4)), flush=True)
     else:
         probe()
