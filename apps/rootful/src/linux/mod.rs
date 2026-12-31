@@ -1,5 +1,6 @@
 mod bundle;
 mod engine;
+mod image_policy;
 mod placement;
 mod restore;
 mod runtime;
@@ -8,6 +9,7 @@ mod store;
 use std::os::unix::process::CommandExt;
 
 use palladium_firewall::contract::v2::{Rule, Target};
+use palladium_firewall::image_repository::ImageRepository;
 use palladium_firewall_guard::{Binding, Guard};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +48,10 @@ pub(crate) enum Error {
     OwnerStop,
     #[error("The local runtime operation failed.")]
     Runtime,
+    #[error(
+        "The Podman assignment does not match a confirmed image policy. Keep starts inhibited."
+    )]
+    ImagePolicy,
     #[error("A required local resource is unavailable.")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -69,6 +75,7 @@ struct Plan {
     target: Target,
     container_id: String,
     image_id: String,
+    image_repository: Option<ImageRepository>,
     network: String,
     nonce: [u8; 16],
     generation: u64,
@@ -149,6 +156,14 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
     }
     let guard = plan.guard()?;
     let operation = plan.operation(args)?;
+    if plan.image_repository.is_some()
+        && matches!(
+            operation,
+            Operation::Arm | Operation::Create | Operation::Start | Operation::SupervisedStart
+        )
+    {
+        return Err(Error::ImagePolicy);
+    }
     if matches!(
         operation,
         Operation::Install | Operation::Arm | Operation::Cancel | Operation::Retire
@@ -247,6 +262,7 @@ fn fixture(engine: Engine) -> Plan {
         },
         container_id: "b".repeat(64),
         image_id: "c".repeat(64),
+        image_repository: None,
         network: "bridge1".to_owned(),
         nonce: [1; 16],
         generation: 1,

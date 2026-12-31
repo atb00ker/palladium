@@ -251,6 +251,7 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             plan.isolate(&bundle)?;
             let admission = guard.admit()?;
             journal.write("create", &client)?;
+            plan.verify_confirmed_image_rule()?;
             check()?;
             invoke(&clean)?;
             drop(admission);
@@ -271,6 +272,7 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             {
                 return Err(Error::Placement);
             }
+            plan.verify_confirmed_image_rule()?;
             check()?;
             invoke(&clean)?;
             guard.verify()?;

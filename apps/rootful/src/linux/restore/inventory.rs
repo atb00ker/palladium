@@ -14,7 +14,7 @@ pub(super) fn valid_instance(instance: &str) -> bool {
 }
 
 impl Plan {
-    pub(super) fn instance(&self) -> Result<&str, Error> {
+    pub(in crate::linux) fn instance(&self) -> Result<&str, Error> {
         self.instance
             .as_deref()
             .filter(|name| valid_instance(name))
