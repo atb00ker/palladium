@@ -74,6 +74,22 @@ class SupervisedFixture(unittest.TestCase):
                 else:
                     self.assertRaisesRegex(RuntimeError, "[Oo]wner-loss unit command", proof.stop_command, *args)
 
+    def test_owner_loss_refuses_replaced_process_after_pinning(self):
+        owner_proc, expected = Path("/proc/41"), [6, 40]
+        for directory, trusted in (([6, 41], True), (expected, False)):
+            with (
+                self.subTest(directory=directory, trusted=trusted),
+                patch.object(proof, "identity", return_value=directory) as identity,
+                patch.object(Path, "samefile", return_value=trusted),
+                patch.object(proof.signal, "pidfd_send_signal") as kill,
+            ):
+                poll = Mock()
+                self.assertRaisesRegex(RuntimeError, "original trusted owner", proof.signal_original_owner,
+                                       53, owner_proc, expected, poll, 50)
+                identity.assert_called_once_with(owner_proc)
+                poll.poll.assert_not_called()
+                kill.assert_not_called()
+
     def test_owner_loss_needs_exact_failed_owner_and_completed_stop_post(self):
         unit, owner, invocation = "unit", 41, "a" * 32
         argv = (proof.ADAPTER, proof.STOP_POST, "boot", "b" * 64)
