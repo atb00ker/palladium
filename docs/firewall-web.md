@@ -120,6 +120,26 @@ invocation and API epoch, and rejection of the old confirmation. The daemon
 reloads the last confirmed policy because trial sessions end at restart.
 Discard the guest after the check.
 
+### Verify Web Disable Across a Reboot
+
+Use a disposable no-NIC Debian or Fedora guest with the official helper
+installed. Enable the firewall with `palladium-firewalld enable` and leave
+Web access off. Keep SELinux enforcing on Fedora.
+
+```sh
+sudo python3 scripts/tests/firewall-web.py "$ACTIVITY_DB" --disposable-guest --before-reboot /var/tmp/palladium-web-reboot.json
+# Power the guest off, then boot the same guest disk.
+sudo python3 scripts/tests/firewall-web.py --disposable-guest --after-reboot /var/tmp/palladium-web-reboot.json
+```
+
+`ACTIVITY_DB` is the installed firewall's Activity database. The first phase
+uses an authenticated Web request to disable Web with a policy change pending.
+It saves the boot ID and the digest of the restored rules. Run the second phase
+without manually starting either service. It checks for a new boot, an inactive
+Web unit with no recorded start when sampled, no Web gate or listener, and
+matching enforced rules from the local firewall CLI. Discard the guest after
+the check.
+
 ## HTTPS and a Base Path
 
 For an explicit HTTPS listener, install a certificate chain and its private
