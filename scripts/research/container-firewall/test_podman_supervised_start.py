@@ -375,8 +375,12 @@ class NaturalExit(unittest.TestCase):
         stopped = (("watcher:stopped", "rules", "status"), None)
         receipt = {"process": [55], "monitor": {"pid": 56}}
         started = "2026-12-30T00:00:00Z"
+        different = "2026-12-30T00:00:01Z"
+        completion = {"receipt": receipt, "started_at": started}
         refusal = SimpleNamespace(returncode=1, stdout="", stderr="Palladium: init_unverified observation failed")
         for scenario, message in (
+            ("running_start", "remote init start time differs from the supervisor result"),
+            ("stopped_start", "same supervised container"),
             ("timeout", "did not exit"), ("identity", "same supervised container"),
             ("observer", "private observation to refuse"), ("guard", "parent guard or records"),
             ("receipts", "parent guard or records"), ("policy", "policy or status changed after exit"),
@@ -402,20 +406,21 @@ class NaturalExit(unittest.TestCase):
                 mock("remaining", return_value=10)
                 mock("staged_assignment", return_value={"rule": rule, "target": target, "nonce": [1] * 16})
                 mock("public_sample", side_effect=[initial, stopped, stopped])
-                mock("verify_remote", return_value={"StartedAt": started})
+                mock("verify_remote", return_value={"StartedAt": different if scenario == "running_start" else started})
                 mock("verify_monitor")
-                mock("verify_child")
+                verify_child = mock("verify_child")
                 validate = mock("validate_block")
                 mock("observe_guard", return_value=True)
                 mock("observe_init", return_value=refusal if scenario != "observer" else
                      SimpleNamespace(returncode=0, stdout="init_guard_observed ", stderr=""))
+                stopped_start = different if scenario in ("running_start", "stopped_start") else started
                 record = {"Id": subject, "State": {"Status": "exited", "Pid": 0, "Running": False,
-                                                  "ExitCode": 0, "StartedAt": started}}
+                                                  "ExitCode": 0, "StartedAt": stopped_start}}
                 mock("podman", return_value=json.dumps([record]))
                 mock("remote_record", return_value={**record, "Id": "c" * 64} if scenario == "identity" else record)
                 mock("pinned", side_effect=[91, 92 if scenario == "guard" else 91])
                 mock("launch_evidence", side_effect=["original", "changed" if scenario == "receipts" else "original"])
-                args = (42, subject, target, initial, 50, receipt, 91)
+                args = (42, subject, target, initial, 50, completion, 91)
                 if message:
                     self.assertRaisesRegex(RuntimeError, message, proof.natural_exit, *args)
                 else:
@@ -437,7 +442,14 @@ class NaturalExit(unittest.TestCase):
                         call(42, target, rule, "rules", "watcher:incarnation", 50),
                         call(42, target, rule, "rules", "watcher:incarnation", 50, error="stale_target"),
                     ])
-                exited.register.assert_called_once_with(7, proof.select.POLLIN)
+                if scenario == "running_start":
+                    verify_child.assert_not_called()
+                    exited.register.assert_not_called()
+                else:
+                    verify_child.assert_called_once_with(
+                        subject, f"palladium{'01' * 16}.slice", receipt, 91, deadline=50, started_at=started,
+                    )
+                    exited.register.assert_called_once_with(7, proof.select.POLLIN)
                 self.assertEqual(close.call_args_list, [call(9), call(8), call(7)])
 
 

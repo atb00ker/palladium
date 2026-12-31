@@ -729,7 +729,9 @@ def activity_window(pid, deadline, saved):
         check(closed.get("closed") is True, "Could not close the scoped Activity session")
 
 
-def natural_exit(pid, subject, target, public, deadline, receipt, program, *, check_activity=False):
+def natural_exit(pid, subject, target, public, deadline, completion, program, *, check_activity=False):
+    receipt = completion["receipt"]
+    started_at = completion["started_at"]
     assignment = staged_assignment(subject)
     rule = assignment["rule"]
     check(assignment["target"] == target and rule == {"mode": "block", "sites": []},
@@ -761,16 +763,15 @@ def natural_exit(pid, subject, target, public, deadline, receipt, program, *, ch
             stack.callback(os.close, handle)
             held.register(handle, select.POLLIN)
             handles[process] = handle
-        started = verify_remote(descriptor, endpoint, subject, init, deadline)["StartedAt"]
-        check(isinstance(started, str) and started and not started.startswith("0001-"),
-              "Expected the enrolled init's start time")
+        running = verify_remote(descriptor, endpoint, subject, init, deadline)
+        check(running.get("StartedAt") == started_at, "The remote init start time differs from the supervisor result")
         check(public_sample(pid, target, deadline, watcher=watcher) == public, "Original public incarnation changed")
         if check_activity:
             stack.enter_context(activity_window(pid, deadline, saved))
         validate_block(pid, target, rule, stamps[1], incarnation, deadline)
         check(observe_guard(subject, deadline), "Expected a positive private snapshot before exit")
         verify_monitor(f"palladium-podman-{subject}.service", receipt)
-        verify_child(subject, parent, receipt, program, deadline=deadline)
+        verify_child(subject, parent, receipt, program, deadline=deadline, started_at=started_at)
         check(not held.poll(0) and pinned(parent, nonce, execute=execute) == program,
               "Original process or guard changed before exit")
 
@@ -788,7 +789,7 @@ def natural_exit(pid, subject, target, public, deadline, receipt, program, *, ch
             state = record["State"]
             check(record["Id"] == subject and state["Status"] in ("stopped", "exited")
                   and state["Running"] is False and state["Pid"] == 0 and state["ExitCode"] == 0
-                  and state["StartedAt"] == started,
+                  and state["StartedAt"] == started_at,
                   "Expected natural completion of the same supervised container")
         observation = observe_init(subject, deadline)
         check(observation.returncode == 1 and not observation.stdout
@@ -868,7 +869,7 @@ def main():
         check(public_sample(pid, target) == public, "Public view changed during private observation")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
     if args.natural_exit:
-        natural_exit(pid, subject, target, public, requested_at + 200, receipt, program,
+        natural_exit(pid, subject, target, public, requested_at + 200, completion, program,
                      check_activity=args.check_activity)
         if args.check_activity:
             print("PASS scoped Activity and journal preserved all non-network records across natural exit")
