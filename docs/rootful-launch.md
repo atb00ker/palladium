@@ -267,7 +267,7 @@ This profile writes a current-boot v3 attempt before OCI start and records the o
 Read the post-stop outcome in the original service journal.
 
 - `The original Podman init exit was observed after owner loss.` confirms exit through the held pidfd after the stop.
-- `The original Podman workload was already stopped. Starts remain inhibited.` means the original PID was absent and both Podman views agreed on the original start and finish. The stopped inventory binding also matched. The handler sent no signal.
+- `The original Podman workload was already stopped. Starts remain inhibited.` means the original PID was absent and both Podman views agreed on the original start and finish before and after checking the stopped binding and controller. The handler sent no signal.
 - `Podman owner-loss stop unverified` means the evidence was incomplete or changed. Treat the workload's state as unresolved.
 
 Keep starts inhibited and preserve the original records and pins for all outcomes. The post-stop observation covers the original workload's exit. Cleanup, a new start, an incomplete launch and containment after loss of the guard require independent reconciliation. The v2 entry points continue to use their existing profiles.
