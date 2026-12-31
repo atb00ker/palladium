@@ -73,6 +73,21 @@ Lifecycle operations that must work while the daemon is stopped use the local ad
 
 On Linux, status and rules report the current `policy_version` and the last confirmed `saved_policy_version`. `validate_replace` reports the proposed version, previous version and `destination_scope` without activating the backup. A version change requires a trial even from a local session. An unversioned whole-set replacement is refused while the service uses version 2. Use the nested policy version in a versioned backup to choose the semantics explicitly.
 
+Version 2 backups can also include an `image_policy` document with
+`version: 1` and an `image_rules` object keyed by canonical image repository.
+The local API requires an explicit image policy when replacing a backup that
+already has saved image rules. Use an explicit, empty `image_rules` object
+to clear them. An image policy change requires confirmation from any
+session. `validate_replace` reports `image_policy_effective: false` when the
+image policy differs. Confirmed image rules are saved and backed up. Managed
+launch integration is required before those rules can enforce traffic.
+
+The Rules response lists saved image modes in `image_rules` with
+`coverage: "unsupported"`. The `destinations.read` grant controls access to
+their sites. Use `palladium-firewalld api` for image-policy replacement and
+confirmation. The standalone Web download includes the image policy, and Web
+import remains limited to application rules.
+
 ### Preview a Migration to Image Rules
 
 On Linux, assemble a JSON file with two fields. Set `backup` to the version 2

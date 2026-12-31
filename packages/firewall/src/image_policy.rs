@@ -1,7 +1,8 @@
 //! Side-effect-free migration from confirmed, per-container backups.
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::contract::v2::{Backup, ContainerRule, Rule};
 use crate::image_repository::{ImageRepository, full_id};
@@ -21,10 +22,81 @@ struct LegacyRepository {
     repository: ImageRepository,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DocumentFields")]
 pub struct ImagePolicyDocument {
     version: u8,
     image_rules: BTreeMap<ImageRepository, Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentFields {
+    version: u8,
+    #[serde(deserialize_with = "unique_rules")]
+    image_rules: BTreeMap<ImageRepository, Rule>,
+}
+
+fn unique_rules<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ImageRepository, Rule>, D::Error> {
+    struct RulesVisitor;
+
+    impl<'de> Visitor<'de> for RulesVisitor {
+        type Value = BTreeMap<ImageRepository, Rule>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("image rules keyed by unique canonical repositories")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut input: M) -> Result<Self::Value, M::Error> {
+            let mut rules = BTreeMap::new();
+            while let Some((repository, rule)) = input.next_entry()? {
+                if rules.insert(repository, rule).is_some() {
+                    return Err(de::Error::custom("duplicate image repository rule"));
+                }
+            }
+            Ok(rules)
+        }
+    }
+
+    deserializer.deserialize_map(RulesVisitor)
+}
+
+impl Default for ImagePolicyDocument {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            image_rules: BTreeMap::new(),
+        }
+    }
+}
+
+impl TryFrom<DocumentFields> for ImagePolicyDocument {
+    type Error = &'static str;
+
+    fn try_from(document: DocumentFields) -> Result<Self, Self::Error> {
+        if document.version != 1 {
+            return Err("unsupported image policy version");
+        }
+        for rule in document.image_rules.values() {
+            parse_sites(rule.mode, &rule.sites).map_err(|_| "invalid image policy rule")?;
+        }
+        Ok(Self {
+            version: 1,
+            image_rules: document.image_rules,
+        })
+    }
+}
+
+impl ImagePolicyDocument {
+    pub fn is_empty(&self) -> bool {
+        self.image_rules.is_empty()
+    }
+
+    pub fn rules(&self) -> &BTreeMap<ImageRepository, Rule> {
+        &self.image_rules
+    }
 }
 
 #[derive(Serialize)]
@@ -37,6 +109,14 @@ pub struct MigrationPreview {
 
 impl MigrationInput {
     pub fn preview(self) -> Result<MigrationPreview, &'static str> {
+        if self
+            .backup
+            .image_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.is_empty())
+        {
+            return Err("Review the existing image rules before migrating another legacy backup.");
+        }
         self.backup
             .policy
             .validate()
@@ -102,7 +182,7 @@ impl MigrationInput {
 mod tests {
     use serde_json::{Value, json};
 
-    use crate::image_policy::MigrationInput;
+    use crate::image_policy::{ImagePolicyDocument, MigrationInput};
 
     fn input(rows: &Value, bindings: Value) -> Value {
         json!({
@@ -196,5 +276,16 @@ mod tests {
         assert_eq!(candidate, json!({"version": 1, "image_rules": {}}));
         assert!(serde_json::from_value::<crate::contract::v2::Import>(candidate).is_err());
         assert!(serde_json::from_value::<crate::contract::v2::Import>(output).is_err());
+    }
+
+    #[test]
+    fn stored_documents_refuse_unknown_versions_duplicate_keys_and_invalid_rules() {
+        for invalid in [
+            r#"{"version":2,"image_rules":{}}"#,
+            r#"{"version":1,"image_rules":{"docker.io/atb00ker/palladium":{"mode":"allow"},"docker.io/atb00ker/palladium":{"mode":"block"}}}"#,
+            r#"{"version":1,"image_rules":{"docker.io/atb00ker/palladium":{"mode":"allow","sites":["example.com"]}}}"#,
+        ] {
+            assert!(serde_json::from_str::<ImagePolicyDocument>(invalid).is_err());
+        }
     }
 }

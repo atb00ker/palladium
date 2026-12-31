@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{ActivityFilter, ActivitySettings, RuleBackup};
+use crate::image_policy::ImagePolicyDocument;
 use crate::policy::{PolicyDocument, PolicyVersion};
 use crate::rules::{Mode, Rules};
 
@@ -107,6 +108,8 @@ pub struct Backup {
     version: Version,
     pub policy: PolicyDocument,
     pub containers: Vec<ContainerRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_policy: Option<ImagePolicyDocument>,
 }
 
 impl From<Rules> for Backup {
@@ -118,6 +121,7 @@ impl From<Rules> for Backup {
                 apps: rules.apps,
             },
             containers: Vec::new(),
+            image_policy: None,
         }
     }
 }

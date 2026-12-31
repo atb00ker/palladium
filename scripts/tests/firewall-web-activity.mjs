@@ -883,6 +883,8 @@ async function exportBrowser({ api, capabilities = exportAccess, auth }) {
 test("only an explicitly authorized export creates one scoped versioned download", async () => {
   const id = "a".repeat(64);
   const containerRule = { id, rule: { mode: "allow", sites: [] } };
+  const repository = "docker.io/atb00ker/palladium";
+  const imageRule = { mode: "limit", sites: ["192.0.2.10"] };
   const ui = await exportBrowser({
     api(path) {
       assert.equal(path, "firewall/export");
@@ -909,6 +911,11 @@ test("only an explicitly authorized export creates one scoped versioned download
             rule: { ...containerRule.rule, container_id: "raw-runtime-id" },
           },
         ],
+        image_policy: {
+          version: 1,
+          image_rules: { [repository]: { ...imageRule, incarnation: "private-incarnation" } },
+          activity: ["private-history"],
+        },
         grant_generation: "private-grant",
       };
     },
@@ -927,6 +934,7 @@ test("only an explicitly authorized export creates one scoped versioned download
     version: 2,
     policy: { version: 2, apps: [exportApp] },
     containers: [containerRule],
+    image_policy: { version: 1, image_rules: { [repository]: imageRule } },
   });
   assert.deepEqual(
     ui.requests.slice(-2).map(({ path }) => path),

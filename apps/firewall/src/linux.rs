@@ -84,7 +84,10 @@ fn export_rules() -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .into_result()
         .map_err(|error| error.message)?;
-    let document = if backup.policy.version == PolicyVersion::V1 && backup.containers.is_empty() {
+    let document = if backup.policy.version == PolicyVersion::V1
+        && backup.containers.is_empty()
+        && backup.image_policy.is_none()
+    {
         serde_json::to_string_pretty(&RuleBackup {
             version: RuleBackup::VERSION,
             rules: Rules {
