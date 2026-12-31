@@ -258,6 +258,14 @@ For a separate experiment with a new enrolled subject, set the sole service comm
 
 A successful managed exit reports that the original init exited. With `RemainAfterExit=yes` the unit can remain active after its main process exits and conmon can survive. When both handles are ready together, the exit order is unknown. A conmon exit observed alone makes the lifetime unverified. Keep starts inhibited and preserve the guard and records. Exit cause, resource cleanup, service death and guard loss require independent reconciliation by the trusted operator.
 
+### Observe init exit after owner loss
+
+In a new disposable rootful Podman experiment, use the same dedicated service name with `Type=exec`, `ExitType=main`, `Delegate=no`, `Restart=no`, `RemainAfterExit=no`, `KillMode=control-group` and `TimeoutStopSec=30s`. Keep the default `KillSignal=SIGTERM`, `FinalKillSignal=SIGKILL`, `SendSIGKILL=yes` and `SendSIGHUP=no`. Leave `SuccessExitStatus` and `RestartForceExitStatus` empty. Set the sole `ExecStart` to `/usr/lib/palladium/palladium-rootful podman-managed-start-with-stop <boot-id> <full-id>` and the sole `ExecStopPost` to `/usr/lib/palladium/palladium-rootful podman-managed-stop-post <boot-id> <full-id>`. Pass both commands directly and leave the other service commands unset. This profile requires typed systemd property queries through the host's trusted `busctl`.
+
+This profile writes a current-boot v3 attempt before OCI start and records the original private PID namespace. After systemd reports that the original owner died by `SIGKILL`, the authenticated post-stop process can signal the original live init through its verified pidfd. The decision requires the complete protected launch records, original Podman socket identity and guard, and exact current process, namespace and cgroup observations. The command reports a verified init exit after the pidfd becomes ready. An absent, changed or uncertain input leaves the outcome unverified. Normal successful main-process exit causes no signal from this hook.
+
+Keep starts inhibited and preserve the original records and pins. The post-stop observation covers that init's exit. Cleanup, a new start, an incomplete launch and containment after loss of the guard require independent reconciliation. The v2 entry points continue to use their existing profiles.
+
 ### Observe a running Podman init
 
 After the supervised service exits successfully, run `palladium-rootful podman-observe-init <full-id>` as root. This experimental snapshot covers the enrolled init from a completed **current-boot v2** attempt. It reads the existing records under nonblocking locks and uses local Podman and its API. Socket activation may start the API service. It never acquires the marker lease, publishes a receipt, changes guards or requests a workload transition.

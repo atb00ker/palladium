@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::linux::engine::Endpoint;
 use crate::linux::restore::podman::launch::local;
 use crate::linux::restore::podman::launch::phases::{Journal, Receipt};
-use crate::linux::restore::podman::launch::proof::{binding, decode};
+use crate::linux::restore::podman::launch::proof::{Attempt, binding, decode};
+use crate::linux::restore::podman::origin::Mode;
 use crate::linux::restore::{IntentStore, lease, pidfd};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan};
@@ -34,7 +35,7 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
 #[serde(deny_unknown_fields)]
 pub(super) struct Completion {
     version: u8,
-    receipt: Receipt,
+    pub(super) receipt: Receipt,
     started_at: String,
     program: [u8; 32],
 }
@@ -61,6 +62,23 @@ impl Completion {
             return Err(RECORDS);
         }
         Ok(result)
+    }
+
+    pub(super) fn verify_stop_target(
+        &self,
+        plan: &Plan,
+        guard: &Guard,
+        pid: u32,
+    ) -> Result<(), Error> {
+        self.receipt.check_placement(plan)?;
+        self.receipt.check_private_pid_namespace()?;
+        plan.expected(&plan.slice(), &plan.bundle())
+            .verify_init_privileges(pid)?;
+        let program = guard.verify_podman_init(self.receipt.process[2])?;
+        if self.receipt.client.program_comparison(program) != self.program {
+            return Err(GUARD);
+        }
+        Ok(())
     }
 
     fn verify_running(&self, plan: &Plan, socket: &Endpoint) -> Result<Value, Error> {
@@ -128,7 +146,12 @@ fn check_process(plan: &Plan, receipt: &Receipt, pid: u32) -> Result<(), Error> 
     Ok(())
 }
 
-fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
+pub(super) fn with_records<T>(
+    store: &IntentStore,
+    staged: &Assignment,
+    mode: Option<Mode>,
+    use_records: impl FnOnce(&Completion, &dyn Fn() -> Result<Attempt, Error>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let plan = &staged.plan;
     let id = &plan.container_id;
     if plan.engine != Engine::Podman {
@@ -144,31 +167,39 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     let raw = store::read(&outcome, 4096)?;
     let completion = Completion::from_record(&raw)?;
     let receipt = completion.receipt;
+    receipt.require_mode(mode)?;
     let records = || {
-        let controller = receipt
+        let attempt = receipt
             .client
-            .completed(&file, &bytes, plan, binding(staged)?)?;
+            .completed(&file, &bytes, plan, binding(staged)?, mode)?;
         if journal.outcome(receipt.client)? != receipt {
             return Err(RECORDS);
         }
         store.recheck(&marker, &file, 4096, &bytes)?;
         store.recheck(&result, &outcome, 4096, &raw)?;
-        Ok(controller)
+        Ok(attempt)
     };
-    let controller = records()?;
-    let socket = plan.engine.endpoint().map_err(|_| INIT)?;
-    verify_live(
-        plan,
-        &completion,
-        &plan.guard()?,
-        &socket,
-        || controller.completed(id, receipt.monitor),
-        || {
-            records()?;
-            socket.recheck().map_err(|_| INIT)
-        },
-    )
-    .map(drop)
+    use_records(&completion, &records)
+}
+
+fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
+    let plan = &staged.plan;
+    with_records(store, staged, None, |completion, records| {
+        let controller = records()?.controller;
+        let socket = plan.engine.endpoint().map_err(|_| INIT)?;
+        verify_live(
+            plan,
+            completion,
+            &plan.guard()?,
+            &socket,
+            || controller.completed(&plan.container_id, completion.receipt.monitor),
+            || {
+                records()?;
+                socket.recheck().map_err(|_| INIT)
+            },
+        )
+        .map(drop)
+    })
 }
 
 fn stable<T: Eq>(

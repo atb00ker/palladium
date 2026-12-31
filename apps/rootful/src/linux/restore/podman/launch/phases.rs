@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::linux::restore::podman::launch::proof::{Client, decode, encode};
-use crate::linux::restore::podman::origin::{self, CONMON, Identity, Origin, PODMAN, Process};
+use crate::linux::restore::podman::origin::{
+    self, CONMON, Identity, Mode, Origin, PODMAN, Process,
+};
 use crate::linux::runtime::{self, Operation};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};
@@ -48,6 +50,8 @@ pub(super) struct Receipt {
     pub(super) process: [u64; 3],
     network: Identity,
     pub(super) monitor: Process,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid_namespace: Option<Identity>,
 }
 
 impl Receipt {
@@ -56,6 +60,7 @@ impl Receipt {
         plan: &Plan,
         guard: &Guard,
         monitor: Process,
+        mode: Option<Mode>,
     ) -> Result<Self, Error> {
         let (bundle, config) = plan.config()?;
         plan.isolate(&bundle)?;
@@ -67,13 +72,43 @@ impl Receipt {
             process,
             network,
             monitor,
+            pid_namespace: mode
+                .map(|Mode::StopOnOwnerDeath| private_pid_namespace(process[0]))
+                .transpose()?,
         })
     }
 
-    pub(super) fn running(&self, plan: &Plan, container: &Value) -> Result<(), Error> {
+    pub(super) fn check_placement(&self, plan: &Plan) -> Result<(), Error> {
         let [pid, proc_inode, scope_inode] = self.process;
         let id = &plan.container_id;
         let group = format!("/{}/libpod-{id}.scope/container", plan.slice());
+        if origin::identity(&format!("/proc/{pid}/ns/net"))? != self.network
+            || fs::read_to_string(format!("/proc/{pid}/cgroup"))? != format!("0::{group}\n")
+            || origin::identity(&format!("/sys/fs/cgroup{group}"))?.1 != scope_inode
+            || origin::identity(&format!("/proc/{pid}"))?.1 != proc_inode
+        {
+            return Err(Error::Placement);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_private_pid_namespace(&self) -> Result<(), Error> {
+        if self.pid_namespace != Some(private_pid_namespace(self.process[0])?) {
+            return Err(Error::Placement);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_mode(&self, mode: Option<Mode>) -> Result<(), Error> {
+        if self.pid_namespace.is_some() != mode.is_some() {
+            return Err(Error::Approval);
+        }
+        Ok(())
+    }
+
+    pub(super) fn running(&self, plan: &Plan, container: &Value) -> Result<(), Error> {
+        let pid = self.process[0];
+        let id = &plan.container_id;
         let state = &container["State"];
         if container["Id"] != *id
             || container["OCIRuntime"] != runtime::ADAPTER_RUNTIME
@@ -84,15 +119,23 @@ impl Receipt {
             || ["Paused", "Dead", "Restarting"]
                 .iter()
                 .any(|field| state[*field] != false)
-            || origin::identity(&format!("/proc/{pid}/ns/net"))? != self.network
-            || fs::read_to_string(format!("/proc/{pid}/cgroup"))? != format!("0::{group}\n")
-            || origin::identity(&format!("/sys/fs/cgroup{group}"))?.1 != scope_inode
-            || origin::identity(&format!("/proc/{pid}"))?.1 != proc_inode
         {
             return Err(Error::Placement);
         }
+        self.check_placement(plan)?;
+        if self.pid_namespace.is_some() {
+            self.check_private_pid_namespace()?;
+        }
         Ok(())
     }
+}
+
+fn private_pid_namespace(pid: u64) -> Result<Identity, Error> {
+    let namespace = origin::identity(&format!("/proc/{pid}/ns/pid"))?;
+    if namespace == origin::identity("/proc/1/ns/pid")? {
+        return Err(Error::Placement);
+    }
+    Ok(namespace)
 }
 
 // Append-only, exclusive claims precede runtime calls. Failed phases never
@@ -211,7 +254,7 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             check()?;
             invoke(&clean)?;
             drop(admission);
-            let receipt = Receipt::created(client, plan, &guard, origin.parent)?;
+            let receipt = Receipt::created(client, plan, &guard, origin.parent, attempt.mode)?;
             if receipt.config != config {
                 return Err(Error::Isolation);
             }
@@ -224,7 +267,7 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
             let created = journal.created(client)?;
             journal.write("start", &created)?;
             if Some(created.monitor) != monitor
-                || Receipt::created(client, plan, &guard, created.monitor)? != created
+                || Receipt::created(client, plan, &guard, created.monitor, attempt.mode)? != created
             {
                 return Err(Error::Placement);
             }
@@ -320,6 +363,7 @@ mod tests {
             process: [33, 44, 55],
             network: (4, 5),
             monitor: client(44).child,
+            pid_namespace: None,
         };
         journal.register(current).unwrap();
         assert!(journal.register(current).is_err());

@@ -10,7 +10,9 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::linux::restore::podman::origin::{self, CONMON, Controller, Identity, PODMAN, Process};
+use crate::linux::restore::podman::origin::{
+    self, CONMON, Controller, Identity, Mode, PODMAN, Process,
+};
 use crate::linux::restore::podman::{ANCHOR, MAX_BASELINE, anchors};
 use crate::linux::restore::record::{boot_id, valid_boot};
 use crate::linux::restore::{IntentStore, lease, require_no_tickets};
@@ -18,6 +20,7 @@ use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id, runtime};
 
 const VERSION: u32 = 2;
+const OWNER_STOP_VERSION: u32 = 3;
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|_| Error::Approval)
@@ -147,6 +150,8 @@ pub(super) struct Attempt {
     pub(super) deadline: u64,
     approval: Approval,
     checksum: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) mode: Option<Mode>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,16 +183,18 @@ impl Client {
         bytes: &[u8],
         plan: &Plan,
         current: Approval,
-    ) -> Result<Controller, Error> {
+        mode: Option<Mode>,
+    ) -> Result<Attempt, Error> {
         let attempt: Attempt = decode(bytes)?;
         attempt.validate(plan)?;
         if attempt.boot != boot_id()?
+            || attempt.mode != mode
             || attempt.approval != current
             || Self::new(file, &attempt, self.child)? != *self
         {
             return Err(Error::Approval);
         }
-        Ok(attempt.controller)
+        Ok(attempt)
     }
 
     pub(super) fn check(&self, staged: &Assignment, label: &str) -> Result<Attempt, Error> {
@@ -219,6 +226,7 @@ impl Attempt {
         boot: &str,
         approval: Approval,
         controller: Controller,
+        mode: Option<Mode>,
     ) -> Result<(Self, File), Error> {
         let id = &staged.plan.container_id;
         let mut label = String::new();
@@ -236,7 +244,11 @@ impl Attempt {
             OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL,
         )?;
         let mut attempt = Self {
-            version: VERSION,
+            version: if mode.is_some() {
+                OWNER_STOP_VERSION
+            } else {
+                VERSION
+            },
             boot: boot.to_owned(),
             id: id.clone(),
             instance,
@@ -247,6 +259,7 @@ impl Attempt {
             deadline,
             approval,
             checksum: [0; 32],
+            mode,
         };
         attempt.checksum = attempt.checksum()?;
         file.try_lock().map_err(|_| Error::Pending)?;
@@ -260,8 +273,14 @@ impl Attempt {
     // Detect corruption of the historical fields as well as both digests.
     // The host administrator and protected store remain trust boundaries.
     fn checksum(&self) -> Result<[u8; 32], Error> {
-        Ok(Sha256::digest(encode(&(
-            "palladium.podman.attempt.v2",
+        let domain = if self.mode.is_some() {
+            "palladium.podman.attempt.v3"
+        } else {
+            "palladium.podman.attempt.v2"
+        };
+        let mut digest = Sha256::new();
+        digest.update(encode(&(
+            domain,
             self.version,
             &self.boot,
             &self.id,
@@ -272,13 +291,18 @@ impl Attempt {
             self.descriptor,
             self.deadline,
             self.approval,
-        ))?)
-        .into())
+        ))?);
+        if let Some(mode) = self.mode {
+            digest.update(encode(&mode)?);
+        }
+        Ok(digest.finalize().into())
     }
 
     fn validate(&self, plan: &Plan) -> Result<(), Error> {
-        if self.version != VERSION
-            || !valid_boot(&self.boot)
+        if !matches!(
+            (self.version, self.mode),
+            (VERSION, None) | (OWNER_STOP_VERSION, Some(Mode::StopOnOwnerDeath))
+        ) || !valid_boot(&self.boot)
             || !full_id(&self.id)
             || !full_id(&self.label)
             || self.nonce == [0; 32]
@@ -302,7 +326,7 @@ impl Attempt {
     pub(super) fn prior(bytes: &[u8], plan: &Plan, boot: &str) -> Result<[u8; 32], Error> {
         let attempt: Self = decode(bytes)?;
         attempt.validate(plan)?;
-        if boot_id()? != boot || attempt.boot == boot {
+        if attempt.mode.is_some() || boot_id()? != boot || attempt.boot == boot {
             return Err(Error::Pending);
         }
         Ok(attempt.approval.persistent)
@@ -313,7 +337,7 @@ impl Attempt {
         if self.boot != boot_id()? || self.approval != binding(staged)? {
             return Err(Error::Approval);
         }
-        self.controller.verify(&self.id)?;
+        self.controller.verify(&self.id, &self.boot, self.mode)?;
         self.check_lock(&IntentStore::directory()?)
     }
 
@@ -355,6 +379,7 @@ pub(super) mod tests {
                 live: [2; 32],
             },
             checksum: [0; 32],
+            mode: None,
         }
     }
 
@@ -384,7 +409,7 @@ pub(super) mod tests {
         let attempt: Attempt = decode(&bytes).unwrap();
         let client = Client::new(&file, &attempt, attempt.controller.owner).unwrap();
         client
-            .completed(&file, &bytes, &plan, attempt.approval)
+            .completed(&file, &bytes, &plan, attempt.approval, None)
             .unwrap();
         for changed in [
             Approval {
@@ -396,7 +421,11 @@ pub(super) mod tests {
                 ..attempt.approval
             },
         ] {
-            assert!(client.completed(&file, &bytes, &plan, changed).is_err());
+            assert!(
+                client
+                    .completed(&file, &bytes, &plan, changed, None)
+                    .is_err()
+            );
         }
         let mut previous = boot.clone();
         previous.replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
@@ -405,21 +434,21 @@ pub(super) mod tests {
         let old_client = Client::new(&file, &old, old.controller.owner).unwrap();
         assert!(
             old_client
-                .completed(&file, &prior, &plan, old.approval)
+                .completed(&file, &prior, &plan, old.approval, None)
                 .is_err()
         );
         let mut forged = client;
         forged.digest[0] ^= 1;
         assert!(
             forged
-                .completed(&file, &bytes, &plan, attempt.approval)
+                .completed(&file, &bytes, &plan, attempt.approval, None)
                 .is_err()
         );
         directory.publish("replacement", &bytes, || Ok(())).unwrap();
         let replacement = directory.private("replacement", OFlags::RDONLY).unwrap();
         assert!(
             client
-                .completed(&replacement, &bytes, &plan, attempt.approval)
+                .completed(&replacement, &bytes, &plan, attempt.approval, None)
                 .is_err()
         );
     }
@@ -458,6 +487,57 @@ pub(super) mod tests {
         other.engine = Engine::Podman;
         other.instance = Some("other".to_string());
         assert!(Attempt::prior(&bytes, &other, &boot).is_err());
+    }
+
+    #[test]
+    fn keeps_v2_bytes_and_limits_v3_to_current_boot_owner_stop() {
+        let root = TestDirectory::new();
+        let file = File::open(&root.0).unwrap();
+        let plan = crate::linux::fixture(Engine::Podman);
+        let boot = boot_id().unwrap();
+        let legacy = fixture_record(&plan, &file, &boot);
+        let mut attempt: Attempt = decode(&legacy).unwrap();
+        assert_eq!(legacy, encode(&attempt).unwrap());
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&legacy)
+                .unwrap()
+                .get("mode")
+                .is_none()
+        );
+
+        attempt.mode = Some(Mode::StopOnOwnerDeath);
+        attempt.version = OWNER_STOP_VERSION;
+        attempt.checksum = attempt.checksum().unwrap();
+        let v3 = encode(&attempt).unwrap();
+        let client = Client::new(&file, &attempt, attempt.controller.owner).unwrap();
+        assert!(
+            client
+                .completed(&file, &v3, &plan, attempt.approval, attempt.mode)
+                .is_ok()
+        );
+        assert!(
+            client
+                .completed(&file, &v3, &plan, attempt.approval, None)
+                .is_err()
+        );
+        assert!(
+            client
+                .completed(&file, &legacy, &plan, attempt.approval, attempt.mode)
+                .is_err()
+        );
+
+        attempt
+            .boot
+            .replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
+        attempt.checksum = attempt.checksum().unwrap();
+        let prior = encode(&attempt).unwrap();
+        let old_client = Client::new(&file, &attempt, attempt.controller.owner).unwrap();
+        assert!(
+            old_client
+                .completed(&file, &prior, &plan, attempt.approval, attempt.mode)
+                .is_err()
+        );
+        assert!(Attempt::prior(&prior, &plan, &boot).is_err());
     }
 
     #[test]

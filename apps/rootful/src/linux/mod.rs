@@ -40,6 +40,10 @@ pub(crate) enum Error {
         "Podman lifetime unverified. Keep starts inhibited and reconcile the workload and guard."
     )]
     Lifetime,
+    #[error(
+        "Podman owner-loss stop unverified. Keep starts inhibited and reconcile the workload and guard."
+    )]
+    OwnerStop,
     #[error("The local runtime operation failed.")]
     Runtime,
     #[error("A required local resource is unavailable.")]
@@ -116,6 +120,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         match args[0].as_str() {
             "podman-supervised-start" => return restore::podman::start(id, &args[1]),
             "podman-managed-start" => return restore::podman::start_managed(id, &args[1]),
+            restore::podman::OWNER_START => return restore::podman::start_with_stop(id, &args[1]),
+            restore::podman::OWNER_STOP => return restore::podman::stop_post(id, &args[1]),
             "podman-recover-guard" => return restore::podman::recover(id, &args[1]),
             "podman-install-guard" => return restore::podman::install(id, &args[1]),
             "docker-recover-guard" => return restore::recovery::install(id, &args[1]),
@@ -132,13 +138,17 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
             _ => {}
         }
     }
+    run_oci(&args, id)
+}
+
+fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
     let assignment = Assignment::open(id)?;
     let plan = &assignment.plan;
-    if restore::podman::labelled(&args) {
-        return restore::podman::callback(&assignment, &args);
+    if restore::podman::labelled(args) {
+        return restore::podman::callback(&assignment, args);
     }
     let guard = plan.guard()?;
-    let operation = plan.operation(&args)?;
+    let operation = plan.operation(args)?;
     if matches!(
         operation,
         Operation::Install | Operation::Arm | Operation::Cancel | Operation::Retire
@@ -176,14 +186,14 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
             guard.retire()?;
         }
         Operation::Create => {
-            if let Err(error) = assignment.create(&guard, &args) {
+            if let Err(error) = assignment.create(&guard, args) {
                 if plan.engine == Engine::Docker {
                     plan.report(&error);
                 }
                 return Err(error);
             }
         }
-        Operation::Start => assignment.start(&guard, &args)?,
+        Operation::Start => assignment.start(&guard, args)?,
         Operation::Cleanup => return Err(plan.engine.runtime().args(args).exec().into()),
     }
     Ok(())
