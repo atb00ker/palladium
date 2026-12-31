@@ -11,6 +11,7 @@ use std::time::Duration;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::Uid;
 use palladium_firewall::contract::{RuleBackup, v2};
+use palladium_firewall::image_policy::MigrationInput;
 use palladium_firewall::policy::PolicyVersion;
 use palladium_firewall::rules::Rules;
 
@@ -51,6 +52,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             system::remove_table()
         }
         ["export"] => export_rules(),
+        ["preview-image-policy", source] => {
+            let input: MigrationInput = cli::read_document(source)?;
+            let preview = input.preview()?;
+            cli::say(&serde_json::to_string_pretty(&preview).map_err(|error| error.to_string())?);
+            Ok(())
+        }
         ["api"] => {
             let request = control::cli_request(io::stdin().lock())?;
             control::call_versioned(firewall_stream()?, &request, io::stdout().lock())

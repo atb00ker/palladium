@@ -73,6 +73,26 @@ Lifecycle operations that must work while the daemon is stopped use the local ad
 
 On Linux, status and rules report the current `policy_version` and the last confirmed `saved_policy_version`. `validate_replace` reports the proposed version, previous version and `destination_scope` without activating the backup. A version change requires a trial even from a local session. An unversioned whole-set replacement is refused while the service uses version 2. Use the nested policy version in a versioned backup to choose the semantics explicitly.
 
+### Preview a Migration to Image Rules
+
+On Linux, assemble a JSON file with two fields. Set `backup` to the version 2
+rules-only export. Set `repositories` to an array that associates each reviewed
+legacy `target` ID with its canonical `repository`. Use the [image repository
+diagnostic](container-inventory.md#inspect-an-image-repository) to review the
+repository for a workload before adding that mapping.
+
+```sh
+palladium-firewalld preview-image-policy preview.json
+```
+
+The preview reads only the supplied file or standard input when the source
+is `-`. Its versioned `candidate` contains `image_rules` for repositories
+whose legacy rules agree, with their existing target IDs listed under `sources`. Conflicting
+rules are listed under `conflicts` for review. Targets without a repository
+mapping appear under `unresolved`. The output is a proposal. The service
+keeps the confirmed policy and still needs a verified image binding and a
+confirmed migration before activating image rules.
+
 ## Activity and Consumer Caches
 
 Open a session and send its token with each Activity read. Linux serves retained records in bounded pages. Pass the same filter and the returned `older_cursor` to continue. A page cursor expires after 60 seconds. A periodic sweep purges its snapshot from managed-device memory. Clear, retention deletion, lost permission, or session expiry invalidates the cursor. An expired page cursor does not prevent starting a new read of older records. The initial page also returns a `changes_cursor` on services that advertise `activity_changes`. Retain that cursor while paging.

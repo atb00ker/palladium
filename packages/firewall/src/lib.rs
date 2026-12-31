@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod contract;
+pub mod image_policy;
 pub mod image_repository;
 pub mod packet;
 pub mod policy;

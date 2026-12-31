@@ -35,7 +35,7 @@ pub struct NamedReference<'a> {
     pub digest: Option<&'a str>,
 }
 
-fn full_id(value: &str) -> bool {
+pub(crate) fn full_id(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
