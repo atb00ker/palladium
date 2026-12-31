@@ -18,7 +18,18 @@ fn stop_after_recheck(
     stop()
 }
 
-fn stop_original(id: &str, boot: &str) -> Result<bool, Error> {
+enum Outcome {
+    CleanOwner,
+    AlreadyExited,
+    Stopped,
+}
+
+fn process_absent(error: &Error) -> bool {
+    matches!(error, Error::Io(source)
+        if source.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()))
+}
+
+fn stop_original(id: &str, boot: &str) -> Result<Outcome, Error> {
     if boot_id()? != boot {
         return Err(Error::OwnerStop);
     }
@@ -32,42 +43,55 @@ fn stop_original(id: &str, boot: &str) -> Result<bool, Error> {
         |completion, records| {
             let original = records()?.controller;
             if original.stop_post(id, boot)? == StopCause::Clean {
-                return Ok(false);
+                return Ok(Outcome::CleanOwner);
             }
+            let check_authority = || {
+                let controller = records()?.controller;
+                if controller != original || controller.stop_post(id, boot)? != StopCause::Killed {
+                    return Err(Error::OwnerStop);
+                }
+                Ok(())
+            };
             let pid = u32::try_from(completion.receipt.process[0])
                 .ok()
                 .filter(|pid| *pid > 1)
                 .ok_or(Error::OwnerStop)?;
-            let init = pidfd::pin(pid)?;
+            let init = match pidfd::pin(pid) {
+                Err(error) if process_absent(&error) => {
+                    let socket = plan.engine.endpoint()?;
+                    completion.verify_stopped(plan, &socket)?;
+                    check_authority()?;
+                    socket.recheck()?;
+                    if !matches!(pidfd::pin(pid), Err(error) if process_absent(&error)) {
+                        return Err(Error::OwnerStop);
+                    }
+                    return Ok(Outcome::AlreadyExited);
+                }
+                result => result?,
+            };
             let guard = plan.guard()?;
             stop_after_recheck(
                 || {
                     completion.verify_stop_target(plan, &guard, pid)?;
                     pidfd::alive(&init)
                 },
-                || {
-                    let controller = records()?.controller;
-                    if controller != original
-                        || controller.stop_post(id, boot)? != StopCause::Killed
-                    {
-                        return Err(Error::OwnerStop);
-                    }
-                    Ok(())
-                },
+                check_authority,
                 || pidfd::kill_and_wait(&init),
             )?;
-            Ok(true)
+            Ok(Outcome::Stopped)
         },
     )
 }
 
 pub(crate) fn stop_post(id: &str, boot: &str) -> Result<(), Error> {
-    if stop_original(id, boot).map_err(|_| Error::OwnerStop)? {
-        writeln!(
-            io::stdout().lock(),
-            "The original Podman init exit was observed after owner loss."
-        )?;
-    }
+    let message = match stop_original(id, boot).map_err(|_| Error::OwnerStop)? {
+        Outcome::CleanOwner => return Ok(()),
+        Outcome::AlreadyExited => {
+            "The original Podman workload was already stopped. Starts remain inhibited."
+        }
+        Outcome::Stopped => "The original Podman init exit was observed after owner loss.",
+    };
+    writeln!(io::stdout().lock(), "{message}")?;
     Ok(())
 }
 

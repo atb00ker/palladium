@@ -91,6 +91,15 @@ impl Completion {
             },
         )
     }
+
+    pub(super) fn verify_stopped(&self, plan: &Plan, socket: &Endpoint) -> Result<(), Error> {
+        let remote = plan.inspect_at(socket)?;
+        let local = local(plan)?;
+        plan.check_container(&local)?;
+        stopped_state(&self.started_at, &local, &remote)?;
+        plan.verify_stopped()?;
+        socket.recheck()
+    }
 }
 
 fn running_records(
@@ -120,6 +129,22 @@ fn agreed_start<'a>(local: &Value, remote: &'a Value) -> Result<&'a str, Error> 
         return Err(INIT);
     }
     Ok(started_at)
+}
+
+fn stopped_state(original: &str, local: &Value, remote: &Value) -> Result<(), Error> {
+    let local_state = &local["State"];
+    let remote_state = &remote["State"];
+    let finished = remote_state["FinishedAt"].as_str().ok_or(INIT)?;
+    if agreed_start(local, remote)? != original
+        || !valid_start(finished)
+        || local_state["FinishedAt"] != finished
+        || [local_state, remote_state]
+            .iter()
+            .any(|state| !matches!(state["Status"].as_str(), Some("exited" | "stopped")))
+    {
+        return Err(INIT);
+    }
+    Ok(())
 }
 
 fn checked_binding(
@@ -314,6 +339,27 @@ mod tests {
             receipt,
             started_at: "2026-01-01T00:00:00Z".into(),
             program: [91; 32],
+        }
+    }
+
+    #[test]
+    fn recovery_stop_requires_the_original_finished_workload() {
+        let started = "2026-01-01T00:00:00Z";
+        let sample = json!({"State": {
+            "Status": "exited", "StartedAt": started, "FinishedAt": "2026-01-01T00:00:04Z"
+        }});
+        assert!(stopped_state(started, &sample, &sample).is_ok());
+        for (field, value) in [
+            ("Status", "created"),
+            ("Status", "running"),
+            ("StartedAt", "2026-01-01T00:00:01Z"),
+            ("FinishedAt", "2026-01-01T00:00:05Z"),
+            ("FinishedAt", "0001-01-01T00:00:00Z"),
+        ] {
+            let mut changed = sample.clone();
+            changed["State"][field] = json!(value);
+            assert!(stopped_state(started, &sample, &changed).is_err());
+            assert!(stopped_state(started, &changed, &sample).is_err());
         }
     }
 
