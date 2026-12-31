@@ -9,6 +9,7 @@ use std::io::Read;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
+use palladium_firewall_guard::{Error as GuardError, ProgramIdentity};
 use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::Value;
 
@@ -139,11 +140,15 @@ fn dispatch(
     journal: &Journal<'_>,
     attempt: &Attempt,
     file: &std::fs::File,
+    program: ProgramIdentity,
 ) -> Result<Client, Error> {
     let plan = &staged.plan;
     let id = plan.container_id.clone();
     let guard = plan.guard()?;
     let admission = guard.admit()?;
+    if admission.program_identity() != Some(program) {
+        return Err(GuardError::Mismatch.into());
+    }
     attempt.verify(&staged)?;
     attempt.controller.exclusive(&id)?;
     let mut child = runtime::command(PODMAN)
@@ -197,6 +202,7 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
     let socket = source.plan.engine.endpoint()?;
     let approved = binding(&staged)?;
     let admission = source.guard.admit()?;
+    let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
     for _ in 0..2 {
         compare(&store, id, || {
             source.snapshot(|plan| inspect(plan, &socket))
@@ -212,7 +218,7 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
     let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller)?;
     drop(admission);
     let supervise = || {
-        let client = dispatch(staged, &journal, &attempt, &file)?;
+        let client = dispatch(staged, &journal, &attempt, &file, program)?;
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
         let start = status::running_start(&source.plan, &receipt, &socket)?;
@@ -225,6 +231,7 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
                 &source.plan,
                 &receipt,
                 &source.guard,
+                Some(program),
                 || status::verify_running(&source.plan, &receipt, &socket, &start),
                 active,
                 || {

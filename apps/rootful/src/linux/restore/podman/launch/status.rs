@@ -3,7 +3,7 @@
 use std::cell::OnceCell;
 use std::io::{self, Write};
 
-use palladium_firewall_guard::Guard;
+use palladium_firewall_guard::{Guard, ProgramIdentity};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
@@ -141,6 +141,7 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
         plan,
         &receipt,
         &plan.guard()?,
+        None,
         || verify_running(plan, &receipt, &socket, &start),
         || controller.completed(id, receipt.monitor),
         || {
@@ -150,13 +151,17 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
     )
 }
 
-fn stable(
+fn stable<T: Eq>(
     check: impl Fn() -> Result<Value, Error>,
-    guard: impl Fn() -> Result<u64, Error>,
+    guard: impl Fn() -> Result<T, Error>,
+    expected: Option<T>,
     records: impl FnOnce() -> Result<(), Error>,
 ) -> Result<Value, Error> {
     check().map_err(|_| INIT)?;
     let observed = guard().map_err(|_| GUARD)?;
+    if expected.is_some_and(|expected| expected != observed) {
+        return Err(GUARD);
+    }
     let last = check().map_err(|_| INIT)?;
     if guard().map_err(|_| GUARD)? != observed {
         return Err(GUARD);
@@ -169,6 +174,7 @@ pub(super) fn verify_live(
     plan: &Plan,
     receipt: &Receipt,
     guard: &Guard,
+    program: Option<ProgramIdentity>,
     inspect: impl Fn() -> Result<Value, Error>,
     controller: impl Fn() -> Result<(), Error>,
     records: impl FnOnce() -> Result<(), Error>,
@@ -189,6 +195,7 @@ pub(super) fn verify_live(
             Ok(record)
         },
         || Ok(guard.verify_podman_init(receipt.process[2])?),
+        program,
         records,
     )?;
     receipt.running(plan, &last).map_err(|_| INIT)?;
@@ -351,6 +358,7 @@ mod tests {
                         Ok(record)
                     },
                     || step("guard").map(|_| 91),
+                    Some(91),
                     || step("records"),
                 )?;
                 let deadline = 9;
@@ -385,11 +393,54 @@ mod tests {
     }
 
     #[test]
+    fn admitted_program_must_match_both_guard_samples_before_records() {
+        use std::cell::{Cell, RefCell};
+
+        let allowed = ["init", "guard", "init", "guard", "records"];
+        for (expected, programs, accepted, steps) in [
+            (Some(91), [91, 91], true, &allowed[..]),
+            (Some(91), [92, 92], false, &allowed[..2]),
+            (Some(91), [91, 92], false, &allowed[..4]),
+            (None, [92, 92], true, &allowed[..]),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let sample = Cell::new(0);
+            let result = stable(
+                || {
+                    calls.borrow_mut().push("init");
+                    Ok(Value::Null)
+                },
+                || {
+                    calls.borrow_mut().push("guard");
+                    let index = sample.get();
+                    sample.set(index + 1);
+                    Ok(programs[index])
+                },
+                expected,
+                || {
+                    calls.borrow_mut().push("records");
+                    Ok(())
+                },
+            );
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Observation("guard_unverified"))
+                ));
+            }
+            assert_eq!(calls.borrow().as_slice(), steps);
+        }
+    }
+
+    #[test]
     fn changed_program_id_fails_even_when_both_guard_checks_succeed() {
         let program = std::cell::Cell::new(91);
         let result = stable(
             || Ok(Value::Null),
             || Ok(program.replace(92)),
+            None,
             || panic!("a changed program cannot reach the final record checks"),
         );
         assert!(matches!(
