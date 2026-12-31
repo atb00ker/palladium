@@ -415,6 +415,7 @@ pub(crate) enum Mode<'a> {
     ImageRepository {
         instance: &'a str,
         container: &'a str,
+        target: Option<&'a str>,
     },
     #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
     PauseStream(u32),
@@ -449,7 +450,10 @@ pub(crate) fn run(mode: Mode<'_>) -> Result<(), String> {
         Mode::ImageRepository {
             instance,
             container,
-        } => runtime.block_on(runtime::image_repository::report(instance, container)),
+            target,
+        } => runtime.block_on(runtime::image_repository::report(
+            instance, container, target,
+        )),
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         Mode::PauseStream(uid) => fixture_pause::Pause::installed(uid).and_then(|pause| {
             runtime.block_on(stream::run(Inventory {

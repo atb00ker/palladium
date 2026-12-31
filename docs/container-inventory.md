@@ -100,6 +100,17 @@ successful result supplies repository evidence for [image policy
 selection](adr/002-container-enforcement.md#image-repository-policy).
 The command is read-only and grants no approval to start a workload.
 
+To require evidence for a particular stopped binding, also pass the opaque
+target ID from Workloads.
+
+```sh
+sudo palladium-inventory --image-repository "$PALLADIUM_INSTANCE" "$CONTAINER_ID" "$TARGET_ID"
+```
+
+The command checks the same stopped workload and endpoint before, during and
+after inspecting its image. A changed start, network, image or binding leaves
+the repository unverified. The output remains a repository name only.
+
 ## Verify a stopped binding locally
 
 A local administrator can check an exact configured binding before preparing

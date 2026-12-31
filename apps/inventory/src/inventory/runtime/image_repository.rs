@@ -10,8 +10,8 @@ use tokio::time::timeout;
 
 use crate::inventory::config::{Config, Instance, Runtime, full_id, identifier};
 use crate::inventory::endpoint::Endpoint;
-use crate::inventory::runtime::{api, verify_engine};
-use crate::inventory::{CONFIG, Scope};
+use crate::inventory::runtime::{Snapshot, api, decode, snapshot_in, verify_engine};
+use crate::inventory::{CONFIG, Reconcile, Scope, digest};
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -56,19 +56,45 @@ fn resolve(runtime: Runtime, container: &ContainerImage, image: &Image) -> Optio
     confirmed.then(|| String::from(reference.repository))
 }
 
-async fn inspect(instance: &Instance, container: &str) -> io::Result<String> {
-    let endpoint = Endpoint::pin(instance)?;
-    let scope = if instance.owner_uid == 0 {
+fn instance_scope(instance: &Instance) -> Scope {
+    if instance.owner_uid == 0 {
         Scope::Rootful(instance.runtime)
     } else {
         Scope::Rootless(instance.runtime, instance.owner_uid)
-    };
+    }
+}
+
+async fn inspect(
+    instance: &Instance,
+    container: &str,
+    expected: Option<&Snapshot>,
+) -> io::Result<String> {
+    let endpoint = Endpoint::pin(instance)?;
+    let scope = instance_scope(instance);
     let socket = endpoint.identity_for(scope)?;
+    if expected.is_some_and(|snapshot| snapshot.socket != socket) {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
     verify_engine(&endpoint, instance.runtime, scope).await?;
     let base = api(instance.runtime);
     let path = format!("{base}/containers/{container}/json");
-    let before: ContainerImage =
-        serde_json::from_slice(&endpoint.get(&path, MAX_INSPECT_BYTES).await?)?;
+    let read_container = || async {
+        let bytes = endpoint.get(&path, MAX_INSPECT_BYTES).await?;
+        if let Some(snapshot) = expected {
+            let observation = decode(&bytes, container)?;
+            let stamp = digest(&(socket, observation.stamp))?;
+            if !observation.stopped
+                || !snapshot
+                    .rows
+                    .iter()
+                    .any(|row| row.id == container && row.stamp == stamp)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        serde_json::from_slice::<ContainerImage>(&bytes).map_err(io::Error::from)
+    };
+    let before = read_container().await?;
     if before.id != container {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -77,8 +103,7 @@ async fn inspect(instance: &Instance, container: &str) -> io::Result<String> {
     let image: Image =
         serde_json::from_slice(&endpoint.get(&path_to_image, MAX_INSPECT_BYTES).await?)?;
     let repository = resolve(instance.runtime, &before, &image).ok_or(io::ErrorKind::NotFound)?;
-    let after: ContainerImage =
-        serde_json::from_slice(&endpoint.get(&path, MAX_INSPECT_BYTES).await?)?;
+    let after = read_container().await?;
     let current_image: Image =
         serde_json::from_slice(&endpoint.get(&path_to_image, MAX_INSPECT_BYTES).await?)?;
     if before != after
@@ -90,8 +115,42 @@ async fn inspect(instance: &Instance, container: &str) -> io::Result<String> {
     Ok(repository)
 }
 
-pub(in crate::inventory) async fn report(instance: &str, container: &str) -> io::Result<()> {
-    if !identifier(instance) || !full_id(container) {
+fn stopped_stamp<'a>(
+    instance: &Instance,
+    snapshot: &'a Snapshot,
+    target: &str,
+    container: &str,
+) -> io::Result<&'a str> {
+    if !instance.verifies_stopped(target, container, &snapshot.rows)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == container)
+        .map(|row| row.stamp.as_str())
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+async fn inspect_stopped(instance: &Instance, container: &str, target: &str) -> io::Result<String> {
+    let scope = instance_scope(instance);
+    let before = snapshot_in(instance, scope).await?;
+    let stamp = stopped_stamp(instance, &before, target, container)?;
+    let repository = inspect(instance, container, Some(&before)).await?;
+    let after = snapshot_in(instance, scope).await?;
+    if after.socket != before.socket || stopped_stamp(instance, &after, target, container)? != stamp
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(repository)
+}
+
+pub(in crate::inventory) async fn report(
+    instance: &str,
+    container: &str,
+    target: Option<&str>,
+) -> io::Result<()> {
+    if !identifier(instance) || !full_id(container) || target.is_some_and(|id| !full_id(id)) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let configured = || {
@@ -102,9 +161,14 @@ pub(in crate::inventory) async fn report(instance: &str, container: &str) -> io:
         )
     };
     let approved = configured()?;
-    let repository = timeout(SNAPSHOT_LIMIT, inspect(&approved, container))
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
+    let repository = timeout(SNAPSHOT_LIMIT, async {
+        match target {
+            Some(target) => inspect_stopped(&approved, container, target).await,
+            None => inspect(&approved, container, None).await,
+        }
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)??;
     if !approved.same_configuration(&configured()?) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -279,10 +343,77 @@ mod tests {
                 || {},
             );
             let config = mock_config(&socket, kind);
-            let result = runtime.block_on(inspect(&config.instances[0], &container));
+            let result = runtime.block_on(inspect(&config.instances[0], &container, None));
             server.join().unwrap();
             if changed {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert_eq!(result.unwrap(), "docker.io/atb00ker/palladium");
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_repository_requires_the_bound_target_and_unchanged_inspections() {
+        use crate::inventory::tests::{mock_config, serve_checked};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let container = "a".repeat(64);
+        let image = format!("sha256:{}", "c".repeat(64));
+        let record = json!({
+            "Id": container, "Name": "/worker", "Image": image,
+            "Config": {"Image": "docker.io/atb00ker/palladium:v2"},
+            "State": {"Status": "exited", "StartedAt": "2026-01-01T00:00:00Z", "Pid": 0},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        });
+        for (wrong_target, changed) in [(false, false), (true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("engine");
+            let config = mock_config(&socket, Runtime::Podman);
+            let instance = &config.instances[0];
+            let target = if wrong_target {
+                "f".repeat(64)
+            } else {
+                instance
+                    .target_id(instance.bindings[0].target_key())
+                    .unwrap()
+            };
+            let base = api(Runtime::Podman);
+            let version = (
+                "/version".into(),
+                json!({"Components":[{"Name":"Podman Engine"}]}).to_string(),
+            );
+            let list = (
+                format!("{base}/containers/json?all=1"),
+                json!([{"Id":container}]).to_string(),
+            );
+            let stopped = (
+                format!("{base}/containers/{container}/json"),
+                record.to_string(),
+            );
+            let metadata = (format!("{base}/images/{image}/json"), json!({
+                "Id":image, "RepoDigests":[format!("docker.io/atb00ker/palladium@sha256:{}", "d".repeat(64))]
+            }).to_string());
+            let mut replies = vec![version.clone(), list.clone(), stopped.clone()];
+            if !wrong_target {
+                replies.extend([version.clone(), stopped.clone(), metadata.clone()]);
+                if changed {
+                    let mut restarted = record.clone();
+                    restarted["State"]["StartedAt"] = json!("2026-01-01T00:00:01Z");
+                    replies.push((stopped.0.clone(), restarted.to_string()));
+                } else {
+                    replies.extend([stopped.clone(), metadata, version, list, stopped]);
+                }
+            }
+            let server = serve_checked(&socket, replies, || {});
+            let result = runtime.block_on(inspect_stopped(instance, &container, &target));
+            server.join().unwrap();
+            if wrong_target || changed {
+                assert!(result.is_err());
             } else {
                 assert_eq!(result.unwrap(), "docker.io/atb00ker/palladium");
             }
