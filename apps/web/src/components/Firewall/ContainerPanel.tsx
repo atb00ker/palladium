@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import Button from "@web/components/Button/Button";
+import { MODES } from "@web/components/Firewall/RuleEditor";
+import type { FirewallMode } from "@web/state/FirewallProvider";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 type ContainerRow = {
@@ -12,8 +14,14 @@ type ContainerRow = {
   reason: keyof typeof reasons;
 };
 
+type ImageRule = {
+  repository: string;
+  saved_mode: FirewallMode | null;
+  pending: boolean;
+};
+
 export type Inventory =
-  | { kind: "available"; containers: ContainerRow[] }
+  | { kind: "available"; containers: ContainerRow[]; image_rules?: ImageRule[] }
   | { kind: "permission" }
   | { kind: "unavailable" };
 
@@ -192,7 +200,25 @@ export function ContainerInventory({
             : null;
 
   return (
-    <section aria-label="Container Inventory">
+    <section aria-label="Container Inventory" className="flex flex-col gap-3">
+      {inventory?.kind === "available" && Boolean(inventory.image_rules?.length) && (
+        <ul className="row-list" aria-label="Image Repository Rules">
+          {inventory.image_rules?.map(({ repository, saved_mode, pending }) => (
+            <li
+              className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-3 py-2"
+              key={repository}
+            >
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <p className="font-medium">{repository}</p>
+                <p className="hint">
+                  {saved_mode ? `Saved · ${MODES[saved_mode]}` : "No Saved Rule"}
+                </p>
+              </div>
+              <p className="hint">{pending && "Pending · "}Enforcement Unavailable</p>
+            </li>
+          ))}
+        </ul>
+      )}
       {note && (
         <p className="hint" role="status">
           {note}

@@ -10,6 +10,37 @@ import { renderToStaticMarkup } from "react-dom/server";
 rs.mock("react", { spy: true });
 
 describe("container inventory", () => {
+  it("shows saved image rules separately from container enforcement", () => {
+    const markup = renderToStaticMarkup(
+      <ContainerInventory
+        inventory={{
+          kind: "available",
+          containers: [],
+          image_rules: [
+            {
+              repository: "docker.io/atb00ker/palladium",
+              saved_mode: "limit",
+              pending: true,
+            },
+            {
+              repository: "quay.io/atb00ker/palladium",
+              saved_mode: null,
+              pending: true,
+            },
+          ],
+        }}
+        onRetry={() => {}}
+      />
+    );
+    expect(markup).toContain("Image Repository Rules");
+    expect(markup).toContain("docker.io/atb00ker/palladium");
+    expect(markup).toContain("quay.io/atb00ker/palladium");
+    expect(markup).toContain("Saved · Only These Sites");
+    expect(markup).toContain("No Saved Rule");
+    expect(markup).toContain("Enforcement Unavailable");
+    expect(markup).not.toContain("<button");
+  });
+
   it("retries unavailable inventory immediately without overlapping a pending read", async () => {
     rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const visibility = Object.assign(new EventTarget(), { hidden: false });

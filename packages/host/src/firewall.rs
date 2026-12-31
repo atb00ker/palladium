@@ -10,8 +10,9 @@ use palladium_firewall::contract::v2;
 use palladium_firewall::contract::{
     Activity, ActivityFilter, ActivitySettings, MAX_REQUEST, Request, Response, Status,
 };
+use palladium_firewall::image_repository::ImageRepository;
 use palladium_firewall::policy::PolicyVersion;
-use palladium_firewall::rules::{AppRule, Rules};
+use palladium_firewall::rules::{AppRule, Mode, Rules};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -93,13 +94,45 @@ pub(crate) fn containers() -> Value {
     let capabilities = versioned_reply(v2::Operation::Capabilities {}, None)
         .ok()
         .and_then(|reply| reply.into_result().ok());
-    capabilities
+    let Some(rows) = capabilities
         .as_ref()
         .and_then(|caps| project_containers(&workloads, caps))
-        .map_or_else(
-            || json!({"kind":"unavailable"}),
-            |rows| json!({"kind":"available","containers":rows}),
-        )
+    else {
+        return json!({"kind":"unavailable"});
+    };
+    let mut result = json!({"kind":"available","containers":rows});
+    if let Ok(rules) = versioned(v2::Operation::Rules {}, None)
+        && let Some(image_rules) = project_image_rules(&rules)
+    {
+        result["image_rules"] = json!(image_rules);
+    }
+    result
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct ImageRuleSummary {
+    repository: ImageRepository,
+    saved_mode: Option<Mode>,
+    pending: bool,
+}
+
+fn project_image_rules(rules: &Value) -> Option<Vec<ImageRuleSummary>> {
+    let rows = rules.get("image_rules")?.as_array()?;
+    let mut repositories = BTreeSet::new();
+    let mut summaries = Vec::new();
+    for row in rows {
+        if row["coverage"] != "unsupported" || !row["effective_mode"].is_null() {
+            return None;
+        }
+        let summary: ImageRuleSummary = serde_json::from_value(row.clone()).ok()?;
+        if !repositories.insert(summary.repository.clone())
+            || (summary.saved_mode.is_none() && !summary.pending)
+        {
+            return None;
+        }
+        summaries.push(summary);
+    }
+    Some(summaries)
 }
 
 fn digest_id(id: &str) -> bool {
@@ -523,5 +556,31 @@ mod tests {
         assert!(project_containers(&workloads, &caps).is_none());
         workloads["workloads"] = json!([row("raw-engine-id", "offline", "runtime_offline")]);
         assert!(project_containers(&workloads, &caps).is_none());
+    }
+
+    #[test]
+    fn image_rule_summary_keeps_saved_mode_without_effect_or_destinations() {
+        let mut rules = json!({"image_rules": [{
+            "repository": "docker.io/atb00ker/palladium",
+            "saved_mode": "limit",
+            "effective_mode": null,
+            "coverage": "unsupported",
+            "pending": true,
+            "sites": ["private.example"],
+        }]});
+        assert_eq!(
+            json!(project_image_rules(&rules).unwrap()),
+            json!([{
+                "repository": "docker.io/atb00ker/palladium",
+                "saved_mode": "limit",
+                "pending": true,
+            }])
+        );
+        let mut active = rules.clone();
+        active["image_rules"][0]["effective_mode"] = json!("limit");
+        assert!(project_image_rules(&active).is_none());
+        rules["image_rules"][0]["repository"] = json!("atb00ker/palladium:latest");
+        assert!(project_image_rules(&rules).is_none());
+        assert!(project_image_rules(&json!({})).is_none());
     }
 }
