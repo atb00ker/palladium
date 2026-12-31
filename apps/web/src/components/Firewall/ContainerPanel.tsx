@@ -162,7 +162,7 @@ export function observeContainerInventory(
     clearTimeout(expiryTimer);
     visibility.removeEventListener("visibilitychange", onVisibilityChange);
   }
-  return { retry, stop };
+  return { refresh: onVisibilityChange, retry, stop };
 }
 
 export function ContainerPanel() {
@@ -187,7 +187,7 @@ export function ContainerPanel() {
         <ImageRuleEditor
           repository={editing.repository}
           onClose={() => setEditing(null)}
-          onUpdate={() => observer.current?.retry()}
+          onUpdate={() => observer.current?.refresh()}
         />
       )}
     </>
