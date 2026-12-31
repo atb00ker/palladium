@@ -1,5 +1,6 @@
 """Check supervised Podman fixture gates without a guest or root."""
 
+import hashlib
 import json
 import os
 import socket
@@ -81,6 +82,43 @@ class SupervisedFixture(unittest.TestCase):
             self.assertEqual(proof.wait_result("unit", Path("result")), 19)
             run.return_value = status.replace("ExecMainStatus=0", "ExecMainStatus=1")
             self.assertRaises(RuntimeError, proof.wait_result, "unit", Path("result"))
+
+    def test_completion_keeps_the_exact_phase_receipt_and_program(self):
+        subject, boot, owner, program = "a" * 64, "test-boot", 19, 91
+        attempt_record = {
+            "version": 2, "boot": boot, "id": subject, "instance": proof.INSTANCE,
+            "controller": {"owner": {"pid": owner}},
+            "approval": {"persistent": [1] * 32, "live": [2] * 32}, "checksum": [3] * 32,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt, result = root / "attempt", root / "podman-result"
+            attempt.write_text(json.dumps(attempt_record))
+            client_digest = bytes.fromhex(proof.digest(attempt))
+            client = {"digest": list(client_digest), "marker": proof.identity(attempt)}
+            receipt = {"client": client, "process": [41, 42, 43]}
+            for phase in ("client", "create", "created", "start", "started"):
+                record = client if phase in ("client", "create") else receipt
+                (root / f"{subject}.podman-{phase}").write_text(json.dumps(record))
+            comparison = hashlib.sha256(b"palladium.guard.program.v1" + client_digest
+                                        + program.to_bytes(8, "big")).digest()
+            completion = {"version": 1, "receipt": receipt, "started_at": "2026-01-01T00:00:00Z",
+                          "program": list(comparison)}
+            with patch.multiple(proof, STAGED=root, private=Mock()):
+                args = (subject, boot, owner, attempt, result, program)
+                result.write_text(json.dumps(completion))
+                self.assertEqual(proof.verify_records(*args), completion)
+                for invalid, error in (
+                    (receipt, "completion record"),
+                    (dict(completion, version=2), "completion record"),
+                    (dict(completion, program=[0] * 32), "guard comparison"),
+                    (dict(completion, receipt=dict(receipt, process=[44, 42, 43])), "phase record"),
+                ):
+                    with self.subTest(error=error):
+                        raw = json.dumps(invalid)
+                        result.write_text(raw)
+                        self.assertRaisesRegex(RuntimeError, error, proof.verify_records, *args)
+                        self.assertEqual(result.read_text(), raw)
 
     def test_receipt_requires_only_the_recorded_conmon_after_exit(self):
         receipt = {"monitor": {"pid": 53, "directory": [4, 44]}}

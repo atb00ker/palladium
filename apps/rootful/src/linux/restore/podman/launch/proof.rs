@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
+use palladium_firewall_guard::ProgramIdentity;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -163,6 +164,10 @@ impl Client {
             marker: store::identity(file)?,
             child,
         })
+    }
+
+    pub(super) fn program_comparison(&self, program: ProgramIdentity) -> [u8; 32] {
+        program.comparison_digest(&self.digest)
     }
 
     // A completed result is historical evidence only. Its lease has ended.

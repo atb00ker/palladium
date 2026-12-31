@@ -83,6 +83,18 @@ pub struct Guard {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProgramIdentity(u64);
 
+impl ProgramIdentity {
+    /// Form a comparison value for observations of the same boot-scoped attempt.
+    pub fn comparison_digest(self, attempt: &[u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"palladium.guard.program.v1")
+            .chain_update(attempt)
+            .chain_update(self.0.to_be_bytes())
+            .finalize()
+            .into()
+    }
+}
+
 /// Hold this across a single trusted launch. The pin and attachment survive drop.
 #[must_use]
 pub struct Admission {
@@ -313,6 +325,16 @@ mod tests {
                 sites: vec![],
             },
         )
+    }
+
+    #[test]
+    fn recorded_guard_comparison_varies_with_program_and_attempt() {
+        let program = ProgramIdentity(91);
+        let attempt = [3; 32];
+        let original = program.comparison_digest(&attempt);
+        assert_eq!(original, program.comparison_digest(&attempt));
+        assert_ne!(original, ProgramIdentity(92).comparison_digest(&attempt));
+        assert_ne!(original, program.comparison_digest(&[4; 32]));
     }
 
     #[test]

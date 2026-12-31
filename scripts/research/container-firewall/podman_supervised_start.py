@@ -1,6 +1,7 @@
 """Exercise one explicitly enrolled first start in a fresh, offline QEMU guest."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -148,12 +149,21 @@ def wait_result(unit, path):
     raise RuntimeError("No supervisor result before deadline")
 
 
-def verify_records(subject, boot, owner, attempt, result):
+def verify_records(subject, boot, owner, attempt, result, program):
     private(attempt)
     private(result)
     record = json.loads(attempt.read_bytes())
-    receipt = json.loads(result.read_bytes())
+    completion = json.loads(result.read_bytes())
+    check(type(completion) is dict and set(completion) == {"version", "receipt", "started_at", "program"}
+          and type(completion["version"]) is int and completion["version"] == 1
+          and type(completion["started_at"]) is str and 1 <= len(completion["started_at"].encode()) <= 64
+          and not completion["started_at"].startswith("0001-"), "Unexpected completion record")
+    receipt = completion["receipt"]
     client = receipt["client"]
+    comparison = hashlib.sha256(b"palladium.guard.program.v1" + bytes(client["digest"])
+                                + program.to_bytes(8, "big")).digest()
+    check(type(completion["program"]) is list and bytes(completion["program"]) == comparison,
+          "Unexpected recorded guard comparison")
     check(record["version"] == 2 and record["boot"] == boot and record["id"] == subject
           and record["instance"] == INSTANCE and record["controller"]["owner"]["pid"] == owner
           and all(len(bytes(value)) == 32 and any(value) for value in (
@@ -166,7 +176,7 @@ def verify_records(subject, boot, owner, attempt, result):
         expected = client if phase in ("client", "create") else receipt
         check(json.loads(path.read_bytes()) == expected, "Unexpected phase record")
     check(not os.path.lexists(STAGED / f"{subject}.podman-delete"), "Unexpected cleanup")
-    return receipt
+    return completion
 
 
 def identity(path):
@@ -183,7 +193,7 @@ def verify_monitor(unit, receipt):
           and (proc / "exe").samefile("/usr/bin/conmon"), "Unexpected surviving conmon")
 
 
-def verify_child(subject, parent, receipt, program, *, deadline=None):
+def verify_child(subject, parent, receipt, program, *, deadline=None, started_at=None):
     if deadline is None:
         inspect = podman("inspect", "--type=container", subject)
     else:
@@ -194,6 +204,7 @@ def verify_child(subject, parent, receipt, program, *, deadline=None):
     pid = state["Pid"]
     proc = Path(f"/proc/{pid}")
     check(record["Id"] == subject and state["Running"] is True and pid > 1
+          and (started_at is None or state["StartedAt"] == started_at)
           and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
           "Unexpected running init")
     expected = f"0::/{child.relative_to(CGROUP)}\n"
@@ -844,11 +855,12 @@ def main():
     run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
         "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
     owner = wait_result(unit, result)
-    receipt = verify_records(subject, boot, owner, attempt, result)
+    completion = verify_records(subject, boot, owner, attempt, result, program)
+    receipt = completion["receipt"]
     baseline = launch_evidence(nonce) if args.guard_window else None
     original = (digest(attempt), digest(result))
     verify_monitor(unit, receipt)
-    verify_child(subject, parent, receipt, program)
+    verify_child(subject, parent, receipt, program, started_at=completion["started_at"])
     public = wait_public_sample(pid, target) if pid is not None else None
     observed = run(ADAPTER, "podman-observe-init", subject)
     check(observed.startswith("init_guard_observed "), "Expected a positive live init snapshot")
@@ -867,8 +879,8 @@ def main():
     run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
     check(original == (digest(attempt), digest(result)) and pinned(parent, nonce) == program,
           "Duplicate requests changed the records or guard")
-    verify_records(subject, boot, owner, attempt, result)
-    verify_child(subject, parent, receipt, program)
+    verify_records(subject, boot, owner, attempt, result, program)
+    verify_child(subject, parent, receipt, program, started_at=completion["started_at"])
 
     if args.guard_window:
         guard_window(pid, subject, target, public, inventory_deadline, receipt, program, baseline)
