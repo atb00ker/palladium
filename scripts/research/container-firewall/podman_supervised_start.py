@@ -1,6 +1,7 @@
 """Exercise one explicitly enrolled first start in a fresh, offline QEMU guest."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -237,18 +238,53 @@ def pinned(parent, nonce, *, execute=None):
     return program["id"]
 
 
-def wait_result(unit, path):
-    deadline = time.monotonic() + 150
+def service_status(unit, deadline):
+    fields = "MainPID,ExecMainPID,ExecMainStatus,SubState,Result,ActiveState,InvocationID,Restart,NRestarts"
+    return dict(line.split("=", 1) for line in run(
+        "systemctl", "show", unit, f"--property={fields}", timeout=min(10, remaining(deadline)),
+    ).splitlines())
+
+
+def wait_result(unit, path, *, deadline=None, live=False):
+    if deadline is None:
+        deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
-        status = dict(line.split("=", 1) for line in run(
-            "systemctl", "show", unit, "--property=MainPID,ExecMainPID,ExecMainStatus,SubState,Result"
-        ).splitlines())
+        status = service_status(unit, deadline)
         if status["MainPID"] == "0" and status["ExecMainPID"] != "0":
+            check(not live, "The managed supervisor exited before its live result was observed")
             check(status["Result"] == "success" and status["SubState"] == "exited"
                   and status["ExecMainStatus"] == "0" and path.is_file(), "Missing verified completion")
             return int(status["ExecMainPID"])
-        time.sleep(0.5)
+        if live and path.is_file():
+            owner = int(status["MainPID"])
+            check(owner > 1 and status["ExecMainPID"] == str(owner) and status["ActiveState"] == "active"
+                  and status["SubState"] == "running", "Completion has no live managed supervisor")
+            return owner
+        time.sleep(min(0.5, remaining(deadline)))
     raise RuntimeError("No supervisor result before deadline")
+
+
+def verify_managed_service(unit, owner, invocation, deadline, *, live):
+    status = service_status(unit, deadline)
+    check(status["InvocationID"] == invocation and status["ExecMainPID"] == str(owner)
+          and status["MainPID"] == (str(owner) if live else "0")
+          and status["SubState"] == ("running" if live else "exited") and status["ActiveState"] == "active"
+          and status["Result"] == "success" and status["ExecMainStatus"] == "0"
+          and status["Restart"] == "no" and status["NRestarts"] == "0", "Managed service lifetime changed")
+
+
+def verify_released_locks(subject, deadline):
+    for suffix in ("attempt", "lock"):
+        path = RESTORE / f"{subject}.{suffix}"
+        private(path)
+        with path.open("rb") as lock:
+            while True:
+                remaining(deadline)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(min(0.05, remaining(deadline)))
 
 
 def verify_records(subject, boot, owner, attempt, result, program):
@@ -286,12 +322,13 @@ def identity(path):
     return [entry.st_dev, entry.st_ino]
 
 
-def verify_monitor(unit, receipt):
+def verify_monitor(unit, receipt, *, owner=None):
     monitor = receipt["monitor"]
     pid = monitor["pid"]
     proc = Path(f"/proc/{pid}")
     members = (CGROUP / "system.slice" / unit / "cgroup.procs").read_text().splitlines()
-    check(pid > 1 and members == [str(pid)] and identity(proc) == monitor["directory"]
+    expected = [str(pid)] if owner is None else [str(pid), str(owner)]
+    check(pid > 1 and sorted(members) == sorted(expected) and identity(proc) == monitor["directory"]
           and (proc / "exe").samefile("/usr/bin/conmon"), "Unexpected surviving conmon")
 
 
@@ -831,7 +868,20 @@ def activity_window(pid, deadline, saved):
         check(closed.get("closed") is True, "Could not close the scoped Activity session")
 
 
-def natural_exit(pid, subject, target, public, deadline, completion, program, *, check_activity=False):
+def wait_original_exit(init, deadline, *, owner=None):
+    # The existing sleep command finishes on its own. The owner must not exit first.
+    exits = select.poll()
+    exits.register(init, select.POLLIN)
+    if owner is not None:
+        exits.register(owner, select.POLLIN)
+    events = dict(exits.poll(max(1, int(remaining(deadline) * 1000))))
+    init_ready = events.get(init, 0) & select.POLLIN
+    if owner is not None and events.get(owner, 0) & select.POLLIN:
+        check(init_ready, "Managed supervisor exited before the original init")
+    check(init_ready, "The original init did not exit before the deadline")
+
+
+def natural_exit(pid, subject, target, public, deadline, completion, program, *, check_activity=False, owner=None):
     receipt = completion["receipt"]
     started_at = completion["started_at"]
     assignment = staged_assignment(subject)
@@ -849,6 +899,15 @@ def natural_exit(pid, subject, target, public, deadline, completion, program, *,
     watcher = stamps[0].partition(":")[0]
     init = receipt["process"][0]
     monitor = receipt["monitor"]["pid"]
+    unit = f"palladium-podman-{subject}.service"
+    supervised = (init, monitor, pid)
+    if owner is not None:
+        controller = json.loads((RESTORE / f"{subject}.attempt").read_bytes())["controller"]
+        invocation = controller["invocation"]
+        check(owner not in supervised and re.fullmatch("[0-9a-f]{32}", invocation)
+              and controller["owner"] == {"pid": owner, "directory": identity(Path(f"/proc/{owner}"))},
+              "Managed owner does not match the original attempt")
+        supervised += (owner,)
 
     def execute(*args):
         return run(*args, timeout=min(10, remaining(deadline)))
@@ -860,7 +919,7 @@ def natural_exit(pid, subject, target, public, deadline, completion, program, *,
         descriptor, endpoint = stack.enter_context(pin_endpoint())
         held = select.poll()
         handles = {}
-        for process in (init, monitor, pid):
+        for process in supervised:
             handle = os.pidfd_open(process)
             stack.callback(os.close, handle)
             held.register(handle, select.POLLIN)
@@ -871,17 +930,17 @@ def natural_exit(pid, subject, target, public, deadline, completion, program, *,
         if check_activity:
             stack.enter_context(activity_window(pid, deadline, saved))
         validate_block(pid, target, rule, stamps[1], incarnation, deadline)
-        check(observe_guard(subject, deadline), "Expected a positive private snapshot before exit")
-        verify_monitor(f"palladium-podman-{subject}.service", receipt)
+        if owner is None:
+            check(observe_guard(subject, deadline), "Expected a positive private snapshot before exit")
+        else:
+            verify_managed_service(unit, owner, invocation, deadline, live=True)
+            verify_released_locks(subject, min(deadline, time.monotonic() + 10))
+        verify_monitor(unit, receipt, owner=owner)
         verify_child(subject, parent, receipt, program, deadline=deadline, started_at=started_at)
         check(not held.poll(0) and pinned(parent, nonce, execute=execute) == program,
               "Original process or guard changed before exit")
 
-        # The existing sleep command finishes on its own. Only wait on its held process handle.
-        init_exit = select.poll()
-        init_exit.register(handles[init], select.POLLIN)
-        events = dict(init_exit.poll(max(1, int(remaining(deadline) * 1000))))
-        check(events.get(handles[init], 0) & select.POLLIN, "The original init did not exit before the deadline")
+        wait_original_exit(handles[init], deadline, owner=handles.get(owner))
         stopped, _ = wait_inventory(stopped_sample, deadline)
         check(stopped[0] != stamps[0] and stopped[1:] == stamps[1:],
               "Expected a fresh stopped observation with the same rules and status")
@@ -893,13 +952,26 @@ def natural_exit(pid, subject, target, public, deadline, completion, program, *,
                   and state["Running"] is False and state["Pid"] == 0 and state["ExitCode"] == 0
                   and state["StartedAt"] == started_at,
                   "Expected natural completion of the same supervised container")
-        observation = observe_init(subject, deadline)
-        check(observation.returncode == 1 and not observation.stdout
-              and observation.stderr.startswith("Palladium: init_unverified "),
-              "Expected private observation to refuse after the original init exited")
+        if owner is None:
+            observation = observe_init(subject, deadline)
+            check(observation.returncode == 1 and not observation.stdout
+                  and observation.stderr.startswith("Palladium: init_unverified "),
+                  "Expected private observation to refuse after the original init exited")
+        else:
+            result = RESTORE / f"{subject}.podman-result"
+            check(wait_result(unit, result, deadline=deadline) == owner,
+                  "A different managed supervisor reported completion")
+            verify_managed_service(unit, owner, invocation, deadline, live=False)
+            while True:
+                message = execute("journalctl", "--quiet", "--no-pager", "--output=cat",
+                                  f"_SYSTEMD_INVOCATION_ID={invocation}", f"_PID={owner}")
+                if message:
+                    check(message == "The original Podman init exited.", "Unexpected managed service output")
+                    break
+                time.sleep(min(0.5, remaining(deadline)))
         validate_block(pid, target, rule, stamps[1], incarnation, deadline, error="stale_target")
         check(stopped_sample() == (stopped, None), "Stopped inventory changed after exit")
-        if not check_activity:
+        if owner is None and not check_activity:
             check(policy_matches(saved, policy_sample(pid, deadline), "after exit"),
                   "Confirmed policy or status changed after exit")
         check(handles[pid] not in dict(held.poll(0)) and identity(SOCKET) == endpoint
@@ -918,6 +990,7 @@ def main():
     restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     restart.add_argument("--natural-exit", action="store_true", help="observe natural exit of the supervised init")
+    restart.add_argument("--managed-lifetime", action="store_true", help="observe the service lifetime of the managed init")
     restart.add_argument("--bridge-egress", action="store_true", help="test the supervised init's first TCP attempts")
     parser.add_argument("--check-activity", action="store_true", help="compare scoped Activity across natural exit")
     args = parser.parse_args()
@@ -929,6 +1002,8 @@ def main():
         parser.error("--engine-restart requires --installed-status")
     if args.natural_exit and not args.installed_status:
         parser.error("--natural-exit requires --installed-status")
+    if args.managed_lifetime and not args.installed_status:
+        parser.error("--managed-lifetime requires --installed-status")
     if args.check_activity and not args.natural_exit:
         parser.error("--check-activity requires --natural-exit")
     require_guest()
@@ -956,7 +1031,7 @@ def run_fixture(args, resources):
     result = RESTORE / f"{subject}.podman-result"
     run(ADAPTER, "podman-install-guard", boot, subject)
     program = pinned(parent, nonce)
-    if not args.natural_exit:
+    if not (args.natural_exit or args.managed_lifetime):
         run(ADAPTER, "podman-observe-init", subject, refused=True)
         run(ADAPTER, "arm", subject, refused=True)
         run(ADAPTER, "podman-supervised-start", boot, subject, refused=True)
@@ -971,8 +1046,16 @@ def run_fixture(args, resources):
         check(receiver_before == guard_before == (0, 0), "Stopped subject already has TCP counts")
     requested_at = time.monotonic()
     inventory_deadline = requested_at + 120
+    action = "podman-managed-start" if args.managed_lifetime else "podman-supervised-start"
     run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
-        "--property=Delegate=no", "--property=Restart=no", ADAPTER, "podman-supervised-start", boot, subject)
+        "--property=Delegate=no", "--property=Restart=no", ADAPTER, action, boot, subject)
+    if args.managed_lifetime:
+        owner = wait_result(unit, result, deadline=inventory_deadline, live=True)
+        completion = verify_records(subject, boot, owner, attempt, result, program)
+        public = wait_inventory(lambda: public_sample(pid, target, inventory_deadline), inventory_deadline)
+        natural_exit(pid, subject, target, public, requested_at + 200, completion, program, owner=owner)
+        print("PASS managed Podman service stayed live with the original init and completed after its natural exit")
+        return
     owner = wait_result(unit, result)
     completion = verify_records(subject, boot, owner, attempt, result, program)
     receipt = completion["receipt"]
