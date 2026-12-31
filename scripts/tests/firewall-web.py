@@ -1,5 +1,7 @@
 """Exercise the installed web service in a disposable headless Linux guest."""
 
+import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -7,15 +9,17 @@ import socket
 import sqlite3
 import ssl
 import subprocess
-import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
+from uuid import UUID
 
 ORIGIN = "http://127.0.0.1:24817"
 SOCKET = Path("/run/palladium/firewall.sock")
 MARKER = Path("/var/lib/palladium-web/gate/enabled")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+WEB_UNIT = "palladium-firewall-web.service"
 BASE = "/api/v1/"
 
 
@@ -90,7 +94,64 @@ def wait(predicate):
     raise AssertionError("The installed service did not reach the expected state")
 
 
-def verify(database):
+def enforcing_backup_digest():
+    cli = "/usr/bin/palladium-firewalld"
+    status = json.loads(subprocess.check_output([cli, "status", "--json"], timeout=15))
+    assert (
+        status["on"] is True
+        and status["enforcing"] is True
+        and status.get("pending") is None
+    ), "The installed firewall CLI must report confirmed enforcement"
+    return hashlib.sha256(
+        subprocess.check_output([cli, "export"], timeout=15)
+    ).hexdigest()
+
+
+def boot_id(value):
+    identifier = UUID(value)
+    assert identifier.int != 0, "The boot ID must be a nonzero UUID"
+    return str(identifier)
+
+
+def require_web_closed():
+    listeners = subprocess.check_output(
+        ["/usr/bin/ss", "-H", "-ltn", "sport = :24817"], timeout=15
+    )
+    assert not os.path.lexists(MARKER) and not listeners.strip(), (
+        "Web still has a gate or listener"
+    )
+
+
+def verify_after_reboot(checkpoint):
+    previous = json.loads(checkpoint.read_text())
+    current_boot = boot_id(BOOT_ID.read_text().strip())
+    assert boot_id(previous["boot_id"]) != current_boot, "The guest did not reboot"
+    state = subprocess.check_output(
+        [
+            "systemctl",
+            "show",
+            "--all",
+            "--property=LoadState,ActiveState,ExecMainStartTimestampMonotonic",
+            WEB_UNIT,
+        ],
+        text=True,
+        timeout=15,
+    )
+    assert set(state.splitlines()) == {
+        "LoadState=loaded",
+        "ActiveState=inactive",
+        "ExecMainStartTimestampMonotonic=0",
+    }, "Expected a loaded, inactive Web unit with no recorded start"
+    require_web_closed()
+    assert enforcing_backup_digest() == previous["policy_sha256"], (
+        "Confirmed rules changed across reboot"
+    )
+    print(
+        "PASS Web remains disabled after reboot and the independent CLI reports the same enforcing rules"
+    )
+
+
+def verify(database, *, checkpoint=None):
     assert os.geteuid() == 0
     assert no_listener() and not MARKER.exists()
     administrator = Browser()
@@ -182,7 +243,17 @@ def verify(database):
     assert not MARKER.exists()
     assert local("status")["result"]["on"]
     assert local("export")["result"] == confirmed
-    subprocess.run(["systemctl", "start", "palladium-firewall-web.service"], check=True)
+    if checkpoint is not None:
+        require_web_closed()
+        evidence = {
+            "boot_id": boot_id(BOOT_ID.read_text().strip()),
+            "policy_sha256": enforcing_backup_digest(),
+        }
+        with checkpoint.open("x") as stream:
+            json.dump(evidence, stream)
+        print("PASS authorized Web disable restored the confirmed policy before reboot")
+        return
+    subprocess.run(["systemctl", "start", WEB_UNIT], check=True)
     assert no_listener()
     run_web("enable")
     try:
@@ -325,12 +396,55 @@ def verify_https():
     )
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "database", type=Path, nargs="?", help="Installed local Activity database"
+    )
+    phases = parser.add_mutually_exclusive_group()
+    phases.add_argument("--before-reboot", type=Path, metavar="CHECKPOINT")
+    phases.add_argument("--after-reboot", type=Path, metavar="CHECKPOINT")
+    parser.add_argument("--disposable-guest", action="store_true")
+    args = parser.parse_args()
+    if args.before_reboot is not None or args.after_reboot is not None:
+        if not __debug__:
+            parser.error("Reboot verification requires Python with assertions enabled")
+        if not args.disposable_guest:
+            parser.error("Reboot verification requires --disposable-guest")
+        if (
+            os.getuid() != 0
+            or os.geteuid() != 0
+            or os.listdir("/sys/class/net") != ["lo"]
+        ):
+            parser.error("Reboot verification requires a root shell in a no-NIC guest")
+        try:
+            subprocess.run(
+                ["/usr/bin/systemd-detect-virt", "--vm", "--quiet"],
+                check=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            parser.error("Reboot verification requires a detectable virtual machine")
+        os.environ.pop("PALLADIUM_FIREWALL_SOCKET", None)
+    if args.after_reboot is not None:
+        if args.database is not None:
+            parser.error("--after-reboot takes only a checkpoint")
+        verify_after_reboot(args.after_reboot)
+        return
+    if args.database is None:
+        parser.error("The Activity database path is required")
+    if args.before_reboot is not None and os.path.lexists(args.before_reboot):
+        parser.error("The reboot checkpoint must be a new file")
     assert os.geteuid() == 0 and not MARKER.exists() and no_listener()
     try:
-        verify(Path(sys.argv[1]))
-        verify_shutdown_paths()
-        verify_https()
+        verify(args.database, checkpoint=args.before_reboot)
+        if args.before_reboot is None:
+            verify_shutdown_paths()
+            verify_https()
     finally:
         if MARKER.exists():
             run_web("disable")
+
+
+if __name__ == "__main__":
+    main()
