@@ -264,7 +264,13 @@ In a new disposable rootful Podman experiment, use the same dedicated service na
 
 This profile writes a current-boot v3 attempt before OCI start and records the original private PID namespace. After systemd reports that the original owner died by `SIGKILL`, the authenticated post-stop process can signal the original live init through its verified pidfd. The decision requires the complete protected launch records, original Podman socket identity and guard, and exact current process, namespace and cgroup observations. The command reports a verified init exit after the pidfd becomes ready. An absent, changed or uncertain input leaves the outcome unverified. Normal successful main-process exit causes no signal from this hook.
 
-Keep starts inhibited and preserve the original records and pins. The post-stop observation covers that init's exit. Cleanup, a new start, an incomplete launch and containment after loss of the guard require independent reconciliation. The v2 entry points continue to use their existing profiles.
+Read the post-stop outcome in the original service journal.
+
+- `The original Podman init exit was observed after owner loss.` confirms exit through the held pidfd after the stop.
+- `The original Podman workload was already stopped. Starts remain inhibited.` means the original PID was absent and both Podman views agreed on the original start and finish. The stopped inventory binding also matched. The handler sent no signal.
+- `Podman owner-loss stop unverified` means the evidence was incomplete or changed. Treat the workload's state as unresolved.
+
+Keep starts inhibited and preserve the original records and pins for all outcomes. The post-stop observation covers the original workload's exit. Cleanup, a new start, an incomplete launch and containment after loss of the guard require independent reconciliation. The v2 entry points continue to use their existing profiles.
 
 ### Observe a running Podman init
 
