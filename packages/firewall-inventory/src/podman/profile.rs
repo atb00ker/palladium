@@ -282,12 +282,16 @@ impl<'a> Session<'a> {
         Ok(bytes)
     }
 
+    async fn verify_image(&self, approval: &Approval) -> io::Result<()> {
+        let path = format!("/v5.4.2/libpod/images/{}/json", self.setup.image_id);
+        approval.image(&self.get(&path).await?)?;
+        approval.image(&self.get(&path).await?)
+    }
+
     async fn empty(&self, approval: &Approval) -> io::Result<Vec<String>> {
         let defaults = self.info(0).await?;
         preflight::empty(&self.get(NATIVE_LIST).await?)?;
-        let path = format!("/v5.4.2/libpod/images/{}/json", self.setup.image_id);
-        approval.image(&self.get(&path).await?)?;
-        approval.image(&self.get(&path).await?)?;
+        self.verify_image(approval).await?;
         preflight::empty(&self.get(NATIVE_LIST).await?)?;
         require(self.info(0).await? == defaults)?;
         Ok(defaults)

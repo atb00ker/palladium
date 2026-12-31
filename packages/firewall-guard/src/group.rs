@@ -117,6 +117,14 @@ impl Group {
         Ok(())
     }
 
+    pub(crate) fn check_parent(&self, parent: &File) -> Result<(), Error> {
+        let pinned = parent.metadata()?;
+        if pinned.ino() != self.inode || pinned.dev() != self.file.metadata()?.dev() {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
     fn read(&self, name: &str) -> Result<String, Error> {
         let mut events = String::new();
         let file: File = rustix::fs::openat(

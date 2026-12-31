@@ -371,6 +371,17 @@ a version 2 receipt with `guard_installed: true`. Starts stay inhibited.
 If the attachment or readback fails, retain the intent and any pins for
 manual reconciliation. Native verification of version 2 remains pending.
 
+The version 2 controller records `UID.inhibited.podman-stopped` before
+attempting guard attachment. With the same live supervisor and unexpired
+plan, `research-recover-inhibited-podman UID INSTANCE` can finish the
+guard step from that checkpoint. It checks the exact intent, stopped
+container, runtime defaults and pinned parent through read-only requests.
+It accepts a guard only if it can verify the original attachment, or
+installs one on the original unclaimed empty parent. It sends no create
+or start request. An absent checkpoint, partial unverifiable guard or
+pending final receipt requires manual reconciliation. Recovery leaves
+the original intent and checkpoint in place. Reboot recovery is separate.
+
 Run these tests without an engine or a VM.
 
 ```sh
