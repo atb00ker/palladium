@@ -40,7 +40,8 @@ class SupervisedFixture(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "existing records", proof.require_guest)
 
     def test_no_provisioning_if_gate_fails(self):
-        for flags in ([], ["--guard-window", "--installed-status"], ["--natural-exit", "--installed-status"]):
+        for flags in ([], ["--guard-window", "--installed-status"], ["--natural-exit", "--installed-status"],
+                      ["--managed-lifetime", "--installed-status"]):
             with patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch.object(
                 proof, "require_guest", side_effect=RuntimeError("refused")
             ), patch.object(proof, "prepare") as prepare, patch.object(proof, "daemon_pid") as daemon:
@@ -463,6 +464,55 @@ class ActivityWindow(unittest.TestCase):
                     self.assertTrue(all(not list(values) for values in replies.values()))
 
 
+class ManagedLifetime(unittest.TestCase):
+    def test_result_requires_a_live_supervisor(self):
+        live = {"MainPID": "19", "ExecMainPID": "19", "SubState": "running", "ActiveState": "active"}
+        with patch.object(Path, "is_file", return_value=True), patch.object(proof, "service_status") as read:
+            read.return_value = live
+            self.assertEqual(proof.wait_result("unit", Path("result"), live=True), 19)
+            read.return_value = {**live, "MainPID": "0", "SubState": "exited"}
+            self.assertRaisesRegex(RuntimeError, "exited before", proof.wait_result, "unit", Path("result"), live=True)
+
+    def test_completion_must_match_invocation_and_restart_barrier(self):
+        done = {"MainPID": "0", "ExecMainPID": "19", "SubState": "exited", "ActiveState": "active",
+                "InvocationID": "a" * 32, "Result": "success", "ExecMainStatus": "0", "Restart": "no", "NRestarts": "0"}
+        with patch.object(proof, "service_status") as read:
+            read.return_value = done
+            proof.verify_managed_service("unit", 19, "a" * 32, 99, live=False)
+            for change in ({"InvocationID": "b" * 32}, {"ExecMainPID": "20"}, {"ExecMainStatus": "1"},
+                           {"Restart": "always"}, {"NRestarts": "1"}):
+                read.return_value = {**done, **change}
+                self.assertRaises(RuntimeError, proof.verify_managed_service, "unit", 19, "a" * 32, 99, live=False)
+
+    def test_both_persistent_locks_are_sampled_without_waiting_on_flock(self):
+        subject = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root / f"{subject}.{suffix}" for suffix in ("attempt", "lock")]
+            for path in paths:
+                path.write_bytes(b"original")
+            with patch.object(proof, "RESTORE", root), patch.object(proof, "private") as private, patch.object(
+                proof.fcntl, "flock"
+            ) as flock, patch.object(proof, "remaining", return_value=2):
+                proof.verify_released_locks(subject, 99)
+                self.assertEqual(private.call_args_list, [call(path) for path in paths])
+                self.assertEqual([sample.args[1] for sample in flock.call_args_list], [
+                    proof.fcntl.LOCK_EX | proof.fcntl.LOCK_NB, proof.fcntl.LOCK_EX | proof.fcntl.LOCK_NB,
+                ])
+            self.assertTrue(all(path.read_bytes() == b"original" for path in paths))
+
+    def test_early_owner_exit_cannot_complete_without_original_init_handle(self):
+        with patch.object(proof.select, "poll") as factory, patch.object(proof, "remaining", return_value=2):
+            poll = factory.return_value
+            poll.poll.return_value = [(8, proof.select.POLLIN)]
+            self.assertRaisesRegex(RuntimeError, "before the original init", proof.wait_original_exit, 7, 99, owner=8)
+            poll.register.assert_has_calls([call(7, proof.select.POLLIN), call(8, proof.select.POLLIN)])
+            poll.poll.return_value = [(7, proof.select.POLLIN)]
+            proof.wait_original_exit(7, 99, owner=8)
+            poll.poll.return_value = [(7, proof.select.POLLIN), (8, proof.select.POLLIN)]
+            proof.wait_original_exit(7, 99, owner=8)
+
+
 class NaturalExit(unittest.TestCase):
     def test_requires_the_original_init_exit_and_preserves_receipts_and_guard(self):
         target = {"kind": "container", "id": "a" * 64}
@@ -562,7 +612,8 @@ class EngineRestart(unittest.TestCase):
         for flags in (["--engine-restart"], ["--engine-restart", "--inventory-restart", "--installed-status"],
                       ["--guard-window"], ["--guard-window", "--inventory-restart", "--installed-status"],
                       ["--guard-window", "--engine-restart", "--installed-status"], ["--natural-exit"],
-                      ["--natural-exit", "--guard-window", "--installed-status"],
+                      ["--natural-exit", "--guard-window", "--installed-status"], ["--managed-lifetime"],
+                      ["--managed-lifetime", "--natural-exit", "--installed-status"],
                       ["--check-activity", "--installed-status"], ["--check-activity", "--natural-exit"]):
             with self.subTest(flags=flags), patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch(
                 "sys.stderr"
