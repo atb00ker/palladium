@@ -2165,6 +2165,53 @@ test("clears authorized data while verifying Web shutdown and handles the exact 
   }
 });
 
+test("distinguishes a firewall outage at sign-in and reloads after recovery", async () => {
+  const credentials = { csrf: "fresh-session", role: "reader" };
+  let reply;
+  const ui = web({
+    auth: () =>
+      reply === credentials ? credentials : { http: 401, error: { code: "sign_in_required" } },
+    api(path) {
+      assert.equal(path, "auth/login");
+      return reply;
+    },
+  });
+  await setImmediate();
+  const submit = { disabled: false };
+  ui.element("login").querySelector = () => submit;
+
+  for (const [http, code, message] of [
+    [401, "invalid_credentials", "Access key rejected."],
+    [503, "web_unavailable", "Palladium could not open a session."],
+    [
+      503,
+      "firewall_unavailable",
+      "The local firewall service is unavailable. Sign in again when it returns.",
+    ],
+  ]) {
+    reply = { http, error: { code } };
+    ui.element("token").value = "fixture-key";
+    ui.element("login").emit("submit");
+    await setImmediate();
+    assert.equal(ui.element("message").textContent, message);
+    assert.equal(ui.element("sign-in").hidden, false);
+    assert.equal(ui.element("device").hidden, true);
+    assert.equal(ui.element("token").value, "");
+    assert.equal(submit.disabled, false);
+  }
+  assert.equal(ui.requests.filter(({ path }) => path === "firewall/status").length, 0);
+
+  reply = credentials;
+  ui.element("token").value = "fixture-key";
+  ui.element("login").emit("submit");
+  await setImmediate();
+  assert.equal(ui.element("message").textContent, "");
+  assert.equal(ui.element("sign-in").hidden, true);
+  assert.equal(ui.element("device").hidden, false);
+  assert.equal(ui.element("status").textContent, "Firewall On");
+  assert.equal(ui.requests.filter(({ path }) => path === "firewall/status").length, 1);
+});
+
 test("ignores a shutdown reply after a fresh sign-in", async () => {
   let credentials = { csrf: "old-session", role: "administrator" };
   let finish;

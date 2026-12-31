@@ -6,6 +6,8 @@ let authVersion = 0;
 const authChannel =
   typeof BroadcastChannel === "function" ? new BroadcastChannel("palladium-firewall-auth") : null;
 const sessionEnded = "Connection ended. Sign in to reload firewall status.";
+const firewallUnavailable =
+  "The local firewall service is unavailable. Sign in again when it returns.";
 const rulesPanel = byId("rules");
 const containersPanel = byId("containers");
 const activityPanel = byId("activity");
@@ -1889,12 +1891,7 @@ function showStatusError(error) {
     byId("message").textContent = "Firewall state changed. Refresh to try again.";
     return;
   }
-  view(
-    null,
-    error.message === "firewall_unavailable"
-      ? "The local firewall service is unavailable. Sign in again when it returns."
-      : sessionEnded
-  );
+  view(null, error.message === "firewall_unavailable" ? firewallUnavailable : sessionEnded);
 }
 
 function sameSession(current, confirmed) {
@@ -1956,7 +1953,9 @@ byId("login").addEventListener("submit", async (event) => {
       null,
       error.message === "invalid_credentials"
         ? "Access key rejected."
-        : "Palladium could not open a session."
+        : error.message === "firewall_unavailable"
+          ? firewallUnavailable
+          : "Palladium could not open a session."
     );
   } finally {
     submit.disabled = false;
@@ -2013,7 +2012,7 @@ byId("confirm").addEventListener("click", async () => {
     view(
       null,
       error.message === "firewall_unavailable"
-        ? "The local firewall service is unavailable. Sign in again when it returns."
+        ? firewallUnavailable
         : "Could not verify shutdown. Check web access from this machine."
     );
   }
