@@ -221,6 +221,7 @@ describe("container inventory", () => {
               display_name: "worker",
               coverage: "unsupported",
               reason: "first_packet_unverified",
+              saved_mode: "allow",
             },
             {
               id: "opaque-b",
@@ -238,7 +239,10 @@ describe("container inventory", () => {
     expect(html).toContain('type="search"');
     expect(html).toContain('aria-label="Find a Container"');
     expect(html.match(/>worker</g)).toHaveLength(2);
-    expect(html).toContain("Unsupported · First packet protection unverified");
+    expect(html).toContain(
+      "Unsupported · First packet protection unverified · Saved: Allow Everything"
+    );
+    expect(html.match(/Saved: Allow Everything/g)).toHaveLength(1);
     expect(html).toContain("Offline · Runtime unavailable");
     expect(html).toContain("Docker · system");
     expect(html).not.toContain("opaque-");

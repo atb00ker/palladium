@@ -12,6 +12,7 @@ type ContainerRow = {
   owner_uid: number;
   coverage: "offline" | "unsupported";
   reason: keyof typeof reasons;
+  saved_mode?: FirewallMode;
 };
 
 type ImageRule = {
@@ -293,6 +294,7 @@ function ContainerList({ rows }: { rows: ContainerRow[] }) {
               </div>
               <p className="hint">
                 {coverageLabel(row.coverage)} · {reasons[row.reason]}
+                {row.saved_mode && ` · Saved: ${MODES[row.saved_mode]}`}
               </p>
             </li>
           ))}
