@@ -2131,6 +2131,32 @@ test("publishes Rules only when both revision markers match Status", async () =>
   assert.equal(ui.element("rules").hidden, false);
 });
 
+test("shows saved image policy alongside application rules with unavailable enforcement", async () => {
+  const repository = "docker.io/atb00ker/palladium";
+  const snapshot = {
+    ...rulesPage("/usr/bin/browser", { pending: false }),
+    image_rules: [
+      { repository, saved_mode: "limit", effective_mode: "limit", pending: true },
+      { repository: "unverified-local-name", saved_mode: "allow" },
+    ],
+  };
+  const ui = web({
+    capabilities: rulesAccess,
+    status: () => rulesStatus,
+    api: () => snapshot,
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  const [application, image] = ui.element("rules-entries").children;
+  assert.match(application.text, /\/usr\/bin\/browser/);
+  assert.equal(
+    image.text,
+    `${repository} Saved: Only These Sites · Effective: Unavailable · Pending Change`
+  );
+  assert.doesNotMatch(ui.element("rules-entries").text, /unverified-local-name|Edit Rule/);
+});
+
 test("purges Rules on tab hide and starts a fresh read when reopened", async () => {
   let page = rulesPage("old-rules");
   const ui = web({ capabilities: rulesAccess, status: () => rulesStatus, api: () => page });

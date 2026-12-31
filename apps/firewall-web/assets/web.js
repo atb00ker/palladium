@@ -595,6 +595,27 @@ function showContainerRuleReasons(snapshot) {
   }
 }
 
+function renderImageRuleRow(entry, status) {
+  const repository = entry?.repository;
+  if (
+    typeof repository !== "string" ||
+    repository.length > 512 ||
+    !repository.includes("/") ||
+    /\p{Cc}/u.test(repository)
+  )
+    return null;
+  const row = document.createElement("li");
+  const title = document.createElement("strong");
+  title.textContent = repository;
+  const details = document.createElement("span");
+  details.className = "rule-details";
+  const saved = ruleMode(entry.saved_mode, "None");
+  const effective = status.on ? "Unavailable" : "Inactive";
+  details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
+  row.append(title, details);
+  return row;
+}
+
 function renderRules(snapshot, status) {
   const canEdit = ruleIdle(status) && !visibleRulesHavePendingChanges;
   applicationTargets =
@@ -607,6 +628,12 @@ function renderRules(snapshot, status) {
   const rows = snapshot.rules
     .map((entry) => renderRuleRow(entry, status, canEdit && canManageRules))
     .filter(Boolean);
+  if (Array.isArray(snapshot.image_rules)) {
+    for (const entry of snapshot.image_rules) {
+      const row = renderImageRuleRow(entry, status);
+      if (row) rows.push(row);
+    }
+  }
   byId("rules-entries").replaceChildren(...rows);
   byId("rules-message").textContent = rows.length ? "" : "No firewall rules.";
   showContainerRuleReasons(snapshot);
