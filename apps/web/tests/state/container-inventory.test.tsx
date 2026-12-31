@@ -4,7 +4,10 @@ import {
   type Inventory,
   observeContainerInventory,
 } from "@web/components/Firewall/ContainerPanel";
+import { useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+
+rs.mock("react", { spy: true });
 
 describe("container inventory", () => {
   it("retries unavailable inventory immediately without overlapping a pending read", async () => {
@@ -209,5 +212,53 @@ describe("container inventory", () => {
     expect(html).toContain("Docker · system");
     expect(html).not.toContain("opaque-");
     expect(html).not.toContain("button");
+  });
+
+  it("searches visible coverage and reasons without matching hidden identifiers", () => {
+    const defaults = { instance: "local", runtime: "podman", owner_uid: 1000 } as const;
+    const inventory: Inventory = {
+      kind: "available",
+      containers: [
+        {
+          ...defaults,
+          id: "opaque-a",
+          display_name: "Database",
+          coverage: "offline",
+          reason: "container_stopped",
+        },
+        {
+          ...defaults,
+          id: "opaque-b",
+          display_name: "Queue",
+          coverage: "offline",
+          reason: "repair_binding",
+        },
+        {
+          ...defaults,
+          id: "opaque-c",
+          display_name: "Receiver",
+          coverage: "unsupported",
+          reason: "first_packet_unverified",
+        },
+      ],
+    };
+    const renderSearch = (search: string) => {
+      rs.mocked(useState).mockReturnValueOnce([search, () => {}]);
+      return renderToStaticMarkup(<ContainerInventory inventory={inventory} onRetry={() => {}} />);
+    };
+    const stopped = renderSearch("  STOPPED  ");
+    expect(stopped).toContain(">Database</p>");
+    expect(stopped).not.toContain(">Queue</p>");
+    const offline = renderSearch("offline");
+    expect(offline).toContain(">Database</p>");
+    expect(offline).toContain(">Queue</p>");
+    expect(offline).not.toContain(">Receiver</p>");
+    const repair = renderSearch("Binding needs attention");
+    expect(repair).toContain(">Queue</p>");
+    expect(repair).not.toContain(">Database</p>");
+    expect(renderSearch("first packet protection")).toContain(">Receiver</p>");
+    for (const hidden of ["opaque-a", "repair_binding"]) {
+      expect(renderSearch(hidden)).toContain("No matching containers.");
+    }
   });
 });
