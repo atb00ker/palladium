@@ -41,6 +41,30 @@ describe("container inventory", () => {
     expect(markup).not.toContain("<button");
   });
 
+  it("shows image editing only for authorized inventory and settled saved rules", () => {
+    const inventory = {
+      kind: "available",
+      containers: [],
+      image_rules: [
+        { repository: "docker.io/owner/saved", saved_mode: "block", pending: false },
+        { repository: "docker.io/owner/pending", saved_mode: "allow", pending: true },
+      ],
+    } satisfies Inventory;
+    const view = (canEdit: boolean) =>
+      renderToStaticMarkup(
+        <ContainerInventory
+          inventory={{ ...inventory, can_edit_image_rules: canEdit }}
+          onEditImage={() => {}}
+          onRetry={() => {}}
+        />
+      );
+    expect(view(false)).not.toContain("Add Image Rule");
+    expect(view(false)).not.toContain("Edit rule for");
+    expect(view(true)).toContain("Add Image Rule");
+    expect(view(true)).toContain("Edit rule for docker.io/owner/saved");
+    expect(view(true)).not.toContain("Edit rule for docker.io/owner/pending");
+  });
+
   it("retries unavailable inventory immediately without overlapping a pending read", async () => {
     rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const visibility = Object.assign(new EventTarget(), { hidden: false });
@@ -240,9 +264,9 @@ describe("container inventory", () => {
     expect(html).toContain('aria-label="Find a Container"');
     expect(html.match(/>worker</g)).toHaveLength(2);
     expect(html).toContain(
-      "Unsupported · First packet protection unverified · Saved: Allow Everything"
+      "Unsupported · First packet protection unverified · Legacy Rule: Allow Everything"
     );
-    expect(html.match(/Saved: Allow Everything/g)).toHaveLength(1);
+    expect(html.match(/Legacy Rule: Allow Everything/g)).toHaveLength(1);
     expect(html).toContain("Offline · Runtime unavailable");
     expect(html).toContain("Docker · system");
     expect(html).not.toContain("opaque-");
