@@ -18,7 +18,8 @@ from pathlib import Path
 from docker_guard_recovery import (
     ADAPTER, CONFIG, ENV, INVENTORY, PINS, RESTORE, STAGED, check, digest, private, run, save,
 )
-from measure import IMAGE
+from measure import CLIENT, IMAGE
+from traffic import client_hello, request
 
 LAB = Path("/root/pd138-podman-proof")
 ANCHOR = Path("/var/lib/containers/storage/.palladium")
@@ -35,6 +36,11 @@ EGRESS = "cgroup_inet_egress"
 REVISIONS = ("inventory_revision", "rules_revision", "status_revision")
 PEER = struct.Struct("iII")
 MAX_REPLY = 1024 * 1024
+EGRESS_SUBNET = "198.18.138.0/29"
+EGRESS_GATEWAY = "198.18.138.1"
+EGRESS_SUBJECT = "198.18.138.2"
+EGRESS_PEER = "198.18.138.3"
+EGRESS_PORT = 28138
 
 
 def podman(*args, **kwargs):
@@ -76,7 +82,92 @@ def require_guest():
     podman("image", "exists", IMAGE)
 
 
-def prepare(nonce, parent):
+def bridge_program(addresses, body):
+    return f"__name__ = 'bridge_egress'\n{CLIENT}\nADDRESSES = {addresses!r}\n{body}"
+
+
+def egress_client():
+    return bridge_program([EGRESS_PEER, EGRESS_GATEWAY], f"""
+hello = client_hello()
+result = [request(address, socket.SOCK_STREAM, {EGRESS_PORT}, hello) for address in ADDRESSES]
+print(json.dumps(result), flush=True)
+time.sleep(140)
+""")
+
+
+@contextmanager
+def receiver_syns(command, table, destination):
+    run(*command, "create", "table", "inet", table)
+    try:
+        run(*command, "add", "chain", "inet", table, "input", "{ type filter hook input priority -100; }")
+        run(*command, "add", "rule", "inet", table, "input", "ip", "saddr", EGRESS_SUBJECT,
+            "ip", "daddr", destination, "tcp", "dport", str(EGRESS_PORT),
+            "tcp", "flags", "&", "(syn | ack)", "==", "syn", "counter")
+
+        def sample():
+            chain = json.loads(run(*command, "-j", "list", "chain", "inet", table, "input"))
+            counts = [expr["counter"]["packets"] for row in chain["nftables"] if "rule" in row
+                      for expr in row["rule"]["expr"] if "counter" in expr]
+            check(len(counts) == 1 and type(counts[0]) is int and counts[0] >= 0,
+                  "Expected one independent receiver SYN counter")
+            return counts[0]
+
+        yield sample
+    finally:
+        run(*command, "delete", "table", "inet", table)
+
+
+@contextmanager
+def bridge_receivers(network, nonce):
+    with ExitStack() as resources:
+        peer = podman("run", "-d", "--pull=never", f"--network={network}", f"--ip={EGRESS_PEER}",
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no", IMAGE,
+                      "python", "-c", bridge_program([EGRESS_PEER], f"serve({EGRESS_PORT})"))
+        check(re.fullmatch("[0-9a-f]{64}", peer), "Expected the ordinary receiver's full Podman ID")
+        resources.callback(podman, "rm", "-f", peer)
+        peer_pid = podman("inspect", "--format", "{{.State.Pid}}", peer)
+        check(peer_pid.isdecimal() and int(peer_pid) > 1, "Missing receiver network namespace")
+        listener = resources.enter_context(subprocess.Popen(
+            ["/usr/bin/python3", "-B", "-c", bridge_program([EGRESS_GATEWAY], f"serve({EGRESS_PORT})")],
+            env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+        resources.callback(listener.terminate)
+        table = f"pd138_{nonce[:12]}"
+        peer_syns = resources.enter_context(receiver_syns(["nsenter", "-t", peer_pid, "-n", "nft"], table, EGRESS_PEER))
+        host_syns = resources.enter_context(receiver_syns(["nft"], table, EGRESS_GATEWAY))
+        deadline = time.monotonic() + 10
+        hello = client_hello()
+        for destination in (EGRESS_PEER, EGRESS_GATEWAY):
+            while request(destination, socket.SOCK_STREAM, EGRESS_PORT, hello) != "reply":
+                check(listener.poll() is None and time.monotonic() < deadline,
+                      "Both bridge listeners must reply before the supervised start")
+                time.sleep(0.05)
+        yield lambda: (peer_syns(), host_syns())
+
+
+def tcp_guard_counts(nonce):
+    rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(PINS / nonce / "counts")))
+    counts = {row["formatted"]["key"]: row["formatted"]["value"] for row in rows}
+    check(set(counts) == set(range(8)) and all(type(n) is int and n >= 0 for n in counts.values()),
+          "Invalid guard packet counters")
+    return counts[0], counts[1]
+
+
+def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_before, guard_before):
+    while True:
+        output = podman("logs", subject, timeout=min(10, remaining(deadline)))
+        if output:
+            break
+        time.sleep(0.05)
+    check(json.loads(output) == ["timeout", "reply"], "Expected denial first and a TCP reply second")
+    denied, allowed = receiver_counts()
+    check(denied == receiver_before[0] and allowed > receiver_before[1],
+          "Receiver must see no denied SYN and at least one allowed SYN")
+    dropped, passed = tcp_guard_counts(nonce)
+    check(dropped > guard_before[0] and passed > guard_before[1], "Guard must count TCP drops and allows")
+
+
+def prepare(nonce, parent, *, start_receivers=None):
     for directory in (STAGED, PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
     RESTORE.mkdir(mode=0o700)
@@ -84,11 +175,22 @@ def prepare(nonce, parent):
     save(ANCHOR / "store-id", secrets.token_bytes(32))
     name = f"pd138-supervised-{nonce[:12]}"
     run("systemctl", "start", parent)
-    podman("network", "create", "--driver=bridge", "--ipv6", name)
+    if start_receivers is None:
+        podman("network", "create", "--driver=bridge", "--ipv6", name)
+        extra = ()
+        command = ("/bin/sleep", "140")
+        rule = {"mode": "block", "sites": []}
+    else:
+        podman("network", "create", "--driver=bridge", f"--subnet={EGRESS_SUBNET}",
+               f"--gateway={EGRESS_GATEWAY}", name)
+        start_receivers(name)
+        extra = (f"--ip={EGRESS_SUBJECT}",)
+        command = ("python", "-c", egress_client())
+        rule = {"mode": "limit", "sites": [EGRESS_GATEWAY]}
     subject = podman(
         "create", "--pull=never", f"--runtime={ADAPTER}", f"--network={name}", f"--name={name}",
         "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no",
-        f"--cgroup-parent={parent}", "--cgroups=no-conmon", IMAGE, "/bin/sleep", "140",
+        f"--cgroup-parent={parent}", "--cgroups=no-conmon", *extra, IMAGE, *command,
     )
     check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Podman ID")
     save(CONFIG, {"version": 1, "instances": [{"id": INSTANCE, "owner_uid": 0, "runtime": "podman",
@@ -101,7 +203,7 @@ def prepare(nonce, parent):
     assignment = RESTORE / f"{subject}.assignment"
     save(assignment, {"engine": "podman", "instance": INSTANCE, "container_id": subject,
                       "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(nonce)),
-                      "network": name, "generation": 1, "rule": {"mode": "block", "sites": []}})
+                      "network": name, "generation": 1, "rule": rule})
     save(RESTORE / f"{subject}.lock", b"")
     snapshot = run(ADAPTER, "podman-snapshot", subject)
     save(RESTORE / f"{subject}.podman", snapshot.encode() + b"\n")
@@ -816,6 +918,7 @@ def main():
     restart.add_argument("--inventory-restart", action="store_true", help="test an installed inventory reconnect")
     restart.add_argument("--engine-restart", action="store_true", help="test replacement of the rootful Podman API socket")
     restart.add_argument("--natural-exit", action="store_true", help="observe natural exit of the supervised init")
+    restart.add_argument("--bridge-egress", action="store_true", help="test the supervised init's first TCP attempts")
     parser.add_argument("--check-activity", action="store_true", help="compare scoped Activity across natural exit")
     args = parser.parse_args()
     if args.guard_window and not args.installed_status:
@@ -829,6 +932,11 @@ def main():
     if args.check_activity and not args.natural_exit:
         parser.error("--check-activity requires --natural-exit")
     require_guest()
+    with ExitStack() as resources:
+        run_fixture(args, resources)
+
+
+def run_fixture(args, resources):
     if args.engine_restart:
         require_podman_units()
     pid = daemon_pid() if args.installed_status else None
@@ -836,7 +944,13 @@ def main():
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     nonce = secrets.token_hex(16)
     parent = f"palladium{nonce}.slice"
-    subject = prepare(nonce, parent)
+    receiver_counts = None
+
+    def start_receivers(network):
+        nonlocal receiver_counts
+        receiver_counts = resources.enter_context(bridge_receivers(network, nonce))
+
+    subject = prepare(nonce, parent, start_receivers=start_receivers if args.bridge_egress else None)
     target = staged_target(subject) if pid is not None else None
     attempt = RESTORE / f"{subject}.attempt"
     result = RESTORE / f"{subject}.podman-result"
@@ -851,6 +965,10 @@ def main():
           and "populated 0" in (CGROUP / parent / "cgroup.events").read_text().splitlines(),
           "Direct request changed the stopped fixture")
     unit = f"palladium-podman-{subject}.service"
+    if receiver_counts is not None:
+        receiver_before = receiver_counts()
+        guard_before = tcp_guard_counts(nonce)
+        check(receiver_before == guard_before == (0, 0), "Stopped subject already has TCP counts")
     requested_at = time.monotonic()
     inventory_deadline = requested_at + 120
     run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=RemainAfterExit=yes",
@@ -868,6 +986,16 @@ def main():
     if pid is not None:
         check(public_sample(pid, target) == public, "Public view changed during private observation")
     check(original == (digest(attempt), digest(result)), "Observation modified the supervised records")
+    if receiver_counts is not None:
+        verify_bridge_egress(subject, nonce, inventory_deadline, receiver_counts, receiver_before, guard_before)
+        verify_monitor(unit, receipt)
+        verify_child(subject, parent, receipt, program, started_at=completion["started_at"])
+        check(observe_guard(subject, inventory_deadline) and pinned(parent, nonce) == program
+              and original == (digest(attempt), digest(result)), "Bridge traffic changed the supervised guard or records")
+        if pid is not None:
+            check(public_sample(pid, target, inventory_deadline) == public, "Bridge traffic changed the public incarnation")
+        print("PASS supervised Podman TCP denial reached the guard but not the peer, and the gateway echoed")
+        return
     if args.natural_exit:
         natural_exit(pid, subject, target, public, requested_at + 200, completion, program,
                      check_activity=args.check_activity)
