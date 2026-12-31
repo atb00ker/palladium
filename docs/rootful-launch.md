@@ -10,9 +10,9 @@ The test uses one approved bridge, an overlay image, no additional mounts or dev
 
 Only select this runtime explicitly on disposable managed containers. Keep the system's normal runtime as the default. The fixture uses no in-container helper. It exercises no existing deployments, published services or application firewall settings.
 
-### Opt in to a confirmed image policy for supervised Podman
+### Opt in to a confirmed image policy for supervised launches
 
-For an experimental rootful Podman assignment, set `image_repository` to
+For an experimental rootful Docker or Podman assignment, set `image_repository` to
 the canonical name, such as `docker.io/atb00ker/palladium`. Use the exact
 IPv4 and IPv6 address or CIDR rule from the confirmed Palladium policy as
 the assignment's `rule`. The existing guard accepts these destinations.
@@ -22,10 +22,10 @@ The supervisor verifies the exact stopped workload and repository before
 starting the launch attempt. The dispatcher and OCI create and start
 callbacks require an enabled local firewall, a coherent policy revision
 and the same confirmed rule. Changes or an unavailable daemon leave
-starts inhibited. The callbacks do not query Podman while its engine
-lock is held. Docker assignments and ordinary OCI starts cannot use the
-repository option. This experiment does not update a running guard when
-policy changes. Native acceptance of this admission check is pending.
+starts inhibited. The callbacks query the firewall daemon without querying
+the engine. Use the supervised entry points for this option. Ordinary OCI
+starts cannot use it. This experiment does not update a running guard
+when policy changes. Native acceptance of the admission check is pending.
 
 ## Stopped port checks
 

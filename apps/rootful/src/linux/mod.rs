@@ -48,9 +48,7 @@ pub(crate) enum Error {
     OwnerStop,
     #[error("The local runtime operation failed.")]
     Runtime,
-    #[error(
-        "The Podman assignment does not match a confirmed image policy. Keep starts inhibited."
-    )]
+    #[error("The assignment does not match a confirmed image policy. Keep starts inhibited.")]
     ImagePolicy,
     #[error("A required local resource is unavailable.")]
     Io(#[from] std::io::Error),
@@ -157,10 +155,12 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
     let guard = plan.guard()?;
     let operation = plan.operation(args)?;
     if plan.image_repository.is_some()
-        && matches!(
-            operation,
-            Operation::Arm | Operation::Create | Operation::Start | Operation::SupervisedStart
-        )
+        && (operation == Operation::Arm
+            || plan.engine == Engine::Podman
+                && matches!(
+                    operation,
+                    Operation::Create | Operation::Start | Operation::SupervisedStart
+                ))
     {
         return Err(Error::ImagePolicy);
     }
@@ -221,6 +221,7 @@ impl Assignment {
         let (bundle, config) = plan.config()?;
         plan.isolate(&bundle)?;
         let admission = guard.admit()?;
+        plan.verify_docker_image_rule(ticket.lease.is_some())?;
         ticket.check(self)?;
         if !plan.engine.runtime().args(args).status()?.success() {
             return Err(Error::Runtime);
@@ -239,6 +240,7 @@ impl Assignment {
         if ticket.config != Some(hash) || ticket.process != Some(plan.placement(&bundle, guard)?) {
             return Err(Error::Placement);
         }
+        plan.verify_docker_image_rule(ticket.lease.is_some())?;
         ticket.check(self)?;
         if ticket.lease.is_none() {
             return Err(plan.engine.runtime().args(args).exec().into());
