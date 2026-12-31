@@ -1,6 +1,6 @@
 //! Unprivileged adapter for the Linux firewall socket. The service authenticates each caller.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -94,16 +94,25 @@ pub(crate) fn containers() -> Value {
     let capabilities = versioned_reply(v2::Operation::Capabilities {}, None)
         .ok()
         .and_then(|reply| reply.into_result().ok());
-    let Some(rows) = capabilities
-        .as_ref()
-        .and_then(|caps| project_containers(&workloads, caps))
-    else {
+    let Some(capabilities) = capabilities else {
         return json!({"kind":"unavailable"});
     };
-    let mut result = json!({"kind":"available","containers":rows});
-    if let Ok(rules) = versioned(v2::Operation::Rules {}, None)
-        && let Some(image_rules) = project_image_rules(&rules)
+    let Some(mut rows) = project_containers(&workloads, &capabilities) else {
+        return json!({"kind":"unavailable"});
+    };
+    let rules = versioned(v2::Operation::Rules {}, None).ok();
+    if let Some(modes) = rules
+        .as_ref()
+        .and_then(|rules| saved_container_modes(&workloads, &capabilities, rules))
     {
+        for row in &mut rows {
+            if let Some(Some(mode)) = row["id"].as_str().and_then(|id| modes.get(id)) {
+                row["saved_mode"] = json!(mode);
+            }
+        }
+    }
+    let mut result = json!({"kind":"available","containers":rows});
+    if let Some(image_rules) = rules.as_ref().and_then(project_image_rules) {
         result["image_rules"] = json!(image_rules);
     }
     result
@@ -133,6 +142,38 @@ fn project_image_rules(rules: &Value) -> Option<Vec<ImageRuleSummary>> {
         summaries.push(summary);
     }
     Some(summaries)
+}
+
+fn saved_container_modes<'a>(
+    workloads: &Value,
+    caps: &Value,
+    rules: &'a Value,
+) -> Option<BTreeMap<&'a str, Option<Mode>>> {
+    for field in ["inventory_revision", "rules_revision", "status_revision"] {
+        let revision = workloads[field]
+            .as_str()
+            .filter(|value| !value.is_empty())?;
+        if rules[field] != revision || caps["revisions"][field] != revision {
+            return None;
+        }
+    }
+    let mut modes = BTreeMap::new();
+    for row in rules["rules"].as_array()? {
+        match row["target"]["kind"].as_str()? {
+            "application" => continue,
+            "container" => {}
+            _ => return None,
+        }
+        let id = row["target"]["id"].as_str().filter(|id| digest_id(id))?;
+        let mode = match row.get("saved_mode")? {
+            Value::Null => None,
+            value => Some(Mode::deserialize(value).ok()?),
+        };
+        if modes.insert(id, mode).is_some() {
+            return None;
+        }
+    }
+    Some(modes)
 }
 
 fn digest_id(id: &str) -> bool {
@@ -582,5 +623,35 @@ mod tests {
         rules["image_rules"][0]["repository"] = json!("atb00ker/palladium:latest");
         assert!(project_image_rules(&rules).is_none());
         assert!(project_image_rules(&json!({})).is_none());
+    }
+
+    #[test]
+    fn saved_container_modes_require_coherent_workload_rule_and_capability_reads() {
+        let (mut workloads, mut caps) = inventory();
+        let id = "b".repeat(64);
+        for (field, value) in [("rules_revision", "r1"), ("status_revision", "s1")] {
+            workloads[field] = json!(value);
+            caps["revisions"][field] = json!(value);
+        }
+        let mut rules = json!({
+            "inventory_revision":workloads["inventory_revision"],
+            "rules_revision":"r1","status_revision":"s1","rules":[
+              {"target":{"kind":"application","id":id},"saved_mode":"block"},
+              {"target":{"kind":"container","id":id},"saved_mode":"allow"},
+            ],
+        });
+        assert_eq!(
+            saved_container_modes(&workloads, &caps, &rules)
+                .unwrap()
+                .get(id.as_str()),
+            Some(&Some(Mode::Allow))
+        );
+        for field in ["inventory_revision", "rules_revision", "status_revision"] {
+            let mut drift = caps.clone();
+            drift["revisions"][field] = json!("changed");
+            assert!(saved_container_modes(&workloads, &drift, &rules).is_none());
+        }
+        rules["rules"][0] = rules["rules"][1].clone();
+        assert!(saved_container_modes(&workloads, &caps, &rules).is_none());
     }
 }
