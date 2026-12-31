@@ -218,6 +218,10 @@ export function ContainerInventory({
   );
 }
 
+function coverageLabel(coverage: ContainerRow["coverage"]) {
+  return coverage === "offline" ? "Offline" : "Unsupported";
+}
+
 function ContainerList({ rows }: { rows: ContainerRow[] }) {
   const [query, setQuery] = useState("");
   const search = query.trim().toLowerCase();
@@ -227,6 +231,8 @@ function ContainerList({ rows }: { rows: ContainerRow[] }) {
       row.runtime,
       row.instance,
       String(row.owner_uid),
+      coverageLabel(row.coverage),
+      reasons[row.reason],
     ].some((value) => value.toLowerCase().includes(search))
   );
 
@@ -260,7 +266,7 @@ function ContainerList({ rows }: { rows: ContainerRow[] }) {
                 </p>
               </div>
               <p className="hint">
-                {row.coverage === "offline" ? "Offline" : "Unsupported"} · {reasons[row.reason]}
+                {coverageLabel(row.coverage)} · {reasons[row.reason]}
               </p>
             </li>
           ))}
