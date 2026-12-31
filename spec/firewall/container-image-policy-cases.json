@@ -1,0 +1,124 @@
+{
+  "selection_cases": [
+    {
+      "name": "same repository across engines, versions, container names and owners",
+      "rule_repository": "docker.io/atb00ker/palladium",
+      "workloads": [
+        {
+          "engine": "docker",
+          "owner_uid": 0,
+          "reference": "atb00ker/palladium:v1",
+          "container_name": "web",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "result": "match"
+        },
+        {
+          "engine": "podman",
+          "owner_uid": 1001,
+          "reference": "docker.io/atb00ker/palladium:v2",
+          "container_name": "web-next",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "result": "match"
+        },
+        {
+          "engine": "docker",
+          "owner_uid": 1002,
+          "reference": "docker.io/atb00ker/palladium@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "container_name": "worker",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "result": "match"
+        }
+      ]
+    },
+    {
+      "name": "similar names and shared digests do not establish repository identity",
+      "rule_repository": "docker.io/atb00ker/palladium",
+      "workloads": [
+        {
+          "engine": "podman",
+          "owner_uid": 0,
+          "reference": "registry.example/atb00ker/palladium@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "container_name": "web",
+          "verified_repository": "registry.example/atb00ker/palladium",
+          "result": "different_repository"
+        },
+        {
+          "engine": "docker",
+          "owner_uid": 0,
+          "reference": "docker.io/other/palladium:v1",
+          "container_name": "web",
+          "verified_repository": "docker.io/other/palladium",
+          "result": "different_repository"
+        },
+        {
+          "engine": "podman",
+          "owner_uid": 1001,
+          "reference": "atb00ker/palladium:local",
+          "container_name": "web",
+          "verified_repository": null,
+          "result": "unresolved"
+        }
+      ]
+    }
+  ],
+  "migration_cases": [
+    {
+      "name": "equal policies produce one candidate without changing the confirmed rules",
+      "legacy": [
+        {
+          "workload": "web",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "rule": { "mode": "limit", "sites": ["10.0.0.2"] }
+        },
+        {
+          "workload": "worker",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "rule": { "mode": "limit", "sites": ["10.0.0.2"] }
+        }
+      ],
+      "expected": {
+        "state": "review",
+        "candidate": {
+          "repository": "docker.io/atb00ker/palladium",
+          "rule": { "mode": "limit", "sites": ["10.0.0.2"] }
+        },
+        "confirmed_policy_changes_on_preview": false
+      }
+    },
+    {
+      "name": "conflicting policies require an explicit choice",
+      "legacy": [
+        {
+          "workload": "web",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "rule": { "mode": "allow", "sites": [] }
+        },
+        {
+          "workload": "worker",
+          "verified_repository": "docker.io/atb00ker/palladium",
+          "rule": { "mode": "block", "sites": [] }
+        }
+      ],
+      "expected": {
+        "state": "conflict",
+        "candidate": null,
+        "confirmed_policy_changes_on_preview": false
+      }
+    },
+    {
+      "name": "an unverified legacy workload retains its confirmed rule",
+      "legacy": [
+        {
+          "workload": "worker",
+          "verified_repository": null,
+          "rule": { "mode": "block", "sites": [] }
+        }
+      ],
+      "expected": {
+        "state": "unresolved",
+        "candidate": null,
+        "confirmed_policy_changes_on_preview": false
+      }
+    }
+  ]
+}

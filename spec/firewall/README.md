@@ -9,6 +9,13 @@ They associate package rules with Android UIDs and describe direct, raw VPN,
 name-validated VPN, and denied outcomes for captured traffic. The Android
 engine and optional embedded hosts can run the same cases.
 
+The [container image policy cases](container-image-policy-cases.json) describe
+repository matching and migration for [ADR 002](../../docs/adr/002-container-enforcement.md#image-repository-policy).
+They are acceptance fixtures for the planned image policy. They assume that
+each non-null observed repository has already been verified for the exact
+image and workload. The fixture fields describe adapter observations and
+expected decisions.
+
 ## Rules Document
 
 The optional top-level `version` field has integer values `1` or `2`. A document
