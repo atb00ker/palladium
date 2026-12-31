@@ -70,15 +70,20 @@ struct Workload {
     coverage: Coverage,
     reason: Reason,
     #[serde(skip)]
-    eligible_since: Option<u64>,
+    observed_since: Option<u64>,
+    #[serde(skip)]
+    public_incarnation: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
-    revision: String,
+    #[serde(rename = "revision")]
+    source_revision: String,
     endpoints: BTreeMap<String, Endpoint>,
     workloads: Vec<Workload>,
+    #[serde(skip)]
+    public_revision: String,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +110,7 @@ fn digest(value: &str) -> bool {
 
 fn valid(report: &Report) -> bool {
     let mut identities = BTreeSet::new();
-    digest(&report.revision)
+    digest(&report.source_revision)
         && report.endpoints.len() <= 16
         && report.workloads.iter().all(|workload| {
             let endpoint = report.endpoints.get(&workload.instance);
@@ -125,9 +130,14 @@ fn valid(report: &Report) -> bool {
 }
 
 impl Report {
-    // A stopped or missing target has no live incarnation. Carry the first
-    // continuous sequence across eligible snapshots, never across an outage.
-    fn track_bindings(&mut self, previous: Option<&Self>, sequence: u64) {
+    // The same producer revision can return after an interruption.
+    fn track_observations(&mut self, previous: Option<&Self>, watcher: &str, sequence: u64) {
+        self.public_revision = previous
+            .filter(|report| report.source_revision == self.source_revision)
+            .map_or_else(
+                || observation_token(watcher, &self.source_revision, sequence),
+                |report| report.public_revision.clone(),
+            );
         let prior: BTreeMap<_, _> = previous
             .into_iter()
             .flat_map(|report| &report.workloads)
@@ -137,22 +147,29 @@ impl Report {
             if !matches!(self.endpoints.get(&row.instance), Some(Endpoint::Online))
                 || !matches!(
                     (row.reason, &row.incarnation),
-                    (Reason::FirstPacketUnverified, Some(_))
+                    (Reason::FirstPacketUnverified | Reason::Unbound, Some(_))
                         | (Reason::ContainerStopped | Reason::MissingContainer, None)
                 )
             {
                 continue;
             }
-            row.eligible_since = prior
+            let observed_since = prior
                 .get(row.target.id.as_str())
                 .filter(|old| {
                     old.instance == row.instance
                         && old.runtime == row.runtime
                         && old.owner_uid == row.owner_uid
                         && old.incarnation == row.incarnation
+                        && matches!(old.reason, Reason::Unbound)
+                            == matches!(row.reason, Reason::Unbound)
                 })
-                .and_then(|old| old.eligible_since)
-                .or(Some(sequence));
+                .and_then(|old| old.observed_since)
+                .unwrap_or(sequence);
+            row.observed_since = Some(observed_since);
+            row.public_incarnation = row
+                .incarnation
+                .as_deref()
+                .map(|digest| observation_token(watcher, digest, observed_since));
         }
     }
 }
@@ -185,16 +202,14 @@ pub struct View {
     seen: Instant,
 }
 
-impl View {
-    pub fn revision(&self) -> String {
-        format!("{}:{}", self.watcher, self.report.revision)
-    }
+fn observation_token(watcher: &str, digest: &str, since: u64) -> String {
+    // A validated producer digest and a fixed-width sequence preserve the 64-digit suffix.
+    format!("{watcher}:{since:016x}{}", &digest[..48])
+}
 
-    fn incarnation(&self, workload: &Workload) -> Option<String> {
-        workload
-            .incarnation
-            .as_ref()
-            .map(|incarnation| format!("{}:{incarnation}", self.watcher))
+impl View {
+    pub fn revision(&self) -> &str {
+        &self.report.public_revision
     }
 
     pub fn workloads(&self) -> impl Iterator<Item = Value> + '_ {
@@ -205,7 +220,7 @@ impl View {
                 "instance": workload.instance,
                 "owner_uid": workload.owner_uid,
                 "display_name": workload.display_name,
-                "incarnation": self.incarnation(workload),
+                "incarnation": workload.public_incarnation,
                 "coverage": workload.coverage,
                 "reason": workload.reason,
             })
@@ -224,8 +239,12 @@ impl View {
         self.report
             .workloads
             .iter()
-            .find(|row| row.target == *target && self.incarnation(row).as_deref() == incarnation)
-            .and_then(|row| row.eligible_since)
+            .find(|row| {
+                row.target == *target
+                    && !matches!(row.reason, Reason::Unbound)
+                    && row.public_incarnation.as_deref() == incarnation
+            })
+            .and_then(|row| row.observed_since)
     }
 
     pub fn bind(&self, target: &Target, incarnation: Option<&str>) -> Result<Binding, v2::Error> {
@@ -251,6 +270,7 @@ struct Stream {
     watcher: Arc<str>,
     sequence: u64,
     report: Option<Arc<Report>>,
+    seen: Option<Instant>,
 }
 
 impl Stream {
@@ -259,17 +279,22 @@ impl Stream {
             watcher: watcher.into(),
             sequence: 0,
             report: None,
+            seen: None,
         }
     }
 
     fn ingest(&mut self, frame: Frame, now: Instant) -> io::Result<View> {
+        // A buffered frame can arrive here after the last view expired.
+        if self.seen.is_some_and(|seen| now - seen > WATCH_DEADLINE) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let (version, sequence, report) = match frame {
             Frame::Snapshot {
                 version,
                 sequence,
                 mut report,
             } if valid(&report) => {
-                report.track_bindings(self.report.as_deref(), sequence);
+                report.track_observations(self.report.as_deref(), &self.watcher, sequence);
                 (version, sequence, Arc::new(report))
             }
             Frame::Heartbeat {
@@ -280,7 +305,7 @@ impl Stream {
                 let report = self
                     .report
                     .as_ref()
-                    .filter(|report| report.revision == revision)
+                    .filter(|report| report.source_revision == revision)
                     .ok_or_else(invalid_frame)?;
                 (version, sequence, Arc::clone(report))
             }
@@ -291,6 +316,7 @@ impl Stream {
         }
         self.sequence = sequence;
         self.report = Some(Arc::clone(&report));
+        self.seen = Some(now);
         Ok(View {
             watcher: Arc::clone(&self.watcher),
             report,
@@ -335,7 +361,7 @@ impl Inventory {
         move |frame| {
             let frame = serde_json::from_value(frame).unwrap();
             let view = stream.borrow_mut().ingest(frame, Instant::now()).unwrap();
-            *self.lock() = Some(view);
+            self.publish(view).unwrap();
         }
     }
 
@@ -351,7 +377,8 @@ impl Inventory {
             id: id.into(),
         };
         let report = Report {
-            revision: "a".repeat(64),
+            source_revision: "a".repeat(64),
+            public_revision: String::new(),
             endpoints: BTreeMap::from([("docker".into(), Endpoint::Online)]),
             workloads: vec![Workload {
                 target: target.clone(),
@@ -360,7 +387,8 @@ impl Inventory {
                 owner_uid: 0,
                 display_name: "Worker".into(),
                 incarnation: online.then(|| "b".repeat(64)),
-                eligible_since: None,
+                observed_since: None,
+                public_incarnation: None,
                 coverage: if online {
                     Coverage::Unsupported
                 } else {
@@ -383,8 +411,8 @@ impl Inventory {
                 Instant::now(),
             )
             .unwrap();
-        let incarnation = view.incarnation(&view.report.workloads[0]);
-        let binding = view.bind(&target, incarnation.as_deref()).unwrap();
+        let incarnation = view.report.workloads[0].public_incarnation.as_deref();
+        let binding = view.bind(&target, incarnation).unwrap();
         *self.lock() = Some(view);
         binding
     }
@@ -394,6 +422,18 @@ impl Inventory {
             .as_ref()
             .filter(|view| view.seen.elapsed() <= WATCH_DEADLINE)
             .cloned()
+    }
+
+    fn publish(&self, view: View) -> io::Result<()> {
+        let mut published = self.lock();
+        // The previous view may have expired while this frame waited to publish.
+        if published.as_ref().is_some_and(|previous| {
+            previous.watcher == view.watcher && previous.seen.elapsed() > WATCH_DEADLINE
+        }) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        *published = Some(view);
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<View>> {
@@ -483,7 +523,7 @@ impl Inventory {
 
     fn receive(&self, stream: &mut Stream, mut input: BufReader<TimedInput>) -> io::Result<()> {
         loop {
-            input.get_mut().deadline = Instant::now() + WATCH_DEADLINE;
+            input.get_mut().deadline = stream.seen.unwrap_or_else(Instant::now) + WATCH_DEADLINE;
             let mut line = Vec::new();
             if input
                 .by_ref()
@@ -498,7 +538,7 @@ impl Inventory {
             }
             let frame = serde_json::from_slice(&line).map_err(|_| invalid_frame())?;
             let view = stream.ingest(frame, Instant::now())?;
-            *self.lock() = Some(view);
+            self.publish(view)?;
         }
     }
 }
@@ -598,7 +638,13 @@ mod tests {
         assert!(Binding::current(&current[1..], &inventory));
         assert!(Binding::current(&[], &inventory));
         let mut forged = frame(8, "a", "online", "container_stopped");
-        forged["report"]["workloads"][0]["eligible_since"] = json!(1);
+        forged["report"]["workloads"][0]["observed_since"] = json!(1);
+        assert!(serde_json::from_value::<Frame>(forged.clone()).is_err());
+        forged["report"]["workloads"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_since");
+        forged["report"]["public_revision"] = json!("forged");
         assert!(serde_json::from_value::<Frame>(forged).is_err());
     }
 
@@ -637,6 +683,162 @@ mod tests {
         assert!(stream.ingest(heartbeat(2, "b"), now).is_err());
         assert!(stream.ingest(heartbeat(3, "a"), now).is_err());
         assert!(stream.ingest(heartbeat(2, "a"), now).is_ok());
+    }
+
+    #[test]
+    fn old_live_incarnations_expire_after_an_observed_interruption() {
+        let watcher = "9bbefa8c-73e3-440e-b459-03b3c023498f";
+        let frame = |sequence, revision: &str| {
+            let row = |id: &str, stamp: &str| {
+                json!({
+                    "target": {"kind": "container", "id": id.repeat(64)},
+                    "instance": "docker", "runtime": "docker", "owner_uid": 0,
+                    "display_name": "Worker", "incarnation": stamp.repeat(64),
+                    "coverage": "unsupported", "reason": "first_packet_unverified"
+                })
+            };
+            json!({
+                "version": 1, "sequence": sequence, "kind": "snapshot",
+                "report": {
+                    "revision": revision.repeat(64), "endpoints": {"docker": "online"},
+                    "workloads": [row("a", "c"), row("b", "d")]
+                }
+            })
+        };
+        for outage in ["repair", "metadata change", "unbound"] {
+            let inventory = Inventory::default();
+            let publish = inventory.test_stream(watcher);
+            publish(frame(1, "a"));
+            let first = inventory.snapshot().unwrap();
+            let mut rows = first.workloads();
+            let row = rows.next().unwrap();
+            let target = serde_json::from_value(row["target"].clone()).unwrap();
+            let old_token = row["incarnation"].as_str().unwrap();
+            let pending = first.bind(&target, Some(old_token)).unwrap();
+            let sibling = rows.next().unwrap();
+            let sibling_target = serde_json::from_value(sibling["target"].clone()).unwrap();
+            let sibling_token = sibling["incarnation"].as_str().unwrap();
+            assert_ne!(sibling_token, old_token);
+            let unaffected = first.bind(&sibling_target, Some(sibling_token)).unwrap();
+            let first_revision = first.revision();
+            for token in [first_revision, old_token] {
+                let (prefix, scoped_digest) = token.split_once(':').unwrap();
+                assert_eq!(prefix, watcher);
+                assert!(digest(scoped_digest));
+            }
+
+            publish(json!({"version":1,"sequence":2,"kind":"heartbeat","revision":"a".repeat(64)}));
+            assert_eq!(inventory.snapshot().unwrap().revision(), first_revision);
+            publish(frame(3, "a"));
+            assert_eq!(inventory.snapshot().unwrap().revision(), first_revision);
+            let mut renamed = frame(4, "f");
+            renamed["report"]["workloads"][0]["display_name"] = json!("Renamed");
+            publish(renamed);
+            let renamed = inventory.snapshot().unwrap();
+            assert_ne!(renamed.revision(), first_revision);
+            assert_eq!(
+                renamed.workloads().next().unwrap()["incarnation"],
+                old_token
+            );
+            assert!(Binding::current(std::slice::from_ref(&pending), &inventory));
+
+            let mut interrupted = frame(5, "b");
+            let row = &mut interrupted["report"]["workloads"][0];
+            match outage {
+                "repair" => {
+                    row["incarnation"] = Value::Null;
+                    row["coverage"] = json!("offline");
+                    row["reason"] = json!("repair_binding");
+                }
+                "metadata change" => row["incarnation"] = json!(format!("{}e", "c".repeat(63))),
+                "unbound" => row["reason"] = json!("unbound"),
+                _ => unreachable!(),
+            }
+            publish(interrupted);
+            let gap = inventory.snapshot().unwrap();
+            assert_eq!(
+                gap.bind(&target, Some(old_token)).unwrap_err().code,
+                ErrorCode::StaleTarget
+            );
+            let row = gap.workloads().next().unwrap();
+            if outage == "repair" {
+                assert!(row["incarnation"].is_null());
+            }
+            if outage != "metadata change" {
+                assert_eq!(
+                    gap.bind(&target, row["incarnation"].as_str())
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::StaleTarget
+                );
+            }
+            assert!(!Binding::current(
+                std::slice::from_ref(&pending),
+                &inventory
+            ));
+
+            publish(frame(6, "a"));
+            let current = inventory.snapshot().unwrap();
+            assert_eq!(
+                current.bind(&target, Some(old_token)).unwrap_err().code,
+                ErrorCode::StaleTarget,
+                "{outage}"
+            );
+            assert_ne!(current.revision(), first_revision);
+            let row = current.workloads().next().unwrap();
+            let fresh = current.bind(&target, row["incarnation"].as_str()).unwrap();
+            assert!(!Binding::current(&[pending], &inventory));
+            assert!(Binding::current(&[fresh, unaffected], &inventory));
+            assert_eq!(
+                current.workloads().nth(1).unwrap()["incarnation"],
+                sibling_token
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_frame_cannot_revive_an_expired_view() {
+        let now = Instant::now();
+        let mut stream = Stream::new("one".into());
+        stream.ingest(snapshot(1), now).unwrap();
+        let at_deadline = now + WATCH_DEADLINE;
+        stream.ingest(snapshot(2), at_deadline).unwrap();
+        let late = at_deadline + WATCH_DEADLINE + Duration::from_millis(1);
+        let heartbeat = Frame::Heartbeat {
+            version: 1,
+            sequence: 3,
+            revision: "a".repeat(64),
+        };
+        for frame in [heartbeat, snapshot(3)] {
+            assert!(
+                stream
+                    .ingest(frame, late)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+            );
+        }
+    }
+
+    #[test]
+    fn publication_cannot_replace_an_expired_view_from_the_same_watcher() {
+        let received = Instant::now() - Duration::from_secs(1);
+        let mut stream = Stream::new("one".into());
+        let previous = stream
+            .ingest(snapshot(1), received - WATCH_DEADLINE)
+            .unwrap();
+        let next = stream.ingest(snapshot(2), received).unwrap();
+        let inventory = Inventory::default();
+        *inventory.lock() = Some(previous);
+        assert!(inventory.snapshot().is_none());
+
+        let error = inventory.publish(next).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(inventory.snapshot().is_none());
+
+        let fresh = Stream::new("two".into())
+            .ingest(snapshot(1), received)
+            .unwrap();
+        inventory.publish(fresh).unwrap();
+        assert_eq!(inventory.snapshot().unwrap().seen, received);
     }
 
     #[test]
