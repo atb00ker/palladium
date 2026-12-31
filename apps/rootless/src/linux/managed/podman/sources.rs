@@ -30,22 +30,35 @@ pub(super) struct Plan {
     expires_uptime: u64,
     pub(super) launcher: Launcher,
     pub(super) guard_rule: Option<Rule>,
+    pub(super) prior_intent_sha256: Option<[u8; 32]>,
     approval_sha256: [u8; 32],
     inventory_sha256: [u8; 32],
     managed_sha256: [u8; 32],
 }
 
 impl Plan {
+    fn pin(path: String, uid: u32, instance: &str) -> Result<(Held, Self), Error> {
+        let held = Held::pin(path, 16 * 1024)?;
+        let plan = Self::parse(&held.bytes, uid, instance)?;
+        Ok((held, plan))
+    }
+
     pub(super) fn parse(bytes: &[u8], uid: u32, instance: &str) -> Result<Self, Error> {
         let shape: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
         require(shape.is_object() && shape["launcher"].is_object())?;
         let plan: Self = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
         let guard_rule = shape.get("guard_rule");
+        let has_guard_rule = guard_rule.is_some_and(serde_json::Value::is_object);
+        let has_prior_intent = shape.get("prior_intent_sha256").is_some();
         let supported = match (plan.version, plan.operation.as_str()) {
-            (1, "trusted-system-podman-create-only") => guard_rule.is_none(),
-            (2, "trusted-system-podman-create-and-guard") => {
-                guard_rule.is_some_and(serde_json::Value::is_object)
+            (1, "trusted-system-podman-create-only") => guard_rule.is_none() && !has_prior_intent,
+            (2, "trusted-system-podman-create-and-guard") => has_guard_rule && !has_prior_intent,
+            (3, "trusted-system-podman-restore-guard") => {
+                has_guard_rule
+                    && plan
+                        .prior_intent_sha256
+                        .is_some_and(|digest| digest != [0; 32])
             }
             _ => false,
         };
@@ -79,7 +92,7 @@ impl Plan {
     }
 }
 
-struct Held {
+pub(super) struct Held {
     file: File,
     changed: (i64, i64),
     bytes: Vec<u8>,
@@ -102,7 +115,7 @@ impl Held {
         Ok(held)
     }
 
-    fn check(&self) -> Result<(), Error> {
+    pub(super) fn check(&self) -> Result<(), Error> {
         let visible = private(&self.path)?;
         let meta = visible.metadata()?;
         require(
@@ -112,6 +125,10 @@ impl Held {
                 && (meta.ctime(), meta.ctime_nsec()) == self.changed
                 && read(&visible, self.bytes.len() as u64)? == self.bytes,
         )
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
     }
 }
 
@@ -170,8 +187,29 @@ impl Sources {
         instance: &str,
         deadline: Instant,
     ) -> Result<Self, Error> {
-        let plan_file = Held::pin(format!("{PLANS}/{uid}.json"), 16 * 1024)?;
-        let plan = Plan::parse(&plan_file.bytes, uid, instance)?;
+        let (held, plan) = Plan::pin(format!("{PLANS}/{uid}.json"), uid, instance)?;
+        require(matches!(plan.version, 1 | 2))?;
+        Self::pin_sources(owner, held, plan, deadline)
+    }
+
+    pub(super) fn pin_restore(
+        owner: File,
+        uid: u32,
+        instance: &str,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let (held, plan) = Plan::pin(format!("{PLANS}/{uid}.podman-restore.json"), uid, instance)?;
+        require(plan.version == 3)?;
+        Self::pin_sources(owner, held, plan, deadline)
+    }
+
+    fn pin_sources(
+        owner: File,
+        plan_file: Held,
+        plan: Plan,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let uid = plan.owner_uid;
         let inventory = Held::pin(INVENTORY.into(), 256 * 1024)?;
         plan.current(deadline)?;
         let config = launcher::config(uid)?;
@@ -180,7 +218,7 @@ impl Sources {
         let setup = profile.setup();
         require(
             setup.uid == uid
-                && setup.instance == instance
+                && setup.instance == plan.instance
                 && setup.slice != "palladium00000000000000000000000000000000.slice"
                 && profile.fingerprint() == plan.approval_sha256
                 && <[u8; 32]>::from(Sha256::digest(&inventory.bytes)) == plan.inventory_sha256,
@@ -202,11 +240,20 @@ impl Sources {
         sources.authorize()?;
         Ok(sources)
     }
+
+    pub(super) fn original_plan(&self) -> Result<(Held, Plan), Error> {
+        require(self.plan.version == 3)?;
+        let uid = self.plan.owner_uid;
+        let (held, plan) = Plan::pin(format!("{PLANS}/{uid}.json"), uid, &self.plan.instance)?;
+        require(plan.version == 2)?;
+        Ok((held, plan))
+    }
+
     pub(super) fn inventory(&self) -> &[u8] {
         &self.inventory.bytes
     }
     pub(super) fn plan_digest(&self) -> [u8; 32] {
-        Sha256::digest(&self.plan_file.bytes).into()
+        self.plan_file.digest()
     }
 
     pub(super) fn check(&self) -> Result<(), Error> {
@@ -338,6 +385,48 @@ mod tests {
         assert!(parse(&approval).is_err());
         approval["operation"] = json!("trusted-system-podman-create-only");
         approval["guard_rule"] = rule;
+        assert!(parse(&approval).is_err());
+    }
+
+    #[test]
+    fn restore_requires_a_guard_rule_and_prior_intent_binding() {
+        let parse =
+            |value: &serde_json::Value| Plan::parse(value.to_string().as_bytes(), 1141, "owner");
+        let prior = [42u8; 32];
+        let mut approval = launch_approval();
+        for candidate in [json!(null), json!(prior)] {
+            approval["prior_intent_sha256"] = candidate;
+            assert!(parse(&approval).is_err());
+        }
+        approval["version"] = json!(2);
+        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        approval["guard_rule"] = json!({"mode":"block"});
+        for candidate in [json!(null), json!(prior)] {
+            approval["prior_intent_sha256"] = candidate;
+            assert!(parse(&approval).is_err());
+        }
+
+        approval["version"] = json!(3);
+        assert!(parse(&approval).is_err());
+        approval["operation"] = json!("trusted-system-podman-restore-guard");
+        let plan = parse(&approval).unwrap();
+        assert_eq!(plan.prior_intent_sha256, Some(prior));
+        assert_eq!(plan.guard_rule.unwrap().mode, Mode::Block);
+        for candidate in [json!(null), json!(vec![0u8; 32]), json!([1u8])] {
+            approval["prior_intent_sha256"] = candidate;
+            assert!(parse(&approval).is_err());
+        }
+        approval
+            .as_object_mut()
+            .unwrap()
+            .remove("prior_intent_sha256");
+        assert!(parse(&approval).is_err());
+        approval["prior_intent_sha256"] = json!(prior);
+        for candidate in [json!(null), json!(["block", []])] {
+            approval["guard_rule"] = candidate;
+            assert!(parse(&approval).is_err());
+        }
+        approval.as_object_mut().unwrap().remove("guard_rule");
         assert!(parse(&approval).is_err());
     }
 }

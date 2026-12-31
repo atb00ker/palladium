@@ -380,7 +380,22 @@ It accepts a guard only if it can verify the original attachment, or
 installs one on the original unclaimed empty parent. It sends no create
 or start request. An absent checkpoint, partial unverifiable guard or
 pending final receipt requires manual reconciliation. Recovery leaves
-the original intent and checkpoint in place. Reboot recovery is separate.
+the original intent and checkpoint in place.
+
+To restore an empty guard after reboot, keep the original version 2 plan,
+intent, checkpoint and completed guard receipt. Provision the new boot's
+trusted service and empty parent as above. Supply a fresh preflight and
+root-only plan at `/etc/palladium/rootless-managed/UID.podman-restore.json`
+with version 3, operation `trusted-system-podman-restore-guard` and
+`prior_intent_sha256` over the original intent. Keep the generation,
+deployment and address rule from the original plan.
+
+Use `research-restore-inhibited-podman UID INSTANCE` on the new boot. The
+controller checks the original receipt and the same stopped workload
+before attaching the guard to the newly pinned empty parent. A durable
+attempt permits one restore per boot. Preserve it and any pins on
+failure. The original records and start barrier stay in place.
+Native reboot acceptance remains pending.
 
 Run these tests without an engine or a VM.
 
