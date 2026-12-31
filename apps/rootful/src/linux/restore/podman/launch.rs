@@ -5,7 +5,8 @@ mod proof;
 mod recovery;
 mod status;
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
@@ -14,7 +15,6 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
-use crate::linux::restore::IntentStore;
 use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
 use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
@@ -23,6 +23,7 @@ pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, PODMAN, Process};
 use crate::linux::restore::podman::{Source, anchors, compare, fingerprint};
 use crate::linux::restore::record::boot_id;
+use crate::linux::restore::{IntentStore, pidfd};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Error, Plan, runtime};
 
@@ -180,11 +181,30 @@ fn dispatch(
     result
 }
 
+struct LiveRun {
+    processes: status::LiveProcesses,
+    controller: Controller,
+    _service_group: File,
+}
+
 pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
+    launch(id, boot).map(drop)
+}
+
+pub(crate) fn start_managed(id: &str, boot: &str) -> Result<(), Error> {
+    let live = launch(id, boot)?;
+    pidfd::wait_for_init_exit(&live.processes.init, &live.processes.monitor)?;
+    live.controller.verify(id).map_err(|_| Error::Lifetime)?;
+    writeln!(io::stdout().lock(), "The original Podman init exited.")?;
+    Ok(())
+}
+
+// The caller gets only non-transaction lifetime handles after publication.
+fn launch(id: &str, boot: &str) -> Result<LiveRun, Error> {
     if boot != boot_id()? {
         return Err(Error::Approval);
     }
-    let (controller, _pinned_group) = Controller::claim(id)?;
+    let (controller, service_group) = Controller::claim(id)?;
     let store = IntentStore::existing(IntentStore::directory()?, id)?;
     let anchors = anchors()?;
     let source = Source::open(&store, id, &anchors)?;
@@ -226,26 +246,36 @@ pub(crate) fn start(id: &str, boot: &str) -> Result<(), Error> {
             attempt.verify(&current)?;
             attempt.controller.active_monitor(id, receipt.monitor)
         };
-        store.directory.publish(&result, &encode(&completion)?, || {
-            status::verify_live(
-                &source.plan,
-                &completion,
-                &source.guard,
-                &socket,
-                active,
-                || {
-                    if journal.outcome(client)? != receipt {
-                        return Err(Error::Approval);
-                    }
-                    socket.recheck()?;
-                    store.recheck_lock()?;
-                    active()
-                },
-            )?;
-            check_deadline(store::seconds()?, attempt.deadline)
-        })
+        let mut processes = None;
+        store
+            .directory
+            .publish(&result, &encode(&completion)?, || {
+                let verified = status::verify_live(
+                    &source.plan,
+                    &completion,
+                    &source.guard,
+                    &socket,
+                    active,
+                    || {
+                        if journal.outcome(client)? != receipt {
+                            return Err(Error::Approval);
+                        }
+                        socket.recheck()?;
+                        store.recheck_lock()?;
+                        active()
+                    },
+                )?;
+                check_deadline(store::seconds()?, attempt.deadline)?;
+                processes = Some(verified);
+                Ok(())
+            })?;
+        processes.ok_or(Error::Pending)
     };
-    supervise().map_err(|_| Error::Pending)
+    Ok(LiveRun {
+        processes: supervise().map_err(|_| Error::Pending)?,
+        controller: attempt.controller,
+        _service_group: service_group,
+    })
 }
 
 #[cfg(test)]
