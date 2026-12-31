@@ -248,7 +248,8 @@ impl Action {
             (prior.is_none() || approval.version == 2)
                 && approval.instance == instance
                 && full_id(&approval.image_id)
-                && plan.engine == Engine::Docker,
+                && plan.engine == Engine::Docker
+                && plan.image_policy.is_none(),
         )?;
         plan.validate(uid, id)?;
         let guard = plan.guard()?;

@@ -23,13 +23,20 @@ const VERIFY_PODMAN_RUNNING: &str = "--verify-rootful-podman-running-binding";
 
 #[cfg(target_os = "linux")]
 fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str> {
-    use crate::inventory::{Mode, PodmanStopped, Runtime, Scope, StoppedBinding};
+    use crate::inventory::{ImageRepository, Mode, PodmanStopped, Runtime, Scope, StoppedBinding};
 
-    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --image-repository INSTANCE FULL_ID [TARGET] | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --diagnose-rootless-podman-stopped OWNER_UID OWNER_GID LISTENER_PID INSTANCE TARGET FULL_ID]";
+    const USAGE: &str = "Usage: palladium-inventory [--watch | --stream | --image-repository INSTANCE FULL_ID [TARGET] | --verify-rootless-image-repository (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --verify-stopped-binding INSTANCE TARGET FULL_ID | --verify-rootful-stopped-binding (docker|podman) INSTANCE TARGET FULL_ID | --verify-rootless-stopped-binding (docker|podman) OWNER_UID INSTANCE TARGET FULL_ID | --diagnose-rootless-podman-stopped OWNER_UID OWNER_GID LISTENER_PID INSTANCE TARGET FULL_ID]";
     let runtime = |engine: &std::ffi::OsStr| match engine.to_str() {
         Some("docker") => Ok(Runtime::Docker),
         Some("podman") => Ok(Runtime::Podman),
         _ => Err(USAGE),
+    };
+    let rootless = |engine: &std::ffi::OsStr, owner: &std::ffi::OsStr| {
+        let owner = owner
+            .to_str()
+            .and_then(|owner| owner.parse().ok())
+            .ok_or(USAGE)?;
+        Ok(Scope::Rootless(runtime(engine)?, owner))
     };
     Ok(match args {
         [] => Mode::Once,
@@ -44,14 +51,25 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
         [arg, instance, container, target @ ..]
             if arg == "--image-repository" && target.len() <= 1 =>
         {
-            Mode::ImageRepository {
+            Mode::ImageRepository(ImageRepository {
+                scope: Scope::Configured,
                 instance: instance.to_str().ok_or(USAGE)?,
                 container: container.to_str().ok_or(USAGE)?,
                 target: target
                     .first()
                     .map(|value| value.to_str().ok_or(USAGE))
                     .transpose()?,
-            }
+            })
+        }
+        [arg, engine, owner, instance, target, container]
+            if arg == "--verify-rootless-image-repository" =>
+        {
+            Mode::ImageRepository(ImageRepository {
+                scope: rootless(engine, owner)?,
+                instance: instance.to_str().ok_or(USAGE)?,
+                container: container.to_str().ok_or(USAGE)?,
+                target: Some(target.to_str().ok_or(USAGE)?),
+            })
         }
         #[cfg(all(feature = "fixture-watcher-pause", debug_assertions))]
         [arg, uid] if arg == "--stream-pause-fixture" => {
@@ -114,11 +132,7 @@ fn mode(args: &[std::ffi::OsString]) -> Result<inventory::Mode<'_>, &'static str
                     Scope::Rootful(runtime(engine)?)
                 }
                 [arg, engine, owner] if arg == "--verify-rootless-stopped-binding" => {
-                    let owner = owner
-                        .to_str()
-                        .and_then(|owner| owner.parse().ok())
-                        .ok_or(USAGE)?;
-                    Scope::Rootless(runtime(engine)?, owner)
+                    rootless(engine, owner)?
                 }
                 _ => return Err(USAGE),
             };

@@ -710,6 +710,30 @@ fn rootless_scope_requires_exact_owner_engine_and_socket() {
 }
 
 #[test]
+fn rootless_image_repository_mode_pins_engine_owner_and_target() {
+    let target = "a".repeat(64);
+    let container = "b".repeat(64);
+    for (name, runtime) in [("docker", Runtime::Docker), ("podman", Runtime::Podman)] {
+        let args = [
+            "--verify-rootless-image-repository",
+            name,
+            "1001",
+            "a",
+            &target,
+            &container,
+        ]
+        .map(std::ffi::OsString::from);
+        let Mode::ImageRepository(request) = crate::mode(&args).unwrap() else {
+            panic!()
+        };
+        assert!(request.scope == Scope::Rootless(runtime, 1001));
+        assert_eq!(request.instance, "a");
+        assert_eq!(request.target, Some(target.as_str()));
+        assert_eq!(request.container, container);
+    }
+}
+
+#[test]
 fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
     for args in [
         "--verify-rootful-stopped-binding a target id",
@@ -720,6 +744,10 @@ fn verification_mode_rejects_missing_extra_and_unknown_engine_options() {
         "--verify-rootless-stopped-binding docker owner a target id",
         "--verify-rootless-stopped-binding custom 1001 a target id",
         "--verify-rootless-stopped-binding podman 1001 a target id extra",
+        "--verify-rootless-image-repository docker 1001 a id",
+        "--verify-rootless-image-repository docker owner a target id",
+        "--verify-rootless-image-repository custom 1001 a target id",
+        "--verify-rootless-image-repository podman 1001 a target id extra",
         "--verify-stopped-binding docker a target id",
         "--verify-rootful-podman-running-binding extra",
     ] {
