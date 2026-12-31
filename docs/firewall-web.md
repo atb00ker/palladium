@@ -76,6 +76,32 @@ available and verify the actual listener and service against the
 [management settings](firewall.md#management-and-network-maintenance)
 before trying a restrictive policy remotely.
 
+### Check Container Protection From SSH
+
+The local CLI works with the Web service off. Read the host status, discovered
+workloads and saved policies through the versioned API.
+
+```sh
+for operation in status workloads rules; do
+  printf '{"version":2,"op":"%s"}\n' "$operation" | sudo palladium-firewalld api
+done
+```
+
+Check that each reply has `ok: true`. Match a container's `target.id` across
+the Workloads and Rules replies. Use the runtime, owner and display name to find
+the container. An absent inventory revision means discovery is unavailable.
+If the rules, status or inventory revisions disagree between replies that
+include them, read again before drawing a conclusion.
+
+`enforcing: true` describes the host firewall. Check the container's own
+`coverage`, `reason` and `effective_mode` to see what applies to that workload.
+A saved mode with `unsupported` or `offline` coverage gives no evidence that
+container traffic is restricted. The local daemon currently refuses to activate
+restrictive container rules whose first packet protection is unverified.
+See the [local API](firewall-local-api.md#cli-parity) for the available operations.
+
+### Package Verification
+
 The helper-only packages built in [PR #188](https://github.com/atb00ker/palladium/pull/188)
 passed this startup sequence in separate offline Debian 13 and Fedora 44
 guests, with SELinux enforcing on Fedora. Fresh installs left both
