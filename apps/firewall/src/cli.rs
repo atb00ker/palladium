@@ -22,6 +22,7 @@ Per-app firewall rules on this machine. Apps without a rule are allowed.
   list                           The installed rules as JSON
   export                         A versioned rules backup as JSON
   import <file|->                Restore a versioned rules backup
+  preview-image-policy <file|->   Preview legacy container rules by image repository
   allow <app> [--skip-exit]      Allow Everything for the app
   block <app>                    Block Everything for the app
   limit <app> <site>... [--skip-exit]
@@ -204,7 +205,7 @@ fn pending_change(seconds: u64) {
     ));
 }
 
-fn read_document<T: serde::de::DeserializeOwned>(source: &str) -> Result<T, String> {
+pub(crate) fn read_document<T: serde::de::DeserializeOwned>(source: &str) -> Result<T, String> {
     let mut reader: Box<dyn Read> = if source == "-" {
         Box::new(std::io::stdin().lock())
     } else {
