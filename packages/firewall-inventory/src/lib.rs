@@ -12,6 +12,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+pub use crate::podman::profile::controller::Sent as PodmanObservation;
 #[cfg(all(feature = "research-podman-stopped-profile", debug_assertions))]
 pub use crate::podman::profile::{preflight, verify};
 pub use crate::podman::{PodmanStopped, binding_matches, verify_native_row, verify_version};

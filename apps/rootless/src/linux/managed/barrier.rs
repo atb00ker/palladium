@@ -131,7 +131,17 @@ impl Barrier {
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn receipt(&self) -> Result<Self, Error> {
-        let name = format!("{}.podman-created", self.name);
+        self.sidecar("podman-created")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn checkpoint(&self) -> Result<Self, Error> {
+        self.sidecar("podman-stopped")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn sidecar(&self, kind: &str) -> Result<Self, Error> {
+        let name = format!("{}.{kind}", self.name);
         let pending = format!(".{name}.pending");
         absent(&self.dir, &pending)?;
         Ok(Self {

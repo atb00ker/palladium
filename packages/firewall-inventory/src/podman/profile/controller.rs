@@ -9,6 +9,7 @@ use serde::Deserialize;
 use tokio::net::UnixStream;
 
 use crate::config::{Binding, Config, Instance, full_id, identifier};
+use crate::digest;
 use crate::podman::profile::preflight::Approval;
 use crate::podman::profile::{Check, Session, Subject, require, token};
 use crate::podman::{Named, host_root};
@@ -31,6 +32,34 @@ impl Approval {
         instance: &'a Instance,
         source: &'a dyn Fn() -> io::Result<()>,
     ) -> io::Result<Ready<'a>> {
+        let session = self.pin_session(instance, source)?;
+        let defaults = session.empty(self).await?;
+        self.check()?;
+        Ok(Ready { session, defaults })
+    }
+
+    /// Pin a read-only session for verifying an already-created stopped container.
+    pub async fn observe_stopped<'a>(
+        &'a self,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+        expected_defaults: &str,
+    ) -> io::Result<Sent<'a>> {
+        require(full_id(expected_defaults))?;
+        let session = self.pin_session(instance, source)?;
+        let defaults = session.info(1).await?;
+        require(digest(&defaults)? == expected_defaults)?;
+        session.verify_image(self).await?;
+        require(session.info(1).await? == defaults)?;
+        self.check()?;
+        Ok(Sent(Ready { session, defaults }))
+    }
+
+    fn pin_session<'a>(
+        &'a self,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Session<'a>> {
         host_root()?;
         self.check()?;
         require(
@@ -40,10 +69,7 @@ impl Approval {
                     .select(Config::read(Path::new(crate::CONFIG))?, &Check::Empty(self))?,
             ),
         )?;
-        let session = Session::pin(self.setup(), instance, source)?;
-        let defaults = session.empty(self).await?;
-        self.check()?;
-        Ok(Ready { session, defaults })
+        Session::pin(self.setup(), instance, source)
     }
 }
 
@@ -86,6 +112,10 @@ struct Identity {
 }
 
 impl Sent<'_> {
+    pub fn defaults_digest(&self) -> io::Result<String> {
+        digest(&self.0.defaults)
+    }
+
     /// The parent cgroup pinned before creating the stopped container.
     pub fn parent(&self) -> &File {
         self.0.session.pins.parent()

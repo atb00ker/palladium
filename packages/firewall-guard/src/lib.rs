@@ -187,13 +187,9 @@ impl Guard {
     }
 
     fn install_on(&self, parent: Option<&fs::File>) -> Result<(), Error> {
-        use std::os::unix::fs::MetadataExt;
         let group = Group::open(&self.binding)?;
         if let Some(parent) = parent {
-            let pinned = parent.metadata()?;
-            if pinned.ino() != group.inode || pinned.dev() != group.file.metadata()?.dev() {
-                return Err(Error::Mismatch);
-            }
+            group.check_parent(parent)?;
         }
         group.require_empty()?;
         kernel::require_unclaimed(&group.file)?;
@@ -288,7 +284,19 @@ impl Guard {
 
     /// Verify the same guarded parent just before a start or explicit restart.
     pub fn admit(&self) -> Result<Admission, Error> {
+        self.admit_on(None)
+    }
+
+    /// Verify an empty guard against a parent already pinned by the supervisor.
+    pub fn admit_pinned(&self, parent: &fs::File) -> Result<Admission, Error> {
+        self.admit_on(Some(parent))
+    }
+
+    fn admit_on(&self, parent: Option<&fs::File>) -> Result<Admission, Error> {
         let (group, _, program) = self.verified()?;
+        if let Some(parent) = parent {
+            group.check_parent(parent)?;
+        }
         group.require_empty()?;
         Ok(Admission {
             _group: group,

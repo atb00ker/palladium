@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
 use palladium_firewall_guard::{Binding, Engine, Guard};
+use palladium_firewall_inventory::PodmanObservation;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -16,7 +18,7 @@ use crate::linux::managed::barrier::{Attempt, Barrier};
 use crate::linux::managed::podman::request::{NAME, Payload, ROUTE};
 use crate::linux::managed::podman::sources::Sources;
 use crate::linux::managed::{require, require_manual_wrapper, roots};
-use crate::linux::{Error, broker, incarnation};
+use crate::linux::{Error, broker, full_id, incarnation};
 
 const LIMIT: Duration = Duration::from_secs(75);
 
@@ -34,25 +36,95 @@ fn guard_nonce(slice: &str) -> Result<[u8; 16], Error> {
     Ok(nonce)
 }
 
-pub(in crate::linux) fn run(uid: u32, instance: &str) -> Result<(), Error> {
-    broker::host_root(uid)?;
-    roots()?;
-    require_manual_wrapper()?;
-    let owner = incarnation::reserve_owner(uid)?;
-    Attempt::fresh(uid)?;
-    let barrier = Barrier::open(uid)?;
-    barrier.fresh()?;
-    barrier.receipt()?.fresh()?;
-    let deadline = Instant::now() + LIMIT;
-    let sources = Sources::pin(owner, uid, instance, deadline)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        tokio::time::timeout_at(deadline.into(), create(&sources, &barrier))
+pub(in crate::linux) enum Action {
+    Create,
+    Recover,
+}
+
+impl Action {
+    pub(in crate::linux) fn run(self, uid: u32, instance: &str) -> Result<(), Error> {
+        broker::host_root(uid)?;
+        roots()?;
+        require_manual_wrapper()?;
+        let owner = incarnation::reserve_owner(uid)?;
+        Attempt::fresh(uid)?;
+        let barrier = Barrier::open(uid)?;
+        if matches!(self, Self::Create) {
+            barrier.fresh()?;
+        }
+        barrier.receipt()?.fresh()?;
+        let deadline = Instant::now() + LIMIT;
+        let sources = Sources::pin(owner, uid, instance, deadline)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout_at(deadline.into(), async {
+                match self {
+                    Self::Create => create(&sources, &barrier).await,
+                    Self::Recover => recover(&sources, &barrier).await,
+                }
+            })
             .await
             .map_err(|_| Error::Closed)?
+        })
+    }
+}
+
+fn intent(sources: &Sources, payload: &Payload, version: u8) -> String {
+    let setup = sources.profile.setup();
+    let plan = &sources.plan;
+    json!({
+        "version":version,"kind":"podman-create-intent","inhibited":true,"boot_id":plan.boot_id,
+        "owner_uid":setup.uid,"instance":setup.instance,"generation":plan.generation,
+        "plan_sha256":sources.plan_digest(),"parent":setup.parent,"method":"POST",
+        "route":ROUTE,"body_sha256":payload.digest(),
     })
+    .to_string()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    version: u8,
+    kind: String,
+    inhibited: bool,
+    intent_sha256: [u8; 32],
+    response_sha256: [u8; 32],
+    container_id: String,
+    created: String,
+    instance: String,
+    deployment: String,
+    target: String,
+    defaults_sha256: String,
+}
+
+impl Checkpoint {
+    fn matches(&self, intent: &[u8], instance: &str, deployment: &str) -> Result<(), Error> {
+        let expected: [u8; 32] = Sha256::digest(intent).into();
+        require(
+            self.version == 2
+                && self.kind == "podman-stopped-checkpoint"
+                && self.inhibited
+                && self.intent_sha256 == expected
+                && self.instance == instance
+                && self.deployment == deployment
+                && full_id(&self.container_id)
+                && full_id(&self.target)
+                && full_id(&self.defaults_sha256),
+        )
+    }
+
+    async fn verify_stopped(
+        &self,
+        observed: &PodmanObservation<'_>,
+        label: &str,
+    ) -> Result<(), Error> {
+        let (target, created) = observed
+            .verify_stopped(&self.container_id, &self.deployment, NAME, label)
+            .await?;
+        require(target == self.target && created == self.created)
+    }
 }
 
 async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
@@ -61,6 +133,7 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     let plan = &sources.plan;
     let nonce = if let Some(rule) = &plan.guard_rule {
         Guard::validate_rule(rule)?;
+        barrier.checkpoint()?.fresh()?;
         Some(guard_nonce(&setup.slice)?)
     } else {
         None
@@ -80,13 +153,7 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     let receipt = barrier.receipt()?;
     receipt.fresh()?;
     let version = if nonce.is_some() { 2 } else { 1 };
-    let intent = json!({
-        "version":version,"kind":"podman-create-intent","inhibited":true,"boot_id":plan.boot_id,
-        "owner_uid":setup.uid,"instance":setup.instance,"generation":plan.generation,
-        "plan_sha256":sources.plan_digest(),"parent":setup.parent,"method":"POST",
-        "route":ROUTE,"body_sha256":payload.digest(),
-    })
-    .to_string();
+    let intent = intent(sources, &payload, version);
     require(intent.len() <= 4096)?;
     let held = barrier.persist(intent.as_bytes())?;
     let verify = || barrier.verify(&held, intent.as_bytes());
@@ -105,40 +172,37 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     verify()?;
     let stopped = || sent.verify_stopped(&reply.id, &plan.deployment, NAME, label);
     let (target, created) = stopped().await?;
-    let guard = if let (Some(rule), Some(nonce)) = (&plan.guard_rule, nonce) {
-        let guard = Guard::new(
-            Binding {
-                engine: Engine::Podman,
-                owner_uid: setup.uid,
-                target: Target {
-                    kind: WorkloadKind::Container,
-                    id: target.clone(),
-                },
-                container_id: reply.id.clone(),
-                nonce,
-                generation: plan.generation,
-            },
-            rule,
-        )?;
-        recheck()?;
-        guard.install_pinned(sent.parent())?;
-        let (current_target, current_created) = stopped().await?;
-        require(current_target == target && current_created == created)?;
-        Some(guard)
-    } else {
-        None
-    };
-    let _admission = guard.as_ref().map(Guard::admit).transpose()?;
-    let mut handoff = json!({
-        "version":version,"kind":"podman-stopped-receipt","inhibited":true,
+    if nonce.is_some() {
+        let record = Checkpoint {
+            version,
+            kind: "podman-stopped-checkpoint".into(),
+            inhibited: true,
+            intent_sha256: Sha256::digest(intent.as_bytes()).into(),
+            response_sha256: reply.digest,
+            container_id: reply.id,
+            created,
+            instance: setup.instance.clone(),
+            deployment: plan.deployment.clone(),
+            target,
+            defaults_sha256: sent.defaults_digest()?,
+        };
+        let checkpoint = barrier.checkpoint()?;
+        let bytes = serde_json::to_vec(&record).map_err(|_| Error::Approval)?;
+        require(bytes.len() <= 4096)?;
+        let pinned = checkpoint.persist_checked(&bytes, recheck)?;
+        let check = || {
+            verify()?;
+            checkpoint.verify(&pinned, &bytes)
+        };
+        return finish_guard(sources, &receipt, &sent, &record, check, false).await;
+    }
+    let handoff = json!({
+        "version":1,"kind":"podman-stopped-receipt","inhibited":true,
         "intent_sha256":<[u8;32]>::from(Sha256::digest(intent.as_bytes())),
         "response_sha256":reply.digest,"container_id":reply.id,"created":created,
         "instance":setup.instance,"deployment":plan.deployment,"target":target,
-    });
-    if guard.is_some() {
-        handoff["guard_installed"] = json!(true);
-    }
-    let handoff = handoff.to_string();
+    })
+    .to_string();
     require(handoff.len() <= 4096)?;
     recheck()?;
     let published = receipt.persist_checked(handoff.as_bytes(), || {
@@ -153,9 +217,137 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     Ok(())
 }
 
+async fn recover(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
+    let profile = &sources.profile;
+    let setup = profile.setup();
+    let plan = &sources.plan;
+    let rule = plan.guard_rule.as_ref().ok_or(Error::Approval)?;
+    Guard::validate_rule(rule)?;
+    guard_nonce(&setup.slice)?;
+    let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
+    let payload = Payload::new(setup, label)?;
+    let (held, expected) = barrier.previous()?;
+    require(expected == intent(sources, &payload, 2).as_bytes())?;
+    let checkpoint = barrier.checkpoint()?;
+    let (pinned, bytes) = checkpoint.previous()?;
+    require(bytes.first() == Some(&b'{') && bytes.len() <= 4096)?;
+    let record: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
+    record.matches(&expected, &setup.instance, &plan.deployment)?;
+    let receipt = barrier.receipt()?;
+    receipt.fresh()?;
+    let verify = || {
+        barrier.verify(&held, &expected)?;
+        checkpoint.verify(&pinned, &bytes)
+    };
+    let check = || {
+        sources
+            .check()
+            .and_then(|()| verify())
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
+    };
+    let instance = profile.unbound(sources.inventory())?;
+    let observed = profile
+        .observe_stopped(&instance, &check, &record.defaults_sha256)
+        .await?;
+    finish_guard(sources, &receipt, &observed, &record, verify, true).await
+}
+
+async fn finish_guard(
+    sources: &Sources,
+    receipt: &Barrier,
+    observed: &PodmanObservation<'_>,
+    record: &Checkpoint,
+    verify: impl Fn() -> Result<(), Error>,
+    recovery: bool,
+) -> Result<(), Error> {
+    let setup = sources.profile.setup();
+    let plan = &sources.plan;
+    let nonce = guard_nonce(&setup.slice)?;
+    let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
+    let guard = Guard::new(
+        Binding {
+            engine: Engine::Podman,
+            owner_uid: setup.uid,
+            target: Target {
+                kind: WorkloadKind::Container,
+                id: record.target.clone(),
+            },
+            container_id: record.container_id.clone(),
+            nonce,
+            generation: plan.generation,
+        },
+        plan.guard_rule.as_ref().ok_or(Error::Approval)?,
+    )?;
+    let check = || {
+        sources.authorize()?;
+        observed.configuration(&sources.config)?;
+        observed.check()?;
+        verify()?;
+        sources.current()
+    };
+    receipt.fresh()?;
+    record.verify_stopped(observed, label).await?;
+    check()?;
+    // Installation refuses existing pins or hooks; partial state needs manual reconciliation.
+    if !recovery || guard.admit_pinned(observed.parent()).is_err() {
+        guard.install_pinned(observed.parent())?;
+    }
+    record.verify_stopped(observed, label).await?;
+    let _admission = guard.admit_pinned(observed.parent())?;
+    let mut handoff = serde_json::to_value(record).map_err(|_| Error::Approval)?;
+    handoff["kind"] = json!("podman-stopped-receipt");
+    handoff["guard_installed"] = json!(true);
+    let bytes = handoff.to_string();
+    require(bytes.len() <= 4096)?;
+    check()?;
+    let published = receipt.persist_checked(bytes.as_bytes(), check)?;
+    receipt.verify(&published, bytes.as_bytes())?;
+    verify()?;
+    observed.check()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_requires_checkpoint_from_the_exact_intent_and_deployment() {
+        let mut record = Checkpoint {
+            version: 2,
+            kind: "podman-stopped-checkpoint".into(),
+            inhibited: true,
+            intent_sha256: Sha256::digest(b"approved intent").into(),
+            response_sha256: [1; 32],
+            container_id: "a".repeat(64),
+            created: "recorded creation time".into(),
+            instance: "owner".into(),
+            deployment: "workload".into(),
+            target: "b".repeat(64),
+            defaults_sha256: "c".repeat(64),
+        };
+        assert!(
+            record
+                .matches(b"approved intent", "owner", "workload")
+                .is_ok()
+        );
+        assert!(
+            record
+                .matches(b"another intent", "owner", "workload")
+                .is_err()
+        );
+        assert!(
+            record
+                .matches(b"approved intent", "owner", "other")
+                .is_err()
+        );
+        record.kind = "podman-stopped-receipt".into();
+        assert!(
+            record
+                .matches(b"approved intent", "owner", "workload")
+                .is_err()
+        );
+    }
 
     #[test]
     fn guard_nonce_requires_a_canonical_nonzero_slice_name() {
