@@ -41,6 +41,7 @@
       </div>
       <ul id="rules-entries" aria-label="Firewall Rules"></ul>
       <button id="add-rule" type="button" hidden>Add Application Rule</button>
+      <button id="add-image-rule" type="button" hidden>Add Image Rule</button>
       <button id="export-rules" type="button" hidden>Export Rules</button>
       <button id="import-rules" type="button" hidden>Import Rules</button>
       <p id="rules-export-message" role="status"></p>
@@ -80,17 +81,34 @@
       <p id="activity-action-message" role="status" aria-live="polite"></p>
     </details>
     <dialog id="rules-import" aria-labelledby="rules-import-heading">
-      <h2 id="rules-import-heading">Import Application Rules</h2>
-      <p>Import replaces the saved application rules. Choose a versioned rules backup for review.</p>
+      <h2 id="rules-import-heading">Import Rules</h2>
       <form id="rules-import-form">
-        <label for="rules-import-file">Rules Backup</label>
-        <input id="rules-import-file" type="file" accept=".json,application/json" required>
+        <div id="rules-import-file-fields">
+          <label for="rules-import-file">Rules Backup</label>
+          <input id="rules-import-file" type="file" accept=".json,application/json" required>
+        </div>
+        <div id="image-rule-fields" hidden>
+          <label for="image-rule-repository">Image Repository</label>
+          <input id="image-rule-repository" type="text" placeholder="docker.io/atb00ker/palladium"
+            maxlength="512" spellcheck="false" autocapitalize="off" disabled>
+          <label for="image-rule-mode">Access</label>
+          <select id="image-rule-mode" disabled>
+            <option value="" disabled>Choose Access</option>
+            <option value="allow">Allow Everything</option>
+            <option value="block">Block Everything</option>
+            <option value="limit">Only These Sites</option>
+            <option value="except">Everything Except These Sites</option>
+          </select>
+          <label id="image-rule-sites-label" for="image-rule-sites" hidden>One Domain, IP Address or CIDR per Line</label>
+          <textarea id="image-rule-sites" rows="4" hidden disabled></textarea>
+        </div>
         <p id="rules-import-message" role="status"></p>
         <ul id="rules-import-summary" aria-label="Rule Changes"></ul>
         <div class="toolbar">
           <button id="cancel-import" type="button" autofocus>Cancel</button>
           <button id="preview-import" type="submit">Preview Import</button>
           <button id="try-import" type="button" disabled>Try Import</button>
+          <button id="remove-image-rule" type="button" class="danger" hidden>Preview Removal</button>
         </div>
       </form>
     </dialog>

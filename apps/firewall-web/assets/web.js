@@ -491,7 +491,9 @@ function renderRuleControls(status) {
   byId("confirm-rule").disabled = !owned?.confirmable || Boolean(ruleAction);
   byId("rollback-rule").disabled = !owned || Boolean(ruleAction);
   byId("rules-trial-message").textContent = owned
-    ? "Keep or roll back your trial. Firewall deadline:"
+    ? ruleReceipt.imageChanged
+      ? "Keep or roll back your trial. Current effect of image rules is unavailable. Firewall deadline:"
+      : "Keep or roll back your trial. Firewall deadline:"
     : "A firewall change is pending or being restored.";
   deadline.dateTime = owned?.deadline || "";
   deadline.textContent = owned ? owned.deadline.replace("T", " ").replace("Z", " UTC") : "";
@@ -538,7 +540,7 @@ function savedApplicationTargets(snapshot, status) {
   const version = savedPolicyVersion(snapshot);
   if (!version || savedPolicyVersion(status) !== version) return null;
   const apps = new Map();
-  let hasContainers = Boolean(snapshot.image_rules?.length);
+  let hasContainers = false;
   for (const entry of snapshot.rules) {
     const target = entry?.target;
     if (target?.kind === "container") {
@@ -555,7 +557,20 @@ function savedApplicationTargets(snapshot, status) {
     apps.set(target.id, { mode: entry.saved_mode, sites: entry.sites });
   }
   // The Linux daemon uses exact application IDs for saved rules in both policy versions.
-  return { version, apps, hasContainers };
+  return { version, apps, hasContainers, images: savedImageTargets(snapshot.image_rules) };
+}
+
+function savedImageTargets(rows = []) {
+  if (!Array.isArray(rows)) return null;
+  const images = new Map();
+  for (const entry of rows) {
+    const repository = entry?.repository;
+    if (!validImageRepository(repository) || !editableRule(entry) || images.has(repository)) {
+      return null;
+    }
+    images.set(repository, { mode: entry.saved_mode, sites: entry.sites });
+  }
+  return images;
 }
 
 function renderRuleRow(entry, status, canEdit) {
@@ -595,15 +610,18 @@ function showContainerRuleReasons(snapshot) {
   }
 }
 
+function validImageRepository(repository) {
+  return (
+    typeof repository === "string" &&
+    repository.length <= 512 &&
+    repository.includes("/") &&
+    !/\p{Cc}/u.test(repository)
+  );
+}
+
 function renderImageRuleRow(entry, status) {
   const repository = entry?.repository;
-  if (
-    typeof repository !== "string" ||
-    repository.length > 512 ||
-    !repository.includes("/") ||
-    /\p{Cc}/u.test(repository)
-  )
-    return null;
+  if (!validImageRepository(repository)) return null;
   const row = document.createElement("li");
   const title = document.createElement("strong");
   title.textContent = repository;
@@ -613,6 +631,14 @@ function renderImageRuleRow(entry, status) {
   const effective = status.on ? "Unavailable" : "Inactive";
   details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
   row.append(title, details);
+  if (importReady(status) && applicationTargets.images.has(repository)) {
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.textContent = "Edit";
+    edit.setAttribute("aria-label", `Edit image rule for ${repository}`);
+    edit.addEventListener("click", () => openImageRule(repository));
+    row.append(edit);
+  }
   return row;
 }
 
@@ -623,6 +649,7 @@ function renderRules(snapshot, status) {
       ? savedApplicationTargets(snapshot, status)
       : null;
   byId("add-rule").hidden = !canManageRules || !applicationTargets;
+  byId("add-image-rule").hidden = !importReady(status);
   byId("import-rules").hidden = !importReady(status);
   containerRuleReasons.clear();
   const rows = snapshot.rules
@@ -649,6 +676,7 @@ function clearRules(message = "") {
   visibleRulesHavePendingChanges = false;
   applicationTargets = null;
   byId("add-rule").hidden = true;
+  byId("add-image-rule").hidden = true;
   byId("import-rules").hidden = true;
   closeRuleEditor();
   closeRulesImport();
@@ -797,8 +825,7 @@ function backupImagePolicy(policy) {
   const entries = [];
   for (const [repository, value] of Object.entries(policy.image_rules)) {
     const rule = backupRule(value);
-    if (!rule || repository.length > 512 || !repository.includes("/") || /\p{Cc}/u.test(repository))
-      return null;
+    if (!rule || !validImageRepository(repository)) return null;
     entries.push([repository, rule]);
   }
   return { version: 1, image_rules: Object.fromEntries(entries) };
@@ -912,13 +939,23 @@ function importReady(status) {
   return (
     canImportRules &&
     ruleIdle(status) &&
-    applicationTargets &&
+    applicationTargets?.images &&
     !applicationTargets.hasContainers &&
     applicationTargets.version === savedPolicyVersion(status)
   );
 }
 
 function openRulesImport() {
+  openRulesReplacement(null);
+}
+
+function openImageRule(repository = null) {
+  const rule = applicationTargets?.images?.get(repository);
+  if (repository !== null && !rule) return;
+  openRulesReplacement({ repository, rule });
+}
+
+function openRulesReplacement(image) {
   if (!rulesOpen() || !importReady(visibleRuleStatus) || ruleAction || ruleDraft || importDraft)
     return;
   importDraft = {
@@ -927,7 +964,22 @@ function openRulesImport() {
     revision: visibleRuleStatus.rules_revision,
     preview: null,
     reading: null,
+    image,
   };
+  byId("rules-import-heading").textContent = image
+    ? image.repository === null
+      ? "Add Image Rule"
+      : "Edit Image Rule"
+    : "Import Rules";
+  byId("rules-import-file-fields").hidden = Boolean(image);
+  byId("image-rule-fields").hidden = !image;
+  byId("image-rule-repository").value = image?.repository ?? "";
+  byId("image-rule-repository").readOnly = Boolean(image?.repository);
+  byId("image-rule-mode").value = image?.rule?.mode ?? "";
+  byId("image-rule-sites").value = image?.rule?.sites.join("\n") ?? "";
+  byId("remove-image-rule").hidden = !image?.repository;
+  byId("preview-import").textContent = image ? "Preview" : "Preview Import";
+  byId("try-import").textContent = image ? "Try Change" : "Try Import";
   updateImportButtons();
   byId("rules-import").showModal();
 }
@@ -950,7 +1002,16 @@ function closeRulesImport() {
 
 function updateImportButtons() {
   const busy = Boolean(ruleAction || importDraft?.reading);
-  byId("rules-import-file").disabled = busy;
+  const image = Boolean(importDraft?.image);
+  const usingSites = image && usesSites(byId("image-rule-mode").value);
+  byId("rules-import-file").disabled = busy || image;
+  byId("image-rule-repository").disabled = busy || !image;
+  byId("image-rule-mode").disabled = busy || !image;
+  byId("image-rule-sites-label").hidden = !usingSites;
+  byId("image-rule-sites").hidden = !usingSites;
+  byId("image-rule-sites").required = usingSites;
+  byId("image-rule-sites").disabled = busy || !usingSites;
+  byId("remove-image-rule").disabled = busy;
   byId("preview-import").disabled = busy;
   byId("cancel-import").disabled = ruleAction?.op === "replace";
   byId("try-import").disabled = busy || !importDraft?.preview;
@@ -1028,12 +1089,7 @@ async function selectedRuleBackup(file) {
     const parsed = JSON.parse(text);
     if (hasDuplicateJsonKeys(text)) return null;
     const backup = rulesOnlyBackup(parsed);
-    return backup &&
-      !backup.containers.length &&
-      !backup.image_policy &&
-      sameBackupValues(parsed, backup)
-      ? backup
-      : null;
+    return backup && !backup.containers.length && sameBackupValues(parsed, backup) ? backup : null;
   } catch {
     return null;
   }
@@ -1058,7 +1114,61 @@ function matchesSavedApplications(backup, targets) {
   );
 }
 
-async function previewRulesImport(file) {
+function imageBackupRules(backup) {
+  return new Map(
+    Object.entries(backup.image_policy?.image_rules ?? {}).map(([repository, rule]) => [
+      repository,
+      { mode: rule.mode, sites: rule.sites ?? [] },
+    ])
+  );
+}
+
+function matchesSavedImages(backup, saved) {
+  const images = imageBackupRules(backup);
+  return (
+    images.size === saved.size &&
+    [...images].every(([repository, rule]) => sameBackupValues(saved.get(repository), rule))
+  );
+}
+
+async function readImportFile(file, draft) {
+  const backup = await selectedRuleBackup(file);
+  if (!importCurrent(draft, visibleRuleStatus)) return null;
+  if (!backup || !importFits({ expected_revision: draft.revision, backup })) {
+    clearImportPreview("Choose a valid versioned rules backup smaller than 1 MiB.");
+    return null;
+  }
+  if (draft.targets.images.size && !backup.image_policy) {
+    clearImportPreview("Include the image policy explicitly to replace saved image rules.");
+    return null;
+  }
+  return backup;
+}
+
+async function exportForReplacement(draft, signal) {
+  // Export lacks revision fields, so compare it to the reviewed Rules projection.
+  const exported = await request("firewall/export", undefined, undefined, true, signal);
+  if (!importCurrent(draft, visibleRuleStatus)) return null;
+  const before = rulesOnlyBackup(exported);
+  if (!matchesSavedApplications(before, draft.targets)) {
+    reconcileRules("Could not verify the saved application rules. Review the current rules.");
+    return null;
+  }
+  if (!matchesSavedImages(before, draft.targets.images)) {
+    reconcileRules("Could not verify the saved image rules. Review the current rules.");
+    return null;
+  }
+  return before;
+}
+
+function editImageBackup(before, { repository, rule }) {
+  const rules = new Map(Object.entries(before.image_policy?.image_rules ?? {}));
+  if (rule) rules.set(repository, rule);
+  else rules.delete(repository);
+  return { ...before, image_policy: { version: 1, image_rules: Object.fromEntries(rules) } };
+}
+
+async function previewRulesReplacement(file, imageEdit = null) {
   const draft = importDraft;
   if (!draft || ruleAction || draft.reading || !importCurrent(draft, visibleRuleStatus)) return;
   clearImportPreview();
@@ -1067,26 +1177,14 @@ async function previewRulesImport(file) {
   draft.reading = controller;
   updateImportButtons();
   try {
-    const backup = await selectedRuleBackup(file);
-    if (!importCurrent(draft, visibleRuleStatus)) return;
+    const imported = imageEdit ? null : await readImportFile(file, draft);
+    if (!imageEdit && !imported) return;
+    const before = await exportForReplacement(draft, controller.signal);
+    if (!before) return;
+    const backup = imageEdit ? editImageBackup(before, imageEdit) : imported;
     const fields = { expected_revision: draft.revision, backup };
-    if (!backup || !importFits(fields)) {
-      clearImportPreview("Choose a valid versioned application rules backup smaller than 1 MiB.");
-      return;
-    }
-    // Export has no revision fields. Compare it to the saved Rules projection, then
-    // let runRuleAction check the same Status stamp after Export and before Preview.
-    const exported = await request(
-      "firewall/export",
-      undefined,
-      undefined,
-      true,
-      controller.signal
-    );
-    if (!importCurrent(draft, visibleRuleStatus)) return;
-    const before = rulesOnlyBackup(exported);
-    if (!matchesSavedApplications(before, draft.targets)) {
-      reconcileRules("Could not verify the saved application rules. Review the current rules.");
+    if (!importFits(fields)) {
+      clearImportPreview("The revised rules exceed the firewall request limit.");
       return;
     }
     draft.reading = null;
@@ -1108,17 +1206,47 @@ async function previewRulesImport(file) {
   }
 }
 
+function previewImageRule(remove = false) {
+  const image = importDraft?.image;
+  if (!image) return;
+  const repository = image.repository ?? byId("image-rule-repository").value.trim();
+  if (
+    !validImageRepository(repository) ||
+    (remove && !image.repository) ||
+    (!image.repository && importDraft.targets.images.has(repository))
+  ) {
+    clearImportPreview("Choose a new repository or edit its saved rule.");
+    return;
+  }
+  const rule = remove ? null : backupRule(readRuleInput("image-rule"));
+  if (!remove && !rule) {
+    clearImportPreview("Choose access and enter destinations if the rule needs them.");
+    return;
+  }
+  void previewRulesReplacement(null, { repository, rule });
+}
+
 function importDiff(before, after) {
-  const previous = new Map(before.map((app) => [app.app, app]));
-  const revision = new Map(after.map((app) => [app.app, app]));
+  const names = [...after.keys()];
   return [
-    ["Added", after.filter((app) => !previous.has(app.app))],
+    ["Added", names.filter((name) => !before.has(name))],
     [
       "Changed",
-      after.filter((app) => previous.has(app.app) && !sameBackupValues(previous.get(app.app), app)),
+      names.filter(
+        (name) => before.has(name) && !sameBackupValues(before.get(name), after.get(name))
+      ),
     ],
-    ["Removed", before.filter((app) => !revision.has(app.app))],
+    ["Removed", [...before.keys()].filter((name) => !after.has(name))],
   ];
+}
+
+function importSummary(diff, section = "") {
+  return diff.map(([label, entries]) => {
+    const names = entries.slice(0, 8);
+    const remaining =
+      entries.length > names.length ? ` and ${entries.length - names.length} more` : "";
+    return `${label}${section}: ${entries.length}${names.length ? ` (${names.join(", ")}${remaining})` : ""}`;
+  });
 }
 
 function siteScope(version) {
@@ -1146,32 +1274,43 @@ function verifiedMigration(changes) {
   );
 }
 
+function verifiedImportPreview(result, { from, to, imageChanged }) {
+  const scope = to === 1 ? "legacy_public_only" : "private_and_public";
+  return (
+    result?.can_activate === true &&
+    result.previous_policy_version === from &&
+    result.policy_version === to &&
+    result.destination_scope === scope &&
+    (!imageChanged || result.image_policy_effective === false) &&
+    (from === to || verifiedMigration(result.application_changes))
+  );
+}
+
 function showImportPreview(draft, fields, before, result) {
   if (!importCurrent(draft, visibleRuleStatus)) return;
   const from = draft.targets.version;
   const to = fields.backup.policy.version ?? 1;
-  const scope = to === 1 ? "legacy_public_only" : "private_and_public";
-  if (
-    result?.can_activate !== true ||
-    result.previous_policy_version !== from ||
-    result.policy_version !== to ||
-    result.destination_scope !== scope ||
-    (from !== to && !verifiedMigration(result.application_changes))
-  ) {
+  const imageDiff = importDiff(imageBackupRules(before), imageBackupRules(fields.backup));
+  const imageChanged = imageDiff.some(([, names]) => names.length);
+  if (!verifiedImportPreview(result, { from, to, imageChanged })) {
     clearImportPreview("The firewall did not verify this replacement preview.");
     return;
   }
-  const diff = importDiff(before.policy.apps, fields.backup.policy.apps);
-  const summary = diff.map(([label, apps]) => {
-    const names = apps.slice(0, 8).map((app) => app.app);
-    const remaining = apps.length > names.length ? ` and ${apps.length - names.length} more` : "";
-    return `${label}: ${apps.length}${names.length ? ` (${names.join(", ")}${remaining})` : ""}`;
-  });
-  summary.push(
-    from === to
-      ? `Policy version ${to}: ${siteScope(to)}`
-      : `Policy version ${from} → ${to}: ${siteScope(from)} → ${siteScope(to)}. The firewall reports ${result.application_changes.length} application changes to rule, private-network or DNS behavior.`
-  );
+  const appRules = (apps) => new Map(apps.map((app) => [app.app, app]));
+  const diff = importDiff(appRules(before.policy.apps), appRules(fields.backup.policy.apps));
+  const summary = draft.image ? [] : importSummary(diff);
+  if (imageChanged) {
+    summary.push(
+      ...importSummary(imageDiff, " image rules"),
+      "Current effect of image rules: Unavailable."
+    );
+  }
+  if (!draft.image)
+    summary.push(
+      from === to
+        ? `Policy version ${to}: ${siteScope(to)}`
+        : `Policy version ${from} → ${to}: ${siteScope(from)} → ${siteScope(to)}. The firewall reports ${result.application_changes.length} application changes to rule, private-network or DNS behavior.`
+    );
   if (
     !diff.some(([, apps]) => apps.length) &&
     !sameBackupValues(before.policy.apps, fields.backup.policy.apps)
@@ -1186,22 +1325,31 @@ function showImportPreview(draft, fields, before, result) {
   byId("rules-import-summary").replaceChildren(...items);
   const changed =
     from !== to ||
+    imageChanged ||
     diff.some(([, apps]) => apps.length) ||
     !sameBackupValues(before.policy.apps, fields.backup.policy.apps);
   byId("rules-import-message").textContent = changed
     ? "Review the changes before starting a trial."
-    : "The backup matches the saved application rules.";
-  draft.preview = changed ? fields : null;
+    : before.image_policy
+      ? "The backup matches the saved firewall rules."
+      : "The backup matches the saved application rules.";
+  draft.preview = changed ? { fields, imageChanged } : null;
 }
 
 function tryRulesImport() {
   const draft = importDraft;
   if (!draft?.preview || !importCurrent(draft, visibleRuleStatus)) return;
+  const { fields, imageChanged } = draft.preview;
   void runRuleAction(
     "replace",
-    draft.preview,
+    fields,
     (status) => importCurrent(draft, status),
-    (result, current, before) => acknowledgeRuleTrial(result, current, before, { imported: true })
+    (result, current, before) =>
+      acknowledgeRuleTrial(result, current, before, {
+        imported: true,
+        imageChanged,
+        imageEdited: Boolean(draft.image),
+      })
   );
 }
 
@@ -1212,10 +1360,14 @@ function cancelRulesImport() {
 }
 
 byId("import-rules").addEventListener("click", openRulesImport);
+byId("add-image-rule").addEventListener("click", () => openImageRule());
+byId("remove-image-rule").addEventListener("click", () => previewImageRule(true));
+byId("image-rule-fields").addEventListener("input", () => clearImportPreview());
 byId("rules-import-file").addEventListener("change", () => clearImportPreview());
 byId("rules-import-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  void previewRulesImport(byId("rules-import-file").files?.[0]);
+  if (importDraft?.image) previewImageRule();
+  else void previewRulesReplacement(byId("rules-import-file").files?.[0]);
 });
 byId("try-import").addEventListener("click", tryRulesImport);
 byId("cancel-import").addEventListener("click", cancelRulesImport);
@@ -1232,6 +1384,7 @@ function updateRuleStatus(status) {
     !ruleIdle(status) ||
     applicationTargets.version !== savedPolicyVersion(status);
   byId("import-rules").hidden = !importReady(status);
+  byId("add-image-rule").hidden = !importReady(status);
   const pending = pendingRule(status.pending);
   if (
     ruleReceipt &&
@@ -1352,10 +1505,10 @@ function newTargetAllowed(draft, id, status) {
   );
 }
 
-function readRuleInput() {
-  const mode = byId("rule-mode").value;
+function readRuleInput(prefix = "rule") {
+  const mode = byId(`${prefix}-mode`).value;
   const sites = usesSites(mode)
-    ? byId("rule-sites")
+    ? byId(`${prefix}-sites`)
         .value.split("\n")
         .map((site) => site.trim())
         .filter(Boolean)
@@ -1542,12 +1695,17 @@ function acknowledgeRuleTrial(result, current, before, change = {}) {
   reconcileRules("");
 }
 
-function resolvedRuleMessage(op, { imported, on }) {
+function resolvedRuleMessage(op, { imported, imageChanged, imageEdited, on }) {
   const kept = op === "confirm";
   if (on !== undefined) {
     if (!kept) return "Firewall trial rolled back.";
     return on ? "Firewall turned on." : "Firewall turned off.";
   }
+  if (imageEdited) return kept ? "Image rule saved." : "Image rule trial rolled back.";
+  if (imageChanged)
+    return kept
+      ? "Firewall rules imported. Current effect of image rules is unavailable."
+      : "Firewall rules import rolled back.";
   if (imported)
     return kept ? "Application rules imported." : "Application rules import rolled back.";
   return kept ? "Application rule saved." : "Application rule trial rolled back.";

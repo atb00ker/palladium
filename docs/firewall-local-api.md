@@ -85,8 +85,10 @@ launch integration is required before those rules can enforce traffic.
 The Rules response lists saved image modes in `image_rules` with
 `coverage: "unsupported"`. The `destinations.read` grant controls access to
 their sites. Use `palladium-firewalld api` for image-policy replacement and
-confirmation. The standalone Web download includes the image policy, and Web
-import remains limited to application rules.
+confirmation. The standalone Web interface can import a backup that includes
+image rules or edit one image rule through the same preview and confirmation
+flow. This editing flow is available when there are no legacy per-container
+rules. The preview and trial identify image enforcement as unavailable.
 
 ### Preview a Migration to Image Rules
 

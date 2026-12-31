@@ -163,6 +163,25 @@ button:disabled {
   min-width: 0;
   max-width: 100%;
 }
+#rules-import-form {
+  max-width: none;
+}
+#rules-import-file-fields:not([hidden]),
+#image-rule-fields:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+}
+#image-rule-repository,
+#image-rule-mode {
+  margin-bottom: 0.5rem;
+}
+#image-rule-sites {
+  resize: vertical;
+}
+#rules-import-form .toolbar {
+  justify-content: flex-start;
+}
 #rule-notice:empty,
 #containers-message:empty,
 #rules-export-message:empty,
