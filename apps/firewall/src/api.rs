@@ -139,6 +139,11 @@ fn dispatch<E: Enforcer>(
         }
         Operation::Status {} => {
             let mut status = state.api_status();
+            if caller.scopes.contains(&Grant::PolicyRead)
+                && let Some(inventory) = state.inventory.snapshot()
+            {
+                status["inventory_revision"] = json!(inventory.revision());
+            }
             if caller.scopes.contains(&Grant::ActivityRead) {
                 status["activity_generation"] = json!(history::generation(
                     state.api_epoch(),

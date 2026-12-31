@@ -15,6 +15,8 @@ let accessDiscovery = null;
 let accessChecked = false;
 let rulesLoad = null;
 let visibleRulesStamp = null;
+let visibleRulesInventory;
+const containerRuleReasons = new Map();
 let visibleRuleStatus = null;
 let visibleRulesHavePendingChanges = false;
 let applicationTargets = null;
@@ -568,12 +570,29 @@ function renderRuleRow(entry, status, canEdit) {
   const details = document.createElement("span");
   details.className = "rule-details";
   const saved = ruleMode(entry.saved_mode, "None");
-  const effective = container && status.on ? "Unavailable" : effectiveRuleMode(entry, status);
-  details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
+  const showMode = (effective) => {
+    details.textContent = `Saved: ${saved} · Effective: ${effective}${entry.pending === true ? " · Pending Change" : ""}`;
+  };
   row.append(title, details);
-  if (container) row.append(workloadIdDisclosure(target.id));
-  else if (canEdit) addRuleEditor(row, entry, status);
+  if (container) {
+    containerRuleReasons.set(target.id, (reason) =>
+      showMode(status.on ? (containerReasons.get(reason) ?? "Unavailable") : "Inactive")
+    );
+    row.append(workloadIdDisclosure(target.id));
+  } else {
+    showMode(effectiveRuleMode(entry, status));
+    if (canEdit) addRuleEditor(row, entry, status);
+  }
   return row;
+}
+
+function showContainerRuleReasons(snapshot) {
+  for (const show of containerRuleReasons.values()) show();
+  if (!snapshot?.inventory_revision) return;
+  for (const entry of snapshot.rules) {
+    if (entry?.target?.kind === "container")
+      containerRuleReasons.get(entry.target.id)?.(entry.reason);
+  }
 }
 
 function renderRules(snapshot, status) {
@@ -584,17 +603,21 @@ function renderRules(snapshot, status) {
       : null;
   byId("add-rule").hidden = !canManageRules || !applicationTargets;
   byId("import-rules").hidden = !importReady(status);
+  containerRuleReasons.clear();
   const rows = snapshot.rules
     .map((entry) => renderRuleRow(entry, status, canEdit && canManageRules))
     .filter(Boolean);
   byId("rules-entries").replaceChildren(...rows);
   byId("rules-message").textContent = rows.length ? "" : "No firewall rules.";
+  showContainerRuleReasons(snapshot);
 }
 
 function clearRules(message = "") {
   rulesLoad?.controller.abort();
   rulesLoad = null;
   visibleRulesStamp = null;
+  visibleRulesInventory = undefined;
+  containerRuleReasons.clear();
   visibleRuleStatus = null;
   visibleRulesHavePendingChanges = false;
   applicationTargets = null;
@@ -618,19 +641,36 @@ function refreshRules(current, status, manual) {
     clearRules("Could not verify the current application rules.");
     return;
   }
+  const inventory = status.inventory_revision ?? null;
+  if (rulesLoad?.stamp === stamp && rulesLoad.inventory === inventory) return;
   if (!manual && visibleRulesStamp === stamp) {
     updateRuleStatus(status);
-    return;
+    if (visibleRulesInventory === inventory || !containerRuleReasons.size) return;
+    rulesLoad?.controller.abort();
+    visibleRulesInventory = undefined;
+    showContainerRuleReasons();
+  } else {
+    clearRules("Loading firewall rules…");
   }
-  if (rulesLoad?.stamp === stamp) return;
-  clearRules("Loading application rules…");
-  const load = { stamp, controller: new AbortController() };
+  const load = { stamp, inventory, controller: new AbortController() };
   rulesLoad = load;
   void loadRules(current, status, manual, load);
 }
 
+function applyRulesSnapshot(snapshot, status, stamp, inventory) {
+  visibleRulesInventory = inventory;
+  if (visibleRulesStamp === stamp) {
+    showContainerRuleReasons(snapshot);
+    return;
+  }
+  visibleRulesStamp = stamp;
+  visibleRulesHavePendingChanges = snapshot.rules.some((entry) => entry?.pending === true);
+  updateRuleStatus(status);
+  renderRules(snapshot, status);
+}
+
 async function loadRules(current, status, manual, load) {
-  const { stamp, controller } = load;
+  const { stamp, inventory, controller } = load;
   const currentLoad = () => rulesLoad === load && session === current && rulesOpen();
   try {
     const snapshot = await request(
@@ -645,16 +685,14 @@ async function loadRules(current, status, manual, load) {
       clearRules("Rules changed or could not be verified. Retrying…");
       return;
     }
+    if ((snapshot.inventory_revision ?? null) !== inventory) return;
     const confirmed = await request("auth/session", undefined, undefined, false, controller.signal);
     if (!currentLoad()) return;
     if (!sameSession(current, confirmed)) {
       view(null, sessionEnded);
       return;
     }
-    visibleRulesStamp = stamp;
-    visibleRulesHavePendingChanges = snapshot.rules.some((entry) => entry?.pending === true);
-    updateRuleStatus(status);
-    renderRules(snapshot, status);
+    applyRulesSnapshot(snapshot, status, stamp, inventory);
   } catch (error) {
     if (!currentLoad()) return;
     if (connectionEnded(error)) {

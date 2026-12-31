@@ -2048,6 +2048,46 @@ test("shows saved container rules without exposing an editor or claiming enforce
   assert.doesNotMatch(container.text, /Edit Rule|private-container/);
 });
 
+test("refreshes container rule reasons after inventory changes without replacing application rows", async () => {
+  let revision = inventoryRevision;
+  let replyRevision = revision;
+  let reason = "first_packet_unverified";
+  const base = rulesPage("/usr/bin/browser", { pending: false });
+  const ui = web({
+    capabilities: ruleAdmin,
+    role: "administrator",
+    status: () => ({ ...rulesStatus, inventory_revision: revision }),
+    api: () => ({
+      ...base,
+      inventory_revision: replyRevision,
+      rules: [
+        ...base.rules,
+        {
+          target: { kind: "container", id: "b".repeat(64) },
+          saved_mode: "allow",
+          reason,
+        },
+      ],
+    }),
+  });
+  await setImmediate();
+  ui.open("rules");
+  await setImmediate();
+  const [app, container] = ui.element("rules-entries").children;
+  assert.match(container.text, /First packet protection unverified/);
+  revision += "-changed";
+  ui.tick();
+  await setImmediate();
+  assert.match(container.text, /Effective: Unavailable/);
+  assert.equal(ui.element("rules-entries").children[0], app);
+  replyRevision = revision;
+  reason = "container_stopped";
+  ui.tick();
+  await setImmediate();
+  assert.match(container.text, /Effective: Container stopped/);
+  assert.equal(ui.element("rules-entries").children[1], container);
+});
+
 test("publishes Rules only when both revision markers match Status", async () => {
   let status = rulesStatus;
   let page = rulesPage("skewed-status", {}, { ...rulesStatus, status_revision: "status:0" });
