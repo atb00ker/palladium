@@ -113,17 +113,34 @@ fn valid(report: &Report) -> bool {
     digest(&report.source_revision)
         && report.endpoints.len() <= 16
         && report.workloads.iter().all(|workload| {
-            let endpoint = report.endpoints.get(&workload.instance);
+            let state = (
+                report.endpoints.get(&workload.instance),
+                workload.coverage,
+                workload.incarnation.as_deref(),
+                workload.reason,
+            );
             workload.target.kind == WorkloadKind::Container
                 && digest(&workload.target.id)
                 && identities.insert(workload.target.id.as_str())
                 && workload.display_name.len() <= 256
                 && !workload.display_name.chars().any(char::is_control)
-                && match (endpoint, workload.coverage, workload.incarnation.as_deref()) {
-                    (Some(Endpoint::Online), Coverage::Unsupported, Some(incarnation)) => {
-                        digest(incarnation)
-                    }
-                    (Some(_), Coverage::Offline, None) => true,
+                && match state {
+                    (
+                        Some(Endpoint::Online),
+                        Coverage::Unsupported,
+                        Some(incarnation),
+                        Reason::FirstPacketUnverified | Reason::Unbound,
+                    ) => digest(incarnation),
+                    (
+                        Some(Endpoint::Online),
+                        Coverage::Offline,
+                        None,
+                        Reason::ContainerStopped
+                        | Reason::MissingContainer
+                        | Reason::RepairBinding
+                        | Reason::Unbound,
+                    )
+                    | (Some(Endpoint::Offline), Coverage::Offline, None, Reason::RuntimeOffline) => true,
                     _ => false,
                 }
         })
@@ -550,7 +567,11 @@ mod tests {
     use super::*;
 
     fn snapshot(sequence: u64) -> Frame {
-        serde_json::from_value(json!({
+        serde_json::from_value(snapshot_json(sequence)).unwrap()
+    }
+
+    fn snapshot_json(sequence: u64) -> Value {
+        json!({
             "version": 1,
             "sequence": sequence,
             "kind": "snapshot",
@@ -564,8 +585,95 @@ mod tests {
                     "coverage": "unsupported", "reason": "first_packet_unverified"
                 }]
             }
-        }))
-        .unwrap()
+        })
+    }
+
+    #[test]
+    fn publishes_only_consistent_workload_states() {
+        let online = Some("online");
+        let offline = Some("offline");
+        let live = "c".repeat(64);
+        let running = Some(live.as_str());
+        let cases = [
+            (
+                online,
+                "unsupported",
+                running,
+                "first_packet_unverified",
+                true,
+            ),
+            (online, "unsupported", running, "unbound", true),
+            (online, "offline", None, "unbound", true),
+            (online, "offline", None, "container_stopped", true),
+            (online, "offline", None, "missing_container", true),
+            (online, "offline", None, "repair_binding", true),
+            (offline, "offline", None, "runtime_offline", true),
+            (online, "unsupported", running, "container_stopped", false),
+            (online, "unsupported", running, "missing_container", false),
+            (online, "unsupported", running, "repair_binding", false),
+            (online, "offline", None, "first_packet_unverified", false),
+            (online, "offline", None, "runtime_offline", false),
+            (online, "offline", running, "unbound", false),
+            (online, "unsupported", None, "unbound", false),
+            (
+                online,
+                "unsupported",
+                Some("bad"),
+                "first_packet_unverified",
+                false,
+            ),
+            (
+                offline,
+                "unsupported",
+                running,
+                "first_packet_unverified",
+                false,
+            ),
+            (offline, "offline", None, "container_stopped", false),
+            (offline, "offline", None, "unbound", false),
+            (None, "offline", None, "runtime_offline", false),
+        ];
+        let now = Instant::now();
+        for runtime in ["docker", "podman"] {
+            for (endpoint, coverage, incarnation, reason, accepted) in cases {
+                let mut stream = Stream::new("one".into());
+                let previous = stream.ingest(snapshot(1), now).unwrap();
+                let mut next = snapshot_json(2);
+                let report = &mut next["report"];
+                report["revision"] = json!("d".repeat(64));
+                report["endpoints"] =
+                    endpoint.map_or_else(|| json!({}), |endpoint| json!({"docker": endpoint}));
+                let row = &mut report["workloads"][0];
+                row["runtime"] = json!(runtime);
+                row["coverage"] = json!(coverage);
+                row["incarnation"] = json!(incarnation);
+                row["reason"] = json!(reason);
+                let received = stream.ingest(serde_json::from_value(next).unwrap(), now);
+                if accepted {
+                    let row = received.unwrap().workloads().next().unwrap();
+                    assert_eq!(row["runtime"], runtime);
+                    assert_eq!(row["coverage"], coverage);
+                    assert_eq!(row["reason"], reason);
+                    assert_eq!(row["incarnation"].is_string(), incarnation.is_some());
+                } else {
+                    assert!(
+                        received.is_err_and(|error| error.kind() == io::ErrorKind::InvalidData),
+                        "{runtime} {endpoint:?} {coverage} {incarnation:?} {reason}"
+                    );
+                    let still_current = stream
+                        .ingest(
+                            Frame::Heartbeat {
+                                version: 1,
+                                sequence: 2,
+                                revision: "a".repeat(64),
+                            },
+                            now,
+                        )
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&previous.report, &still_current.report));
+                }
+            }
+        }
     }
 
     #[test]
