@@ -14,7 +14,11 @@
 
 #include "events.h"
 
-#ifdef PD138_IPV6
+#ifdef PD138_PUBLISHED_REPLY
+#include "reply_trial_loader.h"
+#define ADDRESS_FAMILY AF_INET
+#define OBSERVER_OBJECT "/usr/lib/palladium/pd138-reply-trial.bpf.o"
+#elif defined(PD138_IPV6)
 #define ADDRESS_FAMILY AF_INET6
 #define OBSERVER_OBJECT "/usr/lib/palladium/pd138-observe-ct6.bpf.o"
 #elif defined(PD138_REQUEST_COOKIE)
@@ -118,9 +122,14 @@ static int dump_requests(const struct bpf_object *object)
 
 int main(int argc, char **argv)
 {
+#ifndef PD138_PUBLISHED_REPLY
     char *end;
+#endif
     const char *names[] = {
-        "observe_veth", "observe_recv", "observe_send",
+        "observe_veth", "observe_recv",
+#ifndef PD138_PUBLISHED_REPLY
+        "observe_send",
+#endif
 #ifdef PD138_PROVENANCE
         "trace_synack", "trace_handoff",
 #endif
@@ -128,6 +137,28 @@ int main(int argc, char **argv)
     struct bpf_link *links[sizeof(names) / sizeof(*names)] = {0};
     int result = 1;
 
+#ifdef PD138_PUBLISHED_REPLY
+    enum { TRACE_FIRST = 2 };
+    struct pd_reply_binding binding = {0};
+    struct stat parent_meta, child_meta;
+    char child[PATH_MAX];
+    __u32 guard_id = 0;
+    if (argc != 2 || getuid() || geteuid() || trial_parent_path(argv[1]))
+        return 2;
+    alarm(45);
+    if (trial_guest()) {
+        fprintf(stderr, "Use the prepared disposable QEMU guest\n");
+        return 2;
+    }
+    int parent = trial_cgroup(argv[1], &parent_meta);
+    if (parent < 0)
+        return 1;
+    int group = -1;
+    long ifindex;
+#else
+#ifdef PD138_PROVENANCE
+    enum { TRACE_FIRST = 3 };
+#endif
     if (argc != 3 || getuid() || geteuid())
         return 2;
     long ifindex = strtol(argv[1], &end, 10);
@@ -147,19 +178,43 @@ int main(int argc, char **argv)
         close(group);
         return 1;
     }
+#endif
 
     struct bpf_object *object = bpf_object__open_file(OBSERVER_OBJECT, NULL);
     if (!object || bpf_object__load(object)) {
         fprintf(stderr, "Could not load the passive TCX and cgroup observer\n");
         goto out;
     }
+#ifdef PD138_PUBLISHED_REPLY
+    int guard = trial_egress_id(object, &guard_id);
+    if (guard < 0 || trial_policy(object) || trial_freeze_evidence(object) ||
+        trial_empty(parent) || trial_query(parent, 0, 0) ||
+        bpf_prog_attach(guard, parent, BPF_CGROUP_INET_EGRESS, BPF_F_ALLOW_MULTI) ||
+        trial_query(parent, 0, guard_id) || trial_query(parent, BPF_F_QUERY_EFFECTIVE, guard_id)) {
+        fprintf(stderr, "Could not install the sole reply-trial guard on an empty parent\n");
+        goto out;
+    }
+    /* The direct attachment survives this loader and expires to ordinary policy. */
+    printf("GUARDED %u\n", guard_id);
+    fflush(stdout);
+    if (trial_read_binding(argv[1], &binding, child))
+        goto out;
+    group = trial_cgroup(child, &child_meta);
+    if (group < 0 || child_meta.st_dev != parent_meta.st_dev || trial_query(parent, 0, guard_id) ||
+        trial_query(group, BPF_F_QUERY_EFFECTIVE, guard_id)) {
+        fprintf(stderr, "The exact child does not have the sole reply-trial egress guard\n");
+        goto out;
+    }
+    binding.child_cgroup = child_meta.st_ino;
+    ifindex = binding.veth;
+#endif
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
         struct bpf_program *program = bpf_object__find_program_by_name(object, names[i]);
         if (!program)
             goto out;
         __u32 expected = i == 0 ? BPF_LINK_TYPE_TCX : BPF_LINK_TYPE_CGROUP;
 #ifdef PD138_PROVENANCE
-        if (i >= 3) {
+        if (i >= TRACE_FIRST) {
             expected = BPF_LINK_TYPE_TRACING;
             links[i] = bpf_program__attach_trace(program);
         } else
@@ -180,13 +235,27 @@ int main(int argc, char **argv)
             fprintf(stderr, "Expected an ephemeral BPF link for %s\n", names[i]);
             goto out;
         }
+#ifdef PD138_PUBLISHED_REPLY
+        if ((i == 0 && (info.tcx.ifindex != binding.veth || info.tcx.attach_type != BPF_TCX_EGRESS)) ||
+            (i == 1 && (info.cgroup.cgroup_id != binding.child_cgroup ||
+                        info.cgroup.attach_type != BPF_CGROUP_INET_INGRESS)))
+            goto out;
+#endif
     }
 
     char request[16];
+#ifdef PD138_PUBLISHED_REPLY
+    if (trial_arm(object, &binding))
+        goto out;
+#endif
     puts("READY");
     fflush(stdout);
     if (!fgets(request, sizeof(request), stdin) || strcmp(request, "READ\n"))
         goto out;
+#ifdef PD138_PUBLISHED_REPLY
+    if (trial_report_status(object))
+        goto out;
+#endif
     const struct bpf_map *map = bpf_object__find_map_by_name(object, "observations");
     for (__u32 i = 0; i < STAGES; i++) {
         struct event event;
@@ -200,11 +269,22 @@ int main(int argc, char **argv)
     if (dump_requests(object))
         goto out;
 #endif
+#ifdef PD138_PUBLISHED_REPLY
+    if (trial_query(parent, 0, guard_id) || trial_query(group, BPF_F_QUERY_EFFECTIVE, guard_id) ||
+        trial_dump(object))
+        goto out;
+#endif
     result = 0;
 out:
     for (size_t i = 0; i < sizeof(links) / sizeof(*links); i++)
         bpf_link__destroy(links[i]);
     bpf_object__close(object);
+#ifdef PD138_PUBLISHED_REPLY
+    close(parent);
+    if (group >= 0)
+        close(group);
+#else
     close(group);
+#endif
     return result;
 }

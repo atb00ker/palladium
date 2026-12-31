@@ -13,6 +13,13 @@
 #include <linux/netfilter/nf_conntrack_tuple_common.h>
 
 #include "events.h"
+#ifdef PD138_PUBLISHED_REPLY
+#if !defined(PD138_TCP) || !defined(PD138_PROVENANCE) || !defined(PD138_REQUEST_COOKIE)
+#error "The published reply trial requires the IPv4 request cookie observer"
+#endif
+#include <linux/errno.h>
+#include "reply_trial.bpf.h"
+#endif
 
 #ifdef PD138_IPV6
 typedef struct ipv6hdr packet_header;
@@ -155,7 +162,11 @@ struct {
     BPF_CORE_READ_INTO(&(out)->direction, ct, tuplehash[index].tuple.dst.dir))
 
 static __always_inline void observe_conntrack(struct __sk_buff *skb,
-    const packet_header *ip, __be16 source, __be16 dest, __u8 protocol)
+    const packet_header *ip, __be16 source, __be16 dest, __u8 protocol
+#ifdef PD138_PUBLISHED_REPLY
+    , __u32 sequence
+#endif
+)
 {
     /* The translated request's reverse tuple is the actual conntrack reply key. */
     struct bpf_sock_tuple reverse = {};
@@ -188,6 +199,9 @@ static __always_inline void observe_conntrack(struct __sk_buff *skb,
     if (ct)
         bpf_ct_release(ct);
     record.other_zone_error = opts.error;
+#ifdef PD138_PUBLISHED_REPLY
+    reply_host(&record, sequence);
+#endif
     __u32 slot = 0;
     bpf_map_update_elem(&conntrack_obs, &slot, &record, BPF_ANY);
 }
@@ -196,6 +210,9 @@ static __always_inline void observe_conntrack(struct __sk_buff *skb,
 #include "tcp.bpf.h"
 #ifdef PD138_PROVENANCE
 #include "provenance.bpf.h"
+#endif
+#ifdef PD138_PUBLISHED_REPLY
+#include "egress.c"
 #endif
 #else
 SEC("tcx/egress")

@@ -83,7 +83,7 @@ def verify_guard(fixture, fields, pid, placement):
 
 
 @contextmanager
-def guarded(fixture, profile, address, role):
+def guarded(fixture, profile, address, role, *, mac_address=None):
     nonce = secrets.token_hex(16)
     unit = f"palladium{nonce}.slice"
     host("systemctl", "start", unit)
@@ -91,10 +91,11 @@ def guarded(fixture, profile, address, role):
         publication = [
             f"--publish={published.HOSTS[0]}:{published.PORT}:{published.INTERNAL}/tcp"
         ] if role == "edge" else []
+        mac_option = [f"--mac-address={mac_address}"] if mac_address is not None else []
         container = host(
             PODMAN, "create", "--pull=never", "--network=pd131", f"--ip={address}",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no",
-            f"--cgroup-parent={unit}", *publication,
+            f"--cgroup-parent={unit}", *publication, *mac_option,
             fixture["measure"].IMAGE, "python", "-c", SERVICE, role,
         )
         require(re.fullmatch(r"[a-f0-9]{64}", container), "Expected a full fixture container ID")
@@ -216,13 +217,8 @@ def verify_distinct_lineage(first, second):
     print("PASS distinct kernel request cookies matched both accepted children on one listener", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
-    parser.add_argument("--kernel-request-cookie", action="store_true")
-    args = parser.parse_args()
-    fixture = guest_fixture(tcp=True, provenance=True, request_cookie=args.kernel_request_cookie)
-    require(not host(PODMAN, "ps", "-aq"), "Expected an unused rootful Podman engine")
+@contextmanager
+def active_receiver(fixture):
     with subprocess.Popen(
         ["sudo", "-n", "timeout", "--kill-after=2", "120", *NETNS,
          "python3", "-c", SERVICE, "active-receiver"],
@@ -235,24 +231,35 @@ def main():
                 require(published.tcp_request(address, published.EXTRA)[0] == "reply",
                         "Both independent listeners must be reachable before starting the guarded workloads")
             with receiver_counts(NETNS, fixture["measure"], SINKS, published.EXTRA) as counts:
-                for permit in (True, False):
-                    profile = "edge-permit" if permit else "edge-exclude"
-                    with guarded(fixture, "app", published.APP, "app") as (app, app_pid, app_guard), \
-                            guarded(fixture, profile, published.EDGE, "edge") as (edge, _, edge_guard):
-                        require(edge_guard != app_guard, "Workloads shared a guard program")
-                        print(f"{profile}: edge guard {edge_guard}, app guard {app_guard}", flush=True)
-                        edge_cookies = active(fixture, edge, counts, (permit, False))
-                        app_cookies = active(fixture, app, counts, (False, True))
-                        require(edge_cookies.isdisjoint(app_cookies), "The workloads shared an active socket")
-                        cookies = edge_cookies | app_cookies
-                        first = published_exchange(fixture, edge, app, app_pid, cookies, permit,
-                                                   request_cookie=args.kernel_request_cookie)
-                        if args.kernel_request_cookie and permit:
-                            second = published_exchange(fixture, edge, app, app_pid, cookies, permit,
-                                                        request_cookie=True)
-                            verify_distinct_lineage(first, second)
+                yield counts
         finally:
             receiver.terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
+    parser.add_argument("--kernel-request-cookie", action="store_true")
+    args = parser.parse_args()
+    fixture = guest_fixture(tcp=True, provenance=True, request_cookie=args.kernel_request_cookie)
+    require(not host(PODMAN, "ps", "-aq"), "Expected an unused rootful Podman engine")
+    with active_receiver(fixture) as counts:
+        for permit in (True, False):
+            profile = "edge-permit" if permit else "edge-exclude"
+            with guarded(fixture, "app", published.APP, "app") as (app, app_pid, app_guard), \
+                    guarded(fixture, profile, published.EDGE, "edge") as (edge, _, edge_guard):
+                require(edge_guard != app_guard, "Workloads shared a guard program")
+                print(f"{profile}: edge guard {edge_guard}, app guard {app_guard}", flush=True)
+                edge_cookies = active(fixture, edge, counts, (permit, False))
+                app_cookies = active(fixture, app, counts, (False, True))
+                require(edge_cookies.isdisjoint(app_cookies), "The workloads shared an active socket")
+                cookies = edge_cookies | app_cookies
+                first = published_exchange(fixture, edge, app, app_pid, cookies, permit,
+                                           request_cookie=args.kernel_request_cookie)
+                if args.kernel_request_cookie and permit:
+                    second = published_exchange(fixture, edge, app, app_pid, cookies, permit,
+                                                request_cookie=True)
+                    verify_distinct_lineage(first, second)
     print("PASS separate guarded active TCP flows and exact published edge-to-app observations", flush=True)
 
 

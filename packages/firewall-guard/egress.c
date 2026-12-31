@@ -87,6 +87,10 @@ int pd_egress(struct __sk_buff *skb)
 
     const __u8 *action = bpf_map_lookup_elem(&prefixes, &key);
     int allow = action && *action == 1;
+#ifdef PD138_PUBLISHED_REPLY
+    if (!allow && protocol == IPPROTO_TCP && key.family == 4 && trial_reply(skb))
+        return 1;
+#endif
     __u32 index = 4 * (key.family == 6) + 2 * (protocol == IPPROTO_UDP) + allow;
     __u64 *count = bpf_map_lookup_elem(&counts, &index);
     if (count)
@@ -94,4 +98,6 @@ int pd_egress(struct __sk_buff *skb)
     return allow;
 }
 
+#ifndef PD138_PUBLISHED_REPLY
 char LICENSE[] SEC("license") = "MIT";
+#endif

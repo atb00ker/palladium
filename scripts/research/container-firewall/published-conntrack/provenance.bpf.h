@@ -44,6 +44,10 @@ static __always_inline int trace_request(const struct sock *listener,
                                          const struct request_sock *request,
                                          struct sock *child, __u32 kind)
 {
+#ifdef PD138_PUBLISHED_REPLY
+    if (!bound_reply() || !reply_phase(PD_LISTENER_SYN))
+        return 0;
+#endif
     __u32 key = SOCKET_RECV;
     const struct event *event = bpf_map_lookup_elem(&observations, &key);
     if (!event || !event->count)
@@ -84,6 +88,9 @@ static __always_inline int trace_request(const struct sock *listener,
         sample.child = bpf_get_socket_cookie(child);
 #endif
     }
+#ifdef PD138_PUBLISHED_REPLY
+    reply_request(&sample);
+#endif
     sample.time_ns = bpf_ktime_get_ns();
     __u32 slot = 0;
     struct request_log *log = bpf_map_lookup_elem(&requests, &slot);
