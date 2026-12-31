@@ -152,6 +152,7 @@ fn dispatch(
     if admission.program_identity() != Some(program) {
         return Err(GuardError::Mismatch.into());
     }
+    plan.verify_confirmed_image_rule()?;
     attempt.verify(&staged)?;
     attempt.controller.exclusive(&id)?;
     let mut child = runtime::command(PODMAN)
@@ -247,6 +248,7 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     controller.exclusive(id)?;
     journal.require(0)?;
     source.recheck()?;
+    source.plan.verify_image_repository()?;
     let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller, mode)?;
     drop(admission);
     let supervise = || {
