@@ -85,6 +85,8 @@ The managed device owns the durable Activity store, retention and event folding.
 
 The service publishes separate policy and status revisions and an Activity generation and sequence. A generation changes when Activity is cleared or the store is replaced. Compare the sequence as an opaque string to detect a changed Activity view within a generation. A different sequence tells the client to fetch deltas. Revisions and cursors have meaning only to the issuing service.
 
+Status includes the current inventory revision when the caller has `policy.read` and a fresh inventory is available. Compare it with the revision in Rules before showing a container rule's inventory reason.
+
 The cache policy is administered on the device. Consumer caches are volatile. Rules responses depend on the rules, enforcement and optional inventory revisions. Status responses include the Activity revision when the caller can read Activity. Check each revision that affects the response being reused. Check the live session, current authorization and applicable revisions before serving a hit or delivering a response. Scope entries and concurrent reads to the device, live session, principal, grant generation, resource, projection, filter and page or cursor. Writes and manual refresh bypass cached reads. Do not queue writes. Invalidate affected entries after changes from any client, enforcement changes, rollback, event expiry and retention changes. Purge on logout, disconnect, revocation, restart or cache-policy change. Discard later replies from invalidated sessions. A hit does not renew its original lifetime. Do not log request payloads, sensitive filters or activity records, or keep durable copies outside the device.
 
 | Device setting | Default |

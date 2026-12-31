@@ -79,6 +79,11 @@ impl Versions {
                     Revision::Status {
                         status: status()?,
                         activity,
+                        inventory: if granted("policy.read") {
+                            inventory_revision(revisions)?.map(Box::from)
+                        } else {
+                            None
+                        },
                     },
                 )
             }
@@ -128,8 +133,13 @@ impl Versions {
     pub fn matches_reply(&self, reply: &Value) -> bool {
         let matches = |field, expected: &str| reply[field].as_str() == Some(expected);
         match &self.revision {
-            Revision::Status { status, activity } => {
+            Revision::Status {
+                status,
+                activity,
+                inventory,
+            } => {
                 matches("status_revision", status)
+                    && inventory_revision(reply) == Some(inventory.as_deref())
                     && match activity {
                         Some(activity) => {
                             matches("activity_generation", &activity.generation)
@@ -405,5 +415,32 @@ mod tests {
         .unwrap();
         assert!(redacted.matches_reply(&status));
         assert!(!redacted.matches_reply(&activity));
+    }
+
+    #[test]
+    fn status_with_policy_read_requires_the_current_inventory_marker() {
+        let status = json!({"status_revision": "s1"});
+        let mut observed = status.clone();
+        observed["inventory_revision"] = json!("inventory-a");
+        let version = |grants, revisions| {
+            Versions::from_capabilities(
+                &capabilities(grants, revisions),
+                "session",
+                "reader",
+                &v2::Operation::Status {},
+            )
+            .unwrap()
+        };
+        let authorized = version(
+            &[v2::Grant::StatusRead, v2::Grant::PolicyRead],
+            observed.clone(),
+        );
+        assert!(authorized.matches_reply(&observed));
+        assert!(!authorized.matches_reply(&status));
+        let redacted = version(&[v2::Grant::StatusRead], observed.clone());
+        assert!(redacted.matches_reply(&status));
+        assert!(!redacted.matches_reply(&observed));
+        observed["inventory_revision"] = json!("inventory-b");
+        assert!(!authorized.matches_reply(&observed));
     }
 }

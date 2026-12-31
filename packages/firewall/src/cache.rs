@@ -83,6 +83,7 @@ pub enum Revision {
         status: Box<str>,
         /// The Status projection includes Activity versions for authorized callers.
         activity: Option<ActivityRevision>,
+        inventory: Option<Box<str>>,
     },
     Rules {
         rules: Box<str>,
@@ -95,8 +96,17 @@ pub enum Revision {
 impl Revision {
     fn applies_to(&self, resource: Resource) -> bool {
         match (self, resource) {
-            (Self::Status { status, activity }, Resource::Status) => {
-                !status.is_empty() && activity.as_ref().is_none_or(ActivityRevision::valid)
+            (
+                Self::Status {
+                    status,
+                    activity,
+                    inventory,
+                },
+                Resource::Status,
+            ) => {
+                !status.is_empty()
+                    && activity.as_ref().is_none_or(ActivityRevision::valid)
+                    && inventory.as_ref().is_none_or(|value| !value.is_empty())
             }
             (
                 Self::Rules {
@@ -117,9 +127,14 @@ impl Revision {
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Status { status, activity } => status
+            Self::Status {
+                status,
+                activity,
+                inventory,
+            } => status
                 .len()
-                .saturating_add(activity.as_ref().map_or(0, ActivityRevision::bytes)),
+                .saturating_add(activity.as_ref().map_or(0, ActivityRevision::bytes))
+                .saturating_add(inventory.as_ref().map_or(0, |value| value.len())),
             Self::Rules {
                 rules,
                 status,
@@ -148,7 +163,10 @@ impl Revision {
                 Revision::Rules { .. } => None,
             }
         }
-        if matches!((self, current), (Self::Rules { .. }, Self::Rules { .. })) {
+        if matches!(
+            (self, current),
+            (Self::Rules { .. }, Self::Rules { .. }) | (Self::Status { .. }, Self::Status { .. })
+        ) {
             return self == current;
         }
         status(self)
@@ -655,6 +673,7 @@ mod tests {
         Revision::Status {
             status: status.into(),
             activity: None,
+            inventory: None,
         }
     }
 
@@ -879,6 +898,7 @@ mod tests {
         let observed = Revision::Status {
             status: "enforcing".into(),
             activity: Some(activity_version("5")),
+            inventory: None,
         };
         let status_read = fetch(cache.begin(
             live(&status, &observed, &policy),
