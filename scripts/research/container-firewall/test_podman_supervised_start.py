@@ -41,13 +41,66 @@ class SupervisedFixture(unittest.TestCase):
 
     def test_no_provisioning_if_gate_fails(self):
         for flags in ([], ["--guard-window", "--installed-status"], ["--natural-exit", "--installed-status"],
-                      ["--managed-lifetime", "--installed-status"]):
+                      ["--managed-lifetime", "--installed-status"], ["--managed-owner-loss"]):
             with patch("sys.argv", ["fixture", "--disposable-guest", *flags]), patch.object(
                 proof, "require_guest", side_effect=RuntimeError("refused")
             ), patch.object(proof, "prepare") as prepare, patch.object(proof, "daemon_pid") as daemon:
                 self.assertRaises(RuntimeError, proof.main)
                 prepare.assert_not_called()
                 daemon.assert_not_called()
+
+    def test_owner_loss_requires_systemd_257_after_guest_gate(self):
+        with (
+            patch("sys.argv", ["fixture", "--disposable-guest", "--managed-owner-loss"]),
+            patch.object(proof, "require_guest") as guest,
+            patch.object(proof, "run", return_value="systemd 256 (256.9)\n+PAM"),
+            patch.object(proof, "run_fixture") as fixture,
+        ):
+            self.assertRaisesRegex(RuntimeError, "requires systemd 257", proof.main)
+            guest.assert_called_once_with()
+            fixture.assert_not_called()
+
+    def test_owner_loss_requires_unprefixed_singleton_stop_post_command(self):
+        unit = f"palladium-podman-{'a' * 64}.service"
+        argv = (proof.ADAPTER, proof.STOP_POST, "boot", "a" * 64)
+        row = [proof.ADAPTER, list(argv), [], 1, 2, 3, 4, 53, 1, 0]
+        for rows in ([row], [row, row], [[*row[:2], ["ignore-failure"], *row[3:]]]):
+            with self.subTest(rows=rows), patch.object(proof, "remaining", return_value=7), patch.object(
+                proof, "run", return_value=json.dumps({"type": "a(sasasttttuii)", "data": rows}),
+            ):
+                args = (unit, "ExecStopPostEx", argv, 50)
+                if rows == [row]:
+                    self.assertEqual(proof.stop_command(*args), row[3:])
+                else:
+                    self.assertRaisesRegex(RuntimeError, "[Oo]wner-loss unit command", proof.stop_command, *args)
+
+    def test_owner_loss_needs_exact_failed_owner_and_completed_stop_post(self):
+        unit, owner, invocation = "unit", 41, "a" * 32
+        argv = (proof.ADAPTER, proof.STOP_POST, "boot", "b" * 64)
+        failed = {"ActiveState": "failed", "SubState": "failed", "Result": "signal", "MainPID": "0",
+                  "ControlPID": "0", "ExecMainPID": str(owner), "ExecMainCode": "2", "ExecMainStatus": "9"}
+        handler = [1, 2, 3, 4, 53, 1, 0]
+        for state, command, output, error in (
+            (failed, handler, proof.STOP_MESSAGE, None),
+            (dict(failed, ExecMainPID="42"), handler, proof.STOP_MESSAGE, "original main process"),
+            (failed, [*handler[:-1], 1], proof.STOP_MESSAGE, "successful completion"),
+            (failed, handler, "Original init already gone", "exact init exit"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(proof, "stop_unit_state", return_value=state),
+                patch.object(proof, "stop_command", return_value=command),
+                patch.object(proof, "remaining", return_value=7),
+                patch.object(proof, "run", return_value=output) as journal,
+            ):
+                args = (unit, owner, invocation, argv, 50)
+                if error is None:
+                    proof.await_stop_post(*args)
+                    journal.assert_called_once_with("journalctl", "--quiet", "--no-pager", "--output=cat",
+                                                    "_SYSTEMD_UNIT=unit", f"_SYSTEMD_INVOCATION_ID={invocation}",
+                                                    "_PID=53", timeout=7)
+                else:
+                    self.assertRaisesRegex(RuntimeError, error, proof.await_stop_post, *args)
 
     def test_prepare_preserves_id_and_stages_exact_target(self):
         subject = "a" * 64
@@ -217,6 +270,22 @@ def client_hello():
                         result.write_text(raw)
                         self.assertRaisesRegex(RuntimeError, error, proof.verify_records, *args)
                         self.assertEqual(result.read_text(), raw)
+                attempt.write_text(json.dumps(dict(attempt_record, version=3, mode="stop_on_owner_death")))
+                receipt = dict(receipt, pid_namespace=[6, 40])
+                client["digest"] = list(bytes.fromhex(proof.digest(attempt)))
+                for phase in ("client", "create", "created", "start", "started"):
+                    record = client if phase in ("client", "create") else receipt
+                    (root / f"{subject}.podman-{phase}").write_text(json.dumps(record))
+                completion["receipt"] = receipt
+                completion["program"] = list(hashlib.sha256(b"palladium.guard.program.v1" + bytes(client["digest"])
+                                                             + program.to_bytes(8, "big")).digest())
+                result.write_text(json.dumps(completion))
+                self.assertEqual(proof.verify_records(*args, stop_on_owner_death=True), completion)
+                self.assertRaisesRegex(RuntimeError, "Unrelated launch result", proof.verify_records, *args)
+                del receipt["pid_namespace"]
+                result.write_text(json.dumps(completion))
+                self.assertRaisesRegex(RuntimeError, "v3 owner-loss evidence", proof.verify_records, *args,
+                                       stop_on_owner_death=True)
 
     def test_receipt_requires_only_the_recorded_conmon_after_exit(self):
         receipt = {"monitor": {"pid": 53, "directory": [4, 44]}}
