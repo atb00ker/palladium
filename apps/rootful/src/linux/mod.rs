@@ -36,6 +36,10 @@ pub(crate) enum Error {
         "Unresolved supervised start. Inhibit starts, stop the managed workload and reconcile its guard and records."
     )]
     Pending,
+    #[error(
+        "Podman lifetime unverified. Keep starts inhibited and reconcile the workload and guard."
+    )]
+    Lifetime,
     #[error("The local runtime operation failed.")]
     Runtime,
     #[error("A required local resource is unavailable.")]
@@ -111,6 +115,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
     if args.len() == 3 {
         match args[0].as_str() {
             "podman-supervised-start" => return restore::podman::start(id, &args[1]),
+            "podman-managed-start" => return restore::podman::start_managed(id, &args[1]),
             "podman-recover-guard" => return restore::podman::recover(id, &args[1]),
             "podman-install-guard" => return restore::podman::install(id, &args[1]),
             "docker-recover-guard" => return restore::recovery::install(id, &args[1]),

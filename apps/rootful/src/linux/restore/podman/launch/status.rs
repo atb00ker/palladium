@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use palladium_firewall_guard::{Guard, ProgramIdentity};
+use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -167,6 +168,7 @@ fn observe(store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
             socket.recheck().map_err(|_| INIT)
         },
     )
+    .map(drop)
 }
 
 fn stable<T: Eq>(
@@ -187,6 +189,11 @@ fn stable<T: Eq>(
     Ok(last)
 }
 
+pub(super) struct LiveProcesses {
+    pub(super) init: OwnedFd,
+    pub(super) monitor: OwnedFd,
+}
+
 pub(super) fn verify_live(
     plan: &Plan,
     completion: &Completion,
@@ -194,7 +201,7 @@ pub(super) fn verify_live(
     socket: &Endpoint,
     controller: impl Fn() -> Result<(), Error>,
     records: impl FnOnce() -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<LiveProcesses, Error> {
     let receipt = &completion.receipt;
     let pid = u32::try_from(receipt.process[0])
         .ok()
@@ -220,7 +227,8 @@ pub(super) fn verify_live(
     )?;
     receipt.running(plan, &last).map_err(|_| INIT)?;
     pidfd::alive(&init).map_err(|_| INIT)?;
-    pidfd::alive(&monitor).map_err(|_| INIT)
+    pidfd::alive(&monitor).map_err(|_| INIT)?;
+    Ok(LiveProcesses { init, monitor })
 }
 
 fn observe_fresh(
