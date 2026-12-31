@@ -600,6 +600,7 @@ async function importBrowser({
       if (path === "firewall/rules")
         return {
           ...(state.status ?? rulesStatus),
+          image_rules: state.imageRules,
           rules: currentApps
             .map((app) => ({
               target: { kind: "application", id: app.app },
@@ -685,6 +686,195 @@ test("previews an application-only replacement, then tries the exact backup and 
   assert.equal(ui.element("rule-notice").textContent, "Application rules import rolled back.");
 });
 
+const savedImageRules = {
+  "registry.test/team/changed": { mode: "limit", sites: ["192.0.2.10"] },
+  "registry.test/team/removed": { mode: "allow" },
+};
+const savedImageBackup = {
+  version: 2,
+  policy: { apps: currentApps },
+  containers: [],
+  image_policy: { version: 1, image_rules: savedImageRules },
+};
+const savedImageRows = Object.entries(savedImageRules).map(([repository, rule]) => ({
+  repository,
+  saved_mode: rule.mode,
+  sites: rule.sites ?? [],
+  pending: false,
+}));
+const imageReplacement = {
+  ...savedImageBackup,
+  image_policy: {
+    version: 1,
+    image_rules: {
+      "registry.test/team/added": { mode: "block" },
+      "registry.test/team/changed": { mode: "limit", sites: ["192.0.2.11"] },
+    },
+  },
+};
+const approvedImages = {
+  ...approvedImport,
+  policy_version: 1,
+  destination_scope: "legacy_public_only",
+  image_policy_effective: false,
+};
+
+test("previews and confirms a saved image-only backup with unavailable current effect", async () => {
+  const state = { imageRules: savedImageRows, backup: savedImageBackup };
+  const receipt = {
+    revision: "pending:images",
+    deadline: "2032-01-02T03:04:05Z",
+    effective: false,
+  };
+  const ui = await importBrowser({
+    state,
+    api(path) {
+      if (path === "firewall/validate-replace") return approvedImages;
+      if (path === "firewall/replace") {
+        state.status = {
+          ...rulesStatus,
+          status_revision: "status:images",
+          pending: { ...receipt, confirmable: true },
+        };
+        return { ...state.status, pending: receipt };
+      }
+      assert.equal(path, "firewall/confirm");
+      state.status = {
+        ...rulesStatus,
+        rules_revision: "rules:images-saved",
+        status_revision: "status:images-saved",
+      };
+      return state.status;
+    },
+  });
+  ui.element("import-rules").emit("click");
+  ui.select(new Blob([JSON.stringify(imageReplacement)]));
+  await setImmediate();
+  assert.equal(ui.element("try-import").disabled, false);
+  assert.match(
+    ui.element("rules-import-summary").text,
+    /Added image rules: 1 \(registry.test\/team\/added\).*Changed image rules: 1 \(registry.test\/team\/changed\).*Removed image rules: 1 \(registry.test\/team\/removed\).*Current effect of image rules: Unavailable/
+  );
+  ui.element("try-import").emit("click");
+  await setImmediate();
+  assert.equal(ui.element("confirm-rule").disabled, false);
+  assert.match(ui.element("rules-trial-message").textContent, /image rules is unavailable/);
+  ui.element("confirm-rule").emit("click");
+  await setImmediate();
+  const fields = { expected_revision: "rules:1", backup: imageReplacement };
+  assert.deepEqual(
+    ui.posts().map(({ body }) => body),
+    [
+      { op: "validate_replace", ...fields },
+      { op: "replace", ...fields },
+      { op: "confirm", pending_revision: receipt.revision },
+    ]
+  );
+  assert.equal(
+    ui.element("rule-notice").textContent,
+    "Firewall rules imported. Current effect of image rules is unavailable."
+  );
+});
+
+test("image imports require explicit policy, a matching export and an unavailable-effect preview", async () => {
+  for (const refusal of ["omitted", "sites", "mode", "preview"]) {
+    const state = {
+      imageRules: savedImageRows,
+      backup: savedImageBackup,
+    };
+    if (refusal === "sites" || refusal === "mode") {
+      state.imageRules = savedImageRows.map((row, index) =>
+        index === 0
+          ? {
+              ...row,
+              ...(refusal === "sites" ? { sites: ["192.0.2.12"] } : { saved_mode: "except" }),
+            }
+          : row
+      );
+    }
+    const ui = await importBrowser({
+      state,
+      api: () => ({ ...approvedImages, image_policy_effective: true }),
+    });
+    ui.element("import-rules").emit("click");
+    const backup = {
+      ...imageReplacement,
+      ...(refusal === "omitted" && { image_policy: undefined }),
+    };
+    ui.select(new Blob([JSON.stringify(backup)]));
+    await setImmediate();
+    assert.equal(ui.element("try-import").disabled, true, refusal);
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body.op),
+      refusal === "preview" ? ["validate_replace"] : [],
+      refusal
+    );
+    if (refusal === "omitted") {
+      assert.match(ui.element("rules-import-message").textContent, /Include the image policy/);
+      assert.ok(!ui.requests.some(({ path }) => path === "firewall/export"));
+    } else if (refusal !== "preview") {
+      assert.match(ui.element("rule-notice").textContent, /Could not verify the saved image rules/);
+    }
+  }
+});
+
+test("adds, edits and removes one image rule without changing other saved rules", async () => {
+  const existing = "registry.test/team/changed";
+  const added = "registry.test/team/new";
+  for (const action of ["add", "edit", "remove"]) {
+    const ui = await importBrowser({
+      state: { imageRules: savedImageRows, backup: savedImageBackup },
+      api(path) {
+        assert.equal(path, "firewall/validate-replace");
+        return approvedImages;
+      },
+    });
+    const expected = { ...savedImageRules };
+    if (action === "add") {
+      assert.equal(ui.element("add-image-rule").hidden, false);
+      ui.element("add-image-rule").emit("click");
+      ui.element("image-rule-repository").value = existing;
+      ui.element("image-rule-mode").value = "block";
+      ui.element("rules-import-form").emit("submit");
+      assert.equal(ui.posts().length, 0);
+      ui.element("image-rule-repository").value = added;
+      expected[added] = { mode: "block", sites: [] };
+    } else {
+      const edit = ui
+        .element("rules-entries")
+        .children.flatMap((row) => row.children)
+        .find((child) => child.getAttribute("aria-label") === `Edit image rule for ${existing}`);
+      assert.ok(edit);
+      edit.emit("click");
+      assert.equal(ui.element("image-rule-repository").readOnly, true);
+      if (action === "remove") delete expected[existing];
+      else {
+        ui.element("image-rule-mode").value = "except";
+        ui.element("image-rule-sites").value = "192.0.2.42";
+        expected[existing] = { mode: "except", sites: ["192.0.2.42"] };
+      }
+    }
+    if (action === "remove") ui.element("remove-image-rule").emit("click");
+    else ui.element("rules-import-form").emit("submit");
+    await setImmediate();
+    assert.deepEqual(
+      ui.posts().map(({ body }) => body),
+      [
+        {
+          op: "validate_replace",
+          expected_revision: "rules:1",
+          backup: { ...savedImageBackup, image_policy: { version: 1, image_rules: expected } },
+        },
+      ]
+    );
+    assert.match(
+      ui.element("rules-import-summary").text,
+      /Current effect of image rules: Unavailable/
+    );
+    assert.equal(ui.element("try-import").disabled, false);
+  }
+});
+
 test("refuses malformed, foreign, protected or oversized import documents before any preview", async () => {
   const nearLimit = {
     version: 2,
@@ -734,10 +924,7 @@ test("refuses malformed, foreign, protected or oversized import documents before
     await setImmediate();
     assert.equal(ui.posts().length, 0);
     assert.equal(ui.requests.filter(({ path }) => path === "firewall/export").length, 0);
-    assert.match(
-      ui.element("rules-import-message").textContent,
-      /valid versioned application rules backup/
-    );
+    assert.match(ui.element("rules-import-message").textContent, /valid versioned rules backup/);
   }
 });
 
@@ -747,6 +934,7 @@ test("rejects duplicate decoded keys at every backup depth before export or prev
     `{"version":2,"policy":{"apps":[null],"apps":[]},"containers":[]}`,
     `{"version":2,"policy":{"apps":[{"app":"browser","mode":"limit","mode":"allow"}]},"containers":[]}`,
     String.raw`{"version":2,"policy":{"apps":[{"app":"browser","mode":"block","networks":{"wifi":false,"\u0077ifi" : true,"mobile":true}}]},"containers":[]}`,
+    String.raw`{"version":2,"policy":{"apps":[]},"containers":[],"image_policy":{"version":1,"image_rules":{"registry.test/team/image":{"mode":"allow"},"registry.test/team/\u0069mage":{"mode":"block"}}}}`,
   ];
   for (const document of documents) {
     const ui = await importBrowser();
@@ -755,10 +943,7 @@ test("rejects duplicate decoded keys at every backup depth before export or prev
     await setImmediate();
     assert.equal(ui.posts().length, 0, document);
     assert.equal(ui.requests.filter(({ path }) => path === "firewall/export").length, 0, document);
-    assert.match(
-      ui.element("rules-import-message").textContent,
-      /valid versioned application rules backup/
-    );
+    assert.match(ui.element("rules-import-message").textContent, /valid versioned rules backup/);
   }
 });
 
