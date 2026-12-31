@@ -1105,6 +1105,12 @@ mkdir -m 700 /root/pd138-podman-proof
 python3 -B podman_supervised_start.py --disposable-guest
 ```
 
+For the first outbound IPv4 TCP attempts over one bridge, pass `--bridge-egress` in a fresh guest.
+The fixture preflights an ordinary peer and a host gateway listener before dispatch.
+The supervised init tries the denied peer first and then the allowed gateway.
+The guard must count a drop and a pass, the peer must see zero subject SYNs,
+and the gateway must see a subject SYN and echo the request.
+
 The fixture provisions test approvals for one new sleeping subject. It requires
 ordinary arming and direct supervisor calls to fail, then starts the dedicated
 system service once. It checks the main process exit, the persistent attempt,

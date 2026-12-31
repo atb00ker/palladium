@@ -66,7 +66,7 @@ def request(address, protocol, port, hello):
         return error.errno or "timeout"
 
 
-def client(side, base=27131):
+def client_hello():
     output = ssl.MemoryBIO()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     stream = context.wrap_bio(ssl.MemoryBIO(), output, server_hostname=NAME)
@@ -74,7 +74,11 @@ def client(side, base=27131):
         stream.do_handshake()
     except ssl.SSLWantReadError:
         pass
-    hello = output.read()
+    return output.read()
+
+
+def client(side, base=27131):
+    hello = client_hello()
     results = {}
     for index in (1 - side, side, 3 - side, 2 + side):
         address = ADDRESSES[index]

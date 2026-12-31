@@ -72,6 +72,103 @@ class SupervisedFixture(unittest.TestCase):
                 assignment.write_text(json.dumps(record))
                 self.assertRaisesRegex(RuntimeError, "does not match", proof.staged_target, subject)
 
+    def test_bridge_prepare_starts_receivers_before_creating_the_stopped_subject(self):
+        subject = "a" * 64
+        nonce = "b" * 32
+        target = {"kind": "container", "id": "c" * 64}
+        network = f"pd138-supervised-{nonce[:12]}"
+        report = {"workloads": [{
+            "target": target, "instance": proof.INSTANCE,
+            "display_name": network, "reason": "container_stopped",
+        }]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staged = root / "staged"
+            with patch.multiple(proof, STAGED=staged, PINS=root / "pins", RESTORE=root / "restore",
+                                ANCHOR=root / "anchor", CONFIG=root / "config"), patch.object(
+                proof, "run", side_effect=["", json.dumps(report), "", "{}"]
+            ), patch.object(proof, "podman", side_effect=["", subject]) as podman:
+                def start_receivers(name):
+                    self.assertEqual(name, network)
+                    podman.assert_called_once_with("network", "create", "--driver=bridge",
+                                                   f"--subnet={proof.EGRESS_SUBNET}",
+                                                   f"--gateway={proof.EGRESS_GATEWAY}", network)
+
+                parent = f"palladium{nonce}.slice"
+                self.assertEqual(proof.prepare(nonce, parent, start_receivers=start_receivers), subject)
+                argv = podman.call_args.args
+                self.assertEqual(argv[-3:], ("python", "-c", proof.egress_client()))
+                self.assertIn(f"--ip={proof.EGRESS_SUBJECT}", argv)
+                self.assertIn(f"--runtime={proof.ADAPTER}", argv)
+                self.assertIn("--cap-drop=ALL", argv)
+                self.assertIn("--restart=no", argv)
+                record = json.loads((staged / f"{subject}.json").read_bytes())
+                self.assertEqual(record["rule"], {"mode": "limit", "sites": [proof.EGRESS_GATEWAY]})
+
+    def test_bridge_init_attempts_the_denied_peer_before_the_allowed_gateway(self):
+        source = """
+import json
+import socket
+
+def client_hello():
+    return b"hello"
+"""
+        request = Mock(side_effect=["timeout", "reply"])
+        sleep = Mock()
+        with patch.object(proof, "CLIENT", source), patch("builtins.print") as output:
+            exec(proof.egress_client(), {"request": request, "time": SimpleNamespace(sleep=sleep)})
+        self.assertEqual(request.call_args_list, [
+            call(proof.EGRESS_PEER, socket.SOCK_STREAM, proof.EGRESS_PORT, b"hello"),
+            call(proof.EGRESS_GATEWAY, socket.SOCK_STREAM, proof.EGRESS_PORT, b"hello"),
+        ])
+        output.assert_called_once_with('["timeout", "reply"]', flush=True)
+        sleep.assert_called_once_with(140)
+
+    def test_bridge_receivers_require_both_positive_controls_before_launch(self):
+        for connected in (True, False):
+            with self.subTest(connected=connected), ExitStack() as stack:
+                peer = "a" * 64
+                host_listener = Mock()
+                host_listener.poll.return_value = None
+                podman = stack.enter_context(patch.object(proof, "podman", side_effect=[peer, "55", ""]))
+                stack.enter_context(patch.object(proof.subprocess, "Popen", return_value=nullcontext(host_listener)))
+                stack.enter_context(patch.object(proof, "receiver_syns", side_effect=[nullcontext(lambda: 0)] * 2))
+                request = stack.enter_context(patch.object(proof, "request", side_effect=["reply", "reply" if connected else "timeout"]))
+                stack.enter_context(patch.object(proof, "client_hello", return_value=b"hello"))
+                stack.enter_context(patch.object(proof.time, "monotonic", side_effect=[0, 11]))
+                if connected:
+                    with proof.bridge_receivers("bridge", "b" * 32) as sample:
+                        self.assertEqual(sample(), (0, 0))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Both bridge listeners must reply"):
+                        with proof.bridge_receivers("bridge", "b" * 32):
+                            self.fail("Receivers became ready without both controls")
+                self.assertEqual(request.call_args_list, [
+                    call(proof.EGRESS_PEER, socket.SOCK_STREAM, proof.EGRESS_PORT, b"hello"),
+                    call(proof.EGRESS_GATEWAY, socket.SOCK_STREAM, proof.EGRESS_PORT, b"hello"),
+                ])
+                podman.assert_called_with("rm", "-f", peer)
+                host_listener.terminate.assert_called_once_with()
+
+    def test_bridge_egress_requires_sender_guard_and_receiver_evidence(self):
+        for client, receivers, guard, error in (
+            (["timeout", "reply"], (0, 1), (1, 2), None),
+            (["reply", "timeout"], (0, 1), (1, 2), "denial first"),
+            (["timeout", "reply"], (1, 1), (1, 2), "no denied SYN"),
+            (["timeout", "reply"], (0, 0), (1, 2), "allowed SYN"),
+            (["timeout", "reply"], (0, 1), (0, 2), "Guard must count"),
+            (["timeout", "reply"], (0, 1), (1, 0), "Guard must count"),
+        ):
+            with self.subTest(error=error, receivers=receivers, guard=guard), patch.multiple(
+                proof, podman=Mock(return_value=json.dumps(client)), remaining=Mock(return_value=10),
+                tcp_guard_counts=Mock(return_value=guard),
+            ):
+                args = ("subject", "nonce", 50, lambda: receivers, (0, 0), (0, 0))
+                if error is None:
+                    proof.verify_bridge_egress(*args)
+                else:
+                    self.assertRaisesRegex(RuntimeError, error, proof.verify_bridge_egress, *args)
+
     def test_service_exit_without_result_is_not_success(self):
         status = "MainPID=0\nExecMainPID=19\nExecMainStatus=0\nSubState=exited\nResult=success"
         with patch.object(proof, "run", return_value=status) as run, patch.object(
