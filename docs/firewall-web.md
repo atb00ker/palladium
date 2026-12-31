@@ -7,6 +7,12 @@ components. The web service runs under its own unprivileged account, and
 the local firewall service owns policy, trial deadlines, rollback and
 retained Activity.
 
+Check the [Linux kernel requirements](firewall.md) and
+[local access configuration](firewall-local-api.md#access-and-transport)
+before enabling the services. Follow the [inventory setup](container-inventory.md)
+to configure and start the rootless user runtime. If the inventory reader
+cannot reach the configured socket, it reports the runtime as unavailable.
+
 ## Start Locally
 
 A fresh installation leaves both services off. If you have a saved policy
@@ -119,6 +125,36 @@ and good copy, the restored kernel rule and network scope, a new daemon
 invocation and API epoch, and rejection of the old confirmation. The daemon
 reloads the last confirmed policy because trial sessions end at restart.
 Discard the guest after the check.
+
+### Recover From the Console
+
+If a pending rule interrupts SSH, let the 60-second trial expire and open a
+new SSH connection. From the console, run `sudo palladium-firewalld status`
+and check that enforcement is on and the trial has ended. To verify the
+rules, compare `sudo palladium-firewalld export` with a known backup. If
+the daemon restarted during the trial, reconnect and review the change
+again before submitting it. The previous session can no longer confirm it.
+
+If the confirmed policy still blocks management, use the console to run
+`sudo palladium-firewalld disable`. This turns off enforcement and its boot
+unit while preserving the saved policy. Before enabling it again, review the
+[management allowances](firewall.md#management-and-network-maintenance).
+Keep the console open while you verify a fresh SSH connection.
+
+For a planned removal, export a rules-only backup through the
+[versioned CLI](firewall-local-api.md#cli-parity) before disabling the daemon
+or removing the helper. Use the removal command for your distribution.
+
+```sh
+# Debian
+sudo dpkg -r palladium-helper
+# Fedora
+sudo rpm -e palladium-helper
+```
+
+Check that both Palladium services are stopped and that the Web listener
+is closed. The removal fixture above also checks that Palladium's own
+firewall table is removed and an unrelated service stays connected.
 
 ### Verify Web Disable Across a Reboot
 
