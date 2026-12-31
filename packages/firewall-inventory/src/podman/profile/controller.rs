@@ -86,6 +86,11 @@ struct Identity {
 }
 
 impl Sent<'_> {
+    /// The parent cgroup pinned before creating the stopped container.
+    pub fn parent(&self) -> &File {
+        self.0.session.pins.parent()
+    }
+
     pub fn check(&self) -> io::Result<()> {
         self.0.check()
     }

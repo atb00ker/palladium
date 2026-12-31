@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
+use palladium_firewall::contract::v2::Rule;
 use palladium_firewall_inventory::{PodmanApproval, config::identifier};
 use rustix::fs::OFlags;
 use serde::Deserialize;
@@ -28,6 +29,7 @@ pub(super) struct Plan {
     issued_uptime: u64,
     expires_uptime: u64,
     pub(super) launcher: Launcher,
+    pub(super) guard_rule: Option<Rule>,
     approval_sha256: [u8; 32],
     inventory_sha256: [u8; 32],
     managed_sha256: [u8; 32],
@@ -39,9 +41,16 @@ impl Plan {
             serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
         require(shape.is_object() && shape["launcher"].is_object())?;
         let plan: Self = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
+        let guard_rule = shape.get("guard_rule");
+        let supported = match (plan.version, plan.operation.as_str()) {
+            (1, "trusted-system-podman-create-only") => guard_rule.is_none(),
+            (2, "trusted-system-podman-create-and-guard") => {
+                guard_rule.is_some_and(serde_json::Value::is_object)
+            }
+            _ => false,
+        };
         require(
-            plan.version == 1
-                && plan.operation == "trusted-system-podman-create-only"
+            supported
                 && plan.owner_uid == uid
                 && plan.instance == instance
                 && identifier(instance)
@@ -244,18 +253,24 @@ impl Sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use palladium_firewall::rules::Mode;
     use serde_json::json;
-    #[test]
-    fn exact_single_boot_launch_approval() {
+
+    fn launch_approval() -> serde_json::Value {
         let digest = vec![42u8; 32];
-        let value = json!({
+        json!({
            "version":1,"operation":"trusted-system-podman-create-only","owner_uid":1141,
            "instance":"owner","deployment":"reservation-proof","generation":1,
            "boot_id":"previous","issued_uptime":100,"expires_uptime":220,
            "launcher":{"unit":"pd137api1111111111111111.service","invocation":"a".repeat(32),
                        "parent_pid":56,"listener_pidfd":3,"group_fd":4,"socket_fd":5,"config_fd":6},
            "approval_sha256":digest,"inventory_sha256":digest,"managed_sha256":digest
-        });
+        })
+    }
+
+    #[test]
+    fn exact_single_boot_launch_approval() {
+        let value = launch_approval();
         let parse = |s: &str| Plan::parse(s.as_bytes(), 1141, "owner");
         let text = value.to_string();
         let plan = parse(&text).unwrap();
@@ -290,5 +305,39 @@ mod tests {
         let mut extra = value;
         extra["body"] = json!({});
         assert!(parse(&extra.to_string()).is_err());
+    }
+
+    #[test]
+    fn guard_rule_requires_the_versioned_operation_and_object() {
+        let parse =
+            |value: &serde_json::Value| Plan::parse(value.to_string().as_bytes(), 1141, "owner");
+        let rule = json!({"mode":"block"});
+        let mut approval = launch_approval();
+        assert!(parse(&approval).unwrap().guard_rule.is_none());
+        for value in [rule.clone(), serde_json::Value::Null] {
+            approval["guard_rule"] = value;
+            assert!(parse(&approval).is_err());
+        }
+
+        approval["guard_rule"] = rule.clone();
+        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        assert!(parse(&approval).is_err());
+        approval["version"] = json!(2);
+        assert_eq!(
+            parse(&approval).unwrap().guard_rule,
+            Some(Rule {
+                mode: Mode::Block,
+                sites: Vec::new()
+            })
+        );
+        for value in [json!(null), json!(["block", []]), json!({"mode":"other"})] {
+            approval["guard_rule"] = value;
+            assert!(parse(&approval).is_err());
+        }
+        approval.as_object_mut().unwrap().remove("guard_rule");
+        assert!(parse(&approval).is_err());
+        approval["operation"] = json!("trusted-system-podman-create-only");
+        approval["guard_rule"] = rule;
+        assert!(parse(&approval).is_err());
     }
 }
