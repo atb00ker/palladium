@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import Button from "@web/components/Button/Button";
+import { ImageRuleEditor } from "@web/components/Firewall/ImageRuleEditor";
 import { MODES } from "@web/components/Firewall/RuleEditor";
 import type { FirewallMode } from "@web/state/FirewallProvider";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -22,7 +23,12 @@ type ImageRule = {
 };
 
 export type Inventory =
-  | { kind: "available"; containers: ContainerRow[]; image_rules?: ImageRule[] }
+  | {
+      kind: "available";
+      containers: ContainerRow[];
+      image_rules?: ImageRule[];
+      can_edit_image_rules?: boolean;
+    }
   | { kind: "permission" }
   | { kind: "unavailable" };
 
@@ -161,6 +167,7 @@ export function observeContainerInventory(
 
 export function ContainerPanel() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
+  const [editing, setEditing] = useState<{ repository: string | null } | null>(null);
   const reading = useSyncExternalStore(subscribeReading, getReading);
   const observer = useRef<ReturnType<typeof observeContainerInventory> | null>(null);
   useEffect(() => {
@@ -169,11 +176,21 @@ export function ContainerPanel() {
     return active.stop;
   }, []);
   return (
-    <ContainerInventory
-      inventory={inventory}
-      reading={reading}
-      onRetry={() => observer.current?.retry()}
-    />
+    <>
+      <ContainerInventory
+        inventory={inventory}
+        reading={reading}
+        onRetry={() => observer.current?.retry()}
+        onEditImage={(repository) => setEditing({ repository })}
+      />
+      {editing && (
+        <ImageRuleEditor
+          repository={editing.repository}
+          onClose={() => setEditing(null)}
+          onUpdate={() => observer.current?.retry()}
+        />
+      )}
+    </>
   );
 }
 
@@ -181,10 +198,12 @@ export function ContainerInventory({
   inventory,
   reading = false,
   onRetry,
+  onEditImage,
 }: {
   inventory: Inventory | null;
   reading?: boolean;
   onRetry: () => void;
+  onEditImage?: (repository: string | null) => void;
 }) {
   const unavailableNote = reading
     ? "Checking container inventory…"
@@ -202,23 +221,8 @@ export function ContainerInventory({
 
   return (
     <section aria-label="Container Inventory" className="flex flex-col gap-3">
-      {inventory?.kind === "available" && Boolean(inventory.image_rules?.length) && (
-        <ul className="row-list" aria-label="Image Repository Rules">
-          {inventory.image_rules?.map(({ repository, saved_mode, pending }) => (
-            <li
-              className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-3 py-2"
-              key={repository}
-            >
-              <div className="min-w-0 [overflow-wrap:anywhere]">
-                <p className="font-medium">{repository}</p>
-                <p className="hint">
-                  {saved_mode ? `Saved · ${MODES[saved_mode]}` : "No Saved Rule"}
-                </p>
-              </div>
-              <p className="hint">{pending && "Pending · "}Enforcement Unavailable</p>
-            </li>
-          ))}
-        </ul>
+      {inventory?.kind === "available" && (
+        <ImageRules inventory={inventory} onEditImage={onEditImage} />
       )}
       {note && (
         <p className="hint" role="status">
@@ -242,6 +246,55 @@ export function ContainerInventory({
         <ContainerList rows={inventory.containers} />
       )}
     </section>
+  );
+}
+
+function ImageRules({
+  inventory,
+  onEditImage,
+}: {
+  inventory: Extract<Inventory, { kind: "available" }>;
+  onEditImage?: (repository: string | null) => void;
+}) {
+  return (
+    <>
+      {inventory.can_edit_image_rules && onEditImage && (
+        <div className="flex">
+          <Button variant="white" onClick={() => onEditImage(null)}>
+            Add Image Rule
+          </Button>
+        </div>
+      )}
+      {Boolean(inventory.image_rules?.length) && (
+        <ul className="row-list" aria-label="Image Repository Rules">
+          {inventory.image_rules?.map(({ repository, saved_mode, pending }) => (
+            <li
+              className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 px-3 py-2"
+              key={repository}
+            >
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <p className="font-medium">{repository}</p>
+                <p className="hint">
+                  {saved_mode ? `Saved · ${MODES[saved_mode]}` : "No Saved Rule"}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="hint">{pending && "Pending · "}Enforcement Unavailable</p>
+                {inventory.can_edit_image_rules && onEditImage && saved_mode && !pending && (
+                  <Button
+                    variant="white"
+                    aria-label={`Edit rule for ${repository}`}
+                    onClick={() => onEditImage(repository)}
+                  >
+                    Edit Rule
+                  </Button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 }
 
@@ -294,7 +347,7 @@ function ContainerList({ rows }: { rows: ContainerRow[] }) {
               </div>
               <p className="hint">
                 {coverageLabel(row.coverage)} · {reasons[row.reason]}
-                {row.saved_mode && ` · Saved: ${MODES[row.saved_mode]}`}
+                {row.saved_mode && ` · Legacy Rule: ${MODES[row.saved_mode]}`}
               </p>
             </li>
           ))}
