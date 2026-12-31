@@ -269,7 +269,11 @@ impl Guard {
         if mode == Egress::Sole && pins.verified_id(&group.file, &self.policy)? != program {
             return Err(Error::Mismatch);
         }
-        group.init(&self.binding, inode)?;
+        let current_child = group.init(&self.binding, inode)?;
+        if mode == Egress::Sole {
+            // Recheck effective egress on the reopened child after verifying the parent.
+            kernel::verify_effective(&current_child, program, mode)?;
+        }
         Ok(program)
     }
 
