@@ -78,10 +78,23 @@ pub struct Guard {
     redundant: bool,
 }
 
+/// An opaque ID for comparing single-program guard observations on this boot.
+/// It carries no launch authority or proof of continuous attachment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProgramIdentity(u64);
+
 /// Hold this across a single trusted launch. The pin and attachment survive drop.
 #[must_use]
 pub struct Admission {
     _group: Group,
+    program: Option<ProgramIdentity>,
+}
+
+impl Admission {
+    /// Return the sampled identity of a single-program guard, if present.
+    pub fn program_identity(&self) -> Option<ProgramIdentity> {
+        self.program
+    }
 }
 
 impl Guard {
@@ -173,17 +186,20 @@ impl Guard {
         group.require_empty()
     }
 
-    fn verified(&self) -> Result<(Group, Pins), Error> {
+    fn verified(&self) -> Result<(Group, Pins, Option<ProgramIdentity>), Error> {
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
         group::private_directory(&pins.directory)?;
-        if self.redundant {
+        let program = if self.redundant {
             Redundant::new(&pins).verify(&group, &self.policy)?;
+            None
         } else {
-            pins.verify(&group.file, &self.policy)?;
-        }
+            Some(ProgramIdentity(
+                pins.verified_id(&group.file, &self.policy)?,
+            ))
+        };
         group.recheck()?;
-        Ok((group, pins))
+        Ok((group, pins, program))
     }
 
     /// Check the live guard while the workload may be running.
@@ -202,11 +218,11 @@ impl Guard {
 
     /// Snapshot of the direct rootful Podman guard and the effective egress
     /// program on its fixed init cgroup. The caller verifies the live init.
-    pub fn verify_podman_init(&self, inode: u64) -> Result<u64, Error> {
+    pub fn verify_podman_init(&self, inode: u64) -> Result<ProgramIdentity, Error> {
         if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Podman) {
             return Err(Error::InvalidIdentity);
         }
-        self.init_egress(inode, Egress::Sole)
+        self.init_egress(inode, Egress::Sole).map(ProgramIdentity)
     }
 
     /// Require the direct guard on the exact delegated Docker scope.
@@ -247,9 +263,12 @@ impl Guard {
 
     /// Verify the same guarded parent just before a start or explicit restart.
     pub fn admit(&self) -> Result<Admission, Error> {
-        let (group, _) = self.verified()?;
+        let (group, _, program) = self.verified()?;
         group.require_empty()?;
-        Ok(Admission { _group: group })
+        Ok(Admission {
+            _group: group,
+            program,
+        })
     }
 
     /// The supervisor must first inhibit starts and drain all workload sockets.
@@ -260,7 +279,7 @@ impl Guard {
             group::private_directory(&pins.directory)?;
             return Redundant::new(&pins).retire(&group, &self.policy);
         }
-        let (group, pins) = self.verified()?;
+        let (group, pins, _) = self.verified()?;
         group.require_empty()?;
         pins.detach(&group.file)?;
         fs::remove_file(pins.program)?;
