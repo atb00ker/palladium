@@ -208,3 +208,28 @@ policy must block both the
 published SYN-ACK and the edge's new outgoing connection to that client.
 The fixture uses the existing address guard and passive observation links. The
 launch interlock continues to refuse publication.
+
+## Match two accepted children to their kernel request cookies
+
+Build an additional IPv4 provenance pair for the same disposable no-NIC edge
+and app trial. Keep the existing observer artifacts under their original names.
+
+```sh
+clang-19 -O2 -g -Wall -Werror -DPD138_TCP -DPD138_PROVENANCE -DPD138_REQUEST_COOKIE \
+  -target bpf -mcpu=v3 -I/usr/include/x86_64-linux-gnu \
+  -c observe.bpf.c -o pd138-observe-request-cookie.bpf.o
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DPD138_TCP -DPD138_PROVENANCE -DPD138_REQUEST_COOKIE \
+  observe.c -lbpf -o pd138-observe-request-cookie
+sudo install -o root -g root -m755 pd138-observe-request-cookie /usr/lib/palladium/pd138-observe-request-cookie
+sudo install -o root -g root -m644 pd138-observe-request-cookie.bpf.o /usr/lib/palladium/pd138-observe-request-cookie.bpf.o
+```
+
+From the copied repository root, add `--kernel-request-cookie` to the
+`edge_app.py` invocation above. The opt-in observer uses the kernel's socket
+cookie helper on the matched request during normal SYN-ACK construction. It
+reads the request and inherited child cookies at the owned handoff. Linux
+copies the request cookie to the child during the passive clone. The check
+requires equality through accept and the actual echo, with separate client
+ports and request cookies on the original listener. Each exchange uses fresh
+observer links and validates the same DNAT and guard evidence. The active
+receiver checks and excluded publication trial still run. [Linux v6.12 passive clone](https://github.com/torvalds/linux/blob/v6.12/net/ipv4/inet_connection_sock.c#L1268)

@@ -64,11 +64,25 @@ static __always_inline int trace_request(const struct sock *listener,
     if (BPF_CORE_READ_INTO(&sample.client_isn, tcp, rcv_isn) ||
         BPF_CORE_READ_INTO(&sample.server_isn, tcp, snt_isn) || sample.client_isn != syn->sequence)
         return 0;
+#ifdef PD138_REQUEST_COOKIE
+    if (!child && kind == 0) {
+        /* request_sock starts with sock_common. Generate its cookie before clone. */
+        sample.request_cookie = bpf_get_socket_cookie((void *)request);
+    } else if (BPF_CORE_READ_INTO(&sample.request_cookie, request, __req_common.skc_cookie.counter)) {
+        return 0;
+    }
+#endif
     if (child) {
         if (!matches_peer(&child->__sk_common, syn) || BPF_CORE_READ(child, sk_protocol) != IPPROTO_TCP)
             return 0;
         sample.handoff = 1;
+#ifdef PD138_REQUEST_COOKIE
+        /* Read the inherited cookie without initializing it on the child. */
+        if (BPF_CORE_READ_INTO(&sample.child, child, __sk_common.skc_cookie.counter))
+            return 0;
+#else
         sample.child = bpf_get_socket_cookie(child);
+#endif
     }
     sample.time_ns = bpf_ktime_get_ns();
     __u32 slot = 0;

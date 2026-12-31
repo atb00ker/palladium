@@ -3,6 +3,10 @@
 
 #include <linux/types.h>
 
+#if defined(PD138_REQUEST_COOKIE) && (!defined(PD138_TCP) || !defined(PD138_PROVENANCE))
+#error "Request cookies require IPv4 TCP provenance"
+#endif
+
 #ifdef PD138_IPV6
 #include <linux/in6.h>
 typedef struct in6_addr packet_address;
@@ -26,6 +30,9 @@ struct request_sample {
     __u32 server_isn;
     __u32 handoff;
     __u32 kind;
+#ifdef PD138_REQUEST_COOKIE
+    __u64 request_cookie;
+#endif
 };
 
 struct request_log {

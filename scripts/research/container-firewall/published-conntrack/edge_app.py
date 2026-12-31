@@ -158,16 +158,26 @@ def active(fixture, fields, receiver, allowed):
     return cookies
 
 
-def published_exchange(fixture, edge, app, app_pid, cookies, permit):
+def exchange_logs(fields, earlier, *, keep_listener=False):
+    current = logs(fields)
+    require(current[:len(earlier)] == earlier, "Workload logs changed during the exchange")
+    listener = [line for line in earlier if keep_listener and line.startswith("listener ")]
+    return listener + current[len(earlier):]
+
+
+def published_exchange(fixture, edge, app, app_pid, cookies, permit, *, request_cookie=False):
+    earlier_edge = logs(edge) if request_cookie else []
+    earlier_app = logs(app) if request_cookie else []
     with receiver_counts(("nsenter", "-t", str(app_pid), "-n"), fixture["measure"],
                          [published.APP], published.APP_PORT, published.EDGE) as app_counts:
         def finish(output, service, counts):
-            edge_logs = logs(edge)
-            verify_handshake(output, service, counts, edge_logs, permit, provenance=True)
+            edge_logs = exchange_logs(edge, earlier_edge, keep_listener=True)
+            lineage = verify_handshake(output, service, counts, edge_logs, permit, provenance=True,
+                                       request_cookie=request_cookie)
             listener, = [int(line.split()[1]) for line in edge_logs if line.startswith("listener ")]
             accepted = [int(line.split()[3]) for line in edge_logs if line.startswith("accept ")]
             backend = [line.split()[1:] for line in edge_logs if line.startswith("backend ")]
-            app_accepts = [line.split() for line in logs(app) if line.startswith("accept ")]
+            app_accepts = [line.split() for line in exchange_logs(app, earlier_app) if line.startswith("accept ")]
             require(not (cookies & {listener, *accepted}), "An active socket was used as the published reply")
             if permit:
                 [upstream] = backend
@@ -179,24 +189,39 @@ def published_exchange(fixture, edge, app, app_pid, cookies, permit):
             else:
                 require(not backend and not app_accepts and app_counts() == [0],
                         "A denied published request reached the backend")
+            return lineage
 
-        with fixture["observe"]() as snapshot, observe(edge, check=finish, tcp=True, provenance=True) as read:
+        with fixture["observe"]() as snapshot, observe(edge, check=finish, tcp=True, provenance=True,
+                                                       request_cookie=request_cookie) as read:
             before = fixture["hook_stats"](edge["NONCE"])
             reply, client_cookie = json.loads(host(*NETNS, "python3", "-c", SERVICE, "edge-client"))
             require(client_cookie > 0 and reply == ("reply" if permit else "connect timeout"),
                     "Unexpected independent published client result")
-            read(snapshot())
+            lineage = read(snapshot())
             dropped, passed = fixture["measure"].delta(fixture["hook_stats"](edge["NONCE"]), before)[:2]
             # The permitted exchange also sends to the app through the edge guard.
             verdict = (dropped == 0 and passed > 0) if permit else (dropped > 0 and passed == 0)
             require(verdict, "The edge address guard did not make the expected published decision")
+            return (lineage, client_cookie) if request_cookie and permit else lineage
+
+
+def verify_distinct_lineage(first, second):
+    first, first_client = first
+    second, second_client = second
+    require(first is not None and second is not None, "Missing a verified request lineage")
+    require(first_client != second_client, "The two publications reused the same client socket cookie")
+    require(first.listener == second.listener and first.client_port != second.client_port
+            and first.request != second.request and first.child != second.child,
+            "Expected two distinct requests and accepted children on the original listener")
+    print("PASS distinct kernel request cookies matched both accepted children on one listener", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
-    parser.parse_args()
-    fixture = guest_fixture(tcp=True, provenance=True)
+    parser.add_argument("--kernel-request-cookie", action="store_true")
+    args = parser.parse_args()
+    fixture = guest_fixture(tcp=True, provenance=True, request_cookie=args.kernel_request_cookie)
     require(not host(PODMAN, "ps", "-aq"), "Expected an unused rootful Podman engine")
     with subprocess.Popen(
         ["sudo", "-n", "timeout", "--kill-after=2", "120", *NETNS,
@@ -219,7 +244,13 @@ def main():
                         edge_cookies = active(fixture, edge, counts, (permit, False))
                         app_cookies = active(fixture, app, counts, (False, True))
                         require(edge_cookies.isdisjoint(app_cookies), "The workloads shared an active socket")
-                        published_exchange(fixture, edge, app, app_pid, edge_cookies | app_cookies, permit)
+                        cookies = edge_cookies | app_cookies
+                        first = published_exchange(fixture, edge, app, app_pid, cookies, permit,
+                                                   request_cookie=args.kernel_request_cookie)
+                        if args.kernel_request_cookie and permit:
+                            second = published_exchange(fixture, edge, app, app_pid, cookies, permit,
+                                                        request_cookie=True)
+                            verify_distinct_lineage(first, second)
         finally:
             receiver.terminate()
     print("PASS separate guarded active TCP flows and exact published edge-to-app observations", flush=True)
