@@ -296,20 +296,57 @@ impl Guard {
             return Redundant::new(&pins).retire(&group, &self.policy);
         }
         let (group, pins, _) = self.verified()?;
-        group.require_empty()?;
-        pins.detach(&group.file)?;
-        fs::remove_file(pins.program)?;
-        fs::remove_file(pins.prefixes)?;
-        fs::remove_file(format!("{}/counts", pins.directory))?;
-        fs::remove_dir(pins.directory)?;
-        Ok(())
+        retire_single(
+            || group.require_empty(),
+            || pins.detach(&group.file),
+            || {
+                fs::remove_file(&pins.program)?;
+                fs::remove_file(&pins.prefixes)?;
+                fs::remove_file(format!("{}/counts", pins.directory))?;
+                fs::remove_dir(&pins.directory)?;
+                Ok(())
+            },
+        )
     }
+}
+
+fn retire_single(
+    require_empty: impl Fn() -> Result<(), Error>,
+    detach: impl FnOnce() -> Result<(), Error>,
+    remove_pins: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    require_empty()?;
+    detach()?;
+    require_empty()?;
+    remove_pins()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use palladium_firewall::rules::Mode;
+
+    #[test]
+    fn preserves_single_guard_pins_if_parent_changes_during_retirement() {
+        use std::cell::Cell;
+
+        let detached = Cell::new(false);
+        let result = retire_single(
+            || {
+                if detached.get() {
+                    return Err(Error::Occupied);
+                }
+                Ok(())
+            },
+            || {
+                detached.set(true);
+                Ok(())
+            },
+            || panic!("preserve the guard pins when the parent is no longer empty"),
+        );
+        assert!(matches!(result, Err(Error::Occupied)));
+        assert!(detached.get());
+    }
 
     fn fixture() -> (Binding, Rule) {
         (
