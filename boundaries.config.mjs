@@ -93,9 +93,9 @@ export default {
     {
       name: "firewall-inventory-approved-only",
       severity: "error",
-      comment: "Inventory reports local observations without any launch dependencies",
+      comment: "Inventory reports local observations and shares the pure repository key parser",
       from: "palladium-inventory",
-      only: ["palladium-firewall-inventory", "rustix", "serde", "serde_json", "tokio"],
+      only: ["palladium-firewall", "palladium-firewall-inventory", "rustix", "serde", "serde_json", "tokio"],
     },
     {
       name: "firewall-rootless-approved-only",
