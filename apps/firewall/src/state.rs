@@ -18,6 +18,7 @@ use crate::control::{Changed, Damage, Request, Response, Status};
 use crate::sessions::Principal;
 use palladium_firewall::contract::ActivityChange;
 use palladium_firewall::contract::v2::{self, ErrorCode, Target, WorkloadKind};
+use palladium_firewall::image_policy::ImagePolicyDocument;
 use palladium_firewall::policy::PolicyVersion;
 use palladium_firewall::rules::{
     AppRule, Network, Policy, Reason, Rules, SiteError, app_key, parse_sites, same_app,
@@ -100,6 +101,7 @@ pub struct State<E> {
     options: Options,
     rules: Rules,
     containers: BTreeMap<String, v2::Rule>,
+    image_policy: ImagePolicyDocument,
     /// Off keeps the rules but enforces none.
     on: bool,
     pub policy: Policy,
@@ -142,6 +144,8 @@ pub(crate) struct SavedPolicy {
     on: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     containers: BTreeMap<String, v2::Rule>,
+    #[serde(default, skip_serializing_if = "ImagePolicyDocument::is_empty")]
+    image_policy: ImagePolicyDocument,
 }
 
 fn legacy_policy(version: &PolicyVersion) -> bool {
@@ -254,6 +258,7 @@ impl<E: Enforcer> State<E> {
                 rules,
                 on,
                 containers,
+                image_policy,
                 version,
             },
             damaged,
@@ -274,6 +279,7 @@ impl<E: Enforcer> State<E> {
             options,
             rules,
             containers,
+            image_policy,
             on,
             policy,
             version,
@@ -317,6 +323,7 @@ impl<E: Enforcer> State<E> {
             rules: self.rules.clone(),
             version: self.version,
             containers: self.containers.clone(),
+            image_policy: self.image_policy.clone(),
             on: self.on,
         }
     }
@@ -372,6 +379,7 @@ impl<E: Enforcer> State<E> {
         self.rules = candidate.rules;
         self.version = candidate.version;
         self.containers = candidate.containers;
+        self.image_policy = candidate.image_policy;
         self.on = candidate.on;
         self.status_generation += 1;
         Ok(())
@@ -469,6 +477,7 @@ impl<E: Enforcer> State<E> {
     fn record_change(&self, previous: &SavedPolicy) {
         if previous.rules != self.rules
             || previous.containers != self.containers
+            || previous.image_policy != self.image_policy
             || previous.version != self.version
         {
             self.activity.change(ActivityChange::Rules);
@@ -594,6 +603,12 @@ impl<E: Enforcer> State<E> {
             .map_or(&self.rules, |pending| &pending.previous.rules)
     }
 
+    fn saved_image_policy(&self) -> &ImagePolicyDocument {
+        self.pending
+            .as_ref()
+            .map_or(&self.image_policy, |pending| &pending.previous.image_policy)
+    }
+
     pub fn api_status(&self) -> Value {
         let enforcing = self.enforcer.enforcing(&self.policy);
         let mut status = json!({
@@ -699,14 +714,45 @@ impl<E: Enforcer> State<E> {
                 "pending": saved != staged,
             }));
         }
-        json!({
+        let mut response = json!({
             "rules": rules,
             "policy_version": self.version,
             "saved_policy_version": self.saved_version(),
             "inventory_revision": inventory.as_ref().map(|view| view.revision()),
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
-        })
+        });
+        let image_rules = self.api_image_rules(destinations);
+        if !image_rules.is_empty() {
+            response["image_rules"] = json!(image_rules);
+        }
+        response
+    }
+
+    fn api_image_rules(&self, destinations: bool) -> Vec<Value> {
+        let saved = self.saved_image_policy().rules();
+        let staged = self.image_policy.rules();
+        saved
+            .keys()
+            .chain(staged.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|repository| {
+                let current = saved.get(repository);
+                let next = staged.get(repository);
+                let mut row = json!({
+                    "repository": repository,
+                    "saved_mode": current.map(|rule| rule.mode),
+                    "effective_mode": null,
+                    "coverage": "unsupported",
+                    "pending": current != next,
+                });
+                if destinations && let Some(rule) = current {
+                    row["sites"] = json!(rule.sites);
+                }
+                row
+            })
+            .collect()
     }
 
     pub fn api_workloads(&self) -> Value {
@@ -731,6 +777,7 @@ impl<E: Enforcer> State<E> {
         let saved = self.confirmed();
         let mut backup: v2::Backup = saved.rules.into();
         backup.policy.version = saved.version;
+        backup.image_policy = (!saved.image_policy.is_empty()).then_some(saved.image_policy);
         backup.containers = saved
             .containers
             .into_iter()
@@ -746,6 +793,17 @@ impl<E: Enforcer> State<E> {
     ) -> Result<(SavedPolicy, Vec<Binding>), v2::Error> {
         let saved = self.confirmed();
         let mut containers = BTreeMap::new();
+        let image_policy = match &backup {
+            v2::Import::Versioned(backup) => backup.image_policy.as_ref(),
+            v2::Import::Legacy(_) => None,
+        };
+        if image_policy.is_none() && !saved.image_policy.is_empty() {
+            return Err(api_error(
+                ErrorCode::InvalidRequest,
+                "Include the saved image policy explicitly when replacing the backup.",
+            ));
+        }
+        let image_policy = image_policy.cloned().unwrap_or_default();
         let (version, rules) = match backup {
             v2::Import::Legacy(backup) => {
                 if saved.version != PolicyVersion::V1 {
@@ -826,6 +884,7 @@ impl<E: Enforcer> State<E> {
                 rules,
                 on: saved.on,
                 containers,
+                image_policy,
                 version,
             },
             bindings,
@@ -854,6 +913,9 @@ impl<E: Enforcer> State<E> {
                 "legacy_public_only"
             },
         });
+        if &candidate.image_policy != self.saved_image_policy() {
+            preview["image_policy_effective"] = json!(false);
+        }
         if version != candidate.version {
             let validate = |rules: &Rules| {
                 enforced(rules, true).map_err(|error| api_error(ErrorCode::InvalidRequest, error))
@@ -1004,6 +1066,7 @@ impl<E: Enforcer> State<E> {
         let application_change = candidate.on != self.on
             || candidate.rules != self.rules
             || candidate.version != self.version;
+        let local = local && candidate.image_policy == self.image_policy;
         let mut result = self.api_change(Some(candidate), None, token, owner, local, || {
             permitted() && Binding::current(&bindings, &inventory)
         })?;
@@ -1181,7 +1244,10 @@ impl<E: Enforcer> State<E> {
                 })
             }
             Request::Replace { rules } => {
-                if candidate.version != PolicyVersion::V1 || !candidate.containers.is_empty() {
+                if candidate.version != PolicyVersion::V1
+                    || !candidate.containers.is_empty()
+                    || !candidate.image_policy.is_empty()
+                {
                     return Response::failure(
                         "Use the versioned API to review saved network semantics and container rules before replacement.",
                     );
@@ -1960,6 +2026,66 @@ pub(crate) mod tests {
         assert_eq!(state.api_export().containers.len(), 1);
         assert_eq!(state.containers.len(), 1);
         remove_directory(state, directory);
+    }
+
+    #[test]
+    fn image_rules_require_confirmation_and_survive_restart_as_saved_only() {
+        let directory = directory("stored-image-policy");
+        let mut state = open(&directory);
+        let owner = Principal {
+            uid: 0,
+            grant_generation: Some(1),
+        };
+        let document: ImagePolicyDocument = serde_json::from_value(json!({
+            "version": 1,
+            "image_rules": {
+                "docker.io/atb00ker/palladium": {"mode":"limit","sites":["192.0.2.10"]}
+            }
+        }))
+        .unwrap();
+        let mut backup = state.api_export();
+        backup.image_policy = Some(document.clone());
+        for confirm in [false, true] {
+            let (candidate, bindings) = state
+                .api_import(v2::Import::Versioned(backup.clone()), &BTreeMap::new())
+                .unwrap();
+            assert_eq!(
+                state.replacement_preview(&candidate, &[]).unwrap()["image_policy_effective"],
+                false
+            );
+            let result = state
+                .api_container_change(candidate, bindings, "session", owner, true, || true)
+                .unwrap();
+            assert_eq!(result["pending"]["effective"], false);
+            assert!(state.api_export().image_policy.is_none());
+            let revision = result["pending"]["revision"].as_str().unwrap();
+            state
+                .api_finish(revision, "session", owner, confirm, false, || true)
+                .unwrap();
+            assert_eq!(state.api_export().image_policy.is_some(), confirm);
+        }
+        flush_test_activity(&state);
+        drop(state);
+        let reopened = open(&directory);
+        assert_eq!(reopened.api_export().image_policy, Some(document));
+        let rules = reopened.api_rules(false);
+        let image = &rules["image_rules"][0];
+        assert_eq!(image["saved_mode"], "limit");
+        assert_eq!(image["effective_mode"], Value::Null);
+        assert_eq!(image["coverage"], "unsupported");
+        assert!(image.get("sites").is_none());
+        assert_eq!(
+            reopened.api_rules(true)["image_rules"][0]["sites"],
+            json!(["192.0.2.10"])
+        );
+        let mut omission = reopened.api_export();
+        omission.image_policy = None;
+        assert!(
+            reopened
+                .api_import(v2::Import::Versioned(omission), &BTreeMap::new())
+                .is_err()
+        );
+        remove_directory(reopened, directory);
     }
 
     #[test]

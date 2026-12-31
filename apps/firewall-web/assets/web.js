@@ -538,7 +538,7 @@ function savedApplicationTargets(snapshot, status) {
   const version = savedPolicyVersion(snapshot);
   if (!version || savedPolicyVersion(status) !== version) return null;
   const apps = new Map();
-  let hasContainers = false;
+  let hasContainers = Boolean(snapshot.image_rules?.length);
   for (const entry of snapshot.rules) {
     const target = entry?.target;
     if (target?.kind === "container") {
@@ -759,6 +759,24 @@ function backupContainer(entry) {
   return { id: entry.id, rule };
 }
 
+function backupImagePolicy(policy) {
+  if (
+    policy?.version !== 1 ||
+    !policy.image_rules ||
+    typeof policy.image_rules !== "object" ||
+    Array.isArray(policy.image_rules)
+  )
+    return null;
+  const entries = [];
+  for (const [repository, value] of Object.entries(policy.image_rules)) {
+    const rule = backupRule(value);
+    if (!rule || repository.length > 512 || !repository.includes("/") || /\p{Cc}/u.test(repository))
+      return null;
+    entries.push([repository, rule]);
+  }
+  return { version: 1, image_rules: Object.fromEntries(entries) };
+}
+
 function rulesOnlyBackup(payload) {
   if (
     payload?.version !== 2 ||
@@ -777,7 +795,17 @@ function rulesOnlyBackup(payload) {
     new Set(containers.map((entry) => entry.id)).size !== containers.length
   )
     return null;
-  return { version: 2, policy: version === undefined ? { apps } : { version, apps }, containers };
+  const backup = {
+    version: 2,
+    policy: version === undefined ? { apps } : { version, apps },
+    containers,
+  };
+  if (payload.image_policy !== undefined) {
+    const imagePolicy = backupImagePolicy(payload.image_policy);
+    if (!imagePolicy) return null;
+    backup.image_policy = imagePolicy;
+  }
+  return backup;
 }
 
 function revokeRulesDownload() {
@@ -973,7 +1001,12 @@ async function selectedRuleBackup(file) {
     const parsed = JSON.parse(text);
     if (hasDuplicateJsonKeys(text)) return null;
     const backup = rulesOnlyBackup(parsed);
-    return backup && !backup.containers.length && sameBackupValues(parsed, backup) ? backup : null;
+    return backup &&
+      !backup.containers.length &&
+      !backup.image_policy &&
+      sameBackupValues(parsed, backup)
+      ? backup
+      : null;
   } catch {
     return null;
   }
