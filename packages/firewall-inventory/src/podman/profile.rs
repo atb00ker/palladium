@@ -220,7 +220,7 @@ impl Setup {
             Check::Stopped(subject) => {
                 let defaults = session.info(1).await?;
                 session
-                    .stopped(subject, &defaults, BASELINE_COMMAND)
+                    .stopped(subject, &defaults, BASELINE_COMMAND, "pasta")
                     .await?;
             }
             Check::Empty(approval) => {
@@ -306,11 +306,12 @@ impl<'a> Session<'a> {
         subject: &Subject,
         defaults: &[String],
         command: &[&str],
+        network_mode: &str,
     ) -> io::Result<hyper::body::Bytes> {
         fields::list(subject, &self.get(NATIVE_LIST).await?)?;
         let path = format!("/v5.4.2/libpod/containers/{}/json", subject.container);
         let bytes = self.get(&path).await?;
-        fields::inspect(subject, defaults, command, &bytes)?;
+        fields::inspect(subject, defaults, command, network_mode, &bytes)?;
         Ok(bytes)
     }
 

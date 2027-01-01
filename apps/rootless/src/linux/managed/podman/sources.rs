@@ -9,9 +9,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::linux::managed::barrier::Barrier;
-use crate::linux::managed::podman::GUARDED_CREATE_OPERATION;
 use crate::linux::managed::podman::acquisition::Acquisition;
-use crate::linux::managed::podman::launcher::{self, Launcher};
+use crate::linux::managed::podman::launcher::{self, Launcher, Reservation, RetainedNamespace};
+use crate::linux::managed::podman::{GUARDED_CREATE_OPERATION, RETAINED_CREATE_OPERATION};
 use crate::linux::managed::{
     INVENTORY, MANAGED, PLANS, account, executable, require, require_manual_wrapper, roots,
 };
@@ -32,6 +32,7 @@ pub(super) struct Plan {
     issued_uptime: u64,
     expires_uptime: u64,
     pub(super) launcher: Launcher,
+    reservation: Option<Reservation>,
     pub(super) guard_rule: Option<Rule>,
     pub(super) prior_intent_sha256: Option<[u8; 32]>,
     approval_sha256: [u8; 32],
@@ -42,7 +43,11 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn is_guarded_create(&self) -> bool {
-        self.version == 2 && self.operation == GUARDED_CREATE_OPERATION
+        self.version == 2
+            && matches!(
+                self.operation.as_str(),
+                GUARDED_CREATE_OPERATION | RETAINED_CREATE_OPERATION
+            )
     }
 
     pub(super) fn permits_acquisition(&self) -> bool {
@@ -75,8 +80,17 @@ impl Plan {
             }
             _ => false,
         };
+        let retained = cfg!(feature = "research-podman-egress")
+            && plan.operation == RETAINED_CREATE_OPERATION
+            && plan.version == 2
+            && has_guard_rule
+            && !has_prior_intent
+            && shape
+                .get("reservation")
+                .is_some_and(serde_json::Value::is_object)
+            && plan.reservation.is_some();
         require(
-            supported
+            (retained || supported && shape.get("reservation").is_none())
                 && (!has_acquisition
                     || (plan.version == 2
                         && plan.acquisition_sha256.is_some_and(|hash| hash != [0; 32])))
@@ -196,6 +210,7 @@ pub(super) struct Sources {
     wrappers: [Wrapper; 2],
     pub(super) config: File,
     config_time: (i64, i64),
+    pub(super) network: Option<RetainedNamespace>,
     pub(super) plan: Plan,
     pub(super) profile: PodmanApproval,
     deadline: Instant,
@@ -248,6 +263,11 @@ impl Sources {
             .acquisition_sha256
             .map(|hash| Acquisition::pin(uid, &plan.instance, hash, &profile))
             .transpose()?;
+        let network = plan
+            .reservation
+            .as_ref()
+            .map(|approved| plan.launcher.retain_network(setup, &config, approved))
+            .transpose()?;
         let sources = Self {
             owner,
             plan_file,
@@ -258,6 +278,7 @@ impl Sources {
                 Wrapper::pin(WRAPPER, plan.managed_sha256)?,
             ],
             config,
+            network,
             plan,
             profile,
             deadline,
@@ -328,6 +349,10 @@ impl Sources {
                 && self.config_time == (visible.ctime(), visible.ctime_nsec()),
         )?;
         self.plan.launcher.custody(setup, &self.config)?;
+        if let Some((approved, network)) = self.plan.reservation.as_ref().zip(self.network.as_ref())
+        {
+            self.plan.launcher.check_network(approved, network)?;
+        }
         launcher::verify(setup)?;
         self.current()
     }
@@ -449,6 +474,34 @@ mod tests {
         approval["operation"] = json!("trusted-system-podman-create-only");
         approval["guard_rule"] = rule;
         assert!(parse(&approval).is_err());
+    }
+
+    #[test]
+    fn retained_create_requires_its_own_operation_and_typed_descriptor() {
+        let parse =
+            |value: &serde_json::Value| Plan::parse(value.to_string().as_bytes(), 1141, "owner");
+        let reservation = json!({"fd":7,"identity":[4,93],"placeholder":[19,410]});
+        let mut value = launch_approval();
+        value["reservation"] = reservation.clone();
+        assert!(parse(&value).is_err());
+        value["version"] = json!(2);
+        value["operation"] = json!(GUARDED_CREATE_OPERATION);
+        value["guard_rule"] = json!({"mode":"limit","sites":["10.211.0.2","fdab::2"]});
+        assert!(parse(&value).is_err());
+        value["operation"] = json!(RETAINED_CREATE_OPERATION);
+        assert_eq!(
+            parse(&value).is_ok(),
+            cfg!(feature = "research-podman-egress")
+        );
+        for invalid in [
+            json!(null),
+            json!({"fd":7}),
+            json!([7, [4, 93], [19, 410]]),
+            json!({"fd":7,"identity":[4,93],"placeholder":[19,410],"path":"/tmp/net"}),
+        ] {
+            value["reservation"] = invalid;
+            assert!(parse(&value).is_err());
+        }
     }
 
     #[test]

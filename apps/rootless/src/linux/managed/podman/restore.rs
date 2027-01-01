@@ -93,7 +93,7 @@ pub(super) async fn run(
         plan,
         &original,
         original_file.digest(),
-        &Payload::new(setup, label)?,
+        &Payload::new(setup, label, None)?,
         setup.uid,
         &setup.instance,
     )?;
@@ -201,7 +201,7 @@ pub(super) async fn run(
     };
     if observed_restore.is_some() {
         let admission = guard.admit_pinned(observed.parent())?;
-        stopped.verify_stopped(&observed, label).await?;
+        stopped.verify_stopped(&observed, label, None).await?;
         check()?;
         guard.recheck_pinned_admission(&admission, observed.parent())?;
         observed.check()?;
@@ -211,7 +211,7 @@ pub(super) async fn run(
         return sources.current();
     }
 
-    stopped.verify_stopped(&observed, label).await?;
+    stopped.verify_stopped(&observed, label, None).await?;
     let claimed = attempt.persist_checked(bytes.as_bytes(), || {
         result.fresh()?;
         check()
@@ -222,7 +222,7 @@ pub(super) async fn run(
     };
     verify()?;
     guard.install_pinned(observed.parent())?;
-    stopped.verify_stopped(&observed, label).await?;
+    stopped.verify_stopped(&observed, label, None).await?;
     let admission = guard.admit_pinned(observed.parent())?;
     let published = result.persist_guarded(
         data.as_bytes(),
@@ -267,7 +267,7 @@ mod tests {
             "slice":"palladium11111111111111111111111111111111.slice"
         }))
         .unwrap();
-        let payload = Payload::new(&setup, &"1".repeat(32)).unwrap();
+        let payload = Payload::new(&setup, &"1".repeat(32), None).unwrap();
         let prior = PriorIntent {
             version: 2,
             kind: "podman-create-intent".into(),
