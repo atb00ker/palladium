@@ -8,6 +8,7 @@ use rustix::fs::OFlags;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::linux::managed::podman::acquisition::Acquisition;
 use crate::linux::managed::podman::launcher::{self, Launcher};
 use crate::linux::managed::{
     INVENTORY, MANAGED, PLANS, account, executable, require, require_manual_wrapper, roots,
@@ -32,6 +33,7 @@ pub(super) struct Plan {
     pub(super) guard_rule: Option<Rule>,
     pub(super) prior_intent_sha256: Option<[u8; 32]>,
     approval_sha256: [u8; 32],
+    acquisition_sha256: Option<[u8; 32]>,
     inventory_sha256: [u8; 32],
     managed_sha256: [u8; 32],
 }
@@ -51,6 +53,7 @@ impl Plan {
         let guard_rule = shape.get("guard_rule");
         let has_guard_rule = guard_rule.is_some_and(serde_json::Value::is_object);
         let has_prior_intent = shape.get("prior_intent_sha256").is_some();
+        let has_acquisition = shape.get("acquisition_sha256").is_some();
         let supported = match (plan.version, plan.operation.as_str()) {
             (1, "trusted-system-podman-create-only") => guard_rule.is_none() && !has_prior_intent,
             (2, "trusted-system-podman-create-and-guard") => has_guard_rule && !has_prior_intent,
@@ -64,6 +67,9 @@ impl Plan {
         };
         require(
             supported
+                && (!has_acquisition
+                    || (plan.version == 2
+                        && plan.acquisition_sha256.is_some_and(|hash| hash != [0; 32])))
                 && plan.owner_uid == uid
                 && plan.instance == instance
                 && identifier(instance)
@@ -176,6 +182,7 @@ pub(super) struct Sources {
     owner: File,
     plan_file: Held,
     inventory: Held,
+    acquisition: Option<Acquisition>,
     wrappers: [Wrapper; 2],
     pub(super) config: File,
     config_time: (i64, i64),
@@ -227,10 +234,15 @@ impl Sources {
                 && profile.fingerprint() == plan.approval_sha256
                 && <[u8; 32]>::from(Sha256::digest(&inventory.bytes)) == plan.inventory_sha256,
         )?;
+        let acquisition = plan
+            .acquisition_sha256
+            .map(|hash| Acquisition::pin(uid, &plan.instance, hash, &profile))
+            .transpose()?;
         let sources = Self {
             owner,
             plan_file,
             inventory,
+            acquisition,
             wrappers: [
                 Wrapper::pin(MANAGED, plan.managed_sha256)?,
                 Wrapper::pin(WRAPPER, plan.managed_sha256)?,
@@ -277,6 +289,9 @@ impl Sources {
         self.plan_file.check()?;
         self.inventory.check()?;
         self.profile.check()?;
+        if let Some(acquisition) = &self.acquisition {
+            acquisition.check()?;
+        }
         for wrapper in &self.wrappers {
             wrapper.check()?;
         }
@@ -397,6 +412,31 @@ mod tests {
         assert!(parse(&approval).is_err());
         approval["operation"] = json!("trusted-system-podman-create-only");
         approval["guard_rule"] = rule;
+        assert!(parse(&approval).is_err());
+    }
+
+    #[test]
+    fn acquisition_digest_requires_an_inhibited_guarded_create() {
+        let parse =
+            |value: &serde_json::Value| Plan::parse(value.to_string().as_bytes(), 1141, "owner");
+        let mut approval = launch_approval();
+        approval["acquisition_sha256"] = json!(vec![42u8; 32]);
+        assert!(parse(&approval).is_err());
+        approval["version"] = json!(2);
+        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        approval["guard_rule"] = json!({"mode":"block"});
+        assert_eq!(
+            parse(&approval).unwrap().acquisition_sha256,
+            Some([42u8; 32])
+        );
+        for digest in [json!(null), json!(vec![0u8; 32]), json!([1])] {
+            let mut invalid = approval.clone();
+            invalid["acquisition_sha256"] = digest;
+            assert!(parse(&invalid).is_err());
+        }
+        approval["version"] = json!(3);
+        approval["operation"] = json!("trusted-system-podman-restore-guard");
+        approval["prior_intent_sha256"] = json!(vec![1u8; 32]);
         assert!(parse(&approval).is_err());
     }
 

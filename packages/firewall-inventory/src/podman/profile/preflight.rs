@@ -142,6 +142,11 @@ impl Approval {
         )
     }
 
+    #[cfg(feature = "research-podman-create")]
+    pub fn image_identity(&self) -> (&str, &str) {
+        (&self.request.setup.0.image_id, &self.request.image_digest)
+    }
+
     pub fn setup(&self) -> &Setup {
         &self.request.setup.0
     }

@@ -102,6 +102,27 @@ fail-closed behavior and TLS decisions still require proof.
 - A rootful Podman pod with a shared network namespace and separate cgroup parents (`--share=net --share-parent=false`) passed both policies on first start. The pod required catatonit for the runtime’s infra process. The default shared parent remains unverified.
 - Admission rejected a missing hook and a different slice's hook before launch. The receiver and guards were recreated manually after reboot. Neither automatic boot protection nor a race-free production launch interlock has been established.
 
+## Podman acquisition evidence
+
+An isolated Podman 5.4.2 trial fetched a synthetic OCI image from a TLS registry
+and checked the manifest, configuration and layers before import. Podman
+preserved the manifest and configuration digests in the rootful and rootless
+test stores. A separate trial used the conventional rootless store and
+verified an empty guard and the exact stopped workload after import.
+
+The debug-only guarded create can pin a version 1 acquisition record from the
+trusted host acquisition process. The root-owned plan names the SHA-256 of that
+record. The record names one canonical repository, engine owner and instance,
+manifest digest, full image ID and the digest of the separate image approval.
+The controller checks both the plan and record before create and during stopped
+readback. This binds the evidence to the existing plan, intent and receipt.
+
+Existing plans may omit the record. Podman repository policy selection and
+startup remain inhibited. The acquisition record does not take the place of a
+confirmed rule, trusted registry acquisition or fresh recovery approval.
+Reboot restore checks guard and image continuity under its existing approval.
+It does not recheck or renew the original acquisition record.
+
 ## Preconditions and recovery
 
 1. Require a trusted host administrator, a trusted runtime and, for delegated rootless placement, a trusted runtime owner. Treat workload code as untrusted. Refuse privileged workloads, mutable placement, transferred sockets and unverified network or process paths until separately contained. The proof covers ordinary TCP and UDP sockets only.

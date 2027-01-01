@@ -1,5 +1,6 @@
 //! Debug-only stopped container creation and optional empty guard attachment.
 //! A published intent is terminal even if no valid receipt ever arrives.
+mod acquisition;
 mod launcher;
 mod request;
 mod restore;
