@@ -198,6 +198,7 @@ struct SourceState {
     last: Option<usize>,
 }
 
+#[derive(Clone)]
 enum SourceOperation {
     Capability(CapabilityChange),
     Path(PathChange),
@@ -366,135 +367,104 @@ impl Shared {
     /// Unchanged spans are compared as bytes, including whitespace, comments and includes.
     pub fn source_changes(&self, draft: &str) -> Result<SourceChanges, Refusal> {
         checked_size(draft.len())?;
-        let mut offset = 0;
+        let invalid = || {
+            Refusal::new(
+                "Edit or remove an existing, editable statement. Keep its operands and other source unchanged.",
+            )
+        };
+        if draft == self.text {
+            return Err(invalid());
+        }
+        let mut limit = 1;
         let mut work = 0;
+        let edits = loop {
+            if let Some(edits) = self.find_source_changes(draft, limit, &mut work)? {
+                break edits;
+            }
+            if limit >= self.slots.len() {
+                return Err(invalid());
+            }
+            limit = (2 * limit).min(self.slots.len());
+        };
+        if self.updated_with_statements(
+            &self.rules,
+            &edits.paths,
+            &edits.capabilities,
+            &edits.statements,
+        )? != draft.as_bytes()
+        {
+            return Err(invalid());
+        }
+        Ok(edits)
+    }
+
+    fn find_source_changes(
+        &self,
+        draft: &str,
+        limit: usize,
+        work: &mut usize,
+    ) -> Result<Option<SourceChanges>, Refusal> {
+        let mut offset = 0;
         let mut states = BTreeMap::from([(0, SourceState::default())]);
         let mut links = Vec::new();
         for slot in &self.slots {
-            if !matches!(
-                slot.item,
-                Item::Capability(_) | Item::Path(_) | Item::Statement(_)
-            ) {
+            let Some(options) = self.source_alternatives(slot) else {
                 continue;
-            }
-            work += states.len();
-            if work > SIZE_LIMIT {
+            };
+            *work += states.len() * (options.len() + 1);
+            if *work > 4 * SIZE_LIMIT {
                 return Err(Refusal::new(
                     "Review these source changes in smaller groups.",
                 ));
             }
             let original = &self.text[slot.statement.clone()];
             let unchanged = &self.text[offset..slot.statement.start];
-            let removed = [
-                &self.text[slot.statement.start..slot.removal.start],
-                &self.text[slot.removal.end..slot.statement.end],
-            ]
-            .concat();
             let mut next = BTreeMap::<usize, SourceState>::new();
             for (position, state) in states {
                 let Some(tail) = draft[position..].strip_prefix(unchanged) else {
                     continue;
                 };
-                let mut candidate = |rest: &str, operation: Option<SourceOperation>| {
-                    let position = draft.len() - rest.len();
-                    let count = state.count + usize::from(operation.is_some());
-                    if next
-                        .get(&position)
-                        .is_some_and(|existing| existing.count <= count)
-                    {
-                        return;
+                if let Some(rest) = tail.strip_prefix(original) {
+                    let key = draft.len() - rest.len();
+                    if next.get(&key).is_none_or(|saved| saved.count > state.count) {
+                        next.insert(key, state);
                     }
-                    let last = operation.map_or(state.last, |operation| {
-                        let index = links.len();
+                }
+                if state.count >= limit {
+                    continue;
+                }
+                let count = state.count + 1;
+                for (text, operation) in &options {
+                    let Some(rest) = tail.strip_prefix(text) else {
+                        continue;
+                    };
+                    let key = draft.len() - rest.len();
+                    if next.get(&key).is_none_or(|saved| saved.count > count) {
+                        let last = Some(links.len());
                         links.push(SourceLink {
                             previous: state.last,
-                            operation,
+                            operation: operation.clone(),
                         });
-                        Some(index)
-                    });
-                    next.insert(position, SourceState { count, last });
-                };
-                if let Some(rest) = tail.strip_prefix(original) {
-                    candidate(rest, None);
-                }
-                match slot.item {
-                    Item::Capability(index) | Item::Statement(index) => {
-                        let (saved, kind): (_, fn(CapabilityChange) -> SourceOperation) =
-                            match slot.item {
-                                Item::Capability(_) => {
-                                    (self.capabilities[index].access, SourceOperation::Capability)
-                                }
-                                _ => (self.statements[index].access, SourceOperation::Statement),
-                            };
-                        let access = match saved {
-                            Access::Allow => Access::Block,
-                            Access::Block => Access::Allow,
-                        };
-                        let replacement =
-                            self.with_statement_code(slot, &self.access_code(slot, access));
-                        if let Some(rest) = tail.strip_prefix(&replacement) {
-                            candidate(
-                                rest,
-                                Some(kind(CapabilityChange {
-                                    index,
-                                    access: Some(access),
-                                })),
-                            );
-                        }
-                        if let Some(rest) = tail.strip_prefix(&removed) {
-                            candidate(
-                                rest,
-                                Some(kind(CapabilityChange {
-                                    index,
-                                    access: None,
-                                })),
-                            );
-                        }
+                        next.insert(key, SourceState { count, last });
                     }
-                    Item::Path(index) => {
-                        if let Some((access, rest)) = self.path_source_edit(slot, index, tail) {
-                            candidate(
-                                rest,
-                                Some(SourceOperation::Path(PathChange {
-                                    index,
-                                    access: Some(access),
-                                })),
-                            );
-                        }
-                        if let Some(rest) = tail.strip_prefix(&removed) {
-                            candidate(
-                                rest,
-                                Some(SourceOperation::Path(PathChange {
-                                    index,
-                                    access: None,
-                                })),
-                            );
-                        }
-                    }
-                    _ => unreachable!("only editable statements were selected"),
                 }
             }
             if next.is_empty() {
-                let line = self.text.as_bytes()[..slot.statement.start]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count()
-                    + 1;
-                return Err(Refusal::new(format!(
-                    "Source edits around line {line} must match an editable statement."
-                )));
+                return Ok(None);
             }
             offset = slot.statement.end;
             states = next;
         }
 
-        // Two edits can render the same text. Prefer the path with fewer edits so
-        // removing a row does not turn into an unintended change to its neighbor.
-        let unchanged = &self.text[offset..];
-        let state = draft
-            .strip_suffix(unchanged)
-            .and_then(|head| states.get(&head.len()));
-        let mut last = state.and_then(|state| state.last);
+        // A complete draft may match multiple paths. The state for its final offset
+        // keeps the fewest changes, so a deletion can preserve its original neighbor.
+        let Some(state) = draft
+            .strip_suffix(&self.text[offset..])
+            .and_then(|head| states.get(&head.len()))
+        else {
+            return Ok(None);
+        };
+        let mut last = state.last;
         let mut edits = SourceChanges::default();
         while let Some(index) = last {
             let link = &links[index];
@@ -508,19 +478,78 @@ impl Shared {
         edits.capabilities.reverse();
         edits.paths.reverse();
         edits.statements.reverse();
-        if state.is_none_or(|state| state.count == 0)
-            || self.updated_with_statements(
-                &self.rules,
-                &edits.paths,
-                &edits.capabilities,
-                &edits.statements,
-            )? != draft.as_bytes()
-        {
-            return Err(Refusal::new(
-                "Edit or remove an existing, editable statement. Keep its operands and other source unchanged.",
-            ));
+        Ok(Some(edits))
+    }
+
+    fn source_alternatives(&self, slot: &Slot) -> Option<Vec<(String, SourceOperation)>> {
+        let removed = || {
+            [
+                &self.text[slot.statement.start..slot.removal.start],
+                &self.text[slot.removal.end..slot.statement.end],
+            ]
+            .concat()
+        };
+        match slot.item {
+            Item::Capability(index) | Item::Statement(index) => {
+                let (saved, kind): (_, fn(CapabilityChange) -> SourceOperation) = match slot.item {
+                    Item::Capability(_) => {
+                        (self.capabilities[index].access, SourceOperation::Capability)
+                    }
+                    _ => (self.statements[index].access, SourceOperation::Statement),
+                };
+                let access = match saved {
+                    Access::Allow => Access::Block,
+                    Access::Block => Access::Allow,
+                };
+                let replacement = self.with_statement_code(slot, &self.access_code(slot, access));
+                Some(vec![
+                    (
+                        replacement,
+                        kind(CapabilityChange {
+                            index,
+                            access: Some(access),
+                        }),
+                    ),
+                    (
+                        removed(),
+                        kind(CapabilityChange {
+                            index,
+                            access: None,
+                        }),
+                    ),
+                ])
+            }
+            Item::Path(index) => {
+                let saved = &self.paths[index];
+                let mut options = CHOICES
+                    .iter()
+                    .filter(|&&(access, ..)| access != saved.access)
+                    .map(|&(access, ..)| {
+                        let code = PathEntry {
+                            access,
+                            ..saved.clone()
+                        }
+                        .replace(&self.text[slot.code.clone()]);
+                        (
+                            self.with_statement_code(slot, &code),
+                            SourceOperation::Path(PathChange {
+                                index,
+                                access: Some(access),
+                            }),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                options.push((
+                    removed(),
+                    SourceOperation::Path(PathChange {
+                        index,
+                        access: None,
+                    }),
+                ));
+                Some(options)
+            }
+            _ => None,
         }
-        Ok(edits)
     }
 
     fn with_statement_code(&self, slot: &Slot, code: &str) -> String {
@@ -530,27 +559,6 @@ impl Shared {
             &self.text[slot.code.end..slot.statement.end],
         ]
         .concat()
-    }
-
-    fn path_source_edit<'a>(
-        &self,
-        slot: &Slot,
-        index: usize,
-        draft: &'a str,
-    ) -> Option<(Permission, &'a str)> {
-        let saved = &self.paths[index];
-        CHOICES.iter().find_map(|&(access, ..)| {
-            if access == saved.access {
-                return None;
-            }
-            let code = PathEntry {
-                access,
-                ..saved.clone()
-            }
-            .replace(&self.text[slot.code.clone()]);
-            let replacement = self.with_statement_code(slot, &code);
-            draft.strip_prefix(&replacement).map(|rest| (access, rest))
-        })
     }
 
     fn access_code(&self, slot: &Slot, access: Access) -> String {
@@ -1447,6 +1455,33 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 .map(|edit| (edit.index, edit.access))
                 .collect::<Vec<_>>(),
             [(0, Some(Access::Block)), (1, Some(Access::Allow))]
+        );
+    }
+
+    #[test]
+    fn source_edit_at_end_of_many_distinct_statements_stays_within_the_budget() {
+        use std::fmt::Write as _;
+
+        let mut original = String::new();
+        for index in 0..2000 {
+            writeln!(
+                original,
+                "  signal send set=(cont) peer=\"worker-{index}\","
+            )
+            .unwrap();
+        }
+        let draft = original.replace(
+            "  signal send set=(cont) peer=\"worker-1999\",",
+            "  audit deny signal send set=(cont) peer=\"worker-1999\",",
+        );
+        let source = Shared::parse_profile_body(original.as_bytes()).unwrap();
+        let changes = source.source_changes(&draft).unwrap();
+        let [statement] = changes.statements.as_slice() else {
+            panic!("expected one statement change");
+        };
+        assert_eq!(
+            (statement.index, statement.access),
+            (1999, Some(Access::Block))
         );
     }
 
