@@ -137,7 +137,7 @@ class Subject:
               and base.guest.hook_stats(self.nonce) == [0] * 8, "Unexpected guard change or traffic")
 
 
-def prepare(stack, owner, keeper, path, network):
+def prepare(stack, owner, keeper, path, network, selected, local):
     uid, nonce = owner.pw_uid, path.parent.name
     unit = f"palladium{nonce}.slice"
     owners.unit_account(owner, "start", unit)
@@ -152,7 +152,11 @@ def prepare(stack, owner, keeper, path, network):
     check(re.fullmatch(r"[a-f0-9]{64}", cid), "Expected a new full container ID")
     pause.verify_stopped(partial(owners.podman, owner), cid, path)
     pause.inventory(stack, owner, cid)
-    target = pause.observed_target(name, uid)
+    if local:
+        pause.inventory(stack, owner, cid, pause.ROOT / "native-stopped-binding.json")
+        target = fixture_target(selected)
+    else:
+        target = pause.observed_target(name, uid)
     assignment = ASSIGNMENTS / f"{uid}-{cid}.json"
     plan = {"engine": "podman", "owner_uid": uid, "home": owner.pw_dir, "container_id": cid,
             "target": {"kind": "container", "id": target}, "nonce": list(bytes.fromhex(nonce)),
@@ -179,31 +183,67 @@ def api_request(wire, method, resource):
 
 def positive(owner, witness, selected, subject, selection):
     output, _ = witness.communicate(input=json.dumps(selection).encode(), timeout=100)
+    complete_init(owner, witness, selected, subject, output)
+
+
+def local_init(owner, witness, selected, subject, selection, path, *, refuse):
+    witness.stdin.write(json.dumps(selection).encode() + b"\n")
+    witness.stdin.flush()
+    marker(witness, b"PALLADIUM_LOCAL_INSPECT")
+    command = partial(owners.podman, owner)
+    row, = json.loads(command("--remote=false", "inspect", "--type", "container", subject.container))
+    # The witness uses a bounded control message. Include every field the independent verifier checks.
+    fields = {key: row[key] for key in ("Id", "Image", "Created")}
+    fields["HostConfig"] = {"NetworkMode": row["HostConfig"]["NetworkMode"]}
+    fields["State"] = {key: row["State"][key] for key in ("Status", "Pid", "Running", "StartedAt")}
+    if refuse:
+        fields["Id"] = "a" * 64 if subject.container != "a" * 64 else "b" * 64
+    data = json.dumps({"image": base.IMAGE, "row": [fields]}).encode() + b"\n"
+    check(len(data) <= 4096, "Owner-local verification evidence exceeded the witness limit")
+    output, _ = witness.communicate(input=data, timeout=100)
+    if refuse:
+        print(output.decode(errors="replace"), end="", flush=True)
+        check(witness.returncode != 0 and b"PALLADIUM_LOCAL_REFUSED_ID" in output.splitlines()
+              and b"PALLADIUM_INIT " not in output, "Expected the exact stopped binding refusal before init")
+        pause.verify_stopped(command, subject.container, path)
+        check(not base.members(subject.network), "Unexpected reserved namespace member after refusal")
+        print("PASS refused mismatched owner-local response before init", flush=True)
+        return
+    complete_init(owner, witness, selected, subject, output, local=True)
+
+
+def complete_init(owner, witness, selected, subject, output, local=False):
     print(output.decode(errors="replace"), end="", flush=True)
     check(witness.returncode == 0, "Installed wrapper init failed")
     matched, = re.findall(rb"PALLADIUM_INIT (\d+) (\d+)", output)
     init, parent = map(int, matched)
-    confirm_init(owner, selected, subject, init, parent)
+    confirm_init(owner, selected, subject, init, parent, local=local)
 
 
-def confirm_init(owner, selected, subject, init, parent):
+def confirm_init(owner, selected, subject, init, parent, local=False):
     cid = subject.container
-    with selected.connect() as wire:
-        remote = json.loads(request(wire, cid, "GET", "json", 200).read(2 * 1024 * 1024))
-    local, = json.loads(owners.podman(owner, "inspect", "--type", "container", cid))
+    rows = []
+    if not local:
+        with selected.connect() as wire:
+            rows.append(json.loads(request(wire, cid, "GET", "json", 200).read(2 * 1024 * 1024)))
+    sample, = json.loads(owners.podman(owner, "--remote=false", "inspect", "--type", "container", cid))
+    rows.append(sample)
     base.check_init(owner, subject, init)
+    if local:
+        check(base.members(subject.network) == {(init, init)}, "Unexpected reserved namespace membership after local inspect")
     status = (base.PROC / str(init) / "status").read_text()
     check(int(re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)[1]) == parent
           and identity(base.PROC / str(parent) / "exe") == identity(Path("/usr/bin/conmon")), "Wrong init parent")
     expected = f"/run/user/{owner.pw_uid}/containers/overlay-containers/{cid}/userdata/conmon.pid"
-    for row in (local, remote):
+    for row in rows:
         state = row["State"]
         check(row["Id"] == cid and state["Status"] == "initialized" and state["Pid"] == init
               and state["Running"] is False and state["ConmonPid"] == parent and row["ConmonPidFile"] == expected,
               "Inspect did not confirm the stopped init and its conmon")
     check(owners.user_run(owner, "/usr/bin/head", "-c", "32", "--", expected, timeout=4) == str(parent),
           "Unexpected conmon pidfile")
-    print("PASS guarded stopped init and matching local and remote conmon", flush=True)
+    print("PASS guarded stopped init and matching owner-local conmon" if local
+          else "PASS guarded stopped init and matching local and remote conmon", flush=True)
 
 
 def marker(witness, name):
@@ -457,11 +497,14 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
 def trial(owner, other, case, binding_digest=None):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    init_cases = {"init": "guarded_podman_init", "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
+    local = case in ("init-local", "init-local-refusal")
+    init_cases = {"init": "guarded_podman_init", "init-local": "guarded_podman_local_init",
+                  "init-local-refusal": "guarded_podman_local_init",
+                  "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
     test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
         verify_binding = None
-        if binding_digest is not None:
+        if binding_digest is not None and not local:
             verify_binding = partial(verify_native_binding, owner, pin_binding_probe(stack, binding_digest))
         if case == "transport":
             owners.setup_receiver(stack)
@@ -482,7 +525,7 @@ def trial(owner, other, case, binding_digest=None):
             return
         # A failed proof leaves the assignment and guard for inspection in this disposable guest.
         records = ExitStack()
-        subject = prepare(records, owner, keeper, path, network)
+        subject = prepare(records, owner, keeper, path, network, selected, local)
         foreign = Listener(stack, owner, Path("/run") / f"pd137api-{subject.nonce}" / "podman.sock")
         check(foreign.group != selected.group and foreign.pid != selected.pid, "Listener identities collided")
         inactive(owner)
@@ -497,6 +540,11 @@ def trial(owner, other, case, binding_digest=None):
                 pause.INSTANCE, subject.target, subject.container)
         elif case == "transport":
             transport(owner, witness, selected, subject, selection, retained)
+        elif local:
+            local_init(owner, witness, selected, subject,
+                       dict(selection, inventory_probe_sha256=list(bytes.fromhex(binding_digest))),
+                       path,
+                       refuse=case == "init-local-refusal")
         else:
             positive(owner, witness, selected, subject, selection)
         selected.verify()
@@ -517,16 +565,18 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    parser.add_argument("--case", choices=("init", "foreign", "transport", *INVENTORY_CASES), required=True)
+    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport")
+    parser.add_argument("--case", choices=(*init_cases, *INVENTORY_CASES), required=True)
     parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
     binding_digest = args.native_stopped_test_sha256
-    if args.case == "inventory-local" and binding_digest is None:
-        parser.error("--case inventory-local requires --native-stopped-test-sha256")
+    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal")
+    if args.case in local_binding_cases and binding_digest is None:
+        parser.error(f"--case {args.case} requires --native-stopped-test-sha256")
     if binding_digest is not None and (
-        args.case not in ("inventory-native", "inventory-local") or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)
+        args.case not in ("inventory-native", *local_binding_cases) or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)
     ):
-        parser.error("--native-stopped-test-sha256 requires an inventory binding case and a lowercase SHA256 digest")
+        parser.error("--native-stopped-test-sha256 requires a native or local binding case and a lowercase SHA256 digest")
     os.environ["PATH"] = "/usr/sbin:/usr/bin"
     os.chdir("/")
     pause.offline_guest()
