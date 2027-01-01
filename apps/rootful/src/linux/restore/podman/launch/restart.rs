@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 use crate::linux::restore::completion::token;
+use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
 use crate::linux::restore::podman::launch::inspect_stopped;
-use crate::linux::restore::podman::launch::proof::{decode, encode};
+use crate::linux::restore::podman::launch::proof::{Approval, binding, decode, encode};
 use crate::linux::restore::podman::launch::reconcile::require_absent;
 use crate::linux::restore::podman::launch::status::{self, Completion};
 use crate::linux::restore::podman::origin::Mode;
@@ -48,6 +49,8 @@ struct Predecessor {
     completion: Completion,
     owner: u32,
     label: String,
+    approval: Approval,
+    acquisition: [u8; 32],
 }
 
 impl Predecessor {
@@ -70,12 +73,15 @@ impl Predecessor {
                 }
                 marker.recheck(store)?;
                 result.recheck(store)?;
+                let (approval, acquisition) = attempt.acquisition_binding()?;
                 Ok(Self {
                     marker,
                     result,
                     completion: completion.clone(),
                     owner: attempt.controller.owner.pid,
                     label: attempt.label,
+                    approval,
+                    acquisition,
                 })
             },
         )
@@ -87,6 +93,18 @@ impl Predecessor {
 
     fn permission_name(&self, plan: &Plan) -> String {
         format!("{}.podman-{}-restart", plan.container_id, self.label)
+    }
+
+    fn verify_acquisition(&self, store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
+        let current = binding(staged)?;
+        if current != self.approval {
+            return Err(Error::Approval);
+        }
+        let receipt = StoppedEvidence::pin(&store.directory, &staged.plan, current.persistent)?;
+        if receipt.binding(&store.directory)? != self.acquisition {
+            return Err(Error::ImageProvenance);
+        }
+        Ok(())
     }
 
     fn verify(
@@ -102,7 +120,7 @@ impl Predecessor {
         guard.recheck_admission(admission)?;
         self.marker.recheck(store)?;
         self.result.recheck(store)?;
-        staged.recheck()
+        self.verify_acquisition(store, staged)
     }
 
     fn stopped(
@@ -200,11 +218,16 @@ impl Successor {
         Ok(())
     }
 
-    pub(super) fn before_attempt(&self, store: &IntentStore) -> Result<(), Error> {
+    pub(super) fn before_attempt(
+        &self,
+        store: &IntentStore,
+        staged: &Assignment,
+    ) -> Result<(), Error> {
         // The atomic publisher now owns the new pending marker.
         self.predecessor.marker.before_replace(store)?;
         self.predecessor.result.recheck(store)?;
         self.permission.recheck(store)?;
+        self.predecessor.verify_acquisition(store, staged)?;
         if !self
             .permit
             .current(&boot_id()?, self.proof(), store::seconds()?)

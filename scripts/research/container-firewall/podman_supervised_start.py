@@ -287,7 +287,7 @@ def service_status(unit, deadline):
     ).splitlines())
 
 
-def wait_result(unit, path, *, deadline=None, live=False):
+def wait_result(unit, path, *, deadline=None, live=False, predecessor=None):
     if deadline is None:
         deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
@@ -297,7 +297,7 @@ def wait_result(unit, path, *, deadline=None, live=False):
             check(status["Result"] == "success" and status["SubState"] == "exited"
                   and status["ExecMainStatus"] == "0" and path.is_file(), "Missing verified completion")
             return int(status["ExecMainPID"])
-        if live and path.is_file():
+        if live and path.is_file() and (predecessor is None or digest(path) != predecessor):
             owner = int(status["MainPID"])
             check(owner > 1 and status["ExecMainPID"] == str(owner) and status["ActiveState"] == "active"
                   and status["SubState"] == "running", "Completion has no live managed supervisor")
@@ -1150,7 +1150,7 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
             "--property=KillMode=control-group", "--property=KillSignal=SIGTERM", "--property=FinalKillSignal=SIGKILL",
             "--property=SendSIGKILL=yes", "--property=SendSIGHUP=no", "--property=TimeoutStopSec=30s",
             f"--property=ExecStopPost={' '.join(post)}", *start, timeout=min(10, remaining(deadline)))
-    owner = wait_result(unit, result, deadline=deadline, live=True)
+    owner = wait_result(unit, result, deadline=deadline, live=True, predecessor=predecessor)
     completion = verify_records(subject, boot, owner, attempt, result, program,
                                 stop_on_owner_death=True, acquisition=acquisition, predecessor=predecessor)
     # Give the live workload a separate observation window after launch.

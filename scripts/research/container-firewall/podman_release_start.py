@@ -157,10 +157,25 @@ def main(*, redundant_guard=False, restart=False):
             original_phases = {path: stamped for path, stamped in evidence[0].items()
                                if f".podman-{original['label']}-" in path.name}
             proof.check(len(original_phases) == 5, "Expected the original completed journal")
-            since = datetime.now(timezone.utc).isoformat()
             output = proof.run(*command, preceding, subject, timeout=60)
             proof.check(output.startswith("podman_restart_authorized ")
                         and attempt.read_bytes() == previous, "Authorization changed the current attempt")
+            approved = proof.launch_evidence(nonce)
+            acquisition_bytes = receipt.read_bytes()
+            backup = receipt.with_suffix(".original")
+            proof.check(not os.path.lexists(backup), "Expected an unused receipt backup")
+            receipt.rename(backup)
+            try:
+                proof.save(receipt, acquisition_bytes)
+                refused = subprocess.run(["/usr/bin/systemctl", "start", "--wait", unit],
+                                         env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                proof.check(refused.returncode != 0 and attempt.read_bytes() == previous,
+                            "An inode-replaced receipt authorized a start")
+            finally:
+                backup.replace(receipt)
+            proof.check(proof.launch_evidence(nonce) == approved,
+                        "A replaced receipt changed the existing journal or authorization")
+            since = datetime.now(timezone.utc).isoformat()
             proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
                              installed_unit=True, acquisition=acquisition, predecessor=preceding,
                              sibling=sibling, egress_evidence=(counters, counters(),

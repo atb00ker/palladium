@@ -287,7 +287,7 @@ impl Attempt {
             || {
                 store.recheck_lock()?;
                 if let Some(successor) = successor {
-                    successor.before_attempt(store)?;
+                    successor.before_attempt(store, staged)?;
                 }
                 if boot_id()? != boot || binding(staged)? != approval {
                     return Err(Error::Approval);
@@ -297,6 +297,13 @@ impl Attempt {
             || store.directory.sync(),
         )?;
         Ok((published.ok_or(Error::Pending)?, file))
+    }
+
+    pub(super) fn acquisition_binding(&self) -> Result<(Approval, [u8; 32]), Error> {
+        Ok((
+            self.approval,
+            self.acquisition.ok_or(Error::ImageProvenance)?,
+        ))
     }
 
     // Detect corruption of the historical fields as well as both digests.
