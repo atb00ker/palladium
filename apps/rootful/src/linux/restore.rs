@@ -1,5 +1,7 @@
+pub(super) mod completion;
 mod inventory;
 pub(super) mod lease;
+mod metadata;
 mod pidfd;
 pub(super) mod podman;
 mod record;
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
+use crate::linux::restore::completion::Completed;
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id, runtime};
 
@@ -26,6 +29,7 @@ const CONFIG: &str = "/etc/palladium";
 const DIRECTORY: &str = "/etc/palladium/rootful-restore";
 const MAX_INTENT: u64 = 4096;
 const VERSION: u32 = 1;
+const STABLE_DOCKER_26: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,9 +46,13 @@ struct Intent {
 }
 
 impl Intent {
-    fn new(plan: &Plan, assignment: [u8; 32], metadata: [u8; 32]) -> Self {
+    fn supported(&self) -> bool {
+        matches!(self.version, VERSION | STABLE_DOCKER_26)
+    }
+
+    fn new(plan: &Plan, assignment: [u8; 32], metadata: [u8; 32], version: u32) -> Self {
         Self {
-            version: VERSION,
+            version,
             engine: plan.engine,
             target: plan.target.clone(),
             container_id: plan.container_id.clone(),
@@ -56,14 +64,19 @@ impl Intent {
         }
     }
 
-    fn current(plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Self, Error> {
+    fn current(
+        plan: &Plan,
+        digest: [u8; 32],
+        socket: &Endpoint,
+        version: u32,
+    ) -> Result<Self, Error> {
         plan.verify_stopped()?;
         let container = plan.inspect_at(socket)?;
         let info = socket.inspect(&["info", "--format", "{{json .}}"])?;
         let network = socket.inspect(&["network", "inspect", "--", &plan.network])?;
-        let metadata = fingerprint(plan, &container, &info, &network)?;
+        let metadata = fingerprint(plan, &container, &info, &network, version)?;
         socket.recheck()?;
-        Ok(Self::new(plan, digest, metadata))
+        Ok(Self::new(plan, digest, metadata, version))
     }
 }
 
@@ -72,6 +85,7 @@ fn fingerprint(
     container: &Value,
     info: &Value,
     networks: &Value,
+    version: u32,
 ) -> Result<[u8; 32], Error> {
     let [network] = networks.as_array().ok_or(Error::Engine)?.as_slice() else {
         return Err(Error::Engine);
@@ -120,12 +134,17 @@ fn fingerprint(
     // exclude live peers and engine counters. Persist only the digest.
     let mut network = network.as_object().ok_or(Error::Engine)?.clone();
     network.remove("Containers");
+    let (host, endpoint) = match version {
+        VERSION => (container["HostConfig"].clone(), endpoint.clone()),
+        STABLE_DOCKER_26 => metadata::docker_26(plan, container, info, endpoint, network_id)?,
+        _ => return Err(Error::Restore),
+    };
     let mut metadata = json!({
         "container": {
             "name": container["Name"],
             "created": container["Created"],
             "config": container["Config"],
-            "host_config": container["HostConfig"],
+            "host_config": host,
             "endpoint": endpoint,
         },
         "engine": {
@@ -166,14 +185,17 @@ impl IntentStore {
     }
 
     fn lock(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
+        lease::require_absent(&directory, id)?;
+        let store = Self::lock_subject(directory, id)?;
+        lease::require_absent(&store.directory, id)?;
+        Ok(store)
+    }
+
+    fn lock_subject(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
         let lock_name = format!("{id}.lock");
         let lock = directory.private(&lock_name, OFlags::CREATE | OFlags::RDWR)?;
         lock.try_lock().map_err(|_| Error::Restore)?;
-        let store = Self::from_locked(directory, id, lock)?;
-        if !store.directory.absent(&lease::marker(id))? {
-            return Err(Error::Pending);
-        }
-        Ok(store)
+        Self::from_locked(directory, id, lock)
     }
 
     fn existing(directory: RestoreDirectory, id: &str) -> Result<Self, Error> {
@@ -214,7 +236,21 @@ impl IntentStore {
     }
 
     fn recheck(&self, name: &str, observed: &File, max: u64, bytes: &[u8]) -> Result<(), Error> {
-        let current = self.completed(name)?;
+        if !self.directory.absent(&format!(".{name}.pending"))? {
+            return Err(Error::Restore);
+        }
+        self.recheck_file(name, observed, max, bytes)
+    }
+
+    fn recheck_file(
+        &self,
+        name: &str,
+        observed: &File,
+        max: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.recheck_lock()?;
+        let current = self.directory.private(name, OFlags::RDONLY)?;
         if store::identity(&current)? != store::identity(observed)?
             || store::read(&current, max)? != bytes
         {
@@ -225,7 +261,7 @@ impl IntentStore {
 
     fn check_seal(&self, plan: &Plan, digest: [u8; 32], socket: &Endpoint) -> Result<Seal, Error> {
         let seal = self.read_seal(plan, digest)?;
-        if seal.intent != Intent::current(plan, digest, socket)? {
+        if seal.intent != Intent::current(plan, digest, socket, seal.intent.version)? {
             return Err(Error::Restore);
         }
         seal.recheck(self)?;
@@ -236,7 +272,9 @@ impl IntentStore {
         let file = self.completed(&self.seal)?;
         let bytes = store::read(&file, MAX_INTENT)?;
         let intent: Intent = serde_json::from_slice(&bytes).map_err(|_| Error::Restore)?;
-        if intent != Intent::new(plan, digest, intent.metadata) {
+        if !intent.supported()
+            || intent != Intent::new(plan, digest, intent.metadata, intent.version)
+        {
             return Err(Error::Restore);
         }
         Ok(Seal {
@@ -274,10 +312,18 @@ impl Assignment {
     }
 
     pub(crate) fn seal_restore(&self, guard: &Guard) -> Result<(), Error> {
+        self.write_restore_seal(guard, VERSION)
+    }
+
+    pub(super) fn seal_docker_26_restore(&self) -> Result<(), Error> {
+        self.write_restore_seal(&self.plan.guard()?, STABLE_DOCKER_26)
+    }
+
+    fn write_restore_seal(&self, guard: &Guard, version: u32) -> Result<(), Error> {
         let socket = self.restore_endpoint()?;
         let store = IntentStore::new(&self.plan.container_id)?;
         let _admission = guard.admit()?;
-        let intent = Intent::current(&self.plan, self.digest(), &socket)?;
+        let intent = Intent::current(&self.plan, self.digest(), &socket, version)?;
         let bytes = serde_json::to_vec(&intent).map_err(|_| Error::Restore)?;
         store.directory.publish(&store.seal, &bytes, || {
             self.recheck()?;
@@ -289,7 +335,9 @@ impl Assignment {
 
     pub(crate) fn enroll_restore(&self) -> Result<(), Error> {
         let socket = self.restore_endpoint()?;
-        let store = IntentStore::new(&self.plan.container_id)?;
+        let id = &self.plan.container_id;
+        let store = IntentStore::existing(IntentStore::directory()?, id)?;
+        lease::require_absent(&store.directory, id)?;
         let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
         let bytes = self.bytes()?;
         store.directory.publish(&store.assignment, &bytes, || {
@@ -302,8 +350,13 @@ impl Assignment {
 
     pub(crate) fn restore_guard(&self, guard: &Guard) -> Result<(), Error> {
         let socket = self.restore_endpoint()?;
-        let store = IntentStore::new(&self.plan.container_id)?;
+        let id = &self.plan.container_id;
+        let store = IntentStore::existing(IntentStore::directory()?, id)?;
+        let completion = Completed::read(&store, id)?;
         let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
+        if let Some(completed) = &completion {
+            self.approve_completion(&store, completed, &seal)?;
+        }
         self.recheck()?;
         self.require_idle()?;
         guard.install()?;
@@ -311,7 +364,54 @@ impl Assignment {
         store.check_seal(&self.plan, self.digest(), &socket)?;
         self.recheck()?;
         self.require_idle()?;
+        if let Some(completed) = &completion {
+            self.approve_completion(&store, completed, &seal)?;
+        }
         seal.recheck(&store)
+    }
+
+    fn approve_completion(
+        &self,
+        store: &IntentStore,
+        completed: &Completed,
+        seal: &Seal,
+    ) -> Result<(), Error> {
+        let enrollment = store.completed(&store.assignment)?;
+        let bytes = self.bytes()?;
+        store.recheck(
+            &store.assignment,
+            &enrollment,
+            store::MAX_ASSIGNMENT,
+            &bytes,
+        )?;
+        completed.approve(store, &self.plan, self.digest(), seal)?;
+        store.recheck(
+            &store.assignment,
+            &enrollment,
+            store::MAX_ASSIGNMENT,
+            &bytes,
+        )?;
+        self.recheck()
+    }
+
+    pub(crate) fn retire_guard(&self, guard: &Guard) -> Result<(), Error> {
+        let id = &self.plan.container_id;
+        if let Some(directory) = lease::restore_directory()?
+            && (!directory.absent(&lease::marker(id))?
+                || !directory.absent(&format!(".{}.pending", lease::marker(id)))?)
+        {
+            let store = IntentStore::existing(IntentStore::directory()?, id)?;
+            let completed = Completed::read(&store, id)?.ok_or(Error::Pending)?;
+            let seal = store.read_seal(&self.plan, self.digest())?;
+            // The operator owns draining and removal. A missing inspect is not evidence.
+            self.approve_completion(&store, &completed, &seal)?;
+            self.require_idle()?;
+            guard.retire()?;
+            return Ok(());
+        }
+        self.require_idle()?;
+        guard.retire()?;
+        Ok(())
     }
 }
 
@@ -358,16 +458,23 @@ fn stage_transient(
 }
 
 pub(super) fn stage(id: &str) -> Result<(), Error> {
-    let store = IntentStore::new(id)?;
+    let store = IntentStore::existing(IntentStore::directory()?, id)?;
+    let completion = Completed::read(&store, id)?;
     let source = store.completed(&store.assignment)?;
     let bytes = store::read(&source, store::MAX_ASSIGNMENT)?;
     let (plan, digest) = store::parse_assignment(id, &bytes)?;
     let socket = endpoint(&plan)?;
     let transient = RestoreDirectory::open(store::ROOT)?;
     let seal = store.check_seal(&plan, digest, &socket)?;
+    if let Some(completed) = &completion {
+        completed.approve(&store, &plan, digest, &seal)?;
+    }
     stage_transient(&transient, id, &bytes, || {
         store.recheck(&store.assignment, &source, store::MAX_ASSIGNMENT, &bytes)?;
         store.check_seal(&plan, digest, &socket)?;
+        if let Some(completed) = &completion {
+            completed.recheck(&store, id)?;
+        }
         seal.recheck(&store)
     })
 }
@@ -557,19 +664,19 @@ mod tests {
         let (same, different_digest) = store::parse_assignment(&id, changed.as_bytes()).unwrap();
         assert_eq!(same.container_id, plan.container_id);
         assert_ne!(
-            Intent::new(&same, different_digest, [2; 32]),
-            Intent::new(&plan, digest, [2; 32])
+            Intent::new(&same, different_digest, [2; 32], VERSION),
+            Intent::new(&plan, digest, [2; 32], VERSION)
         );
     }
 
     #[test]
     fn exact_assignment_and_metadata_are_required() {
         let plan = fixture(Engine::Docker);
-        let intent = Intent::new(&plan, [1; 32], [2; 32]);
+        let intent = Intent::new(&plan, [1; 32], [2; 32], VERSION);
         let bytes = serde_json::to_vec(&intent).unwrap();
         assert_eq!(serde_json::from_slice::<Intent>(&bytes).unwrap(), intent);
-        assert_ne!(Intent::new(&plan, [4; 32], [2; 32]), intent);
-        assert_ne!(Intent::new(&plan, [1; 32], [4; 32]), intent);
+        assert_ne!(Intent::new(&plan, [4; 32], [2; 32], VERSION), intent);
+        assert_ne!(Intent::new(&plan, [1; 32], [4; 32], VERSION), intent);
         for field in [
             "version",
             "engine",
@@ -587,50 +694,112 @@ mod tests {
         }
         let mut changed = plan;
         changed.generation += 1;
-        assert_ne!(Intent::new(&changed, [1; 32], [2; 32]), intent);
+        assert_ne!(Intent::new(&changed, [1; 32], [2; 32], VERSION), intent);
         changed.generation -= 1;
         changed.target.id = "e".repeat(64);
-        assert_ne!(Intent::new(&changed, [1; 32], [2; 32]), intent);
+        assert_ne!(Intent::new(&changed, [1; 32], [2; 32], VERSION), intent);
         changed.target = intent.target.clone();
         changed.nonce = [9; 16];
-        assert_ne!(Intent::new(&changed, [1; 32], [2; 32]), intent);
+        assert_ne!(Intent::new(&changed, [1; 32], [2; 32], VERSION), intent);
+    }
+
+    #[test]
+    fn docker_26_fingerprint_normalizes_only_measured_exit_metadata() {
+        let plan = fixture(Engine::Docker);
+        let (mut before, mut info, networks) = metadata(&plan);
+        let bridge = networks[0]["Id"].clone();
+        let short = &plan.container_id[..12];
+        info["OomKillDisable"] = json!(false);
+        before["HostConfig"]["OomKillDisable"] = json!(false);
+        before["Config"]["Hostname"] = json!(short);
+        before["State"]["Status"] = json!("created");
+        before["NetworkSettings"]["Networks"][&plan.network] =
+            json!({"NetworkID":"", "Aliases":null, "DNSNames":null});
+        let mut after = before.clone();
+        after["State"]["Status"] = json!("exited");
+        after["HostConfig"]["OomKillDisable"] = Value::Null;
+        after["NetworkSettings"]["Networks"][&plan.network]["NetworkID"] = bridge;
+        after["NetworkSettings"]["Networks"][&plan.network]["DNSNames"] = json!(["known", short]);
+
+        let stable = |container: &Value, info: &Value| {
+            fingerprint(&plan, container, info, &networks, STABLE_DOCKER_26)
+        };
+        assert_eq!(
+            stable(&before, &info).unwrap(),
+            stable(&after, &info).unwrap()
+        );
+        assert_ne!(
+            fingerprint(&plan, &before, &info, &networks, VERSION).unwrap(),
+            fingerprint(&plan, &after, &info, &networks, VERSION).unwrap()
+        );
+        for (path, value) in [
+            ("/HostConfig/OomKillDisable", json!(true)),
+            ("/HostConfig/OomKillDisable", json!(false)),
+            ("/State/Status", json!("created")),
+            ("/NetworkSettings/Networks/bridge1/NetworkID", json!("")),
+            ("/NetworkSettings/Networks/bridge1/DNSNames", Value::Null),
+            (
+                "/NetworkSettings/Networks/bridge1/DNSNames",
+                json!(["unapproved"]),
+            ),
+            (
+                "/NetworkSettings/Networks/bridge1/NetworkID",
+                json!("a".repeat(64)),
+            ),
+            (
+                "/NetworkSettings/Networks/bridge1/Aliases",
+                json!(["unapproved"]),
+            ),
+        ] {
+            let mut changed = after.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(stable(&changed, &info).is_err(), "{path}");
+        }
+        let mut different = after.clone();
+        different["HostConfig"]["RestartPolicy"]["Name"] = json!("always");
+        assert_ne!(
+            stable(&different, &info).unwrap(),
+            stable(&after, &info).unwrap()
+        );
+        info["OomKillDisable"] = json!(true);
+        assert!(stable(&after, &info).is_err());
     }
 
     #[test]
     fn fingerprints_name_config_engine_and_bridge_without_live_counters() {
         let plan = fixture(Engine::Docker);
         let (container, info, networks) = metadata(&plan);
-        let baseline = fingerprint(&plan, &container, &info, &networks).unwrap();
+        let baseline = fingerprint(&plan, &container, &info, &networks, VERSION).unwrap();
         let mut changed = container.clone();
         changed["Name"] = json!("/renamed");
         assert_ne!(
-            fingerprint(&plan, &changed, &info, &networks).unwrap(),
+            fingerprint(&plan, &changed, &info, &networks, VERSION).unwrap(),
             baseline
         );
         changed = container.clone();
         changed["Config"]["Env"] = json!(["TOKEN=other"]);
         assert_ne!(
-            fingerprint(&plan, &changed, &info, &networks).unwrap(),
+            fingerprint(&plan, &changed, &info, &networks, VERSION).unwrap(),
             baseline
         );
 
         let mut changed_info = info.clone();
         changed_info["ID"] = json!("different-engine-id");
         assert_ne!(
-            fingerprint(&plan, &container, &changed_info, &networks).unwrap(),
+            fingerprint(&plan, &container, &changed_info, &networks, VERSION).unwrap(),
             baseline
         );
         changed_info = info.clone();
         changed_info["Runtimes"]["palladium"]["path"] = json!("/usr/sbin/runc");
-        assert!(fingerprint(&plan, &container, &changed_info, &networks).is_err());
+        assert!(fingerprint(&plan, &container, &changed_info, &networks, VERSION).is_err());
 
         let mut changed_bridge = networks.clone();
         changed_bridge[0]["Id"] = json!("e".repeat(64));
-        assert!(fingerprint(&plan, &container, &info, &changed_bridge).is_err());
+        assert!(fingerprint(&plan, &container, &info, &changed_bridge, VERSION).is_err());
         changed = container.clone();
         changed["NetworkSettings"]["Networks"][&plan.network]["NetworkID"] = json!("e".repeat(64));
         assert_ne!(
-            fingerprint(&plan, &changed, &info, &changed_bridge).unwrap(),
+            fingerprint(&plan, &changed, &info, &changed_bridge, VERSION).unwrap(),
             baseline
         );
 
@@ -639,7 +808,7 @@ mod tests {
         changed_info = info.clone();
         changed_info["ContainersRunning"] = json!(42);
         assert_eq!(
-            fingerprint(&plan, &container, &changed_info, &changed_bridge).unwrap(),
+            fingerprint(&plan, &container, &changed_info, &changed_bridge, VERSION).unwrap(),
             baseline
         );
     }

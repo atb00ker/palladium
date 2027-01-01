@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
@@ -7,8 +7,9 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::linux::restore::record::Record;
-use crate::linux::restore::{DIRECTORY, MAX_INTENT};
+use crate::linux::restore::completion::{Completed, Envelope, Outcome, ResultRecord};
+use crate::linux::restore::record::{MAX_RECORD, Record};
+use crate::linux::restore::{DIRECTORY, IntentStore, MAX_INTENT};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan};
 
@@ -27,7 +28,19 @@ pub(super) fn marker(id: &str) -> String {
     format!("{id}.attempt")
 }
 
-fn approval(directory: &RestoreDirectory, id: &str, record: &Record) -> Result<[u8; 32], Error> {
+pub(super) fn require_absent(directory: &RestoreDirectory, id: &str) -> Result<(), Error> {
+    let name = marker(id);
+    if !directory.absent(&name)? || !directory.absent(&format!(".{name}.pending"))? {
+        return Err(Error::Pending);
+    }
+    Ok(())
+}
+
+pub(super) fn approval(
+    directory: &RestoreDirectory,
+    id: &str,
+    record: &Record,
+) -> Result<[u8; 32], Error> {
     let mut digest = Sha256::new();
     let (seal, assignment) = record.fingerprints();
     for (suffix, limit, expected) in [
@@ -83,8 +96,8 @@ fn authorize(
         return Err(Error::Approval);
     }
     let Some(lease) = lease else {
+        require_absent(directory, id)?;
         if !directory.absent(&enrollment)?
-            || !directory.absent(&name)?
             || !directory.absent(&format!("{id}.podman"))?
             || !directory.absent(&format!(".{id}.podman.pending"))?
         {
@@ -94,11 +107,11 @@ fn authorize(
     };
 
     let attempt = directory.private(&name, OFlags::RDONLY)?;
-    let record = Record::current(id, &attempt, lease.record)?;
+    let active = Envelope::live(id, &attempt, lease.record)?;
     let owner = std::fs::metadata(format!("/proc/{}/fd/{}", lease.owner, lease.descriptor))?;
     if assignment != lease.assignment
         || (owner.dev(), owner.ino()) != lease.marker
-        || approval(directory, id, &record)? != lease.approval
+        || approval(directory, id, &active.attempt)? != lease.approval
         || store::identity(&attempt)? != lease.marker
         || !matches!(attempt.try_lock(), Err(std::fs::TryLockError::WouldBlock))
     {
@@ -107,7 +120,7 @@ fn authorize(
     Ok(())
 }
 
-fn restore_directory() -> Result<Option<RestoreDirectory>, Error> {
+pub(super) fn restore_directory() -> Result<Option<RestoreDirectory>, Error> {
     match RestoreDirectory::open(DIRECTORY) {
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
@@ -116,10 +129,8 @@ fn restore_directory() -> Result<Option<RestoreDirectory>, Error> {
 
 impl Assignment {
     pub(crate) fn require_no_attempt(&self) -> Result<(), Error> {
-        if let Some(directory) = restore_directory()?
-            && !directory.absent(&marker(&self.plan.container_id))?
-        {
-            return Err(Error::Pending);
+        if let Some(directory) = restore_directory()? {
+            require_absent(&directory, &self.plan.container_id)?;
         }
         Ok(())
     }
@@ -141,38 +152,88 @@ pub(super) struct Attempt {
 
 impl Attempt {
     pub(super) fn begin(
-        directory: &RestoreDirectory,
+        store: &IntentStore,
         id: &str,
         assignment: (u64, u64),
-        record: &Record,
+        active: Envelope,
+        predecessor: Option<&Completed>,
     ) -> Result<Self, Error> {
-        let approval = approval(directory, id, record)?;
-        let bytes = serde_json::to_vec(record).map_err(|_| Error::Approval)?;
-        let mut file =
-            directory.private(&marker(id), OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
-        file.try_lock().map_err(|_| Error::Approval)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        directory.sync()?;
+        if let Some(prior) = predecessor {
+            if prior.successor(&active.request)?.is_some() {
+                return Err(Error::Approval);
+            }
+        } else {
+            active.request.initial()?;
+        }
+        let directory = &store.directory;
+        let approved = approval(directory, id, &active.attempt)?;
+        if let Some(prior) = predecessor {
+            prior.recheck(store, id)?;
+            prior.check_approval(approved)?;
+        }
+        let bytes = active.bytes()?;
+        let file = directory.publish_record(
+            &marker(id),
+            &bytes,
+            predecessor.is_some(),
+            || {
+                store.recheck_lock()?;
+                if let Some(prior) = predecessor {
+                    prior.before_replace(store, id)?;
+                }
+                if approval(directory, id, &active.attempt)? != approved {
+                    return Err(Error::Approval);
+                }
+                Ok(())
+            },
+            || directory.sync(),
+        )?;
         let lease = Lease {
             record: Sha256::digest(&bytes).into(),
             owner: std::process::id(),
             descriptor: file.as_raw_fd(),
-            approval,
+            approval: approved,
             marker: store::identity(&file)?,
             assignment,
         };
         Ok(Self { file, lease })
     }
 
-    pub(super) fn finish(self, directory: &RestoreDirectory, id: &str) -> Result<(), Error> {
+    pub(super) fn finish(
+        self,
+        store: &IntentStore,
+        id: &str,
+        outcome: Outcome,
+        receipt: [u8; 32],
+        check_receipt: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let name = marker(id);
-        let marker = directory.private(&name, OFlags::RDONLY)?;
+        let marker = store.completed(&name)?;
         if store::identity(&marker)? != store::identity(&self.file)? {
             return Err(Error::Approval);
         }
-        Record::current(id, &marker, self.lease.record)?;
-        directory.remove(&name)
+        let mut active = Envelope::live(id, &marker, self.lease.record)?;
+        let original = active.bytes()?;
+        active.completed = Some(ResultRecord {
+            outcome,
+            receipt,
+            approval: self.lease.approval,
+        });
+        let bytes = active.bytes()?;
+        store.directory.publish_record(
+            &name,
+            &bytes,
+            true,
+            || {
+                store.recheck_file(&name, &marker, MAX_RECORD, &original)?;
+                if approval(&store.directory, id, &active.attempt)? != self.lease.approval {
+                    return Err(Error::Approval);
+                }
+                check_receipt()
+            },
+            || store.directory.sync(),
+        )?;
+        Ok(())
     }
 }
 
@@ -182,6 +243,23 @@ mod tests {
     use crate::linux::fixture;
     use crate::linux::restore::tests::TestDirectory;
     use crate::linux::restore::{Intent, IntentStore, Seal};
+
+    use std::io::Write;
+
+    use crate::linux::restore::completion::{Request, token};
+
+    fn begin(temp: &TestDirectory, id: &str, identity: (u64, u64)) -> Result<Attempt, Error> {
+        let store = IntentStore::lock_subject(temp.protected(), id)?;
+        let record = record(&store.directory, id);
+        let request = Request::new(&"a".repeat(64), "initial")?;
+        Attempt::begin(
+            &store,
+            id,
+            identity,
+            Envelope::active(record, request),
+            None,
+        )
+    }
 
     fn record(directory: &RestoreDirectory, id: &str) -> Record {
         let digest = Sha256::digest(b"assignment").into();
@@ -200,7 +278,12 @@ mod tests {
 
     fn enroll(directory: &RestoreDirectory, id: &str) {
         let plan = fixture(Engine::Docker);
-        let intent = Intent::new(&plan, Sha256::digest(b"assignment").into(), [2; 32]);
+        let intent = Intent::new(
+            &plan,
+            Sha256::digest(b"assignment").into(),
+            [2; 32],
+            crate::linux::restore::VERSION,
+        );
         let seal = serde_json::to_vec(&intent).unwrap();
         directory
             .publish(&format!("{id}.json"), &seal, || Ok(()))
@@ -219,7 +302,7 @@ mod tests {
         authorize(&directory, &id, identity, None).unwrap();
         enroll(&directory, &id);
         assert!(authorize(&directory, &id, identity, None).is_err());
-        let attempt = Attempt::begin(&directory, &id, identity, &record(&directory, &id)).unwrap();
+        let attempt = begin(&temp, &id, identity).unwrap();
         let lease = attempt.lease;
         authorize(&directory, &id, identity, Some(lease)).unwrap();
         assert!(authorize(&directory, &id, (1, 3), Some(lease)).is_err());
@@ -228,7 +311,7 @@ mod tests {
             ..lease
         };
         assert!(authorize(&directory, &id, identity, Some(wrong)).is_err());
-        assert!(Attempt::begin(&directory, &id, identity, &record(&directory, &id)).is_err());
+        assert!(begin(&temp, &id, identity).is_err());
         for suffix in ["json", "assignment"] {
             let original = std::fs::read(temp.0.join(format!("{id}.{suffix}"))).unwrap();
             let mut file = directory
@@ -245,7 +328,7 @@ mod tests {
         }
         drop(attempt);
         assert!(authorize(&directory, &id, identity, Some(lease)).is_err());
-        assert!(Attempt::begin(&directory, &id, identity, &record(&directory, &id)).is_err());
+        assert!(begin(&temp, &id, identity).is_err());
         assert!(IntentStore::lock(temp.protected(), &id).is_err());
     }
 
@@ -255,11 +338,110 @@ mod tests {
         let directory = temp.protected();
         let id = "b".repeat(64);
         enroll(&directory, &id);
-        let attempt = Attempt::begin(&directory, &id, (1, 2), &record(&directory, &id)).unwrap();
+        let attempt = begin(&temp, &id, (1, 2)).unwrap();
         let old = attempt.lease;
-        attempt.finish(&directory, &id).unwrap();
-        let _next = Attempt::begin(&directory, &id, (1, 2), &record(&directory, &id)).unwrap();
+        let store = IntentStore::existing(temp.protected(), &id).unwrap();
+        attempt
+            .finish(&store, &id, Outcome::Exited, [3; 32], || Ok(()))
+            .unwrap();
+        let bytes = std::fs::read(temp.0.join(marker(&id))).unwrap();
+        let prior = Completed::read(&store, &id).unwrap().unwrap();
+        let original = Request::new(&"a".repeat(64), "initial").unwrap();
+        assert_eq!(prior.successor(&original).unwrap(), Some(Outcome::Exited));
+        let changed = Request::new(&"a".repeat(64), &token(&bytes)).unwrap();
+        assert!(prior.successor(&changed).is_err());
+        let next = Request::new(&"b".repeat(64), &token(&bytes)).unwrap();
+        assert_eq!(prior.successor(&next).unwrap(), None);
+        let active = Envelope::active(record(&directory, &id), next.clone());
+        let next_attempt = Attempt::begin(&store, &id, (1, 2), active, Some(&prior)).unwrap();
+        assert!(Completed::read(&store, &id).is_err());
+        assert!(authorize(&directory, &id, (1, 2), Some(next_attempt.lease)).is_ok());
+        next_attempt
+            .finish(&store, &id, Outcome::Exited, [4; 32], || Ok(()))
+            .unwrap();
+        let newer = Completed::read(&store, &id).unwrap().unwrap();
+        assert!(newer.successor(&original).is_err());
+        assert_eq!(newer.successor(&next).unwrap(), Some(Outcome::Exited));
         assert!(authorize(&directory, &id, (1, 2), Some(old)).is_err());
+        let current = std::fs::read(temp.0.join(marker(&id))).unwrap();
+        let delayed = Request::new(&"c".repeat(64), &token(&bytes)).unwrap();
+        let active = Envelope::active(record(&directory, &id), delayed);
+        assert!(Attempt::begin(&store, &id, (1, 2), active, Some(&prior)).is_err());
+        assert_eq!(std::fs::read(temp.0.join(marker(&id))).unwrap(), current);
+        assert!(
+            directory
+                .absent(&format!(".{}.pending", marker(&id)))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn completion_rename_leaves_an_inhibiting_name_before_and_after_sync_failure() {
+        for after_rename in [false, true] {
+            let temp = TestDirectory::new();
+            let directory = temp.protected();
+            let id = "b".repeat(64);
+            enroll(&directory, &id);
+            let attempt = begin(&temp, &id, (1, 2)).unwrap();
+            let name = marker(&id);
+            let file = directory.private(&name, OFlags::RDONLY).unwrap();
+            let mut active = Envelope::live(&id, &file, attempt.lease.record).unwrap();
+            let original = active.bytes().unwrap();
+            active.completed = Some(ResultRecord {
+                outcome: Outcome::Exited,
+                receipt: [3; 32],
+                approval: attempt.lease.approval,
+            });
+            let completed = active.bytes().unwrap();
+            let store = IntentStore::existing(temp.protected(), &id).unwrap();
+            let result = directory.publish_record(
+                &name,
+                &completed,
+                true,
+                || {
+                    store.recheck_file(&name, &file, MAX_RECORD, &original)?;
+                    if after_rename {
+                        Ok(())
+                    } else {
+                        Err(Error::Restore)
+                    }
+                },
+                || {
+                    assert!(after_rename);
+                    assert_eq!(std::fs::read(temp.0.join(&name)).unwrap(), completed);
+                    Err(Error::Restore)
+                },
+            );
+            assert!(result.is_err());
+            drop(attempt);
+
+            let bytes = std::fs::read(temp.0.join(&name)).unwrap();
+            assert_eq!(bytes, if after_rename { completed } else { original });
+            assert!(Record::parse(&id, &bytes).is_err());
+            assert!(authorize(&directory, &id, (1, 2), None).is_err());
+            if after_rename {
+                let observed = Completed::read(&store, &id).unwrap().unwrap();
+                let plan = fixture(Engine::Docker);
+                let digest = Sha256::digest(b"assignment").into();
+                let seal = store.read_seal(&plan, digest).unwrap();
+                assert!(
+                    observed
+                        .approve_synced(&store, &plan, digest, &seal, || Err(Error::Restore))
+                        .is_err()
+                );
+                observed.approve(&store, &plan, digest, &seal).unwrap();
+                assert!(
+                    observed
+                        .approve_synced(&store, &plan, digest, &seal, || {
+                            std::fs::write(temp.0.join(&name), b"changed")?;
+                            Ok(())
+                        })
+                        .is_err()
+                );
+            } else {
+                assert!(Completed::read(&store, &id).is_err());
+            }
+        }
     }
 
     #[test]
@@ -268,16 +450,22 @@ mod tests {
         let directory = temp.protected();
         let id = "b".repeat(64);
         enroll(&directory, &id);
-        let record = record(&directory, &id);
         let path = temp.0.join(marker(&id));
-        let attempt = Attempt::begin(&directory, &id, (1, 2), &record).unwrap();
+        let attempt = begin(&temp, &id, (1, 2)).unwrap();
         let original = std::fs::read(&path).unwrap();
-        assert_eq!(original, serde_json::to_vec(&record).unwrap());
+        assert!(Envelope::parse(&id, &original).is_ok());
+        assert!(Record::parse(&id, &original).is_err());
         let mut changed = original.clone();
         changed.push(b' ');
         std::fs::write(&path, &changed).unwrap();
         assert!(authorize(&directory, &id, (1, 2), Some(attempt.lease)).is_err());
-        assert!(attempt.finish(&directory, &id).is_err());
+        let store = IntentStore::existing(temp.protected(), &id).unwrap();
+        assert!(
+            attempt
+                .finish(&store, &id, Outcome::Exited, [3; 32], || Ok(()))
+                .is_err()
+        );
+        drop(store);
         assert_eq!(std::fs::read(&path).unwrap(), changed);
         assert!(IntentStore::lock(temp.protected(), &id).is_err());
     }
@@ -288,12 +476,19 @@ mod tests {
         let directory = temp.protected();
         let id = "b".repeat(64);
         enroll(&directory, &id);
-        let record = record(&directory, &id);
+        let original_record = record(&directory, &id);
         for suffix in ["json", "assignment"] {
             let path = temp.0.join(format!("{id}.{suffix}"));
             let original = std::fs::read(&path).unwrap();
             std::fs::write(&path, b"changed").unwrap();
-            assert!(Attempt::begin(&directory, &id, (1, 2), &record).is_err());
+            let store = IntentStore::lock_subject(temp.protected(), &id).unwrap();
+            let request = Request::new(&"a".repeat(64), "initial").unwrap();
+            let bytes = serde_json::to_vec(&original_record).unwrap();
+            let record = Record::parse(&id, &bytes).unwrap();
+            assert!(
+                Attempt::begin(&store, &id, (1, 2), Envelope::active(record, request), None)
+                    .is_err()
+            );
             assert!(directory.absent(&marker(&id)).unwrap());
             std::fs::write(&path, original).unwrap();
         }
@@ -313,12 +508,65 @@ mod tests {
             format!("{id}.podman"),
             format!(".{id}.podman.pending"),
             marker(&id),
+            format!(".{}.pending", marker(&id)),
         ] {
             ordinary().unwrap();
             directory.publish(&name, b"legacy", || Ok(())).unwrap();
             assert!(ordinary().is_err());
             std::fs::remove_file(temp.0.join(name)).unwrap();
         }
+    }
+
+    #[test]
+    fn pending_only_and_missing_stable_lock_do_not_create_authority() {
+        let temp = TestDirectory::new();
+        let id = "b".repeat(64);
+        let pending = format!(".{}.pending", marker(&id));
+        temp.protected()
+            .publish(&pending, b"interrupted", || Ok(()))
+            .unwrap();
+        assert!(require_absent(&temp.protected(), &id).is_err());
+        assert!(IntentStore::lock(temp.protected(), &id).is_err());
+        assert!(IntentStore::existing(temp.protected(), &id).is_err());
+        assert!(temp.protected().absent(&format!("{id}.lock")).unwrap());
+    }
+
+    #[test]
+    fn successor_refuses_same_bytes_in_a_different_seal_inode() {
+        let temp = TestDirectory::new();
+        let id = "b".repeat(64);
+        let directory = temp.protected();
+        enroll(&directory, &id);
+        let attempt = begin(&temp, &id, (1, 2)).unwrap();
+        let store = IntentStore::existing(temp.protected(), &id).unwrap();
+        attempt
+            .finish(&store, &id, Outcome::Exited, [3; 32], || Ok(()))
+            .unwrap();
+        let completed = Completed::read(&store, &id).unwrap().unwrap();
+        let before = std::fs::read(temp.0.join(marker(&id))).unwrap();
+        let plan = fixture(Engine::Docker);
+        let digest = Sha256::digest(b"assignment").into();
+        let seal = store.read_seal(&plan, digest).unwrap();
+        completed.approve(&store, &plan, digest, &seal).unwrap();
+        let path = temp.0.join(&store.seal);
+        std::fs::rename(&path, temp.0.join("old-seal")).unwrap();
+        directory
+            .publish(&store.seal, &seal.bytes, || Ok(()))
+            .unwrap();
+        assert!(completed.before_replace(&store, &id).is_err());
+        let next = Request::new(&"b".repeat(64), &token(&before)).unwrap();
+        let record = Record::new(&plan, digest, &seal).unwrap();
+        assert!(
+            Attempt::begin(
+                &store,
+                &id,
+                (1, 2),
+                Envelope::active(record, next),
+                Some(&completed)
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(temp.0.join(marker(&id))).unwrap(), before);
     }
 
     #[test]
@@ -334,7 +582,7 @@ mod tests {
         authorize_subject(Some(&directory), &plan, (1, 2), None).unwrap();
         let id = &plan.container_id;
         enroll(&directory, id);
-        let attempt = Attempt::begin(&directory, id, (1, 2), &record(&directory, id)).unwrap();
+        let attempt = begin(&temp, id, (1, 2)).unwrap();
         let launch =
             |plan: &Plan| authorize_subject(Some(&directory), plan, (1, 2), Some(attempt.lease));
         launch(&fixture(Engine::Docker)).unwrap();

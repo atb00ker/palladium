@@ -1466,10 +1466,49 @@ python3 -B docker_guard_recovery.py --disposable-guest supervised-start
 Require both `PASS` lines. Each subject has its own enrollment and guard.
 The first command runs `/bin/true` and requires a clean `exited` observation.
 The second runs `sleep 180` and requires `running` with the original program
-as the only effective egress hook on that init's scope. Both must leave no
-attempt or phase file. This tests one observation during each
+as the only effective egress hook on that init's scope. Both must retain a
+completed attempt with no outstanding phase files. Exact request replay
+returns the recorded outcome. The clean-exit trial also removes the drained
+container and retires its guard while retaining the completion record. This
+tests one observation during each
 [supervised start](../../../docs/rootful-launch.md#experimental-supervised-start).
 Discard the guest after either success or failure.
+
+## Check Completed Docker Records Across Reboot
+
+Use a fresh disposable and disconnected guest with the same Docker prerequisites.
+Restart the guest's Docker daemon once after creating the approved local bridge
+and before enrolling the one fixture subject. Run the first command and require
+its final `PASS` before rebooting the same writable snapshot from its console.
+Use the same binaries on both boots.
+
+```sh
+mkdir -m 700 /root/pd138-docker-proof
+python3 -B docker_guard_recovery.py --disposable-guest completed-prepare
+# After a real reboot of the same snapshot:
+python3 -B docker_guard_recovery.py --disposable-guest completed-after-reboot
+```
+
+The fixture runs the approved `/bin/true` subject once and retains a private
+snapshot of its exact completion, seal, enrollment and stopped metadata
+digests. The second boot requires the same protected inode identities and
+bytes before using ordinary staging and guard restoration. On both boots,
+it verifies the bound empty parent and its frozen IPv4 and IPv6 Block policy.
+Only a deliberate request with a fresh ID and the exact predecessor can
+start the successor. Historical replay and delayed requests must preserve the
+observed start and leave no boot-local launch records. After the successor
+exits, the trusted fixture operator removes the exact stopped workload and
+retires its guard. The completion record stays in place.
+
+The fixture stops if an earlier prerequisite fails. If the sealed projection
+differs after the initial exit or on reboot, it reports
+`DOCKER_COMPLETION_METADATA_UNVERIFIED` with the sample phase and fixed field
+labels. If HostConfig differs, the fixture classifies changes to a fixed list
+of fields as added, removed, null or different. Changes outside that list
+are grouped under `host_config.other`. The report contains no values or
+unlisted keys. Preserve the original protected records and discard the guest without
+trying a successor. Leave metadata values, bridge settings and approval
+records intact.
 
 ## Recover an Empty Docker Guard After Reboot
 
@@ -1513,10 +1552,10 @@ or failure. Do not repair, remove or reuse its records.
    ```
 
 The first case models a controlled interruption before a Docker request using
-a synthetic attempt for a newly created subject. The second uses a real failed
-supervised start with a missing executable. Both must refuse same-boot recovery
-and preserve their original attempts through reboot. A failed launch can
-change sealed Docker metadata, so only the controlled case tests successful
+a synthetic v1 attempt for a newly created subject. The second uses a real
+failed supervised start in the new format with a missing executable. Both
+must refuse same-boot recovery and preserve their original attempts through
+reboot. Only the controlled v1 case tests successful
 [guard recovery](../../../docs/rootful-launch.md#recover-only-the-empty-docker-guard).
 
 The second `PASS` requires a changed boot ID, refusal with missing staging or a

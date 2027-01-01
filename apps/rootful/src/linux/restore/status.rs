@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use rustix::fs::OFlags;
 
 use crate::linux::Error;
+use crate::linux::restore::completion::Outcome;
 use crate::linux::restore::record::Pending;
 use crate::linux::restore::{IntentStore, endpoint, require_no_tickets};
 use crate::linux::store::{self, RestoreDirectory};
@@ -21,6 +22,7 @@ enum Status {
     Seal,
     Guard,
     Unproven,
+    Completed(Outcome, String),
 }
 
 impl Status {
@@ -57,6 +59,7 @@ impl Status {
             Self::Unproven => {
                 "quiescence_unproven The stopped subject, seal and empty guard match. An outstanding Docker start cannot be excluded."
             }
+            Self::Completed(_, _) => unreachable!("completed observations have a token"),
         }
     }
 }
@@ -148,9 +151,13 @@ fn inspect(directory: RestoreDirectory, root: &str, id: &str) -> Status {
         Err(Error::Pending) => return Status::Busy,
         Err(_) => return Status::Records,
     };
-    let status = RestoreDirectory::open(root)
-        .and_then(|transient| verify(&pending, &transient, id))
-        .unwrap_or(Status::Assignment);
+    let status = if let Some((outcome, token)) = &pending.completion {
+        Status::Completed(*outcome, token.clone())
+    } else {
+        RestoreDirectory::open(root)
+            .and_then(|transient| verify(&pending, &transient, id))
+            .unwrap_or(Status::Assignment)
+    };
     if pending.recheck(id).is_err() {
         return Status::Records;
     }
@@ -162,7 +169,16 @@ pub(crate) fn report(id: &str) -> Result<(), Error> {
         Ok(directory) => inspect(directory, store::ROOT, id),
         Err(_) => Status::Records,
     };
-    writeln!(io::stdout().lock(), "{}", status.message())?;
+    let mut output = io::stdout().lock();
+    if let Status::Completed(outcome, token) = status {
+        writeln!(
+            output,
+            "completion_observed {} {token} Historical evidence only.",
+            outcome.name()
+        )?;
+    } else {
+        writeln!(output, "{}", status.message())?;
+    }
     Ok(())
 }
 
@@ -254,7 +270,7 @@ mod tests {
         let plan = fixture(Engine::Docker);
         let id = &plan.container_id;
         let store = IntentStore::lock(temp.protected(), id).unwrap();
-        let intent = Intent::new(&plan, [1; 32], [2; 32]);
+        let intent = Intent::new(&plan, [1; 32], [2; 32], crate::linux::restore::VERSION);
         let bytes = serde_json::to_vec(&intent).unwrap();
         directory.publish(&store.seal, &bytes, || Ok(())).unwrap();
         let file = store.completed(&store.seal).unwrap();

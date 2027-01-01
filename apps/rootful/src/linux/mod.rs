@@ -22,6 +22,8 @@ pub(crate) enum Error {
     Observation(&'static str),
     #[error("Unsupported rootful runtime operation.")]
     Operation,
+    #[error("Use supervised-start <request-id> <initial|predecessor-token> <full-id>.")]
+    StartRequest,
     #[error("The host assignment or one-use start approval is missing or stale.")]
     Approval,
     #[error("The local engine or stopped container does not match the assignment.")]
@@ -123,27 +125,8 @@ pub(crate) fn run(args: Vec<String>) -> Result<(), Error> {
         .last()
         .filter(|id| full_id(id))
         .ok_or(Error::Operation)?;
-    if args.len() == 3 {
-        match args[0].as_str() {
-            "podman-supervised-start" => return restore::podman::start(id, &args[1]),
-            "podman-managed-start" => return restore::podman::start_managed(id, &args[1]),
-            restore::podman::OWNER_START => return restore::podman::start_with_stop(id, &args[1]),
-            restore::podman::OWNER_STOP => return restore::podman::stop_post(id, &args[1]),
-            "podman-recover-guard" => return restore::podman::recover(id, &args[1]),
-            "podman-install-guard" => return restore::podman::install(id, &args[1]),
-            "docker-recover-guard" => return restore::recovery::install(id, &args[1]),
-            _ => {}
-        }
-    }
-    if args.len() == 2 {
-        match args[0].as_str() {
-            "podman-observe-init" => return restore::podman::report(id),
-            "attempt-status" => return restore::status::report(id),
-            "stage-restore" => return restore::stage(id),
-            "podman-snapshot" => return restore::podman::snapshot(id),
-            "podman-preflight" => return restore::podman::preflight(id),
-            _ => {}
-        }
+    if let Some(result) = restore_command(&args, id) {
+        return result;
     }
     run_oci(&args, id)
 }
@@ -168,7 +151,7 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
     }
     if matches!(
         operation,
-        Operation::Install | Operation::Arm | Operation::Cancel | Operation::Retire
+        Operation::Install | Operation::Arm | Operation::Cancel
     ) {
         assignment.require_no_attempt()?;
     }
@@ -188,7 +171,7 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
         Operation::SealRestore => assignment.seal_restore(&guard)?,
         Operation::EnrollRestore => assignment.enroll_restore()?,
         Operation::RestoreGuard => assignment.restore_guard(&guard)?,
-        Operation::SupervisedStart => assignment.supervised_start(&guard)?,
+        Operation::SupervisedStart => return Err(Error::StartRequest),
         Operation::Arm => {
             let socket = plan.inspect()?;
             let _reservation = guard.admit()?;
@@ -198,10 +181,7 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
             let _reservation = guard.admit()?;
             assignment.cancel()?;
         }
-        Operation::Retire => {
-            assignment.require_idle()?;
-            guard.retire()?;
-        }
+        Operation::Retire => assignment.retire_guard(&guard)?,
         Operation::Create => {
             if let Err(error) = assignment.create(&guard, args) {
                 if plan.engine == Engine::Docker {
@@ -214,6 +194,39 @@ fn run_oci(args: &[String], id: &str) -> Result<(), Error> {
         Operation::Cleanup => return Err(plan.engine.runtime().args(args).exec().into()),
     }
     Ok(())
+}
+
+fn restore_command(args: &[String], id: &str) -> Option<Result<(), Error>> {
+    let result = match args {
+        [verb, request, after, _] if verb == "supervised-start" => (|| {
+            let request = restore::completion::Request::new(request, after)?;
+            Assignment::open(id)?.supervised_start(request)
+        })(),
+        [verb, boot, _] => match verb.as_str() {
+            "podman-supervised-start" => restore::podman::start(id, boot),
+            "podman-managed-start" => restore::podman::start_managed(id, boot),
+            restore::podman::OWNER_START => restore::podman::start_with_stop(id, boot),
+            restore::podman::OWNER_STOP => restore::podman::stop_post(id, boot),
+            "podman-recover-guard" => restore::podman::recover(id, boot),
+            "podman-install-guard" => restore::podman::install(id, boot),
+            "docker-recover-guard" => restore::recovery::install(id, boot),
+            _ => return None,
+        },
+        [verb, _] => match verb.as_str() {
+            "supervised-start" => Err(Error::StartRequest),
+            "podman-observe-init" => restore::podman::report(id),
+            "attempt-status" => restore::status::report(id),
+            "stage-restore" => restore::stage(id),
+            "seal-docker-26-restore" => {
+                Assignment::open(id).and_then(|assignment| assignment.seal_docker_26_restore())
+            }
+            "podman-snapshot" => restore::podman::snapshot(id),
+            "podman-preflight" => restore::podman::preflight(id),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(result)
 }
 
 impl Assignment {
