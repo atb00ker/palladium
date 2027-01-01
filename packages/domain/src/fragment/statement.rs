@@ -13,7 +13,14 @@ pub struct Statement {
     pub access: Access,
     pub title: String,
     #[serde(skip)]
-    rule: Option<Rule>,
+    verification: StatementVerification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatementVerification {
+    Typed(Rule),
+    AllSockets,
+    PivotRoot,
 }
 
 static SIGNAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -36,11 +43,22 @@ impl Statement {
         let (access, body) = code
             .strip_prefix("audit deny ")
             .map_or((Access::Allow, code), |body| (Access::Block, body));
-        if body == "network," {
+        let literal = match body {
+            "network," => Some((
+                "Networking across all socket families",
+                StatementVerification::AllSockets,
+            )),
+            "pivot_root," => Some((
+                "Change the root filesystem",
+                StatementVerification::PivotRoot,
+            )),
+            _ => None,
+        };
+        if let Some((title, verification)) = literal {
             return Some(Self {
                 access,
-                title: "Networking across all socket families".into(),
-                rule: None,
+                title: title.into(),
+                verification,
             });
         }
         let (title, rule) = if let Some(parts) = SIGNAL.captures(body) {
@@ -114,7 +132,7 @@ impl Statement {
         (rendered.strip_suffix('\n') == Some(code)).then_some(Self {
             access,
             title,
-            rule: Some(rule),
+            verification: StatementVerification::Typed(rule),
         })
     }
 
@@ -122,19 +140,21 @@ impl Statement {
         Self {
             access,
             title: self.title.clone(),
-            rule: self.verification_rule(access),
+            verification: self.verification(access),
         }
     }
 
-    pub fn verification_rule(&self, access: Access) -> Option<Rule> {
-        let mut rule = self.rule.clone()?;
-        match &mut rule {
-            Rule::Signal(rule) => rule.access = access,
-            Rule::Ptrace(rule) => rule.access = access,
-            Rule::Mount(rule) => rule.access = access,
-            Rule::Unmount(rule) => rule.access = access,
-            _ => return None,
+    pub fn verification(&self, access: Access) -> StatementVerification {
+        let mut verification = self.verification.clone();
+        if let StatementVerification::Typed(rule) = &mut verification {
+            match rule {
+                Rule::Signal(rule) => rule.access = access,
+                Rule::Ptrace(rule) => rule.access = access,
+                Rule::Mount(rule) => rule.access = access,
+                Rule::Unmount(rule) => rule.access = access,
+                _ => unreachable!("only recognized statements have a typed representation"),
+            }
         }
-        Some(rule)
+        verification
     }
 }

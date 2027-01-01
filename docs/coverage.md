@@ -50,7 +50,7 @@ Ubuntu's column comes from the virtual machine test. The others come from docume
 | --- | --- |
 | Blocking one abstract Unix socket | The AppArmor 4.0 parser reports every such block as not enforced, even where it works, so Palladium cannot tell the cases apart |
 | Addresses and ports in network rules | Not offered yet. They need `af_inet` in the kernel's network features, which many kernels lack |
-| Message queues, `pivot_root`, `remount`, `change_profile`, link rules, mount flags beyond a bind | Shown in the source text. Need an expert editor |
+| Message queues, `pivot_root` with operands, `remount`, `change_profile`, link rules, mount flags beyond a bind | Shown in the source text. Need an expert editor |
 | Hats and child profiles | Shown and preserved. Editing applies to the parent profile only |
 | A list of everything an unknown app needs | Added apps start with everything allowed, see [the guide](apparmor.md#apps-that-palladium-adds) |
 | Snap and Flatpak apps | They have a sandbox of their own, which Palladium does not change |

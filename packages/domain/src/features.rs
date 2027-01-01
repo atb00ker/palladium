@@ -68,6 +68,16 @@ impl Features {
         Ok(())
     }
 
+    pub fn check_pivot_root(&self) -> Result<(), Refusal> {
+        if self.has("mount/mask", "pivot_root") {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                "This kernel does not enforce changes to the root filesystem.",
+            ))
+        }
+    }
+
     fn missing(&self, rule: &Rule) -> Option<&'static str> {
         let (is_supported, name) = match rule {
             // The loaded enforcing profile already shows that the kernel mediates files.

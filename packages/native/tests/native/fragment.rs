@@ -1,6 +1,6 @@
 use std::fs;
 
-use palladium_domain::fragment::{CapabilityChange, PathChange, Permission};
+use palladium_domain::fragment::{CapabilityChange, PathChange, Permission, StatementChange};
 use palladium_domain::rule::Access;
 use palladium_native::change::Change;
 use palladium_native::fragment::{FragmentEdit, SourceDraft, Target};
@@ -46,6 +46,42 @@ fn draft(machine: &Machine, target: Target) -> FragmentEdit {
         capabilities: vec![],
         accept_high_impact: false,
     }
+}
+
+#[test]
+fn pivot_root_replacement_requires_confirmation_and_kernel_mediation() {
+    let machine = machine();
+    notes_uses_cursor(&machine);
+    let system = &machine.system;
+    fs::write(
+        system.profiles.join("abstractions/cursor"),
+        format!("{SHARED}  pivot_root, # keep\n"),
+    )
+    .unwrap();
+    let mut edit = draft(&machine, shared());
+    edit.statements.push(StatementChange {
+        index: 0,
+        access: Some(Access::Block),
+    });
+    let error = machine.send(&Change::Fragment(edit.clone())).unwrap_err();
+    assert!(error.contains("Confirm the permission changes"), "{error}");
+    let error = system.preview_fragment(&edit).err().unwrap().to_string();
+    assert!(
+        error.contains("does not enforce changes to the root filesystem"),
+        "{error}"
+    );
+
+    let mount = system.security.join("features/mount");
+    fs::create_dir(&mount).unwrap();
+    fs::write(mount.join("mask"), "mount umount pivot_root").unwrap();
+    let preview = system.preview_fragment(&edit).unwrap();
+    assert_eq!(preview.confirmations, 1);
+    let preview = serde_json::to_value(preview).unwrap();
+    assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
+    assert_eq!(
+        preview["files"][0]["after"],
+        format!("{SHARED}  audit deny pivot_root, # keep\n"),
+    );
 }
 
 #[test]

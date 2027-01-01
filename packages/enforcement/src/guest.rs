@@ -746,7 +746,8 @@ fn check_capability_edits(
 fn check_handwritten_statements(system: &System, peer: u32) -> Outcome {
     const GRANT: &str = "  network, # all sockets\n";
     const SIGNAL: &str = "  signal send set=(cont) peer=\"palladium-peer\", # one peer\n";
-    let rules = format!("{GRANT}{SIGNAL}");
+    const PIVOT: &str = "  pivot_root, # root filesystem\n";
+    let rules = format!("{GRANT}{SIGNAL}{PIVOT}");
     fs::write(SHARED_NETWORK, &rules)?;
     let policy = |name, rules| -> Outcome<String> {
         let path = format!("/srv/{name}");
@@ -849,6 +850,47 @@ fn check_handwritten_statements(system: &System, peer: u32) -> Outcome {
             return Err("Restored signal permissions did not reload.".into());
         }
         writeln!(io::stdout(), "ok     specific signal in {name}")?;
+
+        edit.revision = system.fragment(&target)?.revision;
+        edit.statements[0] = StatementChange {
+            index: 2,
+            access: Some(Access::Block),
+        };
+        match system.preview_fragment(&edit) {
+            Ok(_) => {
+                if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+                    return Err(refusal.into());
+                }
+                if fs::read_to_string(file)?
+                    != original.replacen(PIVOT, "  audit deny pivot_root, # root filesystem\n", 1)
+                {
+                    return Err("The root filesystem edit changed other policy.".into());
+                }
+                edit.revision = system.fragment(&target)?.revision;
+                edit.statements[0].access = Some(Access::Allow);
+                if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+                    return Err(refusal.into());
+                }
+                if fs::read_to_string(file)? != original {
+                    return Err("The root filesystem rule did not restore.".into());
+                }
+                writeln!(io::stdout(), "ok     root filesystem rule reload in {name}")?;
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if !(error.contains("does not enforce changes to the root filesystem")
+                    || error.contains("does not enforce one of the rules"))
+                    || send(&Change::Fragment(edit.clone()))?.as_deref() != Some(error.as_str())
+                    || fs::read_to_string(file)? != original
+                {
+                    return Err(error.into());
+                }
+                writeln!(
+                    io::stdout(),
+                    "refused root filesystem rule in {name}: {error}"
+                )?;
+            }
+        }
 
         edit.revision = system.fragment(&target)?.revision;
         edit.statements[0] = StatementChange {

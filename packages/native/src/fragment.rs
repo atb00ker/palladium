@@ -7,7 +7,7 @@ use std::path::Path;
 use palladium_domain::Refusal;
 use palladium_domain::fragment::{
     CapabilityChange, Choice, PathChange, PathEntry, Permission, Scoped, Shared, SharedSources,
-    Statement, StatementChange,
+    Statement, StatementChange, StatementVerification,
 };
 use palladium_domain::policy::{
     Policy, Source, check_filename, declarations, digest, is_loadable_profile_filename,
@@ -185,7 +185,8 @@ impl Snapshot {
         };
         snapshot.collect(&system.profiles, "", trust, 0)?;
         snapshot.collect_include_folders(&system.profiles, trust)?;
-        let mut input = format!("{target:?}{:?}", snapshot.directories);
+        // Changing the set of recognized statements can shift indices without a file edit.
+        let mut input = format!("fragment-v2:{target:?}{:?}", snapshot.directories);
         for (name, bytes) in &snapshot.files {
             let marker = if name.contains('/') {
                 None
@@ -576,7 +577,7 @@ impl System {
         }
         let mut changes = Files::new();
         let mut confirmations = 0;
-        let mut fixed_source_rules = String::new();
+        let mut fixed_rules = FixedRules::default();
         let mut handwritten_rules = Vec::new();
         let current = match &edit.target {
             Target::Profile { filename, label } => {
@@ -614,7 +615,7 @@ impl System {
                         &body,
                         &edit.statements,
                         &mut handwritten_rules,
-                        &mut fixed_source_rules,
+                        &mut fixed_rules,
                     );
                 } else if !scoped.installed {
                     changes.insert(filename.clone(), scoped.updated);
@@ -643,12 +644,12 @@ impl System {
                 }
                 confirmations +=
                     capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
-                fixed_source_rules = shared.changed_lines(&edit.paths)?;
+                fixed_rules.source = shared.changed_lines(&edit.paths)?;
                 confirmations += statement_changes(
                     &shared,
                     &edit.statements,
                     &mut handwritten_rules,
-                    &mut fixed_source_rules,
+                    &mut fixed_rules,
                 );
                 changes.insert(file, updated);
                 shared.rules
@@ -659,6 +660,9 @@ impl System {
                 return Err(Error::refused("Confirm the permission changes first."));
             }
             self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
+        }
+        if fixed_rules.pivot_root {
+            self.features()?.check_pivot_root()?;
         }
         let new_rules = edit
             .rules
@@ -686,7 +690,7 @@ impl System {
             edit,
             stage: &proposed,
             previous: &previous,
-            fixed_source_rules: &fixed_source_rules,
+            fixed_source_rules: &fixed_rules.source,
             handwritten_rules: &handwritten_rules,
             new_rules: &new_rules,
             trust,
@@ -736,12 +740,18 @@ fn capability_changes(
     confirmations
 }
 
+#[derive(Default)]
+struct FixedRules {
+    source: String,
+    pivot_root: bool,
+}
+
 // Indices and statement shapes were checked by Shared::updated_with_statements.
 fn statement_changes(
     shared: &Shared,
     changes: &[StatementChange],
     typed: &mut Vec<Rule>,
-    fixed: &mut String,
+    fixed: &mut FixedRules,
 ) -> usize {
     let mut confirmations = 0;
     for change in changes {
@@ -751,14 +761,20 @@ fn statement_changes(
         }
         confirmations += 1;
         if let Some(access) = change.access {
-            if let Some(rule) = original.verification_rule(access) {
-                typed.push(rule);
-            } else {
-                // Rule::Network only covers IPv4 and IPv6. Check this literal under the ABI.
-                fixed.push_str(match access {
+            match original.verification(access) {
+                StatementVerification::Typed(rule) => typed.push(rule),
+                // Rule::Network covers IPv4 and IPv6 only. Compile the literal instead.
+                StatementVerification::AllSockets => fixed.source.push_str(match access {
                     Access::Allow => "network,\n",
                     Access::Block => "audit deny network,\n",
-                });
+                }),
+                StatementVerification::PivotRoot => {
+                    fixed.pivot_root = true;
+                    fixed.source.push_str(match access {
+                        Access::Allow => "pivot_root,\n",
+                        Access::Block => "audit deny pivot_root,\n",
+                    });
+                }
             }
         }
     }
