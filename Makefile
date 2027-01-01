@@ -12,13 +12,16 @@ SIZES := 32x32 128x128
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP := $(DESTDIR)/usr/lib/palladium
 SHARE := $(DESTDIR)/usr/share
+BPF_CLANG ?= clang
+BPF_ARCH_INCLUDE ?= /usr/include/x86_64-linux-gnu
+BPF_OBJECTS := $(RELEASE)/egress.o $(RELEASE)/dispatcher.o
 
 help:
 	@echo "Targets:"
 	@echo "  install-deps      Install pnpm and Cargo dependencies"
 	@echo "  dev               Run the desktop against the web dev server (:4000), with hot reload"
 	@echo "  dev-web           Run the web dev server only"
-	@echo "  build             Release binaries (needs: rustup target add $(TARGET))"
+	@echo "  build             Release binaries (needs Rust $(TARGET), Clang with BPF support and libbpf headers)"
 	@echo "  test              Rust and TypeScript tests"
 	@echo "  audit             Dependency advisories, licenses, and sources (needs cargo-deny and the network)"
 	@echo "  check             Format, lint, type-check, test and check boundaries, without root or a virtual machine"
@@ -54,8 +57,12 @@ build: build-helper
 	pnpm --filter @palladium/web build
 	cargo build --release --locked -p palladium-dca --features tauri/custom-protocol
 
-build-helper:
-	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service -p palladium-firewalld -p palladium-firewall-web -p palladium-inventory
+build-helper: $(BPF_OBJECTS)
+	cargo build --release --locked --target $(TARGET) -p palladiumctl -p palladium-helper -p palladium-host-service -p palladium-firewalld -p palladium-firewall-web -p palladium-inventory -p palladium-rootful
+
+$(RELEASE)/%.o: packages/firewall-guard/%.c
+	mkdir -p $(RELEASE)
+	$(BPF_CLANG) -O2 -g -Wall -Werror -target bpfel -I$(BPF_ARCH_INCLUDE) -c $< -o $@
 
 test: web-dist
 	cargo test --workspace
@@ -104,6 +111,8 @@ install-helper:
 	install -D -m 755 $(RELEASE)/palladium-inventory $(DESTDIR)/usr/bin/palladium-inventory
 	install -D -m 644 apps/inventory/packaging/palladium-inventory.socket $(DESTDIR)/usr/lib/systemd/system/palladium-inventory.socket
 	install -D -m 644 apps/inventory/packaging/palladium-inventory@.service $(DESTDIR)/usr/lib/systemd/system/palladium-inventory@.service
+	install -D -m 755 $(RELEASE)/palladium-rootful $(APP)/palladium-rootful
+	install -m 644 $(BPF_OBJECTS) $(APP)/
 
 install: install-helper
 	install -D -m 755 $(DESKTOP) $(DESTDIR)/usr/bin/palladium

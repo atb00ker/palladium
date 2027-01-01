@@ -21,7 +21,7 @@ The Tauri 2 window for Linux, a small shell around the `apps/web` build. It runs
 Install the system libraries once on Debian or Ubuntu. The [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) list other distributions.
 
 ```sh
-sudo apt-get install libwebkit2gtk-4.1-dev
+sudo apt-get install libwebkit2gtk-4.1-dev clang libbpf-dev
 ```
 
 | Command | Does |

@@ -51,9 +51,20 @@ check_inventory() {
   test ! -e /run/palladium-inventory.sock
 }
 
+check_rootful_artifacts() {
+  [[ "$(stat -c '%u:%g %a' /usr/lib/palladium/palladium-rootful)" == "0:0 755" ]]
+  for object in egress.o dispatcher.o; do
+    [[ "$(stat -c '%u:%g %a' "/usr/lib/palladium/$object")" == "0:0 644" ]]
+    test -s "/usr/lib/palladium/$object"
+  done
+  test ! -e /run/palladium-rootful
+  test ! -e /etc/palladium/rootful-restore
+}
+
 install_package "$helper"
 check_web_disabled
 check_inventory
+check_rootful_artifacts
 test -x /usr/lib/palladium/apply
 test -x /usr/bin/palladium-firewalld
 getent group palladium >/dev/null
@@ -70,6 +81,7 @@ install_package "$package"
 install_package "$package"
 check_web_disabled
 check_inventory
+check_rootful_artifacts
 
 for file in /usr/lib/palladium/apply /usr/lib/palladium/host /usr/bin/palladiumctl /usr/bin/palladium /usr/bin/palladium-firewalld /usr/bin/palladium-firewall-web; do
   [[ "$(stat -c '%u:%g %a' "$file")" == "0:0 755" ]]
@@ -108,6 +120,9 @@ test ! -e /usr/bin/palladium-inventory
 test ! -e /usr/lib/systemd/system/palladium-inventory.socket
 test ! -e /usr/lib/systemd/system/palladium-inventory@.service
 test ! -e /usr/lib/palladium/apply
+test ! -e /usr/lib/palladium/palladium-rootful
+test ! -e /usr/lib/palladium/egress.o
+test ! -e /usr/lib/palladium/dispatcher.o
 test ! -e /usr/bin/palladium-firewalld
 test ! -e /usr/bin/palladium-firewall-web
 test ! -e /usr/lib/systemd/system/palladium-firewall-web.service

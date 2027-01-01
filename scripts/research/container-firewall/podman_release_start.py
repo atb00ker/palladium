@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Verify packaged Podman enrollment and first egress in an offline QEMU guest."""
+from contextlib import ExitStack
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import subprocess
+import tarfile
+import tempfile
+
+import podman_acquisition_fixture as origin
+import podman_supervised_start as proof
+
+
+def acquire(stack):
+    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pd138-release-", dir="/var/lib")))
+    source, archive = scratch / "seed.tar", scratch / "verified.tar"
+    proof.podman("save", "--format=oci-archive", "--output", str(source), proof.IMAGE)
+    manifest, blobs = origin.synthetic_image(source)
+    identifier = origin.digest(manifest)
+    key, cert = scratch / "key.pem", scratch / "cert.pem"
+    proof.run("/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+              "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+              "-keyout", str(key), "-out", str(cert), timeout=30)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    port = origin.serve_registry(stack, manifest, blobs, server)
+    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=10,
+                                             context=ssl.create_default_context(cafile=str(cert)))
+    stack.callback(connection.close)
+    image = origin.verified_archive(connection, identifier, archive)
+    proof.podman("load", "--input", str(archive))
+    with tarfile.open(archive, "r") as contents:
+        with contents.extractfile(origin.blob_path(identifier)) as manifest_document:
+            manifest = manifest_document.read()
+        with contents.extractfile(origin.blob_path(f"sha256:{image}")) as config_document:
+            config = config_document.read()
+    return origin.Acquisition(f"127.0.0.1:{port}/{origin.REPOSITORY}", image, identifier, manifest, config)
+
+
+def confirmed_rule(pid, repository, rule):
+    session = proof.public_read(pid, "open_session")["session"]
+    status = proof.public_read(pid, "status")
+    if not status["on"]:
+        trial = proof.public_read(pid, "switch", session=session, on=True,
+                                  expected_revision=status["rules_revision"])
+        proof.public_read(pid, "confirm", session=session, pending_revision=trial["pending"]["revision"])
+        status = proof.public_read(pid, "status")
+    backup = proof.public_read(pid, "export")
+    backup["image_policy"] = {"version": 1, "image_rules": {repository: rule}}
+    trial = proof.public_read(pid, "replace", session=session, expected_revision=status["rules_revision"],
+                              backup=backup)
+    proof.public_read(pid, "confirm", session=session, pending_revision=trial["pending"]["revision"])
+    status = proof.public_read(pid, "status")
+    proof.check(status["on"] and status["enforcing"] and not status.get("pending"),
+                "Expected the current confirmed firewall rule")
+
+
+def refuse_enrollment(subject, manifest, receipt, pin):
+    result = subprocess.run([proof.ADAPTER, "podman-enroll", manifest, subject], env=proof.ENV,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=35)
+    proof.check(result.returncode != 0 and not result.stdout
+                and not os.path.lexists(receipt) and not os.path.lexists(pin),
+                "Refused enrollment must not emit a service or attach a guard")
+
+
+def main():
+    proof.require_guest()
+    os.umask(0o077)
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    with ExitStack() as stack:
+        image = acquire(stack)
+        nonce = secrets.token_hex(16)
+        parent = f"palladium{nonce}.slice"
+        networks = []
+        proof.IMAGE = image.image_id
+        subject = proof.prepare(nonce, parent, start_receivers=networks.append,
+                                repository=image.repository)
+        origin.publish_private(proof.RESTORE, (
+            ("podman-origin-manifest.json", image.manifest),
+            ("podman-origin-config.json", image.config),
+        ), prefix=subject)
+        receipt = proof.RESTORE / f"{subject}.podman-acquisition.json"
+        pid = proof.daemon_pid()
+        rule = proof.staged_assignment(subject)["rule"]
+        confirmed_rule(pid, image.repository, {"mode": "block", "sites": []})
+        refuse_enrollment(subject, image.manifest_digest, receipt, proof.PINS / nonce)
+        confirmed_rule(pid, image.repository, rule)
+        refuse_enrollment(subject, "sha256:" + "0" * 64, receipt, proof.PINS / nonce)
+        unit = f"palladium-podman-{subject}.service"
+        unit_path = Path("/run/systemd/system") / unit
+        configuration = proof.run(proof.ADAPTER, "podman-enroll", image.manifest_digest, subject)
+        with unit_path.open("x", encoding="utf-8") as file:
+            file.write(configuration + "\n")
+        proof.run("systemctl", "daemon-reload")
+        proof.check(proof.run("systemctl", "show", unit, "-p", "ActiveState", "--value") == "inactive",
+                    "Enrollment must leave the generated service inactive")
+        proof.private(receipt)
+        acquisition = hashlib.sha256(
+            b"palladium.podman.acquisition.v1"
+            + json.dumps(list(proof.identity(receipt)), separators=(",", ":")).encode()
+            + receipt.read_bytes()
+        ).digest()
+        program = proof.pinned(parent, nonce)
+        network, = networks
+        counters = stack.enter_context(proof.bridge_receivers(network, nonce))
+        attempt = proof.RESTORE / f"{subject}.attempt"
+        result = proof.RESTORE / f"{subject}.podman-result"
+        proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
+                         installed_unit=True, acquisition=acquisition,
+                         egress_evidence=(counters, counters(), proof.tcp_guard_counts(nonce)))
+        previous = attempt.read_bytes()
+        replay = subprocess.run(["/usr/bin/systemctl", "start", "--wait", unit],
+                                env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+        proof.check(replay.returncode != 0 and attempt.read_bytes() == previous
+                    and proof.pinned(parent, nonce) == program, "A second launch changed the durable barrier or guard")
+        print("PASS packaged Podman enrollment, first-packet rule, owner loss and replay refusal")
+
+
+if __name__ == "__main__":
+    main()
