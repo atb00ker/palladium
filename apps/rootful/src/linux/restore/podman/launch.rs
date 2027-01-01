@@ -160,7 +160,7 @@ fn dispatch(
     let id = plan.container_id.clone();
     let guard = plan.guard()?;
     let admission = guard.admit()?;
-    if admission.program_identity() != Some(program) {
+    if admission.program_identity() != program {
         return Err(GuardError::Mismatch.into());
     }
     attempt.verify(&staged)?;
@@ -261,7 +261,7 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         source.plan.verify_image_repository()?;
     }
     let admission = source.guard.admit()?;
-    let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
+    let program = admission.program_identity();
     for _ in 0..2 {
         compare(&store, id, || {
             source.snapshot(|plan| {

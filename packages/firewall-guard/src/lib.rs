@@ -82,20 +82,48 @@ pub struct Guard {
     redundant: bool,
 }
 
-/// An opaque ID for comparing single-program guard observations on this boot.
+/// The programs observed in one guard on this boot.
 /// It carries no launch authority or proof of continuous attachment.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ProgramIdentity(u64);
+pub struct ProgramIdentity(Programs);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Programs {
+    Direct([u64; 1]),
+    Redundant { attached: [u64; 2], routed: u64 },
+}
 
 impl ProgramIdentity {
+    fn direct(id: u64) -> Self {
+        Self(Programs::Direct([id]))
+    }
+
+    fn attached(&self) -> &[u64] {
+        match &self.0 {
+            Programs::Direct(ids) => ids,
+            Programs::Redundant { attached, .. } => attached,
+        }
+    }
+
     /// Form a comparison value for observations of the same boot-scoped attempt.
     pub fn comparison_digest(self, attempt: &[u8; 32]) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(b"palladium.guard.program.v1")
-            .chain_update(attempt)
-            .chain_update(self.0.to_be_bytes())
-            .finalize()
-            .into()
+        match self.0 {
+            Programs::Direct([id]) => Sha256::new()
+                .chain_update(b"palladium.guard.program.v1")
+                .chain_update(attempt)
+                .chain_update(id.to_be_bytes()),
+            Programs::Redundant {
+                attached: [direct, dispatcher],
+                routed,
+            } => Sha256::new()
+                .chain_update(b"palladium.guard.program.v2")
+                .chain_update(attempt)
+                .chain_update(direct.to_be_bytes())
+                .chain_update(dispatcher.to_be_bytes())
+                .chain_update(routed.to_be_bytes()),
+        }
+        .finalize()
+        .into()
     }
 }
 
@@ -103,12 +131,12 @@ impl ProgramIdentity {
 #[must_use]
 pub struct Admission {
     group: Group,
-    program: Option<ProgramIdentity>,
+    program: ProgramIdentity,
 }
 
 impl Admission {
-    /// Return the sampled identity of a single-program guard, if present.
-    pub fn program_identity(&self) -> Option<ProgramIdentity> {
+    /// Return the sampled program identity of the admitted guard.
+    pub fn program_identity(&self) -> ProgramIdentity {
         self.program
     }
 }
@@ -203,26 +231,19 @@ impl Guard {
         group.require_empty()
     }
 
-    fn verified(&self) -> Result<(Group, Pins, Option<ProgramIdentity>), Error> {
+    fn verified(&self) -> Result<(Group, Pins, ProgramIdentity), Error> {
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
         let program = self.verify_attachment(&group, &pins)?;
         Ok((group, pins, program))
     }
 
-    fn verify_attachment(
-        &self,
-        group: &Group,
-        pins: &Pins,
-    ) -> Result<Option<ProgramIdentity>, Error> {
+    fn verify_attachment(&self, group: &Group, pins: &Pins) -> Result<ProgramIdentity, Error> {
         group::private_directory(&pins.directory)?;
         let program = if self.redundant {
-            Redundant::new(pins).verify(group, &self.policy)?;
-            None
+            Redundant::new(pins).verify(group, &self.policy)?
         } else {
-            Some(ProgramIdentity(
-                pins.verified_id(&group.file, &self.policy)?,
-            ))
+            ProgramIdentity::direct(pins.verified_id(&group.file, &self.policy)?)
         };
         group.recheck()?;
         Ok(program)
@@ -233,9 +254,9 @@ impl Guard {
         self.verified().map(|_| ())
     }
 
-    /// Recheck the direct program observed earlier on the guarded parent.
+    /// Recheck the programs observed earlier on the guarded parent.
     pub fn verify_program(&self, expected: ProgramIdentity) -> Result<(), Error> {
-        if self.verified()?.2 != Some(expected) {
+        if self.verified()?.2 != expected {
             return Err(Error::Mismatch);
         }
         Ok(())
@@ -249,25 +270,31 @@ impl Guard {
 
     /// Identify the direct guard verified on the exact rootful Docker init scope.
     pub fn docker_init_program(&self, inode: u64) -> Result<ProgramIdentity, Error> {
-        if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Docker) {
+        if self.redundant
+            || self.binding.owner_uid != 0
+            || !matches!(self.binding.engine, Engine::Docker)
+        {
             return Err(Error::InvalidIdentity);
         }
-        self.init_egress(inode, Egress::Sole).map(ProgramIdentity)
+        self.init_egress(inode, Egress::Sole)
     }
 
-    /// Snapshot of the direct rootful Podman guard and the effective egress
-    /// program on its fixed init cgroup. The caller verifies the live init.
+    /// Snapshot of the rootful Podman guard and the effective egress programs
+    /// on its fixed init cgroup. The caller verifies the live init.
     pub fn verify_podman_init(&self, inode: u64) -> Result<ProgramIdentity, Error> {
         if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Podman) {
             return Err(Error::InvalidIdentity);
         }
-        self.init_egress(inode, Egress::Sole).map(ProgramIdentity)
+        self.init_egress(inode, Egress::Sole)
     }
 
     /// Require the direct guard on the exact delegated Docker scope.
     /// Other inherited egress filters can remain effective alongside it.
     pub fn verify_rootless_docker(&self, inode: u64) -> Result<(), Error> {
-        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Docker) {
+        if self.redundant
+            || self.binding.owner_uid == 0
+            || !matches!(self.binding.engine, Engine::Docker)
+        {
             return Err(Error::InvalidIdentity);
         }
         self.init_egress(inode, Egress::Required).map(|_| ())
@@ -276,7 +303,10 @@ impl Guard {
     /// Require the direct guard on a delegated Podman init. Ancestor filters
     /// can also be effective on the owner's cgroup hierarchy.
     pub fn verify_rootless_podman(&self, inode: u64) -> Result<(), Error> {
-        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Podman) {
+        if self.redundant
+            || self.binding.owner_uid == 0
+            || !matches!(self.binding.engine, Engine::Podman)
+        {
             return Err(Error::InvalidIdentity);
         }
         self.init_egress(inode, Egress::Required).map(|_| ())
@@ -297,42 +327,41 @@ impl Guard {
         {
             return Err(Error::InvalidIdentity);
         }
-        let expected = admission.program.ok_or(Error::Mismatch)?;
+        let expected = admission.program;
         let group = &admission.group;
         group.check_binding(&self.binding)?;
         group.check_parent(parent)?;
         let child = group.init(&self.binding, inode)?;
         let pins = self.pins(group.inode);
-        if self.verify_attachment(group, &pins)? != Some(expected) {
+        if self.verify_attachment(group, &pins)? != expected {
             return Err(Error::Mismatch);
         }
-        kernel::verify_effective(&child, expected.0, Egress::Required)?;
+        kernel::verify_effective(&child, expected.attached(), Egress::Required)?;
         group.check_parent(parent)?;
         let child = group.init(&self.binding, inode)?;
-        if self.verify_attachment(group, &pins)? != Some(expected) {
+        if self.verify_attachment(group, &pins)? != expected {
             return Err(Error::Mismatch);
         }
-        kernel::verify_effective(&child, expected.0, Egress::Required)
+        kernel::verify_effective(&child, expected.attached(), Egress::Required)
     }
 
-    fn init_egress(&self, inode: u64, mode: Egress) -> Result<u64, Error> {
-        if self.redundant || inode == 0 {
+    fn init_egress(&self, inode: u64, mode: Egress) -> Result<ProgramIdentity, Error> {
+        if inode == 0 {
             return Err(Error::InvalidIdentity);
         }
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
-        group::private_directory(&pins.directory)?;
         let child = group.init(&self.binding, inode)?;
-        let program = pins.verified_id(&group.file, &self.policy)?;
-        kernel::verify_effective(&child, program, mode)?;
+        let program = self.verify_attachment(&group, &pins)?;
+        kernel::verify_effective(&child, program.attached(), mode)?;
         group::private_directory(&pins.directory)?;
-        if mode == Egress::Sole && pins.verified_id(&group.file, &self.policy)? != program {
+        if mode == Egress::Sole && self.verify_attachment(&group, &pins)? != program {
             return Err(Error::Mismatch);
         }
         let current_child = group.init(&self.binding, inode)?;
         if mode == Egress::Sole {
             // Recheck effective egress on the reopened child after verifying the parent.
-            kernel::verify_effective(&current_child, program, mode)?;
+            kernel::verify_effective(&current_child, program.attached(), mode)?;
         }
         Ok(program)
     }
@@ -361,7 +390,7 @@ impl Guard {
         Ok(Admission { group, program })
     }
 
-    /// Recheck the same single-program attachment and empty pinned parent while holding admission.
+    /// Recheck the same attachments and empty pinned parent while holding admission.
     pub fn recheck_pinned_admission(
         &self,
         admission: &Admission,
@@ -370,7 +399,7 @@ impl Guard {
         self.recheck_admission_on(admission, Some(parent))
     }
 
-    /// Recheck the same direct program and empty parent without reacquiring its lock.
+    /// Recheck the same attachments and empty parent without reacquiring its lock.
     pub fn recheck_admission(&self, admission: &Admission) -> Result<(), Error> {
         self.recheck_admission_on(admission, None)
     }
@@ -390,7 +419,10 @@ impl Guard {
         admission: &Admission,
         parent: &fs::File,
     ) -> Result<(), Error> {
-        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Podman) {
+        if self.redundant
+            || self.binding.owner_uid == 0
+            || !matches!(self.binding.engine, Engine::Podman)
+        {
             return Err(Error::InvalidIdentity);
         }
         self.recheck_held_program(admission, Some(parent))
@@ -401,13 +433,13 @@ impl Guard {
         admission: &Admission,
         parent: Option<&fs::File>,
     ) -> Result<(), Error> {
-        let expected = admission.program.ok_or(Error::Mismatch)?;
+        let expected = admission.program;
         let group = &admission.group;
         group.check_binding(&self.binding)?;
         if let Some(parent) = parent {
             group.check_parent(parent)?;
         }
-        if self.verify_attachment(group, &self.pins(group.inode))? != Some(expected) {
+        if self.verify_attachment(group, &self.pins(group.inode))? != expected {
             return Err(Error::Mismatch);
         }
         Ok(())
@@ -505,12 +537,31 @@ mod tests {
 
     #[test]
     fn recorded_guard_comparison_varies_with_program_and_attempt() {
-        let program = ProgramIdentity(91);
+        let program = ProgramIdentity::direct(91);
         let attempt = [3; 32];
         let original = program.comparison_digest(&attempt);
         assert_eq!(original, program.comparison_digest(&attempt));
-        assert_ne!(original, ProgramIdentity(92).comparison_digest(&attempt));
+        assert_ne!(
+            original,
+            ProgramIdentity::direct(92).comparison_digest(&attempt)
+        );
         assert_ne!(original, program.comparison_digest(&[4; 32]));
+    }
+
+    #[test]
+    fn redundant_comparison_binds_all_three_programs() {
+        let attempt = [3; 32];
+        let compare = |attached, routed| {
+            ProgramIdentity(Programs::Redundant { attached, routed }).comparison_digest(&attempt)
+        };
+        let original = compare([91, 92], 93);
+        assert_ne!(original, compare([90, 92], 93));
+        assert_ne!(original, compare([91, 90], 93));
+        assert_ne!(original, compare([91, 92], 90));
+        assert_ne!(
+            original,
+            ProgramIdentity::direct(91).comparison_digest(&attempt)
+        );
     }
 
     #[test]
@@ -531,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn child_observation_is_limited_to_direct_rootful_podman() {
+    fn child_observation_requires_rootful_podman_and_a_child_inode() {
         let (mut binding, rule) = fixture();
         binding.owner_uid = 0;
         let docker = Guard::new(binding.clone(), &rule).unwrap();
@@ -539,9 +590,9 @@ mod tests {
         let redundant = Guard::new_redundant(binding.clone(), &rule).unwrap();
         binding.owner_uid = 1000;
         let rootless = Guard::new(binding, &rule).unwrap();
-        for guard in [docker, redundant, rootless] {
+        for (guard, inode) in [(docker, 7), (redundant, 0), (rootless, 7)] {
             assert!(matches!(
-                guard.verify_podman_init(7),
+                guard.verify_podman_init(inode),
                 Err(Error::InvalidIdentity)
             ));
         }
