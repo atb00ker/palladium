@@ -29,6 +29,8 @@ pub(crate) enum Error {
     Approval,
     #[error("The exact stopped rootless inventory binding could not be verified.")]
     RecoveryBinding,
+    #[error("Palladium cannot verify the image repository for this Podman start.")]
+    ImageProvenance,
     #[error("The workload requires an unsupported isolation configuration.")]
     Isolation,
     #[error("The initial process is outside its approved placement ({0}).")]

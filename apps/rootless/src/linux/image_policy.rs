@@ -18,8 +18,15 @@ pub(crate) struct ImageAssignment {
 }
 
 impl Plan {
+    fn image_policy_for_start(&self) -> Result<Option<&ImageAssignment>, Error> {
+        if self.engine == Engine::Podman && self.image_policy.is_some() {
+            return Err(Error::ImageProvenance);
+        }
+        Ok(self.image_policy.as_ref())
+    }
+
     pub(super) fn verify_image_repository(&self) -> Result<(), Error> {
-        let Some(image) = &self.image_policy else {
+        let Some(image) = self.image_policy_for_start()? else {
             return Ok(());
         };
         if !peer::trusted(INVENTORY)?.is_file() {
@@ -63,9 +70,42 @@ impl Plan {
     }
 
     pub(super) fn verify_confirmed_image_rule(&self) -> Result<(), Error> {
-        if let Some(image) = &self.image_policy {
+        if let Some(image) = self.image_policy_for_start()? {
             verify_confirmed_image_rule(&image.repository, &self.rule)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn podman_repository_assignment_cannot_authorize_an_armed_start() {
+        let mut plan: Plan = serde_json::from_value(json!({
+            "engine": "podman", "owner_uid": 1141, "home": "/home/fixture",
+            "target": {"kind": "container", "id": "a".repeat(64)},
+            "container_id": "b".repeat(64), "nonce": vec![1; 16], "generation": 1,
+            "rule": {"mode": "block", "sites": []}
+        }))
+        .unwrap();
+        assert!(plan.verify_image_repository().is_ok());
+        assert!(plan.verify_confirmed_image_rule().is_ok());
+        plan.image_policy = Some(ImageAssignment {
+            instance: "owner".into(),
+            repository: "example.org/team/image".to_owned().try_into().unwrap(),
+        });
+        assert!(matches!(
+            plan.verify_image_repository(),
+            Err(Error::ImageProvenance)
+        ));
+        assert!(matches!(
+            plan.verify_confirmed_image_rule(),
+            Err(Error::ImageProvenance)
+        ));
+        assert!(plan.guard().is_ok());
     }
 }

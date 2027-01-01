@@ -29,6 +29,11 @@ applying the policy. A mutable local tag, a matching digest in another
 repository, or workload-supplied metadata cannot establish that match.
 An unresolved identity cannot authorize a managed start.
 
+Stock Podman can report a repository digest for a locally assigned alias.
+Inventory still reports observed repository metadata for diagnostics.
+Repository-based Podman starts stay inhibited until the host can independently
+verify the repository used to acquire the image.
+
 Keep the individual workload binding for launch admission, placement, recovery
 and Activity. Two containers from one repository share a policy and retain
 separate workload records. Version the policy and backup formats before

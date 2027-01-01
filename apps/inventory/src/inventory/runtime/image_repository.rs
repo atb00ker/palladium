@@ -133,6 +133,11 @@ fn stopped_stamp<'a>(
 }
 
 async fn inspect_stopped(instance: &Instance, container: &str, target: &str) -> io::Result<String> {
+    // Podman can include local aliases in RepoDigests. These observations cannot prove
+    // the repository for launch admission without independent acquisition evidence.
+    if instance.runtime == Runtime::Podman {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let scope = instance_scope(instance);
     let before = snapshot_in(instance, scope).await?;
     let stamp = stopped_stamp(instance, &before, target, container)?;
@@ -192,6 +197,23 @@ mod tests {
         let image: Image =
             serde_json::from_value(json!({"Id": metadata_id, "RepoDigests": digests})).unwrap();
         resolve(runtime, &container, &image)
+    }
+
+    #[test]
+    fn stopped_podman_repository_verification_requires_independent_evidence() {
+        let config = Config::parse(
+            br#"{"version":1,"instances":[{"id":"owner","owner_uid":1141,"runtime":"podman","socket":"/run/user/1141/podman/podman.sock"}]}"#,
+        ).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(inspect_stopped(
+            &config.instances[0],
+            &"a".repeat(64),
+            &"b".repeat(64),
+        ));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -369,7 +391,7 @@ mod tests {
         for (wrong_target, changed) in [(false, false), (true, false), (false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let socket = temp.path().join("engine");
-            let config = mock_config(&socket, Runtime::Podman);
+            let config = mock_config(&socket, Runtime::Docker);
             let instance = &config.instances[0];
             let target = if wrong_target {
                 "f".repeat(64)
@@ -378,10 +400,10 @@ mod tests {
                     .target_id(instance.bindings[0].target_key())
                     .unwrap()
             };
-            let base = api(Runtime::Podman);
+            let base = api(Runtime::Docker);
             let version = (
                 "/version".into(),
-                json!({"Components":[{"Name":"Podman Engine"}]}).to_string(),
+                json!({"Components":[{"Name":"Engine"}]}).to_string(),
             );
             let list = (
                 format!("{base}/containers/json?all=1"),

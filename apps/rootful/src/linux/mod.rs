@@ -50,6 +50,8 @@ pub(crate) enum Error {
     Runtime,
     #[error("The assignment does not match a confirmed image policy. Keep starts inhibited.")]
     ImagePolicy,
+    #[error("Palladium cannot verify the image repository for this Podman start.")]
+    ImageProvenance,
     #[error("A required local resource is unavailable.")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
