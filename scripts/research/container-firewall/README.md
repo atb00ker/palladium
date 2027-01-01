@@ -449,6 +449,34 @@ wrapper and its conmon parent against the pinned listener's cgroup, and closes
 the callback channel without a permit. The request record makes the probe
 terminal for that enrollment, even if Podman returns an ambiguous result.
 
+#### Try one guarded start in a disposable guest
+
+Use a fresh version 2 guarded enrollment on the same boot, with the
+repository acquisition receipt and the proposed binding staged. Keep the
+original approval current. The guest must have a dedicated, quiescent
+Podman listener in the root-only API directory. The listener's lineage
+does not distinguish concurrent requests admitted through it, so the host
+controller must be its sole client for the trial.
+
+Stage a root-owned, mode-0600
+`/etc/palladium/rootless-managed/<uid>.podman-start.json` with `version: 1`,
+`operation: "podman-guarded-start-once"` and `evidence_sha256` as 32 byte
+values. Calculate the digest by hashing the ASCII domain
+`palladium.podman.guarded-start.v1` followed by the raw SHA-256 digests of
+the plan, intent, checkpoint, guarded receipt and proposed binding files in
+that order. Hash the exact file bytes.
+
+Feed the original preflight approval to
+`palladium-rootless research-start-podman-once <uid> <instance>`. The
+controller records the single request before dispatch. It checks the
+`/bin/true` OCI fixture and verifies the original guard on the prepared
+child cgroup before issuing the one-use permit. Success also requires
+the pinned API to report a clean exit of the original container and the
+parent to be empty again. The request and permit records stay in place
+for reconciliation after a refusal, interruption or ambiguous reply.
+Use a fresh enrollment for another trial. A callback probe and a guarded
+start cannot reuse the same enrollment.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.
