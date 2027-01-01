@@ -549,6 +549,7 @@ impl Permission {
 #[serde(deny_unknown_fields)]
 pub struct PathChange {
     pub index: usize,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub access: Option<Permission>,
 }
 
@@ -556,6 +557,7 @@ pub struct PathChange {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityChange {
     pub index: usize,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub access: Option<Access>,
 }
 
@@ -918,6 +920,26 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
     }
 
     #[test]
+    fn indexed_statement_removal_requires_explicit_null() {
+        let missing = r#"{"index":0}"#;
+        let removal = r#"{"index":0,"access":null}"#;
+        assert!(serde_json::from_str::<CapabilityChange>(missing).is_err());
+        assert!(serde_json::from_str::<PathChange>(missing).is_err());
+        assert!(
+            serde_json::from_str::<CapabilityChange>(removal)
+                .unwrap()
+                .access
+                .is_none()
+        );
+        assert!(
+            serde_json::from_str::<PathChange>(removal)
+                .unwrap()
+                .access
+                .is_none()
+        );
+    }
+
+    #[test]
     fn handwritten_capabilities_keep_statement_indices_and_spelling() {
         let text = b"  capability  chown, # first\r\n  capability,\r\n  capability chown sys_admin,\r\n\taudit deny capability chown, # second\r\n  capability unknown_value,";
         let shared = Shared::parse(text).unwrap();
@@ -935,7 +957,9 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             index: 1,
             access: Some(Access::Allow),
         };
-        let updated = shared.updated(&[], &[], &[edit.clone()]).unwrap();
+        let updated = shared
+            .updated(&[], &[], std::slice::from_ref(&edit))
+            .unwrap();
         assert_eq!(
             updated,
             String::from_utf8_lossy(text)

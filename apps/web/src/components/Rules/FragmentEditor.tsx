@@ -127,6 +127,7 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
     );
   };
   const count = rules.length + changes.removed.length;
+  const hasStatementRows = fragment.paths.length + fragment.capabilities.length > 0;
   const { title, empty } = section(target);
   return (
     <>
@@ -139,7 +140,7 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
       </div>
       {overview.problem && <Notice kind="warning">{overview.problem}</Notice>}
       {problem && <Notice kind="error">{problem}</Notice>}
-      {(!fragment.paths.length || count > 0) && (
+      {(!hasStatementRows || count > 0) && (
         <ul className="row-list">
           {count === 0 && <li className="hint px-4 py-5">{empty}</li>}
           {rules.map((rule, i) => (
