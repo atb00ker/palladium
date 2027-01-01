@@ -64,6 +64,8 @@ pub struct SourceEdit {
     pub target: Target,
     pub revision: String,
     pub capabilities: Vec<CapabilityChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathChange>,
     pub review: String,
     pub confirmed: bool,
 }
@@ -396,9 +398,9 @@ impl System {
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
         let (original, body, _) = editable_source(&snapshot, target, &file)?;
-        if body.capabilities.is_empty() {
+        if body.capabilities.is_empty() && body.paths.is_empty() {
             return Err(Error::refused(
-                "There are no editable capability statements in this source.",
+                "There are no supported statements to edit in this source.",
             ));
         }
         let original = text(original)?;
@@ -423,14 +425,14 @@ impl System {
         let snapshot = Snapshot::read(self, &draft.target, Trust::Any)?;
         check_revision(&snapshot.revision, &draft.revision)?;
         let (_, source, rules) = editable_source(&snapshot, &draft.target, &file)?;
-        let capabilities = source.capability_source_changes(&draft.text)?;
+        let changes = source.source_changes(&draft.text)?;
         let fragment = FragmentEdit {
             target: draft.target.clone(),
             revision: draft.revision.clone(),
             rules,
-            paths: Vec::new(),
+            paths: changes.paths.clone(),
             statements: Vec::new(),
-            capabilities: capabilities.clone(),
+            capabilities: changes.capabilities.clone(),
             accept_high_impact: false,
         };
         let mut preview = self.preview_fragment(&fragment)?;
@@ -440,7 +442,8 @@ impl System {
             edit: SourceEdit {
                 target: draft.target.clone(),
                 revision: draft.revision.clone(),
-                capabilities,
+                capabilities: changes.capabilities,
+                paths: changes.paths,
                 review,
                 confirmed: false,
             },
@@ -449,7 +452,7 @@ impl System {
     }
 
     pub(crate) fn commit_fragment_source(&self, edit: &SourceEdit) -> Result<(), Error> {
-        if !edit.confirmed || edit.capabilities.is_empty() {
+        if !edit.confirmed || (edit.capabilities.is_empty() && edit.paths.is_empty()) {
             return Err(Error::refused(
                 "Review and confirm the AppArmor source changes first.",
             ));
@@ -458,12 +461,22 @@ impl System {
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, &edit.target, Trust::Administrator)?;
         check_revision(&snapshot.revision, &edit.revision)?;
-        let (_, _, rules) = editable_source(&snapshot, &edit.target, &file)?;
+        let (_, saved, rules) = editable_source(&snapshot, &edit.target, &file)?;
+        if edit.paths.iter().any(|change| {
+            saved
+                .paths
+                .get(change.index)
+                .is_none_or(|path| change.access == Some(path.access))
+        }) {
+            return Err(Error::refused(
+                "Review the current path permissions before applying.",
+            ));
+        }
         let fragment = FragmentEdit {
             target: edit.target.clone(),
             revision: edit.revision.clone(),
             rules,
-            paths: Vec::new(),
+            paths: edit.paths.clone(),
             statements: Vec::new(),
             capabilities: edit.capabilities.clone(),
             accept_high_impact: true,

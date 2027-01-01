@@ -136,17 +136,8 @@ fn shared_rows_report_original_source_in_rule_and_path_order() {
     );
 }
 
-#[test]
-fn shared_capability_changes_require_confirmation_to_lift_a_denial() {
-    let machine = machine();
+fn notes_uses_cursor(machine: &Machine) {
     let system = &machine.system;
-    let fragment = system.profiles.join("abstractions/cursor");
-    let mut other = draft(&machine, private("claude-versions"));
-    other.capabilities = vec![CapabilityChange {
-        index: 0,
-        access: None,
-    }];
-    assert!(system.preview_fragment(&other).is_err());
     fs::remove_file(system.profiles.join("claude")).unwrap();
     fs::write(
         system.profiles.join("usr.bin.notes"),
@@ -172,6 +163,20 @@ cat > .input"#,
   compile)"#,
         );
     write_script(&system.parsers[0], &parser);
+}
+
+#[test]
+fn shared_capability_changes_require_confirmation_to_lift_a_denial() {
+    let machine = machine();
+    let system = &machine.system;
+    let fragment = system.profiles.join("abstractions/cursor");
+    let mut other = draft(&machine, private("claude-versions"));
+    other.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: None,
+    }];
+    assert!(system.preview_fragment(&other).is_err());
+    notes_uses_cursor(&machine);
     let original = "  audit deny capability chown, # preserve\n";
     fs::write(&fragment, original).unwrap();
     let caps = system.security.join("features/caps");
@@ -383,6 +388,68 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     assert_eq!(
         fs::read_dir(system.profiles.join("local")).unwrap().count(),
         0
+    );
+}
+
+#[test]
+fn shared_source_path_changes_apply_only_the_reviewed_permission() {
+    let machine = machine();
+    notes_uses_cursor(&machine);
+    let system = &machine.system;
+    let fragment = system.profiles.join("abstractions/cursor");
+    let original = "  deny owner /srv/example/** rw, # keep\n";
+    let next = "  allow owner /srv/example/** r, # keep\n";
+    fs::write(&fragment, original).unwrap();
+    let target = shared();
+    let source = system.fragment_source(&target).unwrap();
+    assert_eq!(source.text, original);
+    let mut draft = SourceDraft {
+        target,
+        revision: source.revision,
+        text: next.into(),
+    };
+    let review = system.preview_fragment_source(&draft).unwrap();
+    let preview = serde_json::to_value(review.preview).unwrap();
+    assert_eq!(preview["files"][0]["before"], original);
+    assert_eq!(preview["files"][0]["after"], next);
+    assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
+    let mut edit = review.edit;
+    assert_eq!(edit.paths.len(), 1);
+    assert!(edit.capabilities.is_empty());
+    assert!(serde_json::to_value(&edit).unwrap().get("text").is_none());
+    assert!(
+        machine
+            .send(&Change::Source(edit.clone()))
+            .unwrap_err()
+            .contains("confirm")
+    );
+    edit.confirmed = true;
+    let mut tampered = edit.clone();
+    tampered.paths[0].access = Some(Permission::DenyBoth);
+    assert!(
+        machine
+            .send(&Change::Source(tampered))
+            .unwrap_err()
+            .contains("current path permissions")
+    );
+    let mut tampered = edit.clone();
+    tampered.paths[0].access = None;
+    assert!(
+        machine
+            .send(&Change::Source(tampered))
+            .unwrap_err()
+            .contains("review has changed")
+    );
+    draft.text = next.replace("/srv/example/**", "/srv/other/**");
+    assert!(system.preview_fragment_source(&draft).is_err());
+    assert_eq!(fs::read_to_string(&fragment).unwrap(), original);
+    machine.send(&Change::Source(edit.clone())).unwrap();
+    assert_eq!(fs::read_to_string(&fragment).unwrap(), next);
+    assert!(
+        machine
+            .send(&Change::Source(edit))
+            .unwrap_err()
+            .contains("changed")
     );
 }
 

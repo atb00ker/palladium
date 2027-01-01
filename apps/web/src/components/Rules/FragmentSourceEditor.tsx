@@ -153,8 +153,18 @@ function SourceDialog({
       ) : (
         <>
           <p className="hint">
-            Edit existing capability statements by adding or removing <code>audit deny</code>, or
-            remove a statement. Keep comments and other lines intact.
+            {"shared" in target ? (
+              <>
+                Edit or remove supported path and capability statements. Changed path permissions
+                use explicit <code>allow</code> or <code>deny</code>. Keep paths and comments
+                intact.
+              </>
+            ) : (
+              <>
+                Edit or remove existing capability statements. Add <code>audit deny</code> to block
+                a capability. Keep comments and other lines intact.
+              </>
+            )}
           </p>
           <textarea
             aria-label="AppArmor Source"
