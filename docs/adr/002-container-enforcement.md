@@ -143,7 +143,14 @@ compares the image and stopped container manifest identity to that record.
 The debug `podman-publish-stopped-acquisition CONTAINER_ID` command reads the
 protected origin authority, manifest and config staged by the host fixture. It
 checks the exact digests and publishes the acquisition record after the same
-two stopped observations. The supervisor retains its repository policy interlock.
+two stopped observations. In a debug build, the dedicated owner-stop service
+can use that record for a single guarded launch. The supervisor checks the
+stopped workload and its stored manifest twice before binding the exact receipt
+to the new launch attempt. Create and start recheck the protected receipt and
+the confirmed local policy without querying Podman from a runtime callback.
+The historical attempt can still identify and stop its original workload if
+the receipt is later lost. This experiment leaves release builds and cross-boot
+restart authorization gated.
 
 ## Preconditions and recovery
 
