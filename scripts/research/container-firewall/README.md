@@ -1591,3 +1591,12 @@ not establish production repository admission.
 
 The fixture's offline checks run with
 `python3 -m unittest discover -s scripts/research/container-firewall -p test_podman_acquisition_fixture.py`.
+
+To exercise the host-root verifier, use `acquisition.stage_origin(plans, approval_bytes)`
+after the import instead of publishing the final record in the fixture. Run
+`research-verify-podman-acquisition UID INSTANCE REPOSITORY` with the exact
+approval on standard input and the initial v2 guarded-create plan staged without
+`acquisition_sha256`. After a successful check, use the digest of the resulting
+`UID.podman-acquisition.json` record in the guarded-create plan. The verifier
+reads local files and the pinned Podman endpoint. The fixture owns the HTTPS
+connection.

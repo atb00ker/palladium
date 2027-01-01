@@ -1,20 +1,35 @@
-//! Verify a single OCI image at its explicit HTTPS origin.
+//! Bind host-staged origin evidence to the exact OCI image approval.
 use std::fmt::Write;
-use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use palladium_firewall::image_repository::ImageRepository;
+use palladium_firewall_inventory::PodmanApproval;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use ureq::http::StatusCode;
-use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
+use crate::linux::managed::PLANS;
+use crate::linux::managed::podman::sources::Held;
 use crate::linux::{Error, full_id};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const MAX_DOCUMENT: u64 = 1024 * 1024;
 const MAX_LAYERS: u64 = 64 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn paths(uid: u32) -> [String; 3] {
+    ["origin", "origin-manifest", "origin-config"]
+        .map(|kind| format!("{PLANS}/{uid}.podman-{kind}.json"))
+}
+
+pub(super) fn require_absent(uid: u32) -> Result<(), Error> {
+    for path in paths(uid) {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(Error::Approval),
+        }
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,99 +132,58 @@ fn config(bytes: &[u8], descriptor: &Descriptor) -> Result<(), Error> {
     }
 }
 
-fn fetch(
-    agent: &ureq::Agent,
-    deadline: Instant,
-    url: &str,
-    media: &str,
-    limit: u64,
-) -> Result<Vec<u8>, Error> {
-    let time = deadline.saturating_duration_since(Instant::now());
-    if time.is_zero() {
-        return Err(Error::ImageProvenance);
-    }
-    let mut response = agent
-        .get(url)
-        .config()
-        .timeout_global(Some(time))
-        .build()
-        .header("Accept", media)
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|_| Error::ImageProvenance)?;
-    let mut types = response.headers().get_all("Content-Type").iter();
-    let mut encodings = response.headers().get_all("Content-Encoding").iter();
-    if response.status() != StatusCode::OK
-        || !types.next().is_some_and(|value| {
-            value == media || (media == CONFIG && value == "application/octet-stream")
-        })
-        || types.next().is_some()
-        || encodings.next().is_some_and(|value| value != "identity")
-        || encodings.next().is_some()
-    {
-        return Err(Error::ImageProvenance);
-    }
-    response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|_| Error::ImageProvenance)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authority {
+    version: u8,
+    repository: ImageRepository,
+    approval_sha256: [u8; 32],
 }
 
-pub(super) fn verify(
-    repository: &ImageRepository,
-    manifest_digest: &str,
-    image_id: &str,
-    ca_pem: &[u8],
-) -> Result<(), Error> {
-    if sha256(manifest_digest).is_none() || !full_id(image_id) {
-        return Err(Error::ImageProvenance);
+impl Authority {
+    fn verify(&self, repository: &ImageRepository, approval: [u8; 32]) -> Result<(), Error> {
+        if self.version != 1 || self.repository != *repository || self.approval_sha256 != approval {
+            return Err(Error::ImageProvenance);
+        }
+        Ok(())
     }
-    let (authority, path) = repository
-        .as_str()
-        .split_once('/')
-        .ok_or(Error::ImageProvenance)?;
-    let roots = parse_pem(ca_pem)
-        .map(|entry| match entry {
-            Ok(PemItem::Certificate(cert)) => Ok(cert),
-            _ => Err(Error::ImageProvenance),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if roots.is_empty() {
-        return Err(Error::ImageProvenance);
+}
+
+pub(super) struct Evidence {
+    authority: Held,
+    manifest: Held,
+    config: Held,
+}
+
+impl Evidence {
+    pub(super) fn pin(
+        uid: u32,
+        repository: &ImageRepository,
+        profile: &PodmanApproval,
+    ) -> Result<Self, Error> {
+        let [authority, manifest_path, config_path] = paths(uid);
+        let authority = Held::pin(authority, 4096)?;
+        let origin: Authority = object(authority.bytes())?;
+        origin.verify(repository, profile.fingerprint())?;
+        let manifest_bytes = Held::pin(manifest_path, MAX_DOCUMENT)?;
+        let config_bytes = Held::pin(config_path, MAX_DOCUMENT)?;
+        let (image_id, manifest_digest) = profile.image_identity();
+        let descriptor = manifest(manifest_bytes.bytes(), manifest_digest, image_id)?;
+        config(config_bytes.bytes(), &descriptor)?;
+        let evidence = Self {
+            authority,
+            manifest: manifest_bytes,
+            config: config_bytes,
+        };
+        evidence.check()?;
+        Ok(evidence)
     }
-    let agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(0)
-        .max_response_header_size(16 * 1024)
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .root_certs(RootCerts::from(roots))
-                .build(),
-        )
-        .build()
-        .new_agent();
-    let origin = format!("https://{authority}/v2/{path}");
-    let deadline = Instant::now() + TIMEOUT;
-    let bytes = fetch(
-        &agent,
-        deadline,
-        &format!("{origin}/manifests/{manifest_digest}"),
-        MANIFEST,
-        MAX_DOCUMENT,
-    )?;
-    let descriptor = manifest(&bytes, manifest_digest, image_id)?;
-    let bytes = fetch(
-        &agent,
-        deadline,
-        &format!("{origin}/blobs/{}", descriptor.digest),
-        CONFIG,
-        descriptor.size,
-    )?;
-    config(&bytes, &descriptor)
+
+    pub(super) fn check(&self) -> Result<(), Error> {
+        self.authority.check()?;
+        self.manifest.check()?;
+        self.config.check()
+    }
 }
 
 #[cfg(test)]
@@ -260,5 +234,19 @@ mod tests {
             urls: None,
         };
         assert!(config(bytes, &descriptor).is_err());
+    }
+
+    #[test]
+    fn refuses_other_repository_or_approval() {
+        let key = ImageRepository::try_from("registry.example/team/image".to_owned()).unwrap();
+        let other = ImageRepository::try_from("registry.example/team/other".to_owned()).unwrap();
+        let evidence = Authority {
+            version: 1,
+            repository: key.clone(),
+            approval_sha256: [1; 32],
+        };
+        assert!(evidence.verify(&key, [1; 32]).is_ok());
+        assert!(evidence.verify(&other, [1; 32]).is_err());
+        assert!(evidence.verify(&key, [2; 32]).is_err());
     }
 }

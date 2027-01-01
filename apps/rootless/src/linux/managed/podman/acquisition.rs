@@ -52,6 +52,10 @@ impl Record {
 pub(super) struct Acquisition(Held);
 
 impl Acquisition {
+    pub(super) fn require_origin_absent(uid: u32) -> Result<(), Error> {
+        origin::require_absent(uid)
+    }
+
     pub(super) fn pin(
         uid: u32,
         instance: &str,
@@ -94,10 +98,8 @@ pub(super) async fn verify(
         destination.fresh()
     };
     check_fresh()?;
-    let ca = Held::pin(format!("{PLANS}/{uid}.podman-registry-ca.pem"), 64 * 1024)?;
+    let origin = origin::Evidence::pin(uid, &repository, profile)?;
     let (image_id, manifest_digest) = profile.image_identity();
-    origin::verify(&repository, manifest_digest, image_id, ca.bytes())?;
-    ca.check()?;
     sources.authorize()?;
 
     let instance = profile.unbound(sources.inventory())?;
@@ -121,7 +123,7 @@ pub(super) async fn verify(
         barrier.fresh()?;
         barrier.checkpoint()?.fresh()?;
         barrier.receipt()?.fresh()?;
-        ca.check()?;
+        origin.check()?;
         sources.authorize()?;
         ready.configuration(&sources.config)?;
         ready.check()?;
