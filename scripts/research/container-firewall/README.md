@@ -182,7 +182,10 @@ guarded stopped init. Guard and receiver counters must remain zero.
 
 Use `--case transport-local` with `--native-stopped-test-sha256` to
 repeat those checks inside a host-retained namespace using owner-local
-stopped inventory. Podman receives the retained namespace path at create.
+stopped inventory. The `transport-local-native` variant uses the same
+digest and supplies the retained path through the native create API with
+the lab wrapper selected. The stopped inspect must preserve the path and
+use that exact wrapper before guarded init.
 
 The user manager owns the actual Podman scopes. Their identities corroborate
 the caller under the trusted-owner model. None of these cases sends an OCI start,

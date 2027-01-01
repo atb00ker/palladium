@@ -48,7 +48,7 @@ def inactive(owner):
 class Listener:
     """A directly bound API. Its actual user scope is evidence of placement only."""
 
-    def __init__(self, stack, owner, address):
+    def __init__(self, stack, owner, address, *, fixture_runtime=False):
         self.address = address
         self.uid, self.gid = owner.pw_uid, owner.pw_gid
         runtime = Path(f"/run/user/{self.uid}")
@@ -62,7 +62,8 @@ class Listener:
             "--property=UMask=0077", f"--property=User={self.uid}", f"--property=Group={self.gid}",
             "/usr/bin/env", "-i", f"HOME={owner.pw_dir}", f"USER={owner.pw_name}", f"LOGNAME={owner.pw_name}",
             "PATH=/usr/bin:/usr/sbin", f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-            "/usr/bin/podman", "system", "service", "--time=0", f"unix://{address}")
+            "/usr/bin/podman", *([f"--runtime={owners.WRAPPER}"] if fixture_runtime else []),
+            "system", "service", "--time=0", f"unix://{address}")
         stack.callback(run, "systemctl", "--system", "stop", unit)
         owners.wait_until(address.is_socket, "Podman did not bind the selected socket")
         os.fchown(parent, 0, 0)
@@ -137,7 +138,33 @@ class Subject:
               and base.guest.hook_stats(self.nonce) == [0] * 8, "Unexpected guard change or traffic")
 
 
-def prepare(stack, owner, keeper, path, network, selected, local):
+def create_in_reservation(selected, path, network, name, unit):
+    private = {"nsmode": "private"}
+    payload = json.dumps({
+        "name": name, "image": base.IMAGE, "command": ["/bin/true"],
+        "netns": {"nsmode": "path", "value": str(path)}, "cgroup_parent": unit,
+        "cgroups_mode": "no-conmon", "cap_drop": ["ALL"], "privileged": False,
+        "no_new_privileges": True, "restart_policy": "no", "remove": False,
+        "publish_image_ports": False, "image_volume_mode": "ignore",
+        "pidns": private, "ipcns": private, "utsns": private, "cgroupns": private,
+    }).encode()
+    check(not base.members(network), "Reserved namespace has a member before create")
+    with selected.connect() as wire:
+        reply = api_request(wire, "POST", "/v5.4.2/libpod/containers/create", payload)
+        response = reply.read(1025)
+        check(reply.status == 201 and reply.headers.get_all("Libpod-API-Version") == ["5.4.2"]
+              and reply.headers.get_all("Server") == ["Libpod/5.4.2 (linux)"] and len(response) <= 1024, f"Unexpected native create response {reply.status}")
+    fields = json.loads(response, object_pairs_hook=tuple)
+    check(isinstance(fields, tuple) and len(fields) == 2, "Invalid native create receipt")
+    receipt = dict(fields)
+    check(set(receipt) == {"Id", "Warnings"} and receipt["Warnings"] == [], "Invalid native create receipt")
+    cid = receipt["Id"]
+    check(isinstance(cid, str) and re.fullmatch(r"[a-f0-9]{64}", cid), "Invalid native create ID")
+    check(not base.members(network), "Native create left a member in the reserved namespace")
+    return cid
+
+
+def prepare(stack, owner, keeper, path, network, selected, local, *, native_create=False):
     uid, nonce = owner.pw_uid, path.parent.name
     unit = f"palladium{nonce}.slice"
     owners.unit_account(owner, "start", unit)
@@ -145,12 +172,21 @@ def prepare(stack, owner, keeper, path, network, selected, local):
     check(owners.unit_account(owner, "show", unit, "-p", "ControlGroup", "--value") == f"/{group.relative_to(base.CGROUP)}",
           "Unexpected user slice")
     name = f"pd137init{nonce}"
-    cid = owners.podman(owner, "create", "--pull=never", f"--name={name}", f"--runtime={owners.WRAPPER}",
-                        f"--network=ns:{path}", f"--cgroup-parent={unit}", "--cap-drop=ALL",
-                        "--security-opt=no-new-privileges", "--ipc=private", "--restart=no",
-                        "--cgroups=no-conmon", base.IMAGE, "/bin/true")
+    if native_create:
+        cid = create_in_reservation(selected, path, network, name, unit)
+    else:
+        cid = owners.podman(owner, "create", "--pull=never", f"--name={name}", f"--runtime={owners.WRAPPER}",
+                            f"--network=ns:{path}", f"--cgroup-parent={unit}", "--cap-drop=ALL",
+                            "--security-opt=no-new-privileges", "--ipc=private", "--restart=no",
+                            "--cgroups=no-conmon", base.IMAGE, "/bin/true")
     check(re.fullmatch(r"[a-f0-9]{64}", cid), "Expected a new full container ID")
     pause.verify_stopped(partial(owners.podman, owner), cid, path)
+    if native_create:
+        runtime = owners.podman(owner, "--remote=false", "inspect", "--type", "container",
+                                "--format={{.OCIRuntime}}", cid)
+        check(runtime == owners.WRAPPER, "Unexpected stopped runtime")
+        check(not base.members(network), "Owner-local inspect changed namespace membership")
+        print("PASS native create and owner-local inspect preserved the exact empty retained namespace", flush=True)
     pause.inventory(stack, owner, cid)
     if local:
         pause.inventory(stack, owner, cid, pause.ROOT / "native-stopped-binding.json")
@@ -173,9 +209,11 @@ def request(wire, cid, method, operation, status):
     return reply
 
 
-def api_request(wire, method, resource):
+def api_request(wire, method, resource, payload=b""):
+    content_type = "Content-Type: application/json\r\n" if payload else ""
     wire.sendall((f"{method} {resource} HTTP/1.1\r\nHost: localhost\r\n"
-                  "Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
+                  f"Content-Length: {len(payload)}\r\n{content_type}"
+                  "Connection: close\r\n\r\n").encode() + payload)
     reply = http.client.HTTPResponse(wire)
     reply.begin()
     return reply
@@ -506,12 +544,12 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
 def trial(owner, other, case, binding_digest=None):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    local = case in ("init-local", "init-local-refusal", "transport-local")
-    with_transport = case in ("transport", "transport-local")
+    local = case in ("init-local", "init-local-refusal", "transport-local", "transport-local-native")
+    with_transport = case in ("transport", "transport-local", "transport-local-native")
     init_cases = {"init": "guarded_podman_init", "init-local": "guarded_podman_local_init",
                   "init-local-refusal": "guarded_podman_local_init",
                   "foreign": "refuses_foreign_init", "transport": "stopped_transport",
-                  "transport-local": "stopped_local_transport"}
+                  "transport-local": "stopped_local_transport", "transport-local-native": "stopped_local_transport"}
     test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
         verify_binding = None
@@ -520,7 +558,7 @@ def trial(owner, other, case, binding_digest=None):
         if with_transport:
             owners.setup_receiver(stack)
         keeper = pause.keeper(stack, owner)
-        selected = Listener(stack, owner, owners.runtime_socket(owner))
+        selected = Listener(stack, owner, owners.runtime_socket(owner), fixture_runtime=case == "transport-local-native")
         witness, evidence, path = pause.reserve(stack, probes, owner, keeper, test)
         pause.same_views(podman, unrelated, path, evidence)
         view = base.process_view(owner, selected.pid)
@@ -536,7 +574,8 @@ def trial(owner, other, case, binding_digest=None):
             return
         # A failed proof leaves the assignment and guard for inspection in this disposable guest.
         records = ExitStack()
-        subject = prepare(records, owner, keeper, path, network, selected, local)
+        subject = prepare(records, owner, keeper, path, network, selected, local,
+                          native_create=case == "transport-local-native")
         foreign = Listener(stack, owner, Path("/run") / f"pd137api-{subject.nonce}" / "podman.sock")
         check(foreign.group != selected.group and foreign.pid != selected.pid, "Listener identities collided")
         inactive(owner)
@@ -576,12 +615,12 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport", "transport-local")
+    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport", "transport-local", "transport-local-native")
     parser.add_argument("--case", choices=(*init_cases, *INVENTORY_CASES), required=True)
     parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
     binding_digest = args.native_stopped_test_sha256
-    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal", "transport-local")
+    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal", "transport-local", "transport-local-native")
     if args.case in local_binding_cases and binding_digest is None:
         parser.error(f"--case {args.case} requires --native-stopped-test-sha256")
     if binding_digest is not None and (
