@@ -117,9 +117,20 @@ manifest digest, full image ID and the digest of the separate image approval.
 The controller checks both the plan and record before create and during stopped
 readback. This binds the evidence to the existing plan, intent and receipt.
 
-Existing plans may omit the record. Podman repository policy selection and
-startup remain inhibited. The acquisition record does not take the place of a
-confirmed rule, trusted registry acquisition or fresh recovery approval.
+The debug host-root `research-verify-podman-acquisition UID INSTANCE REPOSITORY`
+operation verifies the exact OCI manifest and configuration over HTTPS with a
+root-protected CA file for that owner. It checks the exact image in the pinned
+Podman store before writing the record. The verifier uses the initial plan and
+approval, and the administrator adds the record digest to the plan before
+requesting guarded creation. A pending record or an existing record without
+its matching digest prevents creation. Existing plans with neither file can
+omit the record.
+
+The record establishes that the named origin serves the verified content and
+the selected store holds the same image. It does not establish where a local
+image was acquired. Podman repository policy selection and startup remain
+inhibited. The record does not take the place of a confirmed rule, trusted
+acquisition history or fresh recovery approval.
 Reboot restore checks guard and image continuity under its existing approval.
 It does not recheck or renew the original acquisition record.
 

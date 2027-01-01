@@ -40,6 +40,7 @@ fn guard_nonce(slice: &str) -> Result<[u8; 16], Error> {
 }
 
 pub(in crate::linux) enum Action {
+    VerifyAcquisition(String),
     Create,
     Recover,
     Restore,
@@ -59,7 +60,7 @@ impl Action {
         };
         Attempt::fresh(uid)?;
         let barrier = Barrier::open(uid)?;
-        if matches!(self, Self::Create) {
+        if matches!(self, Self::Create | Self::VerifyAcquisition(_)) {
             barrier.fresh()?;
         }
         if matches!(self, Self::Create | Self::Recover) {
@@ -77,6 +78,9 @@ impl Action {
         runtime.block_on(async {
             tokio::time::timeout_at(deadline.into(), async {
                 match self {
+                    Self::VerifyAcquisition(repository) => {
+                        acquisition::verify(&sources, &barrier, repository).await
+                    }
                     Self::Create => create(&sources, &barrier).await,
                     Self::Recover => recover(&sources, &barrier).await,
                     Self::Restore => {
@@ -163,6 +167,7 @@ impl Checkpoint {
 }
 
 async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
+    sources.require_bound_acquisition()?;
     let profile = &sources.profile;
     let setup = profile.setup();
     let plan = &sources.plan;
@@ -190,6 +195,7 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     let version = if nonce.is_some() { 2 } else { 1 };
     let intent = intent(sources, &payload, version);
     require(intent.len() <= 4096)?;
+    sources.require_bound_acquisition()?;
     let held = barrier.persist(intent.as_bytes())?;
     let verify = || barrier.verify(&held, intent.as_bytes());
     verify()?;

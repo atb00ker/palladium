@@ -14,6 +14,7 @@ research-podman-create = [
     "dep:hyper",
     "dep:hyper-util",
     "dep:tokio",
+    "dep:ureq",
 ]
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -22,6 +23,7 @@ http-body-util = { version = "0.1.5", optional = true }
 hyper = { version = "1.13.1", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1.22", features = ["tokio"], optional = true }
 tokio = { version = "1.55.0", features = ["rt", "net", "time"], optional = true }
+ureq = { workspace = true, optional = true }
 palladium-firewall.workspace = true
 palladium-firewall-guard = { path = "../../packages/firewall-guard" }
 palladium-firewall-oci = { path = "../../packages/firewall-oci" }

@@ -1,18 +1,24 @@
 //! Evidence from the trusted host acquisition process for an inhibited create.
+mod origin;
+
+use std::io;
+
 use palladium_firewall::image_repository::ImageRepository;
+use palladium_firewall_guard::Guard;
 use palladium_firewall_inventory::PodmanApproval;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::linux::Error;
-use crate::linux::managed::podman::sources::Held;
+use crate::linux::managed::barrier::Barrier;
+use crate::linux::managed::podman::sources::{Held, Sources};
 use crate::linux::managed::{PLANS, require};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
-    #[serde(rename = "repository")]
-    _repository: ImageRepository,
+    repository: ImageRepository,
     owner_uid: u32,
     instance: String,
     image_id: String,
@@ -67,6 +73,61 @@ impl Acquisition {
     pub(super) fn check(&self) -> Result<(), Error> {
         self.0.check()
     }
+}
+
+pub(super) async fn verify(
+    sources: &Sources,
+    barrier: &Barrier,
+    repository: String,
+) -> Result<(), Error> {
+    require(sources.plan.permits_acquisition() && rustix::process::getegid().is_root())?;
+    Guard::validate_rule(sources.plan.guard_rule.as_ref().ok_or(Error::Approval)?)?;
+    let repository = ImageRepository::try_from(repository).map_err(|_| Error::ImageProvenance)?;
+    let profile = &sources.profile;
+    let setup = profile.setup();
+    let uid = setup.uid;
+    let destination = Barrier::acquisition(uid)?;
+    let check_fresh = || {
+        barrier.fresh()?;
+        barrier.checkpoint()?.fresh()?;
+        barrier.receipt()?.fresh()?;
+        destination.fresh()
+    };
+    check_fresh()?;
+    let ca = Held::pin(format!("{PLANS}/{uid}.podman-registry-ca.pem"), 64 * 1024)?;
+    let (image_id, manifest_digest) = profile.image_identity();
+    origin::verify(&repository, manifest_digest, image_id, ca.bytes())?;
+    ca.check()?;
+    sources.authorize()?;
+
+    let instance = profile.unbound(sources.inventory())?;
+    let check = || {
+        sources
+            .check()
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
+    };
+    let ready = profile.prepare(&instance, &check).await?;
+    let record = Record {
+        version: 1,
+        repository,
+        owner_uid: uid,
+        instance: setup.instance.clone(),
+        image_id: image_id.to_owned(),
+        manifest_digest: manifest_digest.to_owned(),
+        approval_sha256: profile.fingerprint(),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|_| Error::Approval)?;
+    destination.persist_checked(&bytes, || {
+        barrier.fresh()?;
+        barrier.checkpoint()?.fresh()?;
+        barrier.receipt()?.fresh()?;
+        ca.check()?;
+        sources.authorize()?;
+        ready.configuration(&sources.config)?;
+        ready.check()?;
+        sources.current()
+    })?;
+    Acquisition::pin(uid, &setup.instance, Sha256::digest(&bytes).into(), profile)?.check()
 }
 
 #[cfg(test)]
