@@ -186,7 +186,7 @@ def positive(owner, witness, selected, subject, selection):
     complete_init(owner, witness, selected, subject, output)
 
 
-def local_init(owner, witness, selected, subject, selection, path, *, refuse):
+def local_inspect_exchange(owner, witness, subject, selection, *, refuse=False):
     witness.stdin.write(json.dumps(selection).encode() + b"\n")
     witness.stdin.flush()
     marker(witness, b"PALLADIUM_LOCAL_INSPECT")
@@ -200,12 +200,17 @@ def local_init(owner, witness, selected, subject, selection, path, *, refuse):
         fields["Id"] = "a" * 64 if subject.container != "a" * 64 else "b" * 64
     data = json.dumps({"image": base.IMAGE, "row": [fields]}).encode() + b"\n"
     check(len(data) <= 4096, "Owner-local verification evidence exceeded the witness limit")
+    return data
+
+
+def local_init(owner, witness, selected, subject, selection, path, *, refuse):
+    data = local_inspect_exchange(owner, witness, subject, selection, refuse=refuse)
     output, _ = witness.communicate(input=data, timeout=100)
     if refuse:
         print(output.decode(errors="replace"), end="", flush=True)
         check(witness.returncode != 0 and b"PALLADIUM_LOCAL_REFUSED_ID" in output.splitlines()
               and b"PALLADIUM_INIT " not in output, "Expected the exact stopped binding refusal before init")
-        pause.verify_stopped(command, subject.container, path)
+        pause.verify_stopped(partial(owners.podman, owner), subject.container, path)
         check(not base.members(subject.network), "Unexpected reserved namespace member after refusal")
         print("PASS refused mismatched owner-local response before init", flush=True)
         return
@@ -251,7 +256,7 @@ def marker(witness, name):
     print(name.decode(), flush=True)
 
 
-def transport(owner, witness, selected, subject, selection, retained):
+def transport(owner, witness, selected, subject, selection, retained, *, local=False):
     def report(line):
         witness.stdin.write(line + b"\n")
         witness.stdin.flush()
@@ -268,9 +273,13 @@ def transport(owner, witness, selected, subject, selection, retained):
         subject.verify()
 
     handle = Path(f"/proc/{os.getpid()}/fd/{retained}")
-    report(json.dumps(selection).encode())
+    if local:
+        witness.stdin.write(local_inspect_exchange(owner, witness, subject, selection))
+        witness.stdin.flush()
+    else:
+        report(json.dumps(selection).encode())
     init, parent = map(int, pause.announcement(witness, b"PALLADIUM_INIT ").split())
-    confirm_init(owner, selected, subject, init, parent)
+    confirm_init(owner, selected, subject, init, parent, local=local)
     routes(None)
     with ExitStack() as stack:
         tap = "pdt" + subject.nonce[:12]
@@ -287,7 +296,7 @@ def transport(owner, witness, selected, subject, selection, retained):
     output, _ = witness.communicate(input=b"REAPED\n", timeout=35)
     print(output.decode(errors="replace"), end="", flush=True)
     check(witness.returncode == 0 and b"PALLADIUM_HELPER_GONE" in output, "Original helper identity survived exit")
-    confirm_init(owner, selected, subject, init, parent)
+    confirm_init(owner, selected, subject, init, parent, local=local)
     print("PASS supervised pasta TAP and dual-stack routes removed, guarded init still stopped", flush=True)
 
 
@@ -497,16 +506,18 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
 def trial(owner, other, case, binding_digest=None):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    local = case in ("init-local", "init-local-refusal")
+    local = case in ("init-local", "init-local-refusal", "transport-local")
+    with_transport = case in ("transport", "transport-local")
     init_cases = {"init": "guarded_podman_init", "init-local": "guarded_podman_local_init",
                   "init-local-refusal": "guarded_podman_local_init",
-                  "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
+                  "foreign": "refuses_foreign_init", "transport": "stopped_transport",
+                  "transport-local": "stopped_local_transport"}
     test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
         verify_binding = None
         if binding_digest is not None and not local:
             verify_binding = partial(verify_native_binding, owner, pin_binding_probe(stack, binding_digest))
-        if case == "transport":
+        if with_transport:
             owners.setup_receiver(stack)
         keeper = pause.keeper(stack, owner)
         selected = Listener(stack, owner, owners.runtime_socket(owner))
@@ -533,17 +544,17 @@ def trial(owner, other, case, binding_digest=None):
         subject.verify()
         selection = {"instance": pause.INSTANCE, "container": subject.container,
                      "target": subject.target, "listener": selected.pid}
+        if local:
+            selection["inventory_probe_sha256"] = list(bytes.fromhex(binding_digest))
         if case == "foreign":
             negative(witness, selected, foreign, subject, selection)
             pause.verify_stopped(podman, subject.container, path)
             run(pause.INVENTORY, "--verify-rootless-stopped-binding", "podman", str(owner.pw_uid),
                 pause.INSTANCE, subject.target, subject.container)
-        elif case == "transport":
-            transport(owner, witness, selected, subject, selection, retained)
+        elif with_transport:
+            transport(owner, witness, selected, subject, selection, retained, local=local)
         elif local:
-            local_init(owner, witness, selected, subject,
-                       dict(selection, inventory_probe_sha256=list(bytes.fromhex(binding_digest))),
-                       path,
+            local_init(owner, witness, selected, subject, selection, path,
                        refuse=case == "init-local-refusal")
         else:
             positive(owner, witness, selected, subject, selection)
@@ -565,12 +576,12 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport")
+    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport", "transport-local")
     parser.add_argument("--case", choices=(*init_cases, *INVENTORY_CASES), required=True)
     parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
     binding_digest = args.native_stopped_test_sha256
-    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal")
+    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal", "transport-local")
     if args.case in local_binding_cases and binding_digest is None:
         parser.error(f"--case {args.case} requires --native-stopped-test-sha256")
     if binding_digest is not None and (

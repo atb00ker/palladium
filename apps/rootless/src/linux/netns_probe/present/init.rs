@@ -182,6 +182,7 @@ enum Trial {
     LocalInit,
     Foreign,
     Transport,
+    LocalTransport,
 }
 
 fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, trial: Trial) {
@@ -190,7 +191,7 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
     assert_eq!(selected.foreign.is_some(), negative);
     assert_eq!(
         selected.inventory_probe_sha256.is_some(),
-        trial == Trial::LocalInit
+        matches!(trial, Trial::LocalInit | Trial::LocalTransport)
     );
     let uid = request.uid;
     let broker = Broker::fresh(uid).unwrap();
@@ -342,7 +343,7 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
     };
     retained();
     announce(&format!("PALLADIUM_INIT {} {}", state.pid, origin.parent));
-    if trial == Trial::Transport {
+    if matches!(trial, Trial::Transport | Trial::LocalTransport) {
         transport::observe(request, views, plan.nonce, retained);
     }
 }
@@ -376,5 +377,13 @@ fn refuses_foreign_init() {
 fn stopped_transport() {
     present(MountMode::HostSlave, |request, reservation, views| {
         once(request, reservation, views, Trial::Transport)
+    });
+}
+
+#[test]
+#[ignore = "requires owner-local inventory and supervised stock pasta in an offline QEMU guest"]
+fn stopped_local_transport() {
+    present(MountMode::HostSlave, |request, reservation, views| {
+        once(request, reservation, views, Trial::LocalTransport)
     });
 }
