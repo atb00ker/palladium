@@ -15,7 +15,7 @@ use nix::sched::{CloneFlags, unshare};
 use nix::sys::ptrace;
 use nix::sys::resource::{Resource, getrlimit};
 use nix::sys::signal::kill;
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+use nix::sys::socket::{AddressFamily, SockFlag, SockProtocol, SockType, socket};
 use nix::unistd::{Pid, Uid, chown};
 
 fn main() -> ExitCode {
@@ -47,17 +47,17 @@ fn attempt(arguments: &[&str]) -> Result<(), Box<dyn Error>> {
             }
         }
         ["socket", family, transport] => {
-            let family = if family == "inet" {
-                AddressFamily::Inet
-            } else {
-                AddressFamily::Inet6
+            let (family, protocol) = match family {
+                "inet" => (AddressFamily::Inet, None),
+                "netlink" => (AddressFamily::Netlink, Some(SockProtocol::NetlinkRoute)),
+                _ => (AddressFamily::Inet6, None),
             };
             let transport = if transport == "stream" {
                 SockType::Stream
             } else {
                 SockType::Datagram
             };
-            drop(socket(family, transport, SockFlag::empty(), None)?);
+            drop(socket(family, transport, SockFlag::empty(), protocol)?);
         }
         ["connect", name] => {
             drop(UnixStream::connect_addr(&SocketAddr::from_abstract_name(

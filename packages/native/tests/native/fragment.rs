@@ -42,6 +42,7 @@ fn draft(machine: &Machine, target: Target) -> FragmentEdit {
         revision: fragment.revision,
         rules: fragment.rules,
         paths: vec![],
+        statements: vec![],
         capabilities: vec![],
         accept_high_impact: false,
     }

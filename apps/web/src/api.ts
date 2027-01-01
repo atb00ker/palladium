@@ -145,7 +145,8 @@ export type Fragment = {
   rules: Rule[];
   paths: { path: string; owner: boolean; access: string }[];
   capabilities: { name: string; access: CapabilityAccess }[];
-  sources?: { rules: string[]; paths: string[]; capabilities: string[] };
+  statements?: { title: string; access: CapabilityAccess }[];
+  sources?: { rules: string[]; paths: string[]; capabilities: string[]; statements?: string[] };
   choices: { access: string; title: string }[];
 };
 export type FragmentEdit = {
@@ -154,6 +155,7 @@ export type FragmentEdit = {
   rules: Rule[];
   paths: { index: number; access: string | null }[];
   capabilities: CapabilityEdit[];
+  statements?: CapabilityEdit[];
   accept_high_impact: boolean;
 };
 export type FragmentPreview = {

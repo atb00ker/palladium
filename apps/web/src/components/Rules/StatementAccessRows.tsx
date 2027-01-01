@@ -1,47 +1,53 @@
-import type { CapabilityAccess, CapabilityEdit, Fragment } from "@web/api";
+import type { CapabilityAccess, CapabilityEdit } from "@web/api";
 import { OriginalStatement } from "@web/components/Rules/OriginalStatement";
-import { capabilityLabel } from "@web/rules/fields";
+import { visiblePath } from "@web/rules/names";
 
-export function capabilityAccess(access: CapabilityAccess | null) {
+export function statementAccess(access: CapabilityAccess | null) {
   if (access === null) return "Removed";
   return access === "allow" ? "Allow" : "Block";
 }
 
-export function SharedCapabilities({
-  fragment,
+export function StatementAccessRows({
+  title,
+  revision,
+  rows,
+  sources,
   edits,
   disabled,
   onChange,
 }: {
-  fragment: Fragment;
+  title: string;
+  revision: string;
+  rows: { title: string; access: CapabilityAccess }[];
+  sources?: string[];
   edits: CapabilityEdit[];
   disabled: boolean;
   onChange: (edits: CapabilityEdit[]) => void;
 }) {
-  if (!fragment.capabilities?.length) return null;
+  if (!rows.length) return null;
   function update(index: number, access: CapabilityAccess | null) {
     const rest = edits.filter((edit) => edit.index !== index);
-    onChange(access === fragment.capabilities[index].access ? rest : [...rest, { index, access }]);
+    onChange(access === rows[index].access ? rest : [...rest, { index, access }]);
   }
   return (
     <section>
-      <h3 className="mb-2 font-semibold text-sm">Capability Statements</h3>
+      <h3 className="mb-2 font-semibold text-sm">{title}</h3>
       <ul className="row-list">
-        {fragment.capabilities.map(({ name, access }, index) => {
+        {rows.map(({ title, access }, index) => {
           const edit = edits.find((entry) => entry.index === index);
-          const title = capabilityLabel(name);
+          const label = visiblePath(title);
           return (
             <li
-              key={JSON.stringify([fragment.revision, index, name])}
+              key={JSON.stringify([revision, index, label])}
               className="flex flex-wrap items-start gap-3 px-4 py-3"
             >
               <div className="min-w-0 flex-1">
-                <p className="font-medium text-sm">{title}</p>
-                <OriginalStatement source={fragment.sources?.capabilities[index]} />
+                <p className="font-medium text-sm [overflow-wrap:anywhere]">{label}</p>
+                <OriginalStatement source={sources?.[index]} />
               </div>
               <select
                 className="field w-auto"
-                aria-label={`Permission for ${title}, statement ${index + 1}`}
+                aria-label={`Permission for ${label}, statement ${index + 1}`}
                 value={edit ? (edit.access ?? "remove") : access}
                 disabled={disabled}
                 onChange={(event) => {
