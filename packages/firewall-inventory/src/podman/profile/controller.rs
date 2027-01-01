@@ -55,22 +55,6 @@ impl Approval {
         Ok(Sent(Ready { session, defaults }))
     }
 
-    /// Open the verified API endpoint for a single debug fixture start request.
-    pub async fn connect_fixture_start(
-        &self,
-        instance: &Instance,
-        source: &dyn Fn() -> io::Result<()>,
-    ) -> io::Result<UnixStream> {
-        let session = self.pin_session(instance, source)?;
-        session.check()?;
-        let stream = session
-            .endpoint
-            .connect_checked(|peer| session.listener.verify_peer(peer))
-            .await?;
-        session.check()?;
-        Ok(stream)
-    }
-
     fn pin_session<'a>(
         &'a self,
         instance: &'a Instance,
@@ -147,6 +131,23 @@ impl Sent<'_> {
         self.0.configuration(held)
     }
 
+    /// Check the original listener, configuration and pins while a fixture is live.
+    pub fn check_custody(&self) -> io::Result<()> {
+        self.0.session.check_custody()
+    }
+
+    /// Open the original verified API endpoint while the fixture parent is empty.
+    pub async fn connect_fixture_start(&self) -> io::Result<UnixStream> {
+        let session = &self.0.session;
+        session.check()?;
+        let stream = session
+            .endpoint
+            .connect_checked(|peer| session.listener.verify_peer(peer))
+            .await?;
+        session.check()?;
+        Ok(stream)
+    }
+
     /// Read the exact fixture's clean exit through the original pinned API.
     pub async fn verify_fixture_exit(
         &self,
@@ -158,7 +159,7 @@ impl Sent<'_> {
         let session = &self.0.session;
         let path = format!("/v5.4.2/libpod/containers/{container}/json");
         for _ in 0..10 {
-            let bytes = session.get(&path).await?;
+            let bytes = session.get_with(&path, || session.check_custody()).await?;
             require(stopped_identity(&bytes, Some(manifest))? == created)?;
             let row: serde_json::Value = serde_json::from_slice(&bytes)?;
             require(row["Id"] == container && row["RestartCount"] == 0)?;

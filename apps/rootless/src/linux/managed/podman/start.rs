@@ -36,6 +36,7 @@ struct Approval {
 }
 
 fn check_approval(bytes: &[u8], evidence: [u8; 32]) -> Result<(), Error> {
+    require(bytes.first() == Some(&b'{'))?;
     let approval: Approval = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
     require(
         approval.version == 1
@@ -190,7 +191,7 @@ impl Trial<'_> {
         })
         .to_string();
         let consumed = permit
-            .persist_checked(permit_bytes.as_bytes(), &verify_start)
+            .persist_checked(permit_bytes.as_bytes(), verify_start)
             .map_err(|error| error.resource("managed start validation"))?;
         permit.verify(&consumed, permit_bytes.as_bytes())?;
         verify_start()?;
@@ -220,6 +221,8 @@ mod tests {
         });
         assert!(check_approval(approval.to_string().as_bytes(), evidence).is_ok());
         assert!(check_approval(approval.to_string().as_bytes(), [18; 32]).is_err());
+        let positional = json!([1, "podman-guarded-start-once", evidence]);
+        assert!(check_approval(positional.to_string().as_bytes(), evidence).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/true"]}})).is_ok());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/true", "extra"]}})).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/false"]}})).is_err());

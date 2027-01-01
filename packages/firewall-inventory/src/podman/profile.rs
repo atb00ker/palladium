@@ -240,8 +240,13 @@ impl<'a> Session<'a> {
     }
 
     fn check(&self) -> io::Result<()> {
+        self.check_custody()?;
+        self.pins.empty_parent()
+    }
+
+    fn check_custody(&self) -> io::Result<()> {
         (self.source)()?;
-        self.pins.check(self.setup, &self.listener)?;
+        self.pins.check_custody(self.setup, &self.listener)?;
         require(
             self.endpoint.identity_for(self.setup.scope())? == self.setup.socket
                 && Endpoint::pin(self.instance)?.identity_for(self.setup.scope())?
@@ -252,7 +257,15 @@ impl<'a> Session<'a> {
     }
 
     async fn get(&self, path: &str) -> io::Result<hyper::body::Bytes> {
-        self.check()?;
+        self.get_with(path, || self.check()).await
+    }
+
+    async fn get_with(
+        &self,
+        path: &str,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<hyper::body::Bytes> {
+        check()?;
         let body = self
             .endpoint
             .get_checked(
@@ -262,7 +275,7 @@ impl<'a> Session<'a> {
                 headers,
             )
             .await?;
-        self.check()?;
+        check()?;
         Ok(body)
     }
 
