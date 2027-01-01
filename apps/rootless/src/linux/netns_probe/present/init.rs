@@ -3,14 +3,18 @@ mod origin;
 mod transport;
 
 use std::io::{Read, Write, stdin, stdout};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::OFlags;
 use rustix::net::{SocketFlags, accept_with};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::linux::broker::verify_stopped;
 use crate::linux::incarnation::Broker;
@@ -18,8 +22,8 @@ use crate::linux::netns_probe::present::init::origin::{Callback, Foreign, Listen
 use crate::linux::netns_probe::present::mounts::{MountMode, MountProof};
 use crate::linux::netns_probe::present::{Presented, open_owner_path, present};
 use crate::linux::netns_probe::reservation::{Reservation, Subject};
-use crate::linux::netns_probe::{Process, Request, file_id, members};
-use crate::linux::peer::Peer;
+use crate::linux::netns_probe::{Process, Request, file_id, members, trusted_command};
+use crate::linux::peer::{Peer, open};
 use crate::linux::protocol::{Channel, Frame, Reply};
 use crate::linux::store::{Assignment, Plan, read};
 use crate::linux::{Engine, full_id};
@@ -32,6 +36,69 @@ struct Selection {
     container: String,
     listener: u32,
     foreign: Option<u32>,
+    inventory_probe_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalInspect {
+    image: String,
+    row: [Value; 1],
+}
+
+fn verify_local_inspect(plan: &Plan, reservation: &Reservation<'_>, sha256: &[u8; 32]) {
+    const TEST: &str =
+        "inventory::runtime::podman_stopped::owner_local_inspect_matches_protected_binding";
+    // Pin after namespace setup so the creator and presenter retain their exact descriptor sets.
+    let binary = open(
+        "/usr/lib/palladium/native-stopped-binding-test",
+        OFlags::RDONLY | OFlags::NONBLOCK,
+    )
+    .unwrap();
+    let metadata = binary.metadata().unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(
+        (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        (0, 0, 0o700)
+    );
+    assert_eq!(metadata.nlink(), 1);
+    let actual: [u8; 32] = Sha256::digest(read(&binary, 64 * 1024 * 1024).unwrap()).into();
+    assert_eq!(&actual, sha256);
+    let executable = format!("/proc/{}/fd/{}", std::process::id(), binary.as_raw_fd());
+    announce("PALLADIUM_LOCAL_INSPECT");
+    let observed: LocalInspect = serde_json::from_slice(&message(25)).unwrap();
+    assert!(full_id(&observed.image));
+    assert_eq!(observed.row[0]["Id"], plan.container_id);
+    let proof = json!({
+        "target": plan.target.id,
+        "path": reservation.path(),
+        "image": observed.image,
+        "row": observed.row,
+    });
+    let mut verifier = trusted_command("/usr/bin/timeout")
+        .args([
+            "--kill-after=2",
+            "15",
+            &executable,
+            "--ignored",
+            "--exact",
+            TEST,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(verifier.stdin.take().unwrap(), &proof).unwrap();
+    let outcome = verifier.wait_with_output().unwrap();
+    drop(binary);
+    assert!(outcome.status.success());
+    let expected = format!("test {TEST} ... ok");
+    assert!(
+        outcome
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == expected.as_bytes())
+    );
 }
 
 // Each line is a separate driver step. Also accept EOF after the original
@@ -109,6 +176,7 @@ fn callback(broker: &Broker, wire: &UnixStream, plan: &Plan) -> (Channel, Peer, 
 #[derive(PartialEq, Eq)]
 enum Trial {
     Init,
+    LocalInit,
     Foreign,
     Transport,
 }
@@ -117,6 +185,10 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
     let negative = trial == Trial::Foreign;
     let selected = select(&reservation, views);
     assert_eq!(selected.foreign.is_some(), negative);
+    assert_eq!(
+        selected.inventory_probe_sha256.is_some(),
+        trial == Trial::LocalInit
+    );
     let uid = request.uid;
     let broker = Broker::fresh(uid).unwrap();
     let assignment = Assignment::open(uid, &selected.container).unwrap();
@@ -128,7 +200,14 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
     let api = Listener::pin(uid, selected.listener);
     let foreign = selected.foreign.map(|pid| Foreign::pin(uid, pid, &api));
     let mut wire = api.connect(request, views);
-    verify_stopped(plan, &selected.instance).unwrap();
+    if let Some(sha256) = &selected.inventory_probe_sha256 {
+        views.verify(&reservation);
+        verify_local_inspect(plan, &reservation, sha256);
+        views.verify(&reservation);
+        api.check(request, views, &wire);
+    } else {
+        verify_stopped(plan, &selected.instance).unwrap();
+    }
     let subject = Subject {
         plan,
         instance: &selected.instance,
@@ -270,6 +349,14 @@ fn once(request: &Request, reservation: Reservation<'_>, views: &Presented<'_>, 
 fn guarded_podman_init() {
     present(MountMode::HostSlave, |request, reservation, views| {
         once(request, reservation, views, Trial::Init)
+    });
+}
+
+#[test]
+#[ignore = "requires the owner-local inspect fixture in a disposable offline QEMU guest"]
+fn guarded_podman_local_init() {
+    present(MountMode::HostSlave, |request, reservation, views| {
+        once(request, reservation, views, Trial::LocalInit)
     });
 }
 
