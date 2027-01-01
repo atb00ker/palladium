@@ -49,7 +49,10 @@ impl Record {
     }
 }
 
-pub(super) struct Acquisition(Held);
+pub(super) struct Acquisition {
+    held: Held,
+    pub(super) repository: ImageRepository,
+}
 
 impl Acquisition {
     pub(super) fn require_origin_absent(uid: u32) -> Result<(), Error> {
@@ -71,11 +74,14 @@ impl Acquisition {
             approval.fingerprint(),
             approval.image_identity(),
         )?;
-        Ok(Self(held))
+        Ok(Self {
+            held,
+            repository: record.repository,
+        })
     }
 
     pub(super) fn check(&self) -> Result<(), Error> {
-        self.0.check()
+        self.held.check()
     }
 }
 

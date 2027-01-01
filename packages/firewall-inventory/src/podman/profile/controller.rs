@@ -109,6 +109,8 @@ impl<'a> Ready<'a> {
 struct Identity {
     #[serde(rename = "Created")]
     created: String,
+    #[serde(rename = "ImageDigest")]
+    manifest: Option<String>,
 }
 
 impl Sent<'_> {
@@ -135,6 +137,32 @@ impl Sent<'_> {
         deployment: &str,
         name: &str,
         label: &str,
+    ) -> io::Result<(String, String)> {
+        self.observe_subject(container, deployment, name, label, None)
+            .await
+    }
+
+    /// Require the originating manifest on both exact stopped observations.
+    pub async fn verify_stopped_origin(
+        &self,
+        container: &str,
+        deployment: &str,
+        name: &str,
+        label: &str,
+        manifest: &str,
+    ) -> io::Result<(String, String)> {
+        require(manifest.strip_prefix("sha256:").is_some_and(full_id))?;
+        self.observe_subject(container, deployment, name, label, Some(manifest))
+            .await
+    }
+
+    async fn observe_subject(
+        &self,
+        container: &str,
+        deployment: &str,
+        name: &str,
+        label: &str,
+        manifest: Option<&str>,
     ) -> io::Result<(String, String)> {
         require(full_id(container) && identifier(deployment) && identifier(name) && token(label))?;
         let session = &self.0.session;
@@ -164,15 +192,34 @@ impl Sent<'_> {
         let sample = async || {
             require(session.info(1).await? == self.0.defaults)?;
             let bytes = session.stopped(&subject, &self.0.defaults).await?;
-            let Named(row): Named<Identity> = serde_json::from_slice(&bytes)?;
-            require(valid_created(&row.created))?;
-            io::Result::Ok(row.created)
+            stopped_identity(&bytes, manifest)
         };
         let first = sample().await?;
         require(sample().await? == first)?;
         self.check()?;
         Ok((subject.target, first))
     }
+}
+
+fn stopped_identity(bytes: &[u8], manifest: Option<&str>) -> io::Result<String> {
+    let Named(row): Named<Identity> = serde_json::from_slice(bytes)?;
+    require(
+        valid_created(&row.created)
+            && manifest.is_none_or(|expected| row.manifest.as_deref() == Some(expected)),
+    )?;
+    Ok(row.created)
+}
+
+#[test]
+fn exact_stopped_origin_requires_the_approved_manifest() {
+    let manifest = format!("sha256:{}", "a".repeat(64));
+    let mut row = serde_json::json!({"Created": "2026-03-04T23:12:34Z"});
+    assert!(stopped_identity(row.to_string().as_bytes(), None).is_ok());
+    assert!(stopped_identity(row.to_string().as_bytes(), Some(&manifest)).is_err());
+    row["ImageDigest"] = serde_json::json!(format!("sha256:{}", "b".repeat(64)));
+    assert!(stopped_identity(row.to_string().as_bytes(), Some(&manifest)).is_err());
+    row["ImageDigest"] = serde_json::json!(manifest);
+    assert!(stopped_identity(row.to_string().as_bytes(), Some(&manifest)).is_ok());
 }
 
 // Podman returns an RFC3339 creation timestamp. Retain the exact bytes for

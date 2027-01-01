@@ -107,11 +107,16 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
             .run(uid.parse().map_err(|_| Error::Operation)?, instance)
             .map_err(|_| Error::Approval),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
-        ["research-check-stopped-podman-binding", uid, instance] => {
-            managed::podman::Action::CheckBinding
-                .run(uid.parse().map_err(|_| Error::Operation)?, instance)
-                .map_err(|_| Error::Approval)
+        [
+            action
+            @ ("research-check-stopped-podman-binding" | "research-check-podman-first-start"),
+            uid,
+            instance,
+        ] => managed::podman::Action::CheckBinding {
+            first_start: *action == "research-check-podman-first-start",
         }
+        .run(uid.parse().map_err(|_| Error::Operation)?, instance)
+        .map_err(|_| Error::Approval),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
         [
             action @ ("research-check-restored-podman-binding"

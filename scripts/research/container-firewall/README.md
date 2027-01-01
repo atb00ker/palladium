@@ -434,6 +434,14 @@ no binding, starts no workload and grants no later launch authority. A missing
 or changed file, expired plan, lost supervisor or changed guard requires a new
 operator decision. The version 2 check is scoped to the original boot.
 
+With a version 2 plan bound to a protected acquisition receipt, use
+`palladium-rootless research-check-podman-first-start <uid> <instance>` with the
+same original approval and binding proposal. This check also requires the
+confirmed repository rule to match the installed guard and the stopped
+container to report the approved manifest in both inspections. The result
+is an observation. The workload stays stopped and the original start barrier
+and records stay in place.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.
