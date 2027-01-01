@@ -185,6 +185,12 @@ pub struct SharedSources {
     pub statements: Vec<String>,
 }
 
+#[derive(Default)]
+pub struct SourceChanges {
+    pub capabilities: Vec<CapabilityChange>,
+    pub paths: Vec<PathChange>,
+}
+
 #[derive(Debug)]
 struct Slot {
     statement: Range<usize>,
@@ -338,17 +344,17 @@ impl Shared {
         Some((code.len(), item))
     }
 
-    /// Lower source edits to the exact capability statements the typed editor can reproduce.
+    /// Lower source edits to the exact operations the typed editor can reproduce.
     /// Unchanged spans are compared as bytes, including whitespace, comments and includes.
-    pub fn capability_source_changes(&self, draft: &str) -> Result<Vec<CapabilityChange>, Refusal> {
+    pub fn source_changes(&self, draft: &str) -> Result<SourceChanges, Refusal> {
         checked_size(draft.len())?;
         let mut tail = draft;
         let mut offset = 0;
-        let mut edits = Vec::new();
+        let mut edits = SourceChanges::default();
         for slot in &self.slots {
-            let Item::Capability(index) = slot.item else {
+            if !matches!(slot.item, Item::Capability(_) | Item::Path(_)) {
                 continue;
-            };
+            }
             let unsupported = || {
                 let line = self.text.as_bytes()[..slot.statement.start]
                     .iter()
@@ -356,7 +362,7 @@ impl Shared {
                     .count()
                     + 1;
                 Refusal::new(format!(
-                    "Source edits around line {line} must match an editable capability statement."
+                    "Source edits around line {line} must match an editable statement."
                 ))
             };
             tail = tail
@@ -368,23 +374,42 @@ impl Shared {
                 tail = rest;
                 continue;
             }
-            let access = match self.capabilities[index].access {
-                Access::Allow => Access::Block,
-                Access::Block => Access::Allow,
-            };
-            let replaced = [
-                &self.text[slot.statement.start..slot.code.start],
-                &self.access_code(slot, access),
-                &self.text[slot.code.end..slot.statement.end],
-            ]
-            .concat();
-            if let Some(rest) = tail.strip_prefix(&replaced) {
-                edits.push(CapabilityChange {
-                    index,
-                    access: Some(access),
-                });
-                tail = rest;
-                continue;
+            match slot.item {
+                Item::Capability(index) => {
+                    let access = match self.capabilities[index].access {
+                        Access::Allow => Access::Block,
+                        Access::Block => Access::Allow,
+                    };
+                    let replacement =
+                        self.with_statement_code(slot, &self.access_code(slot, access));
+                    if let Some(rest) = tail.strip_prefix(&replacement) {
+                        edits.capabilities.push(CapabilityChange {
+                            index,
+                            access: Some(access),
+                        });
+                        tail = rest;
+                        continue;
+                    }
+                    edits.capabilities.push(CapabilityChange {
+                        index,
+                        access: None,
+                    });
+                }
+                Item::Path(index) => {
+                    if let Some((access, rest)) = self.path_source_edit(slot, index, tail) {
+                        edits.paths.push(PathChange {
+                            index,
+                            access: Some(access),
+                        });
+                        tail = rest;
+                        continue;
+                    }
+                    edits.paths.push(PathChange {
+                        index,
+                        access: None,
+                    });
+                }
+                _ => continue,
             }
             let removed = [
                 &self.text[slot.statement.start..slot.removal.start],
@@ -392,20 +417,46 @@ impl Shared {
             ]
             .concat();
             tail = tail.strip_prefix(&removed).ok_or_else(unsupported)?;
-            edits.push(CapabilityChange {
-                index,
-                access: None,
-            });
         }
         if tail != &self.text[offset..]
-            || edits.is_empty()
-            || self.updated(&self.rules, &[], &edits)? != draft.as_bytes()
+            || (edits.capabilities.is_empty() && edits.paths.is_empty())
+            || self.updated(&self.rules, &edits.paths, &edits.capabilities)? != draft.as_bytes()
         {
             return Err(Refusal::new(
-                "Edit the permission on an existing capability statement or remove it. Other source must stay unchanged.",
+                "Edit or remove an existing, editable statement. Keep its operands and other source unchanged.",
             ));
         }
         Ok(edits)
+    }
+
+    fn with_statement_code(&self, slot: &Slot, code: &str) -> String {
+        [
+            &self.text[slot.statement.start..slot.code.start],
+            code,
+            &self.text[slot.code.end..slot.statement.end],
+        ]
+        .concat()
+    }
+
+    fn path_source_edit<'a>(
+        &self,
+        slot: &Slot,
+        index: usize,
+        draft: &'a str,
+    ) -> Option<(Permission, &'a str)> {
+        let saved = &self.paths[index];
+        CHOICES.iter().find_map(|&(access, ..)| {
+            if access == saved.access {
+                return None;
+            }
+            let code = PathEntry {
+                access,
+                ..saved.clone()
+            }
+            .replace(&self.text[slot.code.clone()]);
+            let replacement = self.with_statement_code(slot, &code);
+            draft.strip_prefix(&replacement).map(|rest| (access, rest))
+        })
     }
 
     fn access_code(&self, slot: &Slot, access: Access) -> String {
@@ -1187,7 +1238,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let saved = "# leave this\n  capability   chown, # keep this\naudit deny capability fowner,\n  /etc/** r,\n";
         let changed = "# leave this\n  audit deny capability   chown, # keep this\n  /etc/** r,\n";
         let shared = Shared::parse(saved.as_bytes()).unwrap();
-        let edits = shared.capability_source_changes(changed).unwrap();
+        let edits = shared.source_changes(changed).unwrap().capabilities;
         assert_eq!(edits.len(), 2);
         assert_eq!(edits[0].index, 0);
         assert_eq!(edits[0].access, Some(Access::Block));
@@ -1202,8 +1253,34 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             changed.replace("  audit", "   audit"),
             saved.to_owned(),
         ] {
-            assert!(shared.capability_source_changes(&unexpected).is_err());
+            assert!(shared.source_changes(&unexpected).is_err());
         }
+    }
+
+    #[test]
+    fn source_paths_preserve_the_operands_and_can_change_with_capabilities() {
+        let text = "# keep\n  owner /srv/example/** r, # hers\n  deny /srv/other/** rw, # keep this too\n  capability chown,\n";
+        let changed = "# keep\n  deny owner /srv/example/** w, # hers\n   # keep this too\n  audit deny capability chown,\n";
+        let shared = Shared::parse(text.as_bytes()).unwrap();
+        let edits = shared.source_changes(changed).unwrap();
+        assert_eq!(edits.paths.len(), 2);
+        assert_eq!(edits.paths[0].access, Some(Permission::DenyWrite));
+        assert_eq!(edits.paths[1].access, None);
+        assert_eq!(edits.capabilities[0].access, Some(Access::Block));
+        for rejected in [
+            changed.replace("/srv/example/**", "/srv/something-else/**"),
+            changed.replace("deny owner", "deny"),
+            changed.replace("w, # hers", "mix, # hers"),
+            text.replace("  owner", "  allow owner"),
+        ] {
+            assert!(shared.source_changes(&rejected).is_err());
+        }
+        assert!(
+            Shared::parse_profile_body(text.as_bytes())
+                .unwrap()
+                .source_changes(changed)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1211,7 +1288,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let saved = "# leave this\r\n  capability chown, # keep this\r\n";
         let changed = saved.replace("capability chown", "audit deny capability chown");
         let shared = Shared::parse(saved.as_bytes()).unwrap();
-        let edits = shared.capability_source_changes(&changed).unwrap();
+        let edits = shared.source_changes(&changed).unwrap().capabilities;
         assert_eq!(edits.len(), 1);
         assert_eq!(
             shared.updated(&[], &[], &edits).unwrap(),
@@ -1219,7 +1296,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         );
         assert!(
             shared
-                .capability_source_changes(&changed.replace("\r\n", "\n"))
+                .source_changes(&changed.replace("\r\n", "\n"))
                 .is_err()
         );
     }

@@ -170,6 +170,7 @@ type FragmentSourceEdit = {
   target: FragmentTarget;
   revision: string;
   capabilities: CapabilityEdit[];
+  paths?: { index: number; access: string | null }[];
   review: string;
   confirmed: boolean;
 };

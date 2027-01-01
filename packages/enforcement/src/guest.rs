@@ -529,7 +529,10 @@ fn check() -> Outcome<usize> {
 
 fn check_shared_capability(system: &System) -> Outcome {
     symlink("/init", PACKAGE_QUERY)?;
-    fs::write(SHARED_CAPABILITY, "  capability chown, # handwritten\n")?;
+    fs::write(
+        SHARED_CAPABILITY,
+        "  capability chown, # handwritten\n  owner /srv/photos/* r, # original path\n",
+    )?;
     for (name, policy) in [
         (
             "cap-edited",
@@ -553,11 +556,71 @@ fn check_shared_capability(system: &System) -> Outcome {
     };
     check_capability_edits(
         system,
-        target,
+        target.clone(),
         SHARED_CAPABILITY,
         "cap-edited",
         "cap-unrelated",
-    )
+    )?;
+    check_shared_source_path(system, target)
+}
+
+fn check_shared_source_path(system: &System, target: Target) -> Outcome {
+    let can_read = || -> Outcome<bool> {
+        let status = Command::new("/srv/cap-edited")
+            .args(["read", "/srv/photos/one"])
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err("Path access probe terminated unexpectedly.".into()),
+        }
+    };
+    let source = system.fragment_source(&target)?;
+    let original = source.text;
+    let proposed = original.replace("owner /srv/photos/* r,", "deny owner /srv/photos/* r,");
+    let mut edit = system
+        .preview_fragment_source(&SourceDraft {
+            target: target.clone(),
+            revision: source.revision,
+            text: proposed.clone(),
+        })?
+        .edit;
+    if edit.paths.len() != 1
+        || !edit.capabilities.is_empty()
+        || !can_read()?
+        || !send(&Change::Source(edit.clone()))?.is_some_and(|message| message.contains("confirm"))
+        || fs::read_to_string(SHARED_CAPABILITY)? != original
+        || !can_read()?
+    {
+        return Err("Unconfirmed shared source changes must preserve path access.".into());
+    }
+    edit.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(edit))? {
+        return Err(refusal.into());
+    }
+    if fs::read_to_string(SHARED_CAPABILITY)? != proposed || can_read()? {
+        return Err("The shared source denial must block the selected path.".into());
+    }
+    let source = system.fragment_source(&target)?;
+    let mut edit = system
+        .preview_fragment_source(&SourceDraft {
+            target,
+            revision: source.revision,
+            text: proposed.replace(
+                "deny owner /srv/photos/* r,",
+                "allow owner /srv/photos/* r,",
+            ),
+        })?
+        .edit;
+    edit.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(edit))? {
+        return Err(refusal.into());
+    }
+    if !can_read()? {
+        return Err("The shared source grant must restore selected path access.".into());
+    }
+    writeln!(io::stdout(), "ok     shared source path policy")?;
+    Ok(())
 }
 
 fn check_profile_capability(system: &System) -> Outcome {
