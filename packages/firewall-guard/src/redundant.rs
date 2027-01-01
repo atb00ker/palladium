@@ -4,10 +4,10 @@ use std::os::unix::fs::DirBuilderExt;
 
 use serde_json::Value;
 
-use crate::Error;
 use crate::group::{self, Group};
 use crate::kernel::{self, Pins};
 use crate::policy::{self, Policy};
+use crate::{Error, ProgramIdentity, Programs};
 
 const DISPATCHER: &str = "/usr/lib/palladium/dispatcher.o";
 
@@ -23,6 +23,7 @@ pub(crate) struct Redundant {
 struct Ids {
     direct: u64,
     dispatcher: u64,
+    routed: u64,
 }
 
 fn id(value: &Value) -> Result<u64, Error> {
@@ -77,6 +78,7 @@ fn verify_programs(
     Ok(Ids {
         direct: direct_id,
         dispatcher: dispatcher_id,
+        routed: routed_id,
     })
 }
 
@@ -186,12 +188,14 @@ impl Redundant {
         group.require_empty()
     }
 
-    pub(crate) fn verify(&self, group: &Group, policy: &Policy) -> Result<(), Error> {
+    pub(crate) fn verify(&self, group: &Group, policy: &Policy) -> Result<ProgramIdentity, Error> {
         let ids = self.program_ids(policy)?;
-        kernel::verify_hooks(
-            &kernel::hooks(&group.file)?,
-            vec![ids.direct, ids.dispatcher],
-        )
+        let attached = [ids.direct, ids.dispatcher];
+        kernel::verify_hooks(&kernel::hooks(&group.file)?, attached.to_vec())?;
+        Ok(ProgramIdentity(Programs::Redundant {
+            attached,
+            routed: ids.routed,
+        }))
     }
 
     pub(crate) fn retire(&self, group: &Group, policy: &Policy) -> Result<(), Error> {

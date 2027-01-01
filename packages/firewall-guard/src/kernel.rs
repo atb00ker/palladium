@@ -120,8 +120,8 @@ pub(crate) enum Egress {
 
 // Effective queries include inherited hooks and may omit attach_flags.
 // Check the direct parent flags separately with verify_hooks.
-fn effective_egress(hooks: &Value, expected: u64, mode: Egress) -> Result<(), Error> {
-    let mut found = false;
+fn effective_egress(hooks: &Value, expected: &[u64], mode: Egress) -> Result<(), Error> {
+    let mut remaining = expected.to_vec();
     for hook in hooks.as_array().ok_or(Error::Mismatch)? {
         let kind = hook["attach_type"]
             .as_str()
@@ -131,22 +131,23 @@ fn effective_egress(hooks: &Value, expected: u64, mode: Egress) -> Result<(), Er
             .as_u64()
             .filter(|id| *id != 0)
             .ok_or(Error::Mismatch)?;
-        if kind == EGRESS && id == expected {
-            if found {
-                return Err(Error::Mismatch);
-            }
-            found = true;
+        if kind == EGRESS && expected.contains(&id) {
+            let index = remaining
+                .iter()
+                .position(|wanted| *wanted == id)
+                .ok_or(Error::Mismatch)?;
+            remaining.swap_remove(index);
         } else if kind == EGRESS && mode == Egress::Sole {
             return Err(Error::Mismatch);
         }
     }
-    if !found {
+    if !remaining.is_empty() {
         return Err(Error::Mismatch);
     }
     Ok(())
 }
 
-pub(crate) fn verify_effective(child: &File, expected: u64, mode: Egress) -> Result<(), Error> {
+pub(crate) fn verify_effective(child: &File, expected: &[u64], mode: Egress) -> Result<(), Error> {
     effective_egress(
         &run(Some(child), &["cgroup", "show", CGROUP, "effective"])?,
         expected,
@@ -248,7 +249,7 @@ mod tests {
     fn effective_child_requires_one_matching_egress() {
         let hook = json!({"id":4,"attach_type":EGRESS});
         let ingress = json!({"id":9,"attach_type":"cgroup_inet_ingress"});
-        effective_egress(&json!([ingress, hook]), 4, Egress::Sole).unwrap();
+        effective_egress(&json!([ingress, hook]), &[4], Egress::Sole).unwrap();
         for bad in [
             Value::Null,
             json!([]),
@@ -259,7 +260,24 @@ mod tests {
             json!([{"id":7,"attach_type":EGRESS}]),
             json!([{"attach_type":EGRESS}]),
         ] {
-            assert!(effective_egress(&bad, 4, Egress::Sole).is_err());
+            assert!(effective_egress(&bad, &[4], Egress::Sole).is_err());
+        }
+    }
+
+    #[test]
+    fn redundant_child_requires_both_exact_egress_hooks() {
+        let direct = json!({"id":4,"attach_type":EGRESS});
+        let dispatcher = json!({"id":5,"attach_type":EGRESS});
+        let unrelated = json!({"id":7,"attach_type":EGRESS});
+        effective_egress(&json!([dispatcher, direct]), &[4, 5], Egress::Sole).unwrap();
+        for bad in [
+            json!([direct]),
+            json!([dispatcher]),
+            json!([direct, direct]),
+            json!([direct, unrelated]),
+            json!([direct, dispatcher, unrelated]),
+        ] {
+            assert!(effective_egress(&bad, &[4, 5], Egress::Sole).is_err());
         }
     }
 
@@ -268,7 +286,7 @@ mod tests {
         let guard = json!({"id":4,"attach_type":EGRESS});
         let other = json!({"id":7,"attach_type":EGRESS});
         for hooks in [json!([guard]), json!([guard, other]), json!([other, guard])] {
-            effective_egress(&hooks, 4, Egress::Required).unwrap();
+            effective_egress(&hooks, &[4], Egress::Required).unwrap();
         }
         for bad in [
             Value::Null,
@@ -279,7 +297,7 @@ mod tests {
             json!([guard, {"id":0,"attach_type":EGRESS}]),
             json!([guard, {"id":7}]),
         ] {
-            assert!(effective_egress(&bad, 4, Egress::Required).is_err());
+            assert!(effective_egress(&bad, &[4], Egress::Required).is_err());
         }
     }
 

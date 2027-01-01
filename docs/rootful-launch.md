@@ -53,6 +53,14 @@ engine's default runtime.
    if enrollment or launch fails. Establish an exact stopped result before
    any cleanup.
 
+After owner loss, Podman can still display the original workload as running
+when its init and monitor have both exited. On the enrollment boot, run
+`/usr/lib/palladium/palladium-rootful podman-reconcile-stopped <boot-id> <full-id>`
+as root. Use the boot ID from `/proc/sys/kernel/random/boot_id`. The command
+requires the original completed launch and an empty, unchanged guarded cgroup.
+It reconciles Podman's state and verifies the stopped instance through both
+local and socket inspection. The original launch barrier remains active.
+
 ### Opt in to a confirmed image policy for supervised launches
 
 For an experimental rootful Docker or Podman assignment, set `image_repository` to

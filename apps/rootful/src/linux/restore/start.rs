@@ -189,7 +189,7 @@ impl Assignment {
         }
         seal.recheck(&store)?;
         let admission = guard.admit()?;
-        let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
+        let program = admission.program_identity();
         self.plan.verify_image_repository()?;
         self.recheck()?;
         self.require_idle()?;

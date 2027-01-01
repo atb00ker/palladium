@@ -107,6 +107,15 @@ impl Receipt {
     }
 
     pub(super) fn running(&self, plan: &Plan, container: &Value) -> Result<(), Error> {
+        self.running_metadata(plan, container)?;
+        self.check_placement(plan)?;
+        if self.pid_namespace.is_some() {
+            self.check_private_pid_namespace()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn running_metadata(&self, plan: &Plan, container: &Value) -> Result<(), Error> {
         let pid = self.process[0];
         let id = &plan.container_id;
         let state = &container["State"];
@@ -121,10 +130,6 @@ impl Receipt {
                 .any(|field| state[*field] != false)
         {
             return Err(Error::Placement);
-        }
-        self.check_placement(plan)?;
-        if self.pid_namespace.is_some() {
-            self.check_private_pid_namespace()?;
         }
         Ok(())
     }
