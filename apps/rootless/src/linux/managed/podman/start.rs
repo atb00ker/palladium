@@ -9,13 +9,12 @@ use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 
+use crate::linux::managed::podman::{probe, sources::Held};
 use crate::linux::managed::{MANAGED, PLANS, barrier::Barrier, require};
 use crate::linux::peer::Peer;
 use crate::linux::protocol::{Channel, Frame, Reply};
 use crate::linux::store::Plan;
 use crate::linux::{Error, ROOT};
-
-use super::{probe, sources::Held};
 
 pub(in crate::linux) fn start_path(uid: u32) -> String {
     format!("{ROOT}/{uid}.podman-start.sock")
