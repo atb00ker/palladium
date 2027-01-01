@@ -2,6 +2,7 @@
 //! A published intent is terminal even if no valid receipt ever arrives.
 mod acquisition;
 mod launcher;
+mod probe;
 mod request;
 mod restore;
 mod sources;
@@ -22,6 +23,8 @@ use crate::linux::managed::podman::request::{NAME, Payload, ROUTE};
 use crate::linux::managed::podman::sources::Sources;
 use crate::linux::managed::{require, require_manual_wrapper, roots};
 use crate::linux::{Error, broker, full_id, incarnation};
+
+pub(in crate::linux) use crate::linux::managed::podman::probe::probe_path;
 
 const LIMIT: Duration = Duration::from_secs(75);
 
@@ -45,6 +48,7 @@ pub(in crate::linux) enum Action {
     Recover,
     Restore,
     CheckBinding { first_start: bool },
+    ProbeCallback,
     CheckRestoredBinding { image_continuity: bool },
 }
 
@@ -55,7 +59,7 @@ impl Action {
         require_manual_wrapper()?;
         let owner = if matches!(
             self,
-            Self::CheckBinding { .. } | Self::CheckRestoredBinding { .. }
+            Self::CheckBinding { .. } | Self::CheckRestoredBinding { .. } | Self::ProbeCallback
         ) {
             incarnation::hold_owner(uid)?
         } else {
@@ -63,6 +67,9 @@ impl Action {
         };
         Attempt::fresh(uid)?;
         let barrier = Barrier::open(uid)?;
+        if matches!(self, Self::ProbeCallback) {
+            barrier.callback_probe()?.fresh()?;
+        }
         if matches!(self, Self::Create | Self::VerifyAcquisition(_)) {
             barrier.fresh()?;
         }
@@ -98,7 +105,16 @@ impl Action {
                         .await
                     }
                     Self::CheckBinding { first_start } => {
-                        verify_binding::run(&sources, &barrier, first_start).await
+                        let mode = if first_start {
+                            verify_binding::Mode::FirstStart
+                        } else {
+                            verify_binding::Mode::Binding
+                        };
+                        verify_binding::run(&sources, &barrier, mode).await
+                    }
+                    Self::ProbeCallback => {
+                        verify_binding::run(&sources, &barrier, verify_binding::Mode::Callback)
+                            .await
                     }
                 }
             })

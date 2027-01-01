@@ -203,9 +203,12 @@ impl Runtime<'_> {
             ROOT.to_owned()
         };
         let path = format!("{directory_path}/{}.sock", self.uid);
-        let directory =
-            peer::open(&directory_path, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
-        let socket = peer::open(&path, OFlags::PATH)?.metadata()?;
+        self.connect_admission(&directory_path, &path)
+    }
+
+    fn connect_admission(&self, directory_path: &str, path: &str) -> Result<Channel, Error> {
+        let directory = peer::open(directory_path, OFlags::PATH | OFlags::DIRECTORY)?.metadata()?;
+        let socket = peer::open(path, OFlags::PATH)?.metadata()?;
         // The rootless user namespace maps the root-owned host socket to overflowuid.
         let root_seen = if rustix::process::getuid().is_root() {
             fs::read_to_string("/proc/sys/kernel/overflowuid")?
@@ -223,9 +226,9 @@ impl Runtime<'_> {
         {
             return Err(Error::Peer);
         }
-        let channel = Channel::connect(&path)?;
+        let channel = Channel::connect(path)?;
         if channel.credential.uid.as_raw() != root_seen
-            || peer::identity(&peer::open(&path, OFlags::PATH)?.metadata()?)
+            || peer::identity(&peer::open(path, OFlags::PATH)?.metadata()?)
                 != peer::identity(&socket)
         {
             return Err(Error::Peer);
@@ -239,6 +242,10 @@ impl Runtime<'_> {
         command.args(args);
         if phase == Phase::Cleanup {
             return Err(command.exec().into());
+        }
+        #[cfg(all(feature = "research-podman-create", debug_assertions))]
+        if phase == Phase::Create && self.engine == Engine::Podman && self.is_managed_copy()? {
+            return self.report_managed_callback();
         }
         crate::linux::managed::require_manual_wrapper()?;
         let channel = self.admission()?;
@@ -271,6 +278,36 @@ impl Runtime<'_> {
             state: self.state()?,
         })?;
         require_reply(&channel, Reply::Created)
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn is_managed_copy(&self) -> Result<bool, Error> {
+        use crate::linux::{WRAPPER, managed::MANAGED};
+
+        let managed = match peer::open(MANAGED, OFlags::PATH) {
+            Ok(file) => peer::identity(&file.metadata()?),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let running = peer::identity(&fs::metadata("/proc/self/exe")?);
+        Ok(running == managed
+            && running != peer::identity(&peer::open(WRAPPER, OFlags::PATH)?.metadata()?))
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn report_managed_callback(&self) -> Result<(), Error> {
+        let path = crate::linux::managed::podman::probe_path(self.uid);
+        if let Ok(channel) = self.connect_admission(ROOT, &path) {
+            channel.send(&Frame::Create {
+                id: self.id.to_owned(),
+                bundle: self.bundle(),
+            })?;
+            // Keep the peer live while the host observes it. This path can only refuse.
+            let _ = channel.receive::<Reply>();
+        }
+        Err(Error::Approval)
     }
 }
 

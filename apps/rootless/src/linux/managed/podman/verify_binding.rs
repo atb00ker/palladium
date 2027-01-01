@@ -7,10 +7,11 @@ use palladium_firewall_inventory::{
     Scope, StoppedBinding, binding_matches,
     config::{Binding as InventoryBinding, Config, Runtime},
 };
+use sha2::{Digest, Sha256};
 
 use crate::linux::Error;
 use crate::linux::managed::podman::{
-    Checkpoint, Payload, Sources, guard_nonce, intent, request::NAME, sources::Held,
+    Checkpoint, Payload, Sources, guard_nonce, intent, probe, request::NAME, sources::Held,
 };
 use crate::linux::managed::{PLANS, barrier::Barrier, require};
 
@@ -64,11 +65,15 @@ pub(super) fn proposal(sources: &Sources, record: &Checkpoint) -> Result<Held, E
     Ok(proposed)
 }
 
-pub(super) async fn run(
-    sources: &Sources,
-    barrier: &Barrier,
-    first_start: bool,
-) -> Result<(), Error> {
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Binding,
+    FirstStart,
+    Callback,
+}
+
+pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Result<(), Error> {
+    let first_start = !matches!(mode, Mode::Binding);
     let profile = &sources.profile;
     let setup = profile.setup();
     let plan = &sources.plan;
@@ -143,14 +148,39 @@ pub(super) async fn run(
     } else {
         record.verify_stopped(&observed, label).await?;
     }
-    sources.authorize()?;
-    observed.configuration(&sources.config)?;
-    check_rule()?;
-    observed.check()?;
-    verify_records()?;
-    guard.recheck_pinned_admission(&admission, observed.parent())?;
-    observed.check()?;
-    sources.current()
+    let verify = || {
+        sources.authorize()?;
+        observed.configuration(&sources.config)?;
+        check_rule()?;
+        observed.check()?;
+        verify_records()?;
+        guard.recheck_pinned_admission(&admission, observed.parent())?;
+        observed.check()?;
+        sources.current()
+    };
+    verify()?;
+    if matches!(mode, Mode::Callback) {
+        let stream = profile.connect_callback_probe(&instance, &source).await?;
+        let evidence = Sha256::new()
+            .chain_update(b"palladium.podman.callback-probe.v1")
+            .chain_update(sources.plan_digest())
+            .chain_update(Sha256::digest(&intent_bytes))
+            .chain_update(Sha256::digest(&checkpoint_bytes))
+            .chain_update(Sha256::digest(&receipt_bytes))
+            .chain_update(proposed.digest())
+            .finalize()
+            .into();
+        probe::run(
+            setup,
+            &record.container_id,
+            evidence,
+            barrier,
+            stream,
+            verify,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

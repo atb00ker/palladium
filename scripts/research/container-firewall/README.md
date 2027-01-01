@@ -442,6 +442,13 @@ container to report the approved manifest in both inspections. The result
 is an observation. The workload stays stopped and the original start barrier
 and records stay in place.
 
+To observe the live OCI peer in the disposable guest, run
+`palladium-rootless research-probe-podman-callback <uid> <instance>` with the
+same approval. The debug-only probe records one request, checks the managed
+wrapper and its conmon parent against the pinned listener's cgroup, and closes
+the callback channel without a permit. The request record makes the probe
+terminal for that enrollment, even if Podman returns an ambiguous result.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.

@@ -55,6 +55,22 @@ impl Approval {
         Ok(Sent(Ready { session, defaults }))
     }
 
+    /// Open the verified API endpoint for the separate refusal-only callback probe.
+    pub async fn connect_callback_probe(
+        &self,
+        instance: &Instance,
+        source: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<UnixStream> {
+        let session = self.pin_session(instance, source)?;
+        session.check()?;
+        let stream = session
+            .endpoint
+            .connect_checked(|peer| session.listener.verify_peer(peer))
+            .await?;
+        session.check()?;
+        Ok(stream)
+    }
+
     fn pin_session<'a>(
         &'a self,
         instance: &'a Instance,
