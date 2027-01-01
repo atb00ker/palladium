@@ -477,6 +477,16 @@ for reconciliation after a refusal, interruption or ambiguous reply.
 Use a fresh enrollment for another trial. A callback probe and a guarded
 start cannot reuse the same enrollment.
 
+While the original approval and supervisor are still live on the same boot,
+feed the approval to `palladium-rootless research-check-podman-start-status
+<uid> <instance>`. The diagnostic keeps the recorded attempt inhibited.
+An unpublished permit can identify a guarded init waiting for Start when
+the exact task and cgroup are still observable. A published permit can
+establish a clean exit only with matching native readback and an empty
+parent. Permit publication alone leaves the outcome unresolved. The
+diagnostic sends read-only API requests and leaves the guard and records
+in place for the operator.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.

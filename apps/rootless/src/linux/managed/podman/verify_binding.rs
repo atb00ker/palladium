@@ -2,7 +2,7 @@
 use std::io;
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
-use palladium_firewall_guard::{Binding, Engine, Guard, verify_confirmed_image_rule};
+use palladium_firewall_guard::verify_confirmed_image_rule;
 use palladium_firewall_inventory::{
     Scope, StoppedBinding, binding_matches,
     config::{Binding as InventoryBinding, Config, Runtime},
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::managed::podman::{
     Checkpoint, Payload, Sources, guard_nonce, intent, probe, request::NAME, sources::Held, start,
+    status,
 };
 use crate::linux::managed::{PLANS, barrier::Barrier, require};
 use crate::linux::{Error, store};
@@ -71,6 +72,7 @@ pub(super) enum Mode {
     FirstStart,
     Callback,
     Start,
+    Status,
 }
 
 pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Result<(), Error> {
@@ -117,23 +119,63 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .map_err(|_| io::ErrorKind::PermissionDenied.into())
     };
     let instance = profile.unbound(sources.inventory())?;
-    let observed = profile
-        .observe_stopped(&instance, &source, &record.defaults_sha256)
-        .await?;
-    let guard = Guard::new(
-        Binding {
-            engine: Engine::Podman,
-            owner_uid: setup.uid,
-            target: Target {
-                kind: WorkloadKind::Container,
-                id: record.target.clone(),
-            },
-            container_id: record.container_id.clone(),
-            nonce,
-            generation: plan.generation,
+    let observed = if matches!(mode, Mode::Status) {
+        profile
+            .observe_fixture_attempt(&instance, &source, &record.defaults_sha256)
+            .await?
+    } else {
+        profile
+            .observe_stopped(&instance, &source, &record.defaults_sha256)
+            .await?
+    };
+    let workload = store::Plan {
+        engine: crate::linux::Engine::Podman,
+        owner_uid: setup.uid,
+        home: setup.home.clone(),
+        target: Target {
+            kind: WorkloadKind::Container,
+            id: record.target.clone(),
         },
-        rule,
-    )?;
+        container_id: record.container_id.clone(),
+        nonce,
+        generation: plan.generation,
+        rule: rule.clone(),
+        image_policy: None,
+    };
+    let guard = workload.guard()?;
+    let verify_sources = || {
+        sources.authorize()?;
+        observed.configuration(&sources.config)?;
+        check_rule()?;
+        observed.check_custody()?;
+        verify_records()?;
+        sources.current()
+    };
+    let evidence = |domain: &[u8]| {
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update(sources.plan_digest())
+            .chain_update(Sha256::digest(&intent_bytes))
+            .chain_update(Sha256::digest(&checkpoint_bytes))
+            .chain_update(Sha256::digest(&receipt_bytes))
+            .chain_update(proposed.digest())
+            .finalize()
+            .into()
+    };
+    let domain = b"palladium.podman.guarded-start.v1";
+    if matches!(mode, Mode::Status) {
+        return status::Observation {
+            plan: &workload,
+            observed: &observed,
+            barrier,
+            guard: &guard,
+            evidence: evidence(domain),
+            created: &record.created,
+            manifest: profile.image_identity().1,
+        }
+        .run(verify_sources)
+        .await;
+    }
     let admission = guard.admit_pinned(observed.parent())?;
     if first_start {
         let (target, created) = observed
@@ -149,14 +191,6 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     } else {
         record.verify_stopped(&observed, label).await?;
     }
-    let verify_sources = || {
-        sources.authorize()?;
-        observed.configuration(&sources.config)?;
-        check_rule()?;
-        observed.check_custody()?;
-        verify_records()?;
-        sources.current()
-    };
     let verify = || {
         verify_sources()?;
         guard.recheck_pinned_admission(&admission, observed.parent())?;
@@ -166,42 +200,15 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     verify()?;
     if matches!(mode, Mode::Callback | Mode::Start) {
         let stream = observed.connect_fixture_start().await?;
-        let domain: &[u8] = if matches!(mode, Mode::Start) {
-            b"palladium.podman.guarded-start.v1"
-        } else {
-            b"palladium.podman.callback-probe.v1"
-        };
-        let evidence = Sha256::new()
-            .chain_update(domain)
-            .chain_update(sources.plan_digest())
-            .chain_update(Sha256::digest(&intent_bytes))
-            .chain_update(Sha256::digest(&checkpoint_bytes))
-            .chain_update(Sha256::digest(&receipt_bytes))
-            .chain_update(proposed.digest())
-            .finalize()
-            .into();
         if matches!(mode, Mode::Start) {
             let trial = start::Trial {
                 setup,
-                plan: store::Plan {
-                    engine: crate::linux::Engine::Podman,
-                    owner_uid: setup.uid,
-                    home: setup.home.clone(),
-                    target: Target {
-                        kind: WorkloadKind::Container,
-                        id: record.target,
-                    },
-                    container_id: record.container_id.clone(),
-                    nonce,
-                    generation: plan.generation,
-                    rule: rule.clone(),
-                    image_policy: None,
-                },
+                plan: workload,
                 guard: &guard,
                 admission: &admission,
                 observed: &observed,
                 barrier,
-                evidence,
+                evidence: evidence(domain),
             };
             trial.run(stream, verify_sources).await?;
             observed
@@ -216,7 +223,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             probe::run(
                 setup,
                 &record.container_id,
-                evidence,
+                evidence(b"palladium.podman.callback-probe.v1"),
                 barrier,
                 stream,
                 verify,

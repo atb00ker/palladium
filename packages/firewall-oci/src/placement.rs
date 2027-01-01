@@ -62,22 +62,29 @@ impl Expected<'_> {
     /// Check the created process before OCI start. Compare the returned
     /// PID, proc inode and cgroup inode at both ends of a split launch.
     pub fn placement(&self, state: &Value) -> Result<[u64; 3], Error> {
-        let id = self.container_id;
-        let child = match self.engine {
-            Engine::Docker => format!("docker-{id}.scope"),
-            Engine::Podman => format!("libpod-{id}.scope/container"),
-        };
-        if !self.valid()
-            || state["status"] != "created"
-            || state["id"] != id
+        if state["status"] != "created"
+            || state["id"] != self.container_id
             || state["bundle"] != self.bundle
         {
             return Err(Error::Placement);
         }
         let pid = state["pid"]
             .as_u64()
-            .filter(|pid| *pid > 1)
+            .and_then(|pid| u32::try_from(pid).ok())
             .ok_or(Error::Placement)?;
+        self.verify_init_placement(pid)
+    }
+
+    /// Inspect a live PID without constructing a runtime state from a stored record.
+    pub fn verify_init_placement(&self, pid: u32) -> Result<[u64; 3], Error> {
+        if !self.valid() || pid <= 1 {
+            return Err(Error::Placement);
+        }
+        let id = self.container_id;
+        let child = match self.engine {
+            Engine::Docker => format!("docker-{id}.scope"),
+            Engine::Podman => format!("libpod-{id}.scope/container"),
+        };
         let proc = format!("/proc/{pid}");
         let pinned = directory(&proc)?;
         let parent = match self.owner_uid {
@@ -98,7 +105,7 @@ impl Expected<'_> {
         if fs::metadata(&proc)?.ino() != inode {
             return Err(Error::Placement);
         }
-        Ok([pid, inode, scope.metadata()?.ino()])
+        Ok([u64::from(pid), inode, scope.metadata()?.ino()])
     }
 }
 

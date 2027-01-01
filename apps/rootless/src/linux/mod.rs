@@ -101,6 +101,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         ["research-start-podman-once", uid, instance] => managed::podman::Action::StartOnce
             .run(uid.parse().map_err(|_| Error::Operation)?, instance),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
+        ["research-check-podman-start-status", uid, instance] => {
+            managed::podman::Action::CheckStartStatus
+                .run(uid.parse().map_err(|_| Error::Operation)?, instance)
+        }
+        #[cfg(all(feature = "research-podman-create", debug_assertions))]
         ["research-create-inhibited-podman", uid, instance] => managed::podman::Action::Create
             .run(uid.parse().map_err(|_| Error::Operation)?, instance)
             .map_err(|_| Error::Approval),

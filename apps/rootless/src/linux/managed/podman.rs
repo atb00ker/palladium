@@ -7,6 +7,7 @@ mod request;
 mod restore;
 mod sources;
 mod start;
+mod status;
 mod verify_binding;
 
 use std::io;
@@ -52,6 +53,7 @@ pub(in crate::linux) enum Action {
     CheckBinding { first_start: bool },
     ProbeCallback,
     StartOnce,
+    CheckStartStatus,
     CheckRestoredBinding { image_continuity: bool },
 }
 
@@ -66,6 +68,7 @@ impl Action {
                 | Self::CheckRestoredBinding { .. }
                 | Self::ProbeCallback
                 | Self::StartOnce
+                | Self::CheckStartStatus
         ) {
             incarnation::hold_owner(uid)?
         } else {
@@ -126,6 +129,9 @@ impl Action {
                     }
                     Self::StartOnce => {
                         verify_binding::run(&sources, &barrier, verify_binding::Mode::Start).await
+                    }
+                    Self::CheckStartStatus => {
+                        verify_binding::run(&sources, &barrier, verify_binding::Mode::Status).await
                     }
                 }
             })
