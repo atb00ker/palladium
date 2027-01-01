@@ -8,6 +8,7 @@ use rustix::fs::OFlags;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::linux::managed::barrier::Barrier;
 use crate::linux::managed::podman::acquisition::Acquisition;
 use crate::linux::managed::podman::launcher::{self, Launcher};
 use crate::linux::managed::{
@@ -39,6 +40,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn permits_acquisition(&self) -> bool {
+        self.version == 2 && self.acquisition_sha256.is_none()
+    }
+
     fn pin(path: String, uid: u32, instance: &str) -> Result<(Held, Self), Error> {
         let held = Held::pin(path, 16 * 1024)?;
         let plan = Self::parse(&held.bytes, uid, instance)?;
@@ -278,6 +283,14 @@ impl Sources {
     }
     pub(super) fn plan_digest(&self) -> [u8; 32] {
         self.plan_file.digest()
+    }
+
+    pub(super) fn require_bound_acquisition(&self) -> Result<(), Error> {
+        let destination = Barrier::acquisition(self.profile.setup().uid)?;
+        if self.acquisition.is_none() {
+            destination.fresh()?;
+        }
+        Ok(())
     }
 
     pub(super) fn check(&self) -> Result<(), Error> {

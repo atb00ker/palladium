@@ -122,9 +122,24 @@ impl Barrier {
 
     fn at(dir: File, uid: u32) -> Result<Self, Error> {
         let name = format!("{uid}.inhibited");
+        Self::named(dir, name)
+    }
+
+    fn named(dir: File, name: String) -> Result<Self, Error> {
         let pending = format!(".{name}.pending");
         absent(&dir, &pending)?;
         Ok(Self { dir, name, pending })
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn acquisition(uid: u32) -> Result<Self, Error> {
+        let dir = open(
+            crate::linux::managed::PLANS,
+            OFlags::DIRECTORY | OFlags::RDONLY,
+        )?;
+        let meta = dir.metadata()?;
+        require(meta.uid() == 0 && meta.mode() & 0o7777 == 0o700)?;
+        Self::named(dir, format!("{uid}.podman-acquisition.json"))
     }
 
     pub(super) fn fresh(&self) -> Result<(), Error> {
