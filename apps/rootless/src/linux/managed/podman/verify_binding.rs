@@ -221,7 +221,9 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
                 barrier,
                 evidence: evidence(domain),
             };
-            trial.run(stream, verify_sources).await?;
+            trial
+                .run(stream, verify_sources, || sources.current())
+                .await?;
             observed
                 .verify_fixture_exit(
                     &record.container_id,
@@ -233,6 +235,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
         } else {
             probe::run(
                 setup,
+                &observed,
                 &record.container_id,
                 evidence(b"palladium.podman.callback-probe.v1"),
                 barrier,

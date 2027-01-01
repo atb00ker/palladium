@@ -91,6 +91,7 @@ impl Trial<'_> {
         &self,
         stream: UnixStream,
         verify_sources: impl Fn() -> Result<(), Error>,
+        check_deadline: impl Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let uid = self.setup.uid;
         let subject = &self.plan.container_id;
@@ -130,7 +131,7 @@ impl Trial<'_> {
 
         let create = listener.accept().await?;
         let creator = Peer::for_wrapper(&create, uid, MANAGED)?;
-        probe::check_origin(&creator, self.setup, false)?;
+        probe::check_origin(&creator, self.setup, self.observed, false)?;
         let Frame::Create { id, bundle } = create.receive::<ManagedStart<Frame>>()?.managed_start
         else {
             return Err(Error::Approval);
@@ -143,7 +144,8 @@ impl Trial<'_> {
         fixture_command(&document)?;
         empty()?;
         recheck()?;
-        probe::check_origin(&creator, self.setup, false)?;
+        probe::check_origin(&creator, self.setup, self.observed, false)?;
+        check_deadline()?;
         reply(&create, Reply::Create)?;
         let Frame::Created { state } = create.receive::<ManagedStart<Frame>>()?.managed_start
         else {
@@ -182,14 +184,15 @@ impl Trial<'_> {
             live()
         };
         recheck()?;
-        probe::check_origin(&creator, self.setup, false)?;
+        probe::check_origin(&creator, self.setup, self.observed, false)?;
         check_child().map_err(|error| error.resource("managed created guard"))?;
+        check_deadline()?;
         reply(&create, Reply::Created)?;
         drop(create);
 
         let start = listener.accept().await?;
         let starter = Peer::for_wrapper(&start, uid, MANAGED)?;
-        probe::check_origin(&starter, self.setup, true)?;
+        probe::check_origin(&starter, self.setup, self.observed, true)?;
         let Frame::Start { state } = start.receive::<ManagedStart<Frame>>()?.managed_start else {
             return Err(Error::Approval);
         };
@@ -198,8 +201,9 @@ impl Trial<'_> {
             let (document, digest) = self.plan.config(&starter, &bundle, None)?;
             prepared.verify(&self.plan.prepared(&starter, &state, &document, digest)?)?;
             recheck()?;
-            probe::check_origin(&starter, self.setup, true)?;
-            check_child()
+            probe::check_origin(&starter, self.setup, self.observed, true)?;
+            check_child()?;
+            check_deadline()
         };
         let permit_bytes = json!({
             "version": 1, "kind": "podman-start-permit", "container_id": subject,

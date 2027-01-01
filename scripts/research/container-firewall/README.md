@@ -476,8 +476,9 @@ that order. Hash the exact file bytes.
 Feed the original preflight approval to
 `palladium-rootless research-start-podman-once <uid> <instance>`. The
 controller records the single request before dispatch. It checks the
-`/bin/true` OCI fixture and verifies the original guard on the prepared
-child cgroup before issuing the one-use permit. Success also requires
+`/bin/true` OCI fixture, verifies that each wrapper and parent share the
+pinned listener's user and mount namespaces, and verifies the original
+guard on the prepared child cgroup before issuing the one-use permit. Success also requires
 the pinned API to report a clean exit of the original container and the
 parent to be empty again. The request and permit records stay in place
 for reconciliation after a refusal, interruption or ambiguous reply.

@@ -103,6 +103,13 @@ impl Listener {
         self.alive()
     }
 
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn namespace_identities(&self) -> io::Result<[[u64; 2]; 2]> {
+        let user = self.user_namespace.metadata()?;
+        let mount = self.mount_namespace.metadata()?;
+        Ok([[user.dev(), user.ino()], [mount.dev(), mount.ino()]])
+    }
+
     pub(super) fn verify_peer(&self, peer: UCred) -> io::Result<()> {
         verify_credentials(peer, self.uid, self.gid, self.pid)?;
         self.check()

@@ -174,6 +174,12 @@ impl Sent<'_> {
         self.0.session.check_custody()
     }
 
+    /// Read the pinned listener namespaces while its session is still valid.
+    pub fn listener_namespaces(&self) -> io::Result<[[u64; 2]; 2]> {
+        self.check_custody()?;
+        self.0.session.listener.namespace_identities()
+    }
+
     /// Open the original verified API endpoint while the fixture parent is empty.
     pub async fn connect_fixture_start(&self) -> io::Result<UnixStream> {
         let session = &self.0.session;

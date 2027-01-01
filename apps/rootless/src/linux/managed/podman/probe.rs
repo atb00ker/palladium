@@ -6,10 +6,10 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use palladium_firewall_inventory::PodmanSetup;
+use palladium_firewall_inventory::{PodmanObservation, PodmanSetup};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
-use rustix::fs::{OFlags, fcntl_setfl};
+use rustix::fs::{Mode, OFlags, fcntl_setfl, openat};
 use rustix::net::{SocketFlags, accept_with};
 use serde_json::json;
 use tokio::net::UnixStream;
@@ -86,9 +86,23 @@ fn parent_pid(status: &str) -> Result<i32, Error> {
         .ok_or(Error::Peer)
 }
 
+fn require_namespace(expected: Identity, wrapper: Identity, parent: Identity) -> Result<(), Error> {
+    if wrapper == expected && parent == expected {
+        Ok(())
+    } else {
+        Err(Error::Placement("managed Podman callback namespaces"))
+    }
+}
+
 // The approval pins the listener. Create is called by conmon, while Start
 // must come from the pinned listener itself.
-pub(super) fn check_origin(peer: &Peer, setup: &PodmanSetup, start: bool) -> Result<(), Error> {
+pub(super) fn check_origin(
+    peer: &Peer,
+    setup: &PodmanSetup,
+    observed: &PodmanObservation<'_>,
+    start: bool,
+) -> Result<(), Error> {
+    let namespaces = observed.listener_namespaces()?;
     peer.check()?;
     let process = peer.process_path();
     let parent = || parent_pid(&fs::read_to_string(format!("{process}/status"))?);
@@ -114,6 +128,24 @@ pub(super) fn check_origin(peer: &Peer, setup: &PodmanSetup, start: bool) -> Res
     {
         return Err(Error::Placement("managed Podman callback cgroup"));
     }
+    for (kind, expected) in ["user", "mnt"].into_iter().zip(namespaces) {
+        let parent_namespace: std::fs::File = openat(
+            &dir,
+            format!("ns/{kind}"),
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        require_namespace(
+            expected,
+            peer.namespace(kind)?,
+            identity(&parent_namespace.metadata()?),
+        )?;
+    }
+    require(
+        identity(&fs::metadata(&monitor)?) == identity(&dir.metadata()?) && parent()? == before,
+    )?;
+    observed.check_custody()?;
     peer.check()
 }
 
@@ -163,6 +195,7 @@ pub(super) async fn dispatch(
 
 pub(super) async fn run(
     setup: &PodmanSetup,
+    observed: &PodmanObservation<'_>,
     subject: &str,
     evidence: [u8; 32],
     barrier: &Barrier,
@@ -191,7 +224,7 @@ pub(super) async fn run(
     ));
     let channel = listener.accept().await?;
     let peer = Peer::for_wrapper(&channel, setup.uid, MANAGED)?;
-    check_origin(&peer, setup, false)?;
+    check_origin(&peer, setup, observed, false)?;
     let expected = Runtime {
         engine: Engine::Podman,
         uid: setup.uid,
@@ -203,7 +236,7 @@ pub(super) async fn run(
     };
     require(id == subject && bundle == expected.bundle())?;
     recheck()?;
-    check_origin(&peer, setup, false)?;
+    check_origin(&peer, setup, observed, false)?;
     drop(channel);
     request
         .join_next()
@@ -221,6 +254,23 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_requires_both_actors_in_the_listener_namespace() {
+        let expected = [20, 100];
+        let different = [20, 101];
+        assert!(require_namespace(expected, expected, expected).is_ok());
+        for (wrapper, parent) in [
+            (different, expected),
+            (expected, different),
+            (different, different),
+        ] {
+            assert!(matches!(
+                require_namespace(expected, wrapper, parent),
+                Err(Error::Placement("managed Podman callback namespaces"))
+            ));
+        }
+    }
 
     #[test]
     fn parent_requires_an_actual_kernel_parent_id() {
