@@ -156,7 +156,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
     verify()?;
     guard.install_pinned(observed.parent())?;
     stopped.verify_stopped(&observed, label).await?;
-    let _admission = guard.admit_pinned(observed.parent())?;
+    let admission = guard.admit_pinned(observed.parent())?;
     let data = json!({
         "version":1,"kind":"podman-restore-receipt","inhibited":true,
         "attempt_sha256":<[u8;32]>::from(Sha256::digest(bytes.as_bytes())),
@@ -164,7 +164,12 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
         "guard_installed":true,
     })
     .to_string();
-    let published = result.persist_checked(data.as_bytes(), verify)?;
+    let published = result.persist_guarded(
+        data.as_bytes(),
+        verify,
+        || Ok(guard.recheck_pinned_admission(&admission, observed.parent())?),
+        || sources.current(),
+    )?;
     result.verify(&published, data.as_bytes())?;
     verify()?;
     Ok(())

@@ -197,6 +197,21 @@ impl Barrier {
         Ok(file)
     }
 
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn persist_guarded(
+        &self,
+        bytes: &[u8],
+        check: impl FnOnce() -> Result<(), Error>,
+        guard: impl FnOnce() -> Result<(), Error>,
+        current: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<File, Error> {
+        self.persist_checked(bytes, || {
+            check()?;
+            guard()?;
+            current()
+        })
+    }
+
     pub(super) fn verify(&self, held: &File, bytes: &[u8]) -> Result<(), Error> {
         require(identity(&directory()?.metadata()?) == identity(&self.dir.metadata()?))?;
         absent(&self.dir, &self.pending)?;
@@ -334,6 +349,61 @@ mod tests {
         assert!(once().is_err());
         assert_eq!(fs::read(dir.join(&anchor.name)).unwrap(), b"intent");
         assert_eq!(fs::read(dir.join(&sidecar.pending)).unwrap(), b"partial");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    #[test]
+    fn publishes_guarded_receipt_only_after_matching_sample_and_current_approval() {
+        let dir = std::env::temp_dir().join(format!("podman-receipt-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        for (index, (sample, expired)) in [
+            (Ok(Some(7)), false),
+            (Ok(None), false),
+            (Ok(Some(8)), false),
+            (Err(Error::Approval), false),
+            (Ok(Some(7)), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let anchor = Barrier::at(File::open(&dir).unwrap(), 1141 + index as u32).unwrap();
+            anchor.persist(b"intent").unwrap();
+            let attempt = anchor.restore_attempt(boot).unwrap();
+            attempt.persist(b"attempt").unwrap();
+            let receipt = anchor.restore_receipt(boot).unwrap();
+            let approved = matches!(sample, Ok(Some(7))) && !expired;
+            let sampled = std::cell::Cell::new(false);
+            let result = receipt.persist_guarded(
+                b"guarded",
+                || {
+                    assert_eq!(fs::read(dir.join(&receipt.pending)).unwrap(), b"guarded");
+                    assert!(!dir.join(&receipt.name).exists());
+                    Ok(())
+                },
+                || {
+                    sampled.set(true);
+                    require(sample? == Some(7))
+                },
+                || {
+                    assert!(sampled.get());
+                    require(!expired)
+                },
+            );
+            assert_eq!(result.is_ok(), approved);
+            if approved {
+                assert_eq!(fs::read(dir.join(&receipt.name)).unwrap(), b"guarded");
+                assert!(!dir.join(&receipt.pending).exists());
+            } else {
+                assert!(!dir.join(&receipt.name).exists());
+                assert_eq!(fs::read(dir.join(&receipt.pending)).unwrap(), b"guarded");
+                assert!(anchor.restore_receipt(boot).is_err());
+            }
+            assert_eq!(fs::read(dir.join(&anchor.name)).unwrap(), b"intent");
+            assert_eq!(fs::read(dir.join(&attempt.name)).unwrap(), b"attempt");
+            assert!(receipt.persist(b"replay").is_err());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
