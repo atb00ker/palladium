@@ -386,7 +386,10 @@ fn main() {
         .is_some_and(|program| program == PACKAGE_QUERY)
     {
         if arguments[1..] == ["-S", "--", SHARED_CAPABILITY] {
-            eprintln!("dpkg-query: no path found matching pattern {SHARED_CAPABILITY}");
+            let _ = writeln!(
+                io::stderr(),
+                "dpkg-query: no path found matching pattern {SHARED_CAPABILITY}"
+            );
             std::process::exit(1);
         }
         return;
@@ -531,12 +534,16 @@ fn check_shared_capability(system: &System) -> Outcome {
     }
     let allowed = |name| -> Outcome<bool> {
         std::os::unix::fs::chown("/srv/owned", Some(0), None)?;
-        Ok(Command::new(format!("/srv/{name}"))
+        let status = Command::new(format!("/srv/{name}"))
             .args(["own", "/srv/owned"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?
-            .success())
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(format!("Capability probe {name} terminated unexpectedly: {status}").into()),
+        }
     };
     if !allowed("cap-edited")? || !allowed("cap-unrelated")? {
         return Err("Both original capability permissions must be enforced".into());
