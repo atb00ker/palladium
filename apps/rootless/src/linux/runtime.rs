@@ -244,8 +244,8 @@ impl Runtime<'_> {
             return Err(command.exec().into());
         }
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
-        if phase == Phase::Create && self.engine == Engine::Podman && self.is_managed_copy()? {
-            return self.report_managed_callback();
+        if self.engine == Engine::Podman && self.is_managed_copy()? {
+            return self.managed_callback(phase, command);
         }
         crate::linux::managed::require_manual_wrapper()?;
         let channel = self.admission()?;
@@ -294,6 +294,59 @@ impl Runtime<'_> {
         let running = peer::identity(&fs::metadata("/proc/self/exe")?);
         Ok(running == managed
             && running != peer::identity(&peer::open(WRAPPER, OFlags::PATH)?.metadata()?))
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn managed_callback(&self, phase: Phase, mut command: Command) -> Result<(), Error> {
+        use crate::linux::managed::podman::{ManagedStart, probe_path, start_path};
+
+        let present = |path: &str| match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::from(error)),
+        };
+        let start = start_path(self.uid);
+        if !present(&start)? {
+            return if phase == Phase::Create {
+                self.report_managed_callback()
+            } else {
+                Err(Error::Approval)
+            };
+        }
+        if present(&probe_path(self.uid))? {
+            return Err(Error::Approval);
+        }
+        let channel = self.connect_admission(ROOT, &start)?;
+        let send = |frame| {
+            channel.send(&ManagedStart {
+                managed_start: frame,
+            })
+        };
+        let reply = |expected| {
+            if channel.receive::<ManagedStart<Reply>>()?.managed_start != expected {
+                return Err(Error::Approval);
+            }
+            Ok(())
+        };
+        if phase == Phase::Start {
+            send(Frame::Start {
+                state: self.state()?,
+            })?;
+            reply(Reply::Go)?;
+            return Err(command.exec().into());
+        }
+        send(Frame::Create {
+            id: self.id.to_owned(),
+            bundle: self.bundle(),
+        })?;
+        reply(Reply::Create)?;
+        if !command.status()?.success() {
+            return Err(Error::Runtime);
+        }
+        send(Frame::Created {
+            state: self.state()?,
+        })?;
+        reply(Reply::Created)
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]

@@ -162,6 +162,16 @@ impl Barrier {
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn guarded_start(&self) -> Result<Self, Error> {
+        self.sidecar("podman-guarded-start")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn start_permit(&self) -> Result<Self, Error> {
+        self.sidecar("podman-start-permit")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn restore_attempt(&self, boot: &str) -> Result<Self, Error> {
         require(valid_boot(boot))?;
         self.sidecar(&format!("podman-restore-attempt.{boot}"))

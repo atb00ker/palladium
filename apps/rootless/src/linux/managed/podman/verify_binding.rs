@@ -9,11 +9,11 @@ use palladium_firewall_inventory::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::linux::Error;
 use crate::linux::managed::podman::{
-    Checkpoint, Payload, Sources, guard_nonce, intent, probe, request::NAME, sources::Held,
+    Checkpoint, Payload, Sources, guard_nonce, intent, probe, request::NAME, sources::Held, start,
 };
 use crate::linux::managed::{PLANS, barrier::Barrier, require};
+use crate::linux::{Error, store};
 
 fn proposed_binding(
     mut baseline: Config,
@@ -70,6 +70,7 @@ pub(super) enum Mode {
     Binding,
     FirstStart,
     Callback,
+    Start,
 }
 
 pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Result<(), Error> {
@@ -148,21 +149,30 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     } else {
         record.verify_stopped(&observed, label).await?;
     }
-    let verify = || {
+    let verify_sources = || {
         sources.authorize()?;
         observed.configuration(&sources.config)?;
         check_rule()?;
         observed.check()?;
         verify_records()?;
+        sources.current()
+    };
+    let verify = || {
+        verify_sources()?;
         guard.recheck_pinned_admission(&admission, observed.parent())?;
         observed.check()?;
         sources.current()
     };
     verify()?;
-    if matches!(mode, Mode::Callback) {
-        let stream = profile.connect_callback_probe(&instance, &source).await?;
+    if matches!(mode, Mode::Callback | Mode::Start) {
+        let stream = profile.connect_fixture_start(&instance, &source).await?;
+        let domain: &[u8] = if matches!(mode, Mode::Start) {
+            b"palladium.podman.guarded-start.v1"
+        } else {
+            b"palladium.podman.callback-probe.v1"
+        };
         let evidence = Sha256::new()
-            .chain_update(b"palladium.podman.callback-probe.v1")
+            .chain_update(domain)
             .chain_update(sources.plan_digest())
             .chain_update(Sha256::digest(&intent_bytes))
             .chain_update(Sha256::digest(&checkpoint_bytes))
@@ -170,15 +180,49 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .chain_update(proposed.digest())
             .finalize()
             .into();
-        probe::run(
-            setup,
-            &record.container_id,
-            evidence,
-            barrier,
-            stream,
-            verify,
-        )
-        .await?;
+        if matches!(mode, Mode::Start) {
+            let trial = start::Trial {
+                setup,
+                plan: store::Plan {
+                    engine: crate::linux::Engine::Podman,
+                    owner_uid: setup.uid,
+                    home: setup.home.clone(),
+                    target: Target {
+                        kind: WorkloadKind::Container,
+                        id: record.target,
+                    },
+                    container_id: record.container_id.clone(),
+                    nonce,
+                    generation: plan.generation,
+                    rule: rule.clone(),
+                    image_policy: None,
+                },
+                guard: &guard,
+                admission: &admission,
+                observed: &observed,
+                barrier,
+                evidence,
+            };
+            trial.run(stream, verify_sources).await?;
+            observed
+                .verify_fixture_exit(
+                    &record.container_id,
+                    &record.created,
+                    profile.image_identity().1,
+                )
+                .await?;
+            verify()?;
+        } else {
+            probe::run(
+                setup,
+                &record.container_id,
+                evidence,
+                barrier,
+                stream,
+                verify,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
