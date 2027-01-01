@@ -163,8 +163,8 @@ fn dispatch(
     if admission.program_identity() != Some(program) {
         return Err(GuardError::Mismatch.into());
     }
-    plan.verify_confirmed_image_rule()?;
     attempt.verify(&staged)?;
+    attempt.verify_image_rule(plan)?;
     attempt.controller.exclusive(&id)?;
     let mut child = runtime::command(PODMAN)
         .args([
@@ -245,11 +245,41 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     journal.require(0)?;
     let socket = source.plan.engine.endpoint()?;
     let approved = binding(&staged)?;
+    #[cfg(debug_assertions)]
+    let evidence = match (&source.plan.image_repository, mode) {
+        (Some(_), Some(Mode::StopOnOwnerDeath)) => Some(acquisition::StoppedEvidence::pin(
+            &store.directory,
+            &source.plan,
+            approved.persistent,
+        )?),
+        _ => None,
+    };
+    #[cfg(debug_assertions)]
+    let acquisition = evidence
+        .as_ref()
+        .map(|evidence| evidence.binding(&store.directory))
+        .transpose()?;
+    #[cfg(not(debug_assertions))]
+    let acquisition = None;
+    if acquisition.is_none() {
+        source.plan.verify_image_repository()?;
+    }
     let admission = source.guard.admit()?;
     let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
     for _ in 0..2 {
         compare(&store, id, || {
-            source.snapshot(|plan| inspect(plan, &socket, |_, _| Ok(())))
+            source.snapshot(|plan| {
+                inspect(plan, &socket, |_local, _remote| {
+                    #[cfg(debug_assertions)]
+                    if let Some(evidence) = &evidence {
+                        evidence.verify_runtime(&socket, _local, _remote)?;
+                        if Some(evidence.binding(&store.directory)?) != acquisition {
+                            return Err(Error::ImageProvenance);
+                        }
+                    }
+                    Ok(())
+                })
+            })
         })?;
         if binding(&staged)? != approved || boot != boot_id()? {
             return Err(Error::Approval);
@@ -259,8 +289,20 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     controller.exclusive(id)?;
     journal.require(0)?;
     source.recheck()?;
-    source.plan.verify_image_repository()?;
-    let (attempt, file) = Attempt::begin(&store, &staged, boot, approved, controller, mode)?;
+    #[cfg(debug_assertions)]
+    if let Some(repository) = &source.plan.image_repository {
+        palladium_firewall_guard::verify_confirmed_image_rule(repository, &source.plan.rule)
+            .map_err(|_| Error::ImagePolicy)?;
+    }
+    let (attempt, file) = Attempt::begin(
+        &store,
+        &staged,
+        boot,
+        approved,
+        controller,
+        mode,
+        acquisition,
+    )?;
     drop(admission);
     let supervise = || {
         let client = dispatch(staged, &journal, &attempt, &file, program)?;

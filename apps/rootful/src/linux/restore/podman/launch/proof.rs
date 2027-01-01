@@ -21,6 +21,7 @@ use crate::linux::{Engine, Error, Plan, full_id, runtime};
 
 const VERSION: u32 = 2;
 const OWNER_STOP_VERSION: u32 = 3;
+const ACQUISITION_VERSION: u32 = 4;
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|_| Error::Approval)
@@ -152,6 +153,8 @@ pub(super) struct Attempt {
     checksum: [u8; 32],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mode: Option<Mode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acquisition: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -227,6 +230,7 @@ impl Attempt {
         approval: Approval,
         controller: Controller,
         mode: Option<Mode>,
+        acquisition: Option<[u8; 32]>,
     ) -> Result<(Self, File), Error> {
         let id = &staged.plan.container_id;
         let mut label = String::new();
@@ -244,7 +248,9 @@ impl Attempt {
             OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL,
         )?;
         let mut attempt = Self {
-            version: if mode.is_some() {
+            version: if acquisition.is_some() {
+                ACQUISITION_VERSION
+            } else if mode.is_some() {
                 OWNER_STOP_VERSION
             } else {
                 VERSION
@@ -260,6 +266,7 @@ impl Attempt {
             approval,
             checksum: [0; 32],
             mode,
+            acquisition,
         };
         attempt.checksum = attempt.checksum()?;
         file.try_lock().map_err(|_| Error::Pending)?;
@@ -273,7 +280,9 @@ impl Attempt {
     // Detect corruption of the historical fields as well as both digests.
     // The host administrator and protected store remain trust boundaries.
     fn checksum(&self) -> Result<[u8; 32], Error> {
-        let domain = if self.mode.is_some() {
+        let domain = if self.acquisition.is_some() {
+            "palladium.podman.attempt.v4"
+        } else if self.mode.is_some() {
             "palladium.podman.attempt.v3"
         } else {
             "palladium.podman.attempt.v2"
@@ -295,14 +304,24 @@ impl Attempt {
         if let Some(mode) = self.mode {
             digest.update(encode(&mode)?);
         }
+        if let Some(acquisition) = self.acquisition {
+            digest.update(acquisition);
+        }
         Ok(digest.finalize().into())
     }
 
     fn validate(&self, plan: &Plan) -> Result<(), Error> {
-        if !matches!(
-            (self.version, self.mode),
-            (VERSION, None) | (OWNER_STOP_VERSION, Some(Mode::StopOnOwnerDeath))
-        ) || !valid_boot(&self.boot)
+        let format_valid = match (self.version, self.mode, self.acquisition) {
+            (VERSION, None, None) | (OWNER_STOP_VERSION, Some(Mode::StopOnOwnerDeath), None) => {
+                plan.image_repository.is_none()
+            }
+            (ACQUISITION_VERSION, Some(Mode::StopOnOwnerDeath), Some(digest)) => {
+                digest != [0; 32] && plan.image_repository.is_some()
+            }
+            _ => false,
+        };
+        if !format_valid
+            || !valid_boot(&self.boot)
             || !full_id(&self.id)
             || !full_id(&self.label)
             || self.nonce == [0; 32]
@@ -339,6 +358,32 @@ impl Attempt {
         }
         self.controller.verify(&self.id, &self.boot, self.mode)?;
         self.check_lock(&IntentStore::directory()?)
+    }
+
+    // Used only before workload execution. Historical recovery must remain
+    // able to stop the original init even if acquisition evidence is lost.
+    pub(super) fn verify_image_rule(&self, plan: &Plan) -> Result<(), Error> {
+        if self.acquisition.is_none() {
+            return plan.verify_confirmed_image_rule();
+        }
+        #[cfg(debug_assertions)]
+        {
+            use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
+
+            let directory = IntentStore::directory()?;
+            let receipt = StoppedEvidence::pin(&directory, plan, self.approval.persistent)?;
+            if self.acquisition != Some(receipt.binding(&directory)?) {
+                return Err(Error::ImageProvenance);
+            }
+            let repository = plan
+                .image_repository
+                .as_ref()
+                .ok_or(Error::ImageProvenance)?;
+            palladium_firewall_guard::verify_confirmed_image_rule(repository, &plan.rule)
+                .map_err(|_| Error::ImagePolicy)
+        }
+        #[cfg(not(debug_assertions))]
+        Err(Error::ImageProvenance)
     }
 
     fn check_lock(&self, directory: &RestoreDirectory) -> Result<(), Error> {
@@ -380,6 +425,7 @@ pub(super) mod tests {
             },
             checksum: [0; 32],
             mode: None,
+            acquisition: None,
         }
     }
 
@@ -451,6 +497,33 @@ pub(super) mod tests {
                 .completed(&replacement, &bytes, &plan, attempt.approval, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn acquisition_attempt_is_owner_stop_only_and_binds_the_exact_receipt() {
+        let root = TestDirectory::new();
+        let file = File::open(&root.0).unwrap();
+        let mut plan = crate::linux::fixture(Engine::Podman);
+        let boot = boot_id().unwrap();
+        let mut attempt: Attempt = decode(&fixture_record(&plan, &file, &boot)).unwrap();
+        attempt.mode = Some(Mode::StopOnOwnerDeath);
+        attempt.version = ACQUISITION_VERSION;
+        attempt.acquisition = Some([8; 32]);
+        attempt.checksum = attempt.checksum().unwrap();
+        assert!(attempt.validate(&plan).is_err());
+        plan.image_repository = Some("registry.example/team/image".to_owned().try_into().unwrap());
+        attempt.validate(&plan).unwrap();
+        let bytes = encode(&attempt).unwrap();
+        let client = Client::new(&file, &attempt, attempt.controller.owner).unwrap();
+        client
+            .completed(&file, &bytes, &plan, attempt.approval, attempt.mode)
+            .unwrap();
+        assert!(Attempt::prior(&bytes, &plan, &boot).is_err());
+        attempt.acquisition = Some([9; 32]);
+        assert!(attempt.validate(&plan).is_err());
+        attempt.mode = None;
+        attempt.checksum = attempt.checksum().unwrap();
+        assert!(attempt.validate(&plan).is_err());
     }
 
     #[test]

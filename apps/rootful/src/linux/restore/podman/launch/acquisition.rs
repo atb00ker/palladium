@@ -7,6 +7,8 @@ use palladium_firewall::image_repository::ImageRepository;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::linux::engine::Endpoint;
 use sha2::{Digest, Sha256};
 
 use crate::linux::restore::IntentStore;
@@ -119,8 +121,15 @@ struct Held {
 }
 
 impl Held {
-    fn pin(store: &IntentStore, name: String, limit: u64) -> Result<Self, Error> {
-        let file = store.completed(&name)?;
+    fn open(directory: &RestoreDirectory, name: &str) -> Result<File, Error> {
+        if !directory.absent(&format!(".{name}.pending"))? {
+            return Err(Error::Restore);
+        }
+        directory.private(name, OFlags::RDONLY)
+    }
+
+    fn pin(directory: &RestoreDirectory, name: String, limit: u64) -> Result<Self, Error> {
+        let file = Self::open(directory, &name)?;
         let bytes = store::read(&file, limit)?;
         Ok(Self {
             name,
@@ -130,9 +139,67 @@ impl Held {
         })
     }
 
-    fn check(&self, store: &IntentStore) -> Result<(), Error> {
-        store.recheck(&self.name, &self.file, self.limit, &self.bytes)
+    fn check(&self, directory: &RestoreDirectory) -> Result<(), Error> {
+        let current = Self::open(directory, &self.name)?;
+        if store::identity(&current)? != store::identity(&self.file)?
+            || store::read(&current, self.limit)? != self.bytes
+        {
+            return Err(Error::Restore);
+        }
+        Ok(())
     }
+}
+
+pub(super) struct StoppedEvidence {
+    receipt: Held,
+    record: Record,
+}
+
+impl StoppedEvidence {
+    pub(super) fn pin(
+        directory: &RestoreDirectory,
+        plan: &Plan,
+        approval: [u8; 32],
+    ) -> Result<Self, Error> {
+        let receipt = Held::pin(
+            directory,
+            format!("{}.podman-acquisition.json", plan.container_id),
+            MAX_RECORD,
+        )?;
+        let record: Record = decode(&receipt.bytes)?;
+        record.verify_approval(plan, approval)?;
+        Ok(Self { receipt, record })
+    }
+
+    pub(super) fn binding(&self, directory: &RestoreDirectory) -> Result<[u8; 32], Error> {
+        self.receipt.check(directory)?;
+        let mut digest = Sha256::new();
+        digest.update(b"palladium.podman.acquisition.v1");
+        digest.update(encode(&store::identity(&self.receipt.file)?)?);
+        digest.update(&self.receipt.bytes);
+        Ok(digest.finalize().into())
+    }
+
+    pub(super) fn verify_runtime(
+        &self,
+        socket: &Endpoint,
+        local: &Value,
+        remote: &Value,
+    ) -> Result<(), Error> {
+        verify_runtime(&self.record, socket, local, remote)
+    }
+}
+
+fn verify_runtime(
+    record: &Record,
+    socket: &Endpoint,
+    local: &Value,
+    remote: &Value,
+) -> Result<(), Error> {
+    record.verify_container(local, remote)?;
+    let args = ["--remote=false", "image", "inspect", "--", &record.image_id];
+    record.verify_image(&socket.inspect(&args[1..])?)?;
+    record.verify_image(&runtime::inspect(PODMAN, &args)?)
 }
 
 pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
@@ -168,7 +235,7 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
     let name = format!("{id}.podman-acquisition.json");
     let (record, evidence) = match action {
         Action::Verify => {
-            let file = Held::pin(&store, name.clone(), MAX_RECORD)?;
+            let file = Held::pin(&store.directory, name.clone(), MAX_RECORD)?;
             let record: Record = decode(&file.bytes)?;
             record.verify_approval(&source.plan, approved.persistent)?;
             (record, vec![file])
@@ -179,14 +246,18 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
             {
                 return Err(Error::Approval);
             }
-            let authority = Held::pin(&store, format!("{id}.podman-origin.json"), MAX_RECORD)?;
+            let authority = Held::pin(
+                &store.directory,
+                format!("{id}.podman-origin.json"),
+                MAX_RECORD,
+            )?;
             let manifest = Held::pin(
-                &store,
+                &store.directory,
                 format!("{id}.podman-origin-manifest.json"),
                 MAX_DOCUMENT_BYTES,
             )?;
             let config = Held::pin(
-                &store,
+                &store.directory,
                 format!("{id}.podman-origin-config.json"),
                 MAX_DOCUMENT_BYTES,
             )?;
@@ -216,26 +287,18 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
     )?;
     let guard = source.guard.admit_pinned(&parent)?;
     let socket = source.plan.engine.endpoint()?;
-    let args = [
-        "--remote=false",
-        "image",
-        "inspect",
-        "--",
-        record.image_id.as_str(),
-    ];
     let observe = || {
         compare(&store, id, || {
             source.snapshot(|plan| {
                 inspect(plan, &socket, |local, remote| {
-                    record.verify_container(local, remote)?;
-                    record.verify_image(&socket.inspect(&args[1..])?)?;
-                    record.verify_image(&runtime::inspect(PODMAN, &args)?)
+                    verify_runtime(&record, &socket, local, remote)
                 })
             })
         })?;
         for file in &evidence {
-            file.check(&store)?;
+            file.check(&store.directory)?;
         }
+        store.recheck_lock()?;
         if binding(&staged)? != approved {
             return Err(Error::Approval);
         }
