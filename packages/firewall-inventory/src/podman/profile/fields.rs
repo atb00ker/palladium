@@ -82,6 +82,7 @@ pub(super) fn inspect(
     subject: &Subject,
     defaults: &[String],
     command: &[&str],
+    network_mode: &str,
     bytes: &[u8],
 ) -> io::Result<()> {
     let row: Value = serde_json::from_slice(bytes)?;
@@ -130,7 +131,7 @@ pub(super) fn inspect(
             && ["CgroupMode", "PidMode", "IpcMode", "UTSMode"]
                 .iter()
                 .all(|key| host[key] == "private")
-            && host["NetworkMode"] == "pasta"
+            && host["NetworkMode"] == network_mode
             && host["PortBindings"] == json!({})
             && host["PublishAllPorts"] == false
             && host["AutoRemove"] == false

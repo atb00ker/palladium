@@ -91,7 +91,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     check_rule()?;
     let nonce = guard_nonce(&setup.slice)?;
     let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
-    let payload = Payload::new(setup, label)?;
+    let payload = Payload::new(setup, label, None)?;
 
     let (intent_file, intent_bytes) = barrier.previous()?;
     require(intent_bytes == intent(sources, &payload, 2).as_bytes())?;
@@ -200,7 +200,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .await?;
         require(target == record.target && created == record.created)?;
     } else {
-        record.verify_stopped(&observed, label).await?;
+        record.verify_stopped(&observed, label, None).await?;
     }
     let verify = || {
         verify_sources()?;

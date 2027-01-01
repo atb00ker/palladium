@@ -130,6 +130,12 @@ impl<'a> Ready<'a> {
         require((visible.dev(), visible.ino()) == (original.dev(), original.ino()))
     }
 
+    /// Verify the reserved path in the pinned listener's mount view.
+    pub fn reserved_network(&self, path: &Path, identity: [u64; 2]) -> io::Result<()> {
+        let visible = self.session.listener.visible(path)?.metadata()?;
+        require([visible.dev(), visible.ino()] == identity)
+    }
+
     // Consume this session. There is deliberately no reconnect method on Sent.
     pub async fn connect_once(self) -> io::Result<(Sent<'a>, UnixStream)> {
         self.check()?;
@@ -167,6 +173,10 @@ impl Sent<'_> {
 
     pub fn configuration(&self, held: &File) -> io::Result<()> {
         self.0.configuration(held)
+    }
+
+    pub fn reserved_network(&self, path: &Path, identity: [u64; 2]) -> io::Result<()> {
+        self.0.reserved_network(path, identity)
     }
 
     /// Check the original listener, configuration and pins while a fixture is live.
@@ -261,7 +271,7 @@ impl Sent<'_> {
         name: &str,
         label: &str,
     ) -> io::Result<(String, String)> {
-        self.observe_subject(container, deployment, name, label, None)
+        self.observe_subject(container, deployment, name, label, None, None)
             .await
     }
 
@@ -275,8 +285,28 @@ impl Sent<'_> {
         manifest: &str,
     ) -> io::Result<(String, String)> {
         require(manifest.strip_prefix("sha256:").is_some_and(full_id))?;
-        self.observe_subject(container, deployment, name, label, Some(manifest))
+        self.observe_subject(container, deployment, name, label, Some(manifest), None)
             .await
+    }
+
+    pub async fn verify_reserved_stopped(
+        &self,
+        container: &str,
+        deployment: &str,
+        name: &str,
+        label: &str,
+        path: &str,
+        identity: [u64; 2],
+    ) -> io::Result<(String, String)> {
+        self.observe_subject(
+            container,
+            deployment,
+            name,
+            label,
+            None,
+            Some((path, identity)),
+        )
+        .await
     }
 
     async fn observe_subject(
@@ -286,6 +316,7 @@ impl Sent<'_> {
         name: &str,
         label: &str,
         manifest: Option<&str>,
+        reservation: Option<(&str, [u64; 2])>,
     ) -> io::Result<(String, String)> {
         require(full_id(container) && identifier(deployment) && identifier(name) && token(label))?;
         let session = &self.0.session;
@@ -312,11 +343,25 @@ impl Sent<'_> {
             slice: setup.slice.clone(),
             token: label.into(),
         };
+        let reserved = || {
+            if let Some((path, identity)) = reservation {
+                self.0.reserved_network(Path::new(path), identity)?;
+            }
+            Ok::<(), io::Error>(())
+        };
+        let mode = reservation.map(|(path, _)| format!("ns:{path}"));
         let sample = async || {
+            reserved()?;
             require(session.info(1).await? == self.0.defaults)?;
             let bytes = session
-                .stopped(&subject, &self.0.defaults, PODMAN_FIXTURE_COMMAND)
+                .stopped(
+                    &subject,
+                    &self.0.defaults,
+                    PODMAN_FIXTURE_COMMAND,
+                    mode.as_deref().unwrap_or("pasta"),
+                )
                 .await?;
+            reserved()?;
             stopped_identity(&bytes, manifest)
         };
         let first = sample().await?;

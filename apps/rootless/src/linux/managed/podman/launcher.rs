@@ -6,12 +6,12 @@ use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 
 use palladium_firewall_inventory::PodmanSetup;
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags, fstatfs, open as open_fd};
 use rustix::process::getppid;
 use serde::Deserialize;
 
 use crate::linux::managed::{MANAGED, require};
-use crate::linux::peer::{identity, open, trusted};
+use crate::linux::peer::{Identity, identity, open, trusted};
 use crate::linux::store::read;
 use crate::linux::{Error, ROOT};
 
@@ -25,6 +25,30 @@ pub(super) struct Launcher {
     socket_fd: u32,
     group_fd: u32,
     config_fd: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reservation {
+    fd: u32,
+    identity: Identity,
+    placeholder: Identity,
+}
+
+pub(super) struct RetainedNamespace {
+    file: File,
+    placeholder: File,
+    path: String,
+}
+
+impl RetainedNamespace {
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn identity(&self) -> Result<Identity, Error> {
+        Ok(identity(&self.file.metadata()?))
+    }
 }
 
 fn hex(value: &str, n: usize) -> bool {
@@ -44,6 +68,60 @@ impl Launcher {
                 .is_some_and(|s| hex(s, 16))
                 && hex(&self.invocation, 32)
                 && self.parent_pid > 1,
+        )
+    }
+
+    pub(super) fn retain_network(
+        &self,
+        setup: &PodmanSetup,
+        config: &File,
+        approved: &Reservation,
+    ) -> Result<RetainedNamespace, Error> {
+        super::guard_nonce(&setup.slice)?;
+        let uid = setup.uid;
+        let token = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
+        let path = format!("{ROOT}/netns/{uid}/{token}/net");
+        self.custody(setup, config)?;
+        let descriptor = format!("/proc/{}/fd/{}", self.parent_pid, approved.fd);
+        // Resolve only the approved descriptor in the authenticated supervisor.
+        let file: File =
+            open_fd(&descriptor, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?.into();
+        let placeholder = open(&path, OFlags::PATH)?;
+        const NSFS_MAGIC: u32 = 0x6e73_6673;
+        require(
+            i128::from(fstatfs(&file)?.f_type) == i128::from(NSFS_MAGIC)
+                && approved.identity == identity(&file.metadata()?)
+                && approved.identity != identity(&fs::metadata("/proc/self/ns/net")?),
+        )?;
+        let network = RetainedNamespace {
+            file,
+            placeholder,
+            path,
+        };
+        self.check_network(approved, &network)?;
+        Ok(network)
+    }
+
+    pub(super) fn check_network(
+        &self,
+        approved: &Reservation,
+        network: &RetainedNamespace,
+    ) -> Result<(), Error> {
+        let descriptor = format!("/proc/{}/fd/{}", self.parent_pid, approved.fd);
+        let host = open(network.path(), OFlags::PATH)?.metadata()?;
+        require(
+            approved.placeholder == identity(&network.placeholder.metadata()?)
+                && approved.placeholder == identity(&host)
+                && host.is_file()
+                && host.uid() == 0
+                && host.gid() == 0
+                && host.mode() & 0o7777 == 0o444
+                && host.nlink() == 1
+                && host.len() == 0
+                && approved.identity == network.identity()?
+                && approved.identity == identity(&fs::metadata(&descriptor)?)
+                && fs::read_link(&descriptor)?.as_os_str()
+                    == format!("net:[{}]", approved.identity[1]).as_str(),
         )
     }
 

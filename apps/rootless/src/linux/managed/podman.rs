@@ -11,6 +11,7 @@ mod status;
 mod verify_binding;
 
 use std::io;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
@@ -22,6 +23,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::linux::managed::barrier::{Attempt, Barrier};
+use crate::linux::managed::podman::launcher::RetainedNamespace;
 use crate::linux::managed::podman::request::{NAME, Payload, ROUTE};
 use crate::linux::managed::podman::sources::Sources;
 use crate::linux::managed::{require, require_manual_wrapper, roots};
@@ -35,6 +37,8 @@ const GUARDED_CREATE_OPERATION: &str = if PODMAN_EGRESS_FIXTURE {
 } else {
     "trusted-system-podman-create-and-guard"
 };
+
+const RETAINED_CREATE_OPERATION: &str = "trusted-system-podman-create-and-guard-retained-egress";
 
 const LIMIT: Duration = Duration::from_secs(75);
 
@@ -111,6 +115,14 @@ impl Action {
         } else {
             Sources::pin(owner, uid, instance, deadline)?
         };
+        // The retained trial has no supervised transport authorization yet.
+        require(
+            sources.network.is_none()
+                || matches!(
+                    self,
+                    Self::VerifyAcquisition(_) | Self::Create | Self::Recover
+                ),
+        )?;
         if PODMAN_EGRESS_FIXTURE {
             require(sources.plan.is_guarded_create())?;
             if !matches!(self, Self::VerifyAcquisition(_)) {
@@ -220,10 +232,16 @@ impl Checkpoint {
         &self,
         observed: &PodmanObservation<'_>,
         label: &str,
+        network: Option<&RetainedNamespace>,
     ) -> Result<(), Error> {
-        let (target, created) = observed
-            .verify_stopped(&self.container_id, &self.deployment, NAME, label)
-            .await?;
+        let (target, created) = verify_stopped(
+            observed,
+            &self.container_id,
+            &self.deployment,
+            label,
+            network,
+        )
+        .await?;
         require(target == self.target && created == self.created)
     }
 
@@ -233,6 +251,34 @@ impl Checkpoint {
         handoff["guard_installed"] = json!(true);
         Ok(handoff.to_string())
     }
+}
+
+async fn verify_stopped(
+    observed: &PodmanObservation<'_>,
+    container: &str,
+    deployment: &str,
+    label: &str,
+    network: Option<&RetainedNamespace>,
+) -> Result<(String, String), Error> {
+    Ok(match network {
+        Some(retained) => {
+            observed
+                .verify_reserved_stopped(
+                    container,
+                    deployment,
+                    NAME,
+                    label,
+                    retained.path(),
+                    retained.identity()?,
+                )
+                .await?
+        }
+        None => {
+            observed
+                .verify_stopped(container, deployment, NAME, label)
+                .await?
+        }
+    })
 }
 
 async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
@@ -249,7 +295,11 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     };
     let instance = profile.unbound(sources.inventory())?;
     let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
-    let payload = Payload::new(setup, label)?;
+    let payload = Payload::new(
+        setup,
+        label,
+        sources.network.as_ref().map(RetainedNamespace::path),
+    )?;
     let check = || {
         sources
             .check()
@@ -259,6 +309,9 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     sources.authorize()?;
     ready.configuration(&sources.config)?;
     ready.check()?;
+    if let Some(retained) = &sources.network {
+        ready.reserved_network(Path::new(retained.path()), retained.identity()?)?;
+    }
     let receipt = barrier.receipt()?;
     receipt.fresh()?;
     let version = if nonce.is_some() { 2 } else { 1 };
@@ -274,6 +327,9 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
         sources.require_bound_acquisition()?;
         sent.configuration(&sources.config)?;
         sent.check()?;
+        if let Some(retained) = &sources.network {
+            sent.reserved_network(Path::new(retained.path()), retained.identity()?)?;
+        }
         barrier.receipt()?.fresh()?;
         verify()?;
         // A synchronous check can consume the rest of the dispatch window.
@@ -281,8 +337,14 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     };
     let reply = payload.send(stream, recheck).await?;
     verify()?;
-    let stopped = || sent.verify_stopped(&reply.id, &plan.deployment, NAME, label);
-    let (target, created) = stopped().await?;
+    let (target, created) = verify_stopped(
+        &sent,
+        &reply.id,
+        &plan.deployment,
+        label,
+        sources.network.as_ref(),
+    )
+    .await?;
     if nonce.is_some() {
         let record = Checkpoint {
             version,
@@ -336,7 +398,11 @@ async fn recover(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     Guard::validate_rule(rule)?;
     guard_nonce(&setup.slice)?;
     let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
-    let payload = Payload::new(setup, label)?;
+    let payload = Payload::new(
+        setup,
+        label,
+        sources.network.as_ref().map(RetainedNamespace::path),
+    )?;
     let (held, expected) = barrier.previous()?;
     require(expected == intent(sources, &payload, 2).as_bytes())?;
     let checkpoint = barrier.checkpoint()?;
@@ -393,11 +459,16 @@ async fn finish_guard(
         sources.authorize()?;
         observed.configuration(&sources.config)?;
         observed.check()?;
+        if let Some(retained) = &sources.network {
+            observed.reserved_network(Path::new(retained.path()), retained.identity()?)?;
+        }
         verify()?;
         sources.current()
     };
     receipt.fresh()?;
-    record.verify_stopped(observed, label).await?;
+    record
+        .verify_stopped(observed, label, sources.network.as_ref())
+        .await?;
     check()?;
     let recovered = recovery
         .then(|| guard.admit_pinned(observed.parent()).ok())
@@ -406,7 +477,9 @@ async fn finish_guard(
     if recovered.is_none() {
         guard.install_pinned(observed.parent())?;
     }
-    record.verify_stopped(observed, label).await?;
+    record
+        .verify_stopped(observed, label, sources.network.as_ref())
+        .await?;
     let admission = match recovered {
         Some(admission) => admission,
         None => guard.admit_pinned(observed.parent())?,

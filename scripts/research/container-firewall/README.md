@@ -485,6 +485,22 @@ for reconciliation after a refusal, interruption or ambiguous reply.
 Use a fresh enrollment for another trial. A callback probe and a guarded
 start cannot reuse the same enrollment.
 
+#### Create a stopped managed Podman workload in a retained namespace
+
+The debug egress controller also accepts the version 2 operation
+`trusted-system-podman-create-and-guard-retained-egress`. The original root
+supervisor holds a descriptor opened through a network namespace link.
+The plan's `reservation` supplies its `fd`, kernel `identity` as
+`[device, inode]`, and the host `placeholder` identity in the same format.
+The controller derives the path from the workload owner and guard slice.
+The supervisor must keep the descriptor live and the host placeholder
+and listener-visible mount intact through the guarded receipt.
+
+Run creation and same-boot stopped recovery with the original supervisor.
+The native inspect must report the exact reserved path and a stopped
+workload before the receipt is published. The retained operation keeps
+the workload inhibited pending a separate supervised transport check.
+
 #### Check the managed Podman traffic fixture
 
 Build the debug controller with `--features research-podman-egress` and use

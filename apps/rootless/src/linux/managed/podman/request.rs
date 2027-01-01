@@ -18,12 +18,20 @@ pub(super) const NAME: &str = "pd137-native-create-only";
 pub(super) struct Payload(Vec<u8>);
 
 impl Payload {
-    pub(super) fn new(profile: &PodmanSetup, label: &str) -> Result<Self, Error> {
+    pub(super) fn new(
+        profile: &PodmanSetup,
+        label: &str,
+        reservation: Option<&str>,
+    ) -> Result<Self, Error> {
         let private = json!({"nsmode":"private"});
+        let network = reservation.map_or_else(
+            || json!({"nsmode":"pasta"}),
+            |path| json!({"nsmode":"path","value":path}),
+        );
         let value = json!({
             "labels":{"org.palladium.fixture.inventory":label},
             "image":profile.image_id, "name":NAME, "command":PODMAN_FIXTURE_COMMAND,
-            "netns":{"nsmode":"pasta"},"cgroup_parent":profile.slice,
+            "netns":network,"cgroup_parent":profile.slice,
             "cgroups_mode":"no-conmon","cap_drop":["ALL"],"privileged":false,
             "no_new_privileges":true,"restart_policy":"no","remove":false,
             "publish_image_ports":false,"image_volume_mode":"ignore",
@@ -159,7 +167,7 @@ mod transport {
             home: "/home/owner".into(),
             slice: format!("palladium{}.slice", "b".repeat(32)),
         };
-        let payload = Payload::new(&profile, &"b".repeat(32)).unwrap();
+        let payload = Payload::new(&profile, &"b".repeat(32), None).unwrap();
         let expected = payload.0.clone();
         let worker = std::thread::spawn(move || {
             let mut reader = BufReader::new(server);

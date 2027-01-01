@@ -184,10 +184,38 @@ fn require_one_never_started_subject_in_both_reads() {
             &request,
             &defaults,
             super::BASELINE_COMMAND,
+            "pasta",
             row.to_string().as_bytes(),
         )
     };
     check(&inspection).unwrap();
+    let reserved_mode =
+        "ns:/run/palladium-rootless/netns/1000/00000000000000000000000000000001/net";
+    let mut reserved = inspection.clone();
+    reserved["HostConfig"]["NetworkMode"] = json!(reserved_mode);
+    assert!(check(&reserved).is_err());
+    assert!(
+        fields::inspect(
+            &request,
+            &defaults,
+            super::BASELINE_COMMAND,
+            reserved_mode,
+            reserved.to_string().as_bytes()
+        )
+        .is_ok()
+    );
+    reserved["HostConfig"]["NetworkMode"] =
+        json!("ns:/run/palladium-rootless/netns/1001/00000000000000000000000000000001/net");
+    assert!(
+        fields::inspect(
+            &request,
+            &defaults,
+            super::BASELINE_COMMAND,
+            reserved_mode,
+            reserved.to_string().as_bytes()
+        )
+        .is_err()
+    );
     for (path, value) in [
         ("/OCIRuntime", json!("crun")),
         ("/State/Running", json!(true)),
@@ -211,8 +239,15 @@ fn require_one_never_started_subject_in_both_reads() {
         egress["Path"] = json!(command[0]);
         egress["Args"] = json!(command[1..]);
         egress["Config"]["Cmd"] = json!(command);
-        let check_egress =
-            |row: &Value| fields::inspect(&request, &defaults, command, row.to_string().as_bytes());
+        let check_egress = |row: &Value| {
+            fields::inspect(
+                &request,
+                &defaults,
+                command,
+                "pasta",
+                row.to_string().as_bytes(),
+            )
+        };
         assert!(check_egress(&egress).is_ok());
         assert!(check(&egress).is_err());
         assert!(check_egress(&inspection).is_err());
