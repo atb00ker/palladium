@@ -180,7 +180,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             created: &record.created,
             manifest: profile.image_identity().1,
         }
-        .run(operation, verify_sources)
+        .run(operation, verify_sources, || sources.current())
         .await;
     }
     let admission = guard.admit_pinned(observed.parent())?;

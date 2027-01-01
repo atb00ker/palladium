@@ -62,6 +62,7 @@ impl Observation<'_> {
         &self,
         operation: Operation,
         verify_sources: impl Fn() -> Result<(), Error>,
+        current: impl Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let uid = self.plan.owner_uid;
         let subject = &self.plan.container_id;
@@ -89,7 +90,9 @@ impl Observation<'_> {
                 return Err(Error::Approval);
             };
             let init = permit_init(bytes, subject, approved.digest())?;
-            return self.abort_pending(&admission, init, bytes, recheck).await;
+            return self
+                .abort_pending(&admission, init, bytes, recheck, current)
+                .await;
         }
         let result = match &permit {
             PermitRecord::Absent => "No permit recorded. Start remains inhibited.",
@@ -171,6 +174,7 @@ impl Observation<'_> {
         init: [u64; 3],
         pending: &[u8],
         recheck: impl Fn() -> Result<(), Error>,
+        current: impl Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let marker = self.barrier.pending_start_abort()?;
         marker.fresh()?;
@@ -190,8 +194,11 @@ impl Observation<'_> {
         self.verify_never_started(init).await?;
         recheck()?;
         marker.verify(&held, bytes.as_bytes())?;
-        self.check_waiting_task(admission, init, &live)?;
-        pidfd_send_signal(&live, Signal::KILL)?;
+        signal_if_current(
+            || self.check_waiting_task(admission, init, &live),
+            current,
+            || Ok(pidfd_send_signal(&live, Signal::KILL)?),
+        )?;
         wait_for_exit(&live)?;
 
         let parent = self.observed.parent();
@@ -216,6 +223,17 @@ impl Observation<'_> {
         writeln!(io::stdout().lock(), "{result}")?;
         Ok(())
     }
+}
+
+fn signal_if_current(
+    verify_task: impl FnOnce() -> Result<(), Error>,
+    verify_deadline: impl FnOnce() -> Result<(), Error>,
+    signal: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    verify_task()?;
+    // The synchronous kernel checks can use up the remaining approval time.
+    verify_deadline()?;
+    signal()
 }
 
 fn wait_for_exit(live: &OwnedFd) -> Result<(), Error> {
@@ -244,6 +262,8 @@ fn wait_for_exit(live: &OwnedFd) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use serde_json::json;
 
     use super::*;
@@ -265,5 +285,24 @@ mod tests {
         assert!(parse(&row).is_err());
         row["init"] = json!([42, 60, 0]);
         assert!(parse(&row).is_err());
+    }
+
+    #[test]
+    fn approval_expiring_during_the_final_task_check_prevents_the_signal() {
+        let current = Cell::new(true);
+        let signalled = Cell::new(false);
+        let result = signal_if_current(
+            || {
+                current.set(false);
+                Ok(())
+            },
+            || require(current.get()),
+            || {
+                signalled.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Approval)));
+        assert!(!signalled.get());
     }
 }
