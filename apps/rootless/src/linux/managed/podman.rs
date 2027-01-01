@@ -43,6 +43,7 @@ pub(in crate::linux) enum Action {
     Recover,
     Restore,
     CheckBinding,
+    CheckRestoredBinding,
 }
 
 impl Action {
@@ -50,7 +51,7 @@ impl Action {
         broker::host_root(uid)?;
         roots()?;
         require_manual_wrapper()?;
-        let owner = if matches!(self, Self::CheckBinding) {
+        let owner = if matches!(self, Self::CheckBinding | Self::CheckRestoredBinding) {
             incarnation::hold_owner(uid)?
         } else {
             incarnation::reserve_owner(uid)?
@@ -64,7 +65,7 @@ impl Action {
             barrier.receipt()?.fresh()?;
         }
         let deadline = Instant::now() + LIMIT;
-        let sources = if matches!(self, Self::Restore) {
+        let sources = if matches!(self, Self::Restore | Self::CheckRestoredBinding) {
             Sources::pin_restore(owner, uid, instance, deadline)?
         } else {
             Sources::pin(owner, uid, instance, deadline)?
@@ -77,7 +78,12 @@ impl Action {
                 match self {
                     Self::Create => create(&sources, &barrier).await,
                     Self::Recover => recover(&sources, &barrier).await,
-                    Self::Restore => restore::run(&sources, &barrier).await,
+                    Self::Restore => {
+                        restore::run(&sources, &barrier, restore::Operation::Restore).await
+                    }
+                    Self::CheckRestoredBinding => {
+                        restore::run(&sources, &barrier, restore::Operation::CheckBinding).await
+                    }
                     Self::CheckBinding => verify_binding::run(&sources, &barrier).await,
                 }
             })

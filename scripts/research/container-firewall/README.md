@@ -432,7 +432,16 @@ stopped workload and current attachment before returning success. It acquires
 the existing owner lock and keeps the installed inventory unbound. It publishes
 no binding, starts no workload and grants no later launch authority. A missing
 or changed file, expired plan, lost supervisor or changed guard requires a new
-operator decision. This check is scoped to the original boot and version 2.
+operator decision. The version 2 check is scoped to the original boot.
+
+After the version 3 restore has completed in the new boot, the same proposal
+file can be checked with
+`palladium-rootless research-check-restored-podman-binding <uid> <instance>`.
+Supply the still-current preflight approval used for the restore while its
+supervisor is live. This checks both the original records and the exact
+boot-specific restore attempt and receipt before inspecting the stopped
+workload and the restored attachment. It cannot publish new records or bind
+the proposed row.
 
 Before publishing either guarded receipt, the controller rechecks the
 same attached program and verifies the parent is still empty. A changed

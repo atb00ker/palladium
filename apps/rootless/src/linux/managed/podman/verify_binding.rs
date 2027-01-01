@@ -52,6 +52,18 @@ fn proposed_binding(
     )
 }
 
+pub(super) fn proposal(sources: &Sources, record: &Checkpoint) -> Result<Held, Error> {
+    let uid = sources.profile.setup().uid;
+    let proposed = Held::pin(format!("{PLANS}/{}.podman-binding.json", uid), 256 * 1024)?;
+    proposed_binding(
+        Config::parse(sources.inventory())?,
+        &Config::parse(proposed.bytes())?,
+        uid,
+        record,
+    )?;
+    Ok(proposed)
+}
+
 pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     let profile = &sources.profile;
     let setup = profile.setup();
@@ -73,16 +85,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
     let (receipt_file, receipt_bytes) = receipt.previous()?;
     require(receipt_bytes == record.guarded_receipt()?.as_bytes())?;
 
-    let proposed = Held::pin(
-        format!("{PLANS}/{}.podman-binding.json", setup.uid),
-        256 * 1024,
-    )?;
-    proposed_binding(
-        Config::parse(sources.inventory())?,
-        &Config::parse(proposed.bytes())?,
-        setup.uid,
-        &record,
-    )?;
+    let proposed = proposal(sources, &record)?;
 
     let verify_records = || {
         barrier.verify(&intent_file, &intent_bytes)?;

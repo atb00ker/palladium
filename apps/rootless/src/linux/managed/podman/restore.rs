@@ -1,4 +1,4 @@
-//! Reattach protection to an already recorded stopped workload after a reboot.
+//! Restore or verify protection for an already recorded stopped workload after a reboot.
 use std::io;
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
@@ -11,7 +11,7 @@ use crate::linux::Error;
 use crate::linux::managed::barrier::Barrier;
 use crate::linux::managed::podman::request::{Payload, ROUTE};
 use crate::linux::managed::podman::sources::{Plan, Sources};
-use crate::linux::managed::podman::{Checkpoint, guard_nonce};
+use crate::linux::managed::podman::{Checkpoint, guard_nonce, verify_binding};
 use crate::linux::managed::{require, restore::valid_boot};
 
 #[derive(Deserialize)]
@@ -67,7 +67,16 @@ fn record<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes).map_err(|_| Error::Approval)
 }
 
-pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
+pub(super) enum Operation {
+    Restore,
+    CheckBinding,
+}
+
+pub(super) async fn run(
+    sources: &Sources,
+    barrier: &Barrier,
+    operation: Operation,
+) -> Result<(), Error> {
     let profile = &sources.profile;
     let setup = profile.setup();
     let plan = &sources.plan;
@@ -103,12 +112,53 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
     };
     let attempt = barrier.restore_attempt(&plan.boot_id)?;
     let result = barrier.restore_receipt(&plan.boot_id)?;
-    attempt.fresh()?;
-    result.fresh()?;
+    let bytes = json!({
+        "version":1,"kind":"podman-restore-attempt","inhibited":true,"boot_id":plan.boot_id,
+        "owner_uid":setup.uid,"instance":setup.instance,"generation":plan.generation,
+        "plan_sha256":sources.plan_digest(),"intent_sha256":intent_digest,
+        "previous_receipt_sha256":<[u8;32]>::from(Sha256::digest(&receipt_bytes)),
+        "previous_parent":intent.parent,"parent":setup.parent,"container_id":stopped.container_id,
+    })
+    .to_string();
+    let data = json!({
+        "version":1,"kind":"podman-restore-receipt","inhibited":true,
+        "attempt_sha256":<[u8;32]>::from(Sha256::digest(bytes.as_bytes())),
+        "container_id":stopped.container_id,"created":stopped.created,"target":stopped.target,
+        "guard_installed":true,
+    })
+    .to_string();
+
+    let observed_restore = match operation {
+        Operation::Restore => {
+            attempt.fresh()?;
+            result.fresh()?;
+            None
+        }
+        Operation::CheckBinding => {
+            let (attempt_file, attempt_bytes) = attempt.previous()?;
+            require(attempt_bytes == bytes.as_bytes())?;
+            let (receipt_file, receipt_bytes) = result.previous()?;
+            require(receipt_bytes == data.as_bytes())?;
+            Some((
+                attempt_file,
+                receipt_file,
+                verify_binding::proposal(sources, &stopped)?,
+            ))
+        }
+    };
+    let verify_observation = || {
+        verify_prior()?;
+        if let Some((attempt_file, receipt_file, proposal)) = &observed_restore {
+            attempt.verify(attempt_file, bytes.as_bytes())?;
+            result.verify(receipt_file, data.as_bytes())?;
+            proposal.check()?;
+        }
+        Ok(())
+    };
     let source = || {
         sources
             .check()
-            .and_then(|()| verify_prior())
+            .and_then(|()| verify_observation())
             .map_err(|_| io::ErrorKind::PermissionDenied.into())
     };
     let instance = profile.unbound(sources.inventory())?;
@@ -133,18 +183,19 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
         sources.authorize()?;
         observed.configuration(&sources.config)?;
         observed.check()?;
-        verify_prior()?;
+        verify_observation()?;
         sources.current()
     };
+    if observed_restore.is_some() {
+        let admission = guard.admit_pinned(observed.parent())?;
+        stopped.verify_stopped(&observed, label).await?;
+        check()?;
+        guard.recheck_pinned_admission(&admission, observed.parent())?;
+        observed.check()?;
+        return sources.current();
+    }
+
     stopped.verify_stopped(&observed, label).await?;
-    let bytes = json!({
-        "version":1,"kind":"podman-restore-attempt","inhibited":true,"boot_id":plan.boot_id,
-        "owner_uid":setup.uid,"instance":setup.instance,"generation":plan.generation,
-        "plan_sha256":sources.plan_digest(),"intent_sha256":intent_digest,
-        "previous_receipt_sha256":<[u8;32]>::from(Sha256::digest(&receipt_bytes)),
-        "previous_parent":intent.parent,"parent":setup.parent,"container_id":stopped.container_id,
-    })
-    .to_string();
     let claimed = attempt.persist_checked(bytes.as_bytes(), || {
         result.fresh()?;
         check()
@@ -157,13 +208,6 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
     guard.install_pinned(observed.parent())?;
     stopped.verify_stopped(&observed, label).await?;
     let admission = guard.admit_pinned(observed.parent())?;
-    let data = json!({
-        "version":1,"kind":"podman-restore-receipt","inhibited":true,
-        "attempt_sha256":<[u8;32]>::from(Sha256::digest(bytes.as_bytes())),
-        "container_id":stopped.container_id,"created":stopped.created,"target":stopped.target,
-        "guard_installed":true,
-    })
-    .to_string();
     let published = result.persist_guarded(
         data.as_bytes(),
         verify,
