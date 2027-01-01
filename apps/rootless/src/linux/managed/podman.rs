@@ -54,6 +54,7 @@ pub(in crate::linux) enum Action {
     ProbeCallback,
     StartOnce,
     CheckStartStatus,
+    AbortPendingStart,
     CheckRestoredBinding { image_continuity: bool },
 }
 
@@ -69,6 +70,7 @@ impl Action {
                 | Self::ProbeCallback
                 | Self::StartOnce
                 | Self::CheckStartStatus
+                | Self::AbortPendingStart
         ) {
             incarnation::hold_owner(uid)?
         } else {
@@ -86,6 +88,9 @@ impl Action {
         }
         if matches!(self, Self::Create | Self::Recover) {
             barrier.receipt()?.fresh()?;
+        }
+        if matches!(self, Self::AbortPendingStart) {
+            barrier.pending_start_abort()?.fresh()?;
         }
         let deadline = Instant::now() + LIMIT;
         let sources = if matches!(self, Self::Restore | Self::CheckRestoredBinding { .. }) {
@@ -132,6 +137,10 @@ impl Action {
                     }
                     Self::CheckStartStatus => {
                         verify_binding::run(&sources, &barrier, verify_binding::Mode::Status).await
+                    }
+                    Self::AbortPendingStart => {
+                        verify_binding::run(&sources, &barrier, verify_binding::Mode::AbortPending)
+                            .await
                     }
                 }
             })

@@ -1,16 +1,27 @@
-//! Same-boot reconciliation of the debug fixture. It never changes the workload.
+//! Same-boot reconciliation of the debug fixture and its explicit pending-start abort.
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
-use palladium_firewall_guard::Guard;
+use palladium_firewall_guard::{Admission, Guard};
 use palladium_firewall_inventory::PodmanObservation;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fd::OwnedFd;
+use rustix::io::Errno;
+use rustix::process::{Signal, pidfd_send_signal};
 use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::linux::Error;
 use crate::linux::managed::barrier::{Barrier, PermitRecord};
 use crate::linux::managed::podman::start;
 use crate::linux::managed::require;
 use crate::linux::store::Plan;
+
+pub(super) enum Operation {
+    Inspect,
+    AbortPending,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +60,7 @@ pub(super) struct Observation<'a> {
 impl Observation<'_> {
     pub(super) async fn run(
         &self,
+        operation: Operation,
         verify_sources: impl Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let uid = self.plan.owner_uid;
@@ -72,33 +84,18 @@ impl Observation<'_> {
             Ok::<(), Error>(())
         };
         recheck()?;
+        if matches!(operation, Operation::AbortPending) {
+            let PermitRecord::Pending(_, bytes) = &permit else {
+                return Err(Error::Approval);
+            };
+            let init = permit_init(bytes, subject, approved.digest())?;
+            return self.abort_pending(&admission, init, bytes, recheck).await;
+        }
         let result = match &permit {
             PermitRecord::Absent => "No permit recorded. Start remains inhibited.",
             PermitRecord::Pending(_, bytes) => {
                 let init = permit_init(bytes, subject, approved.digest())?;
-                let checked = async {
-                    let live = self.plan.verify_retained_podman_init(init)?;
-                    self.guard
-                        .recheck_rootless_podman_init(&admission, parent, init[2])?;
-                    let pid = u32::try_from(init[0]).map_err(|_| Error::Approval)?;
-                    self.observed
-                        .verify_fixture_not_started(subject, self.created, self.manifest, pid)
-                        .await?;
-                    let _ = self.plan.verify_retained_podman_init(init)?;
-                    self.guard
-                        .recheck_rootless_podman_init(&admission, parent, init[2])?;
-                    let mut watched = [PollFd::new(&live, PollFlags::IN)];
-                    require(
-                        poll(
-                            &mut watched,
-                            Some(&Timespec {
-                                tv_sec: 0,
-                                tv_nsec: 0,
-                            }),
-                        )? == 0,
-                    )
-                };
-                if checked.await.is_ok() {
+                if self.pin_waiting_init(&admission, init).await.is_ok() {
                     "Observed the exact guarded init before start. The permit remains unpublished."
                 } else {
                     "The permit was not published. The init could not be verified."
@@ -125,6 +122,123 @@ impl Observation<'_> {
         recheck()?;
         writeln!(io::stdout().lock(), "{result}")?;
         Ok(())
+    }
+
+    async fn verify_never_started(&self, init: [u64; 3]) -> Result<(), Error> {
+        let pid = u32::try_from(init[0]).map_err(|_| Error::Approval)?;
+        self.observed
+            .verify_fixture_not_started(&self.plan.container_id, self.created, self.manifest, pid)
+            .await?;
+        Ok(())
+    }
+
+    async fn pin_waiting_init(
+        &self,
+        admission: &Admission,
+        init: [u64; 3],
+    ) -> Result<OwnedFd, Error> {
+        let live = self.plan.verify_retained_podman_init(init)?;
+        self.guard
+            .recheck_rootless_podman_init(admission, self.observed.parent(), init[2])?;
+        self.verify_never_started(init).await?;
+        self.check_waiting_task(admission, init, &live)?;
+        Ok(live)
+    }
+
+    fn check_waiting_task(
+        &self,
+        admission: &Admission,
+        init: [u64; 3],
+        live: &OwnedFd,
+    ) -> Result<(), Error> {
+        let _ = self.plan.verify_retained_podman_init(init)?;
+        self.guard
+            .recheck_rootless_podman_init(admission, self.observed.parent(), init[2])?;
+        require(
+            poll(
+                &mut [PollFd::new(live, PollFlags::IN)],
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )? == 0,
+        )
+    }
+
+    async fn abort_pending(
+        &self,
+        admission: &Admission,
+        init: [u64; 3],
+        pending: &[u8],
+        recheck: impl Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let marker = self.barrier.pending_start_abort()?;
+        marker.fresh()?;
+        let live = self.pin_waiting_init(admission, init).await?;
+        let pending_sha256: [u8; 32] = Sha256::digest(pending).into();
+        let bytes = json!({
+            "version": 1,
+            "kind": "podman-pending-start-abort",
+            "container_id": self.plan.container_id,
+            "pending_permit_sha256": pending_sha256,
+            "init": init,
+        })
+        .to_string();
+        // An interruption after publication leaves a terminal record even if
+        // the signal was never sent. The command must not retry it.
+        let held = marker.persist_checked(bytes.as_bytes(), &recheck)?;
+        self.verify_never_started(init).await?;
+        recheck()?;
+        marker.verify(&held, bytes.as_bytes())?;
+        self.check_waiting_task(admission, init, &live)?;
+        pidfd_send_signal(&live, Signal::KILL)?;
+        wait_for_exit(&live)?;
+
+        let parent = self.observed.parent();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let empty = loop {
+            match self.guard.recheck_pinned_admission(admission, parent) {
+                Ok(()) => break true,
+                Err(palladium_firewall_guard::Error::Occupied) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(palladium_firewall_guard::Error::Occupied) => break false,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        recheck()?;
+        marker.verify(&held, bytes.as_bytes())?;
+        let result = if empty {
+            "The guarded init exited. Its parent cgroup is empty. Start remains inhibited."
+        } else {
+            "The guarded init exited. Its parent cgroup is still occupied. Start remains inhibited."
+        };
+        writeln!(io::stdout().lock(), "{result}")?;
+        Ok(())
+    }
+}
+
+fn wait_for_exit(live: &OwnedFd) -> Result<(), Error> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut watched = [PollFd::new(live, PollFlags::IN)];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let timeout = Timespec::try_from(remaining).map_err(|_| Error::Approval)?;
+        match poll(&mut watched, Some(&timeout)) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            Ok(_) => {
+                let events = watched[0].revents();
+                return require(
+                    events.contains(PollFlags::IN)
+                        && (events - (PollFlags::IN | PollFlags::HUP)).is_empty(),
+                );
+            }
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 

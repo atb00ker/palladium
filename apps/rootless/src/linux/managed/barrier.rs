@@ -179,6 +179,11 @@ impl Barrier {
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn pending_start_abort(&self) -> Result<Self, Error> {
+        self.sidecar("podman-pending-start-abort")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn read_start_permit(&self) -> Result<PermitRecord, Error> {
         let permit = self.sidecar_path("podman-start-permit")?;
         let pending = permit.read_optional(&permit.pending)?;
