@@ -7,6 +7,7 @@ use std::path::Path;
 use palladium_domain::Refusal;
 use palladium_domain::fragment::{
     CapabilityChange, Choice, PathChange, PathEntry, Permission, Scoped, Shared, SharedSources,
+    Statement, StatementChange,
 };
 use palladium_domain::policy::{
     Policy, Source, check_filename, declarations, digest, is_loadable_profile_filename,
@@ -38,6 +39,8 @@ pub struct FragmentEdit {
     pub paths: Vec<PathChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<CapabilityChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<StatementChange>,
     pub accept_high_impact: bool,
 }
 
@@ -77,6 +80,7 @@ pub struct Fragment {
     pub rules: Vec<Rule>,
     pub paths: Vec<PathEntry>,
     pub capabilities: Vec<Capability>,
+    pub statements: Vec<Statement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<SharedSources>,
     pub choices: Vec<Choice>,
@@ -376,7 +380,7 @@ fn editable_source<'a>(
         Target::Profile { filename, label } => {
             let (scoped, policy) = scoped(snapshot, filename, label)?;
             let body = &original[scoped.body];
-            Ok((body, Shared::parse_capabilities(body)?, policy.rules))
+            Ok((body, Shared::parse_profile_body(body)?, policy.rules))
         }
         Target::Shared { .. } => {
             let shared = Shared::parse(original)?;
@@ -425,6 +429,7 @@ impl System {
             revision: draft.revision.clone(),
             rules,
             paths: Vec::new(),
+            statements: Vec::new(),
             capabilities: capabilities.clone(),
             accept_high_impact: false,
         };
@@ -459,6 +464,7 @@ impl System {
             revision: edit.revision.clone(),
             rules,
             paths: Vec::new(),
+            statements: Vec::new(),
             capabilities: edit.capabilities.clone(),
             accept_high_impact: true,
         };
@@ -488,13 +494,20 @@ impl System {
         let file = target.file()?;
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
-        let (rules, paths, capabilities, sources) = match target {
+        let (rules, paths, capabilities, statements, sources) = match target {
             Target::Profile { filename, label } => {
                 self.check_unique_label(filename)?;
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
-                let body = Shared::parse_capabilities(&snapshot.get(filename)?[scoped.body])?;
-                let sources = (!body.capabilities.is_empty()).then(|| body.sources());
-                (policy.rules, Vec::new(), body.capabilities, sources)
+                let body = Shared::parse_profile_body(&snapshot.get(filename)?[scoped.body])?;
+                let sources = (!body.capabilities.is_empty() || !body.statements.is_empty())
+                    .then(|| body.sources());
+                (
+                    policy.rules,
+                    Vec::new(),
+                    body.capabilities,
+                    body.statements,
+                    sources,
+                )
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
@@ -503,6 +516,7 @@ impl System {
                     shared.rules,
                     shared.paths,
                     shared.capabilities,
+                    shared.statements,
                     Some(sources),
                 )
             }
@@ -511,6 +525,7 @@ impl System {
             rules,
             paths,
             capabilities,
+            statements,
             sources,
             choices: Permission::choices(),
             revision: snapshot.revision,
@@ -548,19 +563,25 @@ impl System {
         }
         let mut changes = Files::new();
         let mut confirmations = 0;
-        let mut path_rules = String::new();
-        let mut capability_rules = Vec::new();
+        let mut fixed_source_rules = String::new();
+        let mut handwritten_rules = Vec::new();
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
                 if !edit.paths.is_empty() {
                     return Err(Error::refused("Select rules from this profile."));
                 }
-                let needs_local = edit.capabilities.is_empty() || policy.rules != edit.rules;
-                if !edit.capabilities.is_empty() {
+                let edits_body = !edit.capabilities.is_empty() || !edit.statements.is_empty();
+                let needs_local = !edits_body || policy.rules != edit.rules;
+                if edits_body {
                     let original = snapshot.get(filename)?;
-                    let body = Shared::parse_capabilities(&original[scoped.body.clone()])?;
-                    let updated = body.updated(&[], &[], &edit.capabilities)?;
+                    let body = Shared::parse_profile_body(&original[scoped.body.clone()])?;
+                    let updated = body.updated_with_statements(
+                        &[],
+                        &[],
+                        &edit.capabilities,
+                        &edit.statements,
+                    )?;
                     let revised = [
                         &original[..scoped.body.start],
                         &updated,
@@ -575,7 +596,13 @@ impl System {
                     };
                     changes.insert(filename.clone(), next);
                     confirmations +=
-                        capability_changes(&body, &edit.capabilities, &mut capability_rules);
+                        capability_changes(&body, &edit.capabilities, &mut handwritten_rules);
+                    confirmations += statement_changes(
+                        &body,
+                        &edit.statements,
+                        &mut handwritten_rules,
+                        &mut fixed_source_rules,
+                    );
                 } else if !scoped.installed {
                     changes.insert(filename.clone(), scoped.updated);
                 }
@@ -589,7 +616,12 @@ impl System {
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
-                let updated = shared.updated(&edit.rules, &edit.paths, &edit.capabilities)?;
+                let updated = shared.updated_with_statements(
+                    &edit.rules,
+                    &edit.paths,
+                    &edit.capabilities,
+                    &edit.statements,
+                )?;
                 for change in &edit.paths {
                     let path = &shared.paths[change.index];
                     if path.requires_confirmation(change.access) {
@@ -597,8 +629,14 @@ impl System {
                     }
                 }
                 confirmations +=
-                    capability_changes(&shared, &edit.capabilities, &mut capability_rules);
-                path_rules = shared.changed_lines(&edit.paths)?;
+                    capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
+                fixed_source_rules = shared.changed_lines(&edit.paths)?;
+                confirmations += statement_changes(
+                    &shared,
+                    &edit.statements,
+                    &mut handwritten_rules,
+                    &mut fixed_source_rules,
+                );
                 changes.insert(file, updated);
                 shared.rules
             }
@@ -635,8 +673,8 @@ impl System {
             edit,
             stage: &proposed,
             previous: &previous,
-            path_rules: &path_rules,
-            capability_rules: &capability_rules,
+            fixed_source_rules: &fixed_source_rules,
+            handwritten_rules: &handwritten_rules,
             new_rules: &new_rules,
             trust,
         };
@@ -685,6 +723,35 @@ fn capability_changes(
     confirmations
 }
 
+// Indices and statement shapes were checked by Shared::updated_with_statements.
+fn statement_changes(
+    shared: &Shared,
+    changes: &[StatementChange],
+    typed: &mut Vec<Rule>,
+    fixed: &mut String,
+) -> usize {
+    let mut confirmations = 0;
+    for change in changes {
+        let original = &shared.statements[change.index];
+        if change.access == Some(original.access) {
+            continue;
+        }
+        confirmations += 1;
+        if let Some(access) = change.access {
+            if let Some(rule) = original.verification_rule(access) {
+                typed.push(rule);
+            } else {
+                // Rule::Network only covers IPv4 and IPv6. Check this literal under the ABI.
+                fixed.push_str(match access {
+                    Access::Allow => "network,\n",
+                    Access::Block => "audit deny network,\n",
+                });
+            }
+        }
+    }
+    confirmations
+}
+
 fn text(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes).map_err(|_| Error::refused("Cannot review non-UTF-8 policy."))
 }
@@ -721,8 +788,8 @@ struct Loader<'a> {
     changes: &'a Files,
     stage: &'a Path,
     previous: &'a Path,
-    path_rules: &'a str,
-    capability_rules: &'a [Rule],
+    fixed_source_rules: &'a str,
+    handwritten_rules: &'a [Rule],
     new_rules: &'a [Rule],
     edit: &'a FragmentEdit,
     trust: Trust,
@@ -840,16 +907,17 @@ impl Loader<'_> {
         }
         self.system
             .check_rules(&old.source, self.new_rules, &BTreeMap::new(), self.trust)?;
-        for capability in self.capability_rules {
+        for rule in self.handwritten_rules {
             self.system.check_rules(
                 &old.source,
-                std::slice::from_ref(capability),
+                std::slice::from_ref(rule),
                 &BTreeMap::new(),
                 self.trust,
             )?;
         }
-        if !self.path_rules.is_empty() {
-            self.system.verify(&old.source.alone(self.path_rules))?;
+        if !self.fixed_source_rules.is_empty() {
+            self.system
+                .verify(&old.source.alone(self.fixed_source_rules))?;
         }
         let mode = self.system.mode(file, &old.source);
         if self.trust == Trust::Administrator {

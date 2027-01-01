@@ -7,6 +7,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod statement;
+
+pub use statement::Statement;
+
 use crate::Refusal;
 use crate::policy::{SIZE_LIMIT, Source, check_filename, declarations, digest};
 use crate::rule::{
@@ -167,7 +171,8 @@ pub struct Shared {
     /// Existing paths stay on the host. Requests identify a slot and a fixed permission.
     pub paths: Vec<PathEntry>,
     pub capabilities: Vec<Capability>,
-    capabilities_only: bool,
+    pub statements: Vec<Statement>,
+    profile_body: bool,
     text: String,
     slots: Vec<Slot>,
 }
@@ -177,6 +182,7 @@ pub struct SharedSources {
     pub rules: Vec<String>,
     pub paths: Vec<String>,
     pub capabilities: Vec<String>,
+    pub statements: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -192,6 +198,7 @@ enum Item {
     Rule(usize),
     Path(usize),
     Capability(usize),
+    Statement(usize),
 }
 
 // Each generated rule is checked independently. This lets one handwritten statement expand to
@@ -214,11 +221,11 @@ impl Shared {
     }
 
     /// The caller has already checked the declaration's profile-body boundaries.
-    pub fn parse_capabilities(bytes: &[u8]) -> Result<Self, Refusal> {
+    pub fn parse_profile_body(bytes: &[u8]) -> Result<Self, Refusal> {
         Self::parse_statements(bytes, true)
     }
 
-    fn parse_statements(bytes: &[u8], capabilities_only: bool) -> Result<Self, Refusal> {
+    fn parse_statements(bytes: &[u8], profile_body: bool) -> Result<Self, Refusal> {
         checked_size(bytes.len())?;
         let text = std::str::from_utf8(bytes)
             .map_err(|_| Refusal::new("This abstraction is not UTF-8 text."))?;
@@ -226,7 +233,8 @@ impl Shared {
             rules: Vec::new(),
             paths: Vec::new(),
             capabilities: Vec::new(),
-            capabilities_only,
+            statements: Vec::new(),
+            profile_body,
             text: text.to_owned(),
             slots: Vec::new(),
         };
@@ -237,7 +245,7 @@ impl Shared {
             let content = rest.trim_start_matches([' ', '\t']);
             let start = text.len() - content.len();
             let line = first_line(content);
-            if !capabilities_only && let Some(json) = line.strip_prefix(MARKER) {
+            if !profile_body && let Some(json) = line.strip_prefix(MARKER) {
                 let rule = serde_json::from_str(json).map_err(|_| damaged())?;
                 let expected = managed(&rule)?;
                 let tail = content.strip_prefix(&expected).ok_or_else(damaged)?;
@@ -269,6 +277,7 @@ impl Shared {
             rules: Vec::with_capacity(self.rules.len()),
             paths: Vec::with_capacity(self.paths.len()),
             capabilities: Vec::with_capacity(self.capabilities.len()),
+            statements: Vec::with_capacity(self.statements.len()),
         };
         for slot in &self.slots {
             let text = self.text[slot.statement.clone()].to_owned();
@@ -276,6 +285,7 @@ impl Shared {
                 Item::Rule(_) => sources.rules.push(text),
                 Item::Path(_) => sources.paths.push(text),
                 Item::Capability(_) => sources.capabilities.push(text),
+                Item::Statement(_) => sources.statements.push(text),
             }
         }
         sources
@@ -314,7 +324,10 @@ impl Shared {
         let item = if let Some(capability) = capability(code) {
             self.capabilities.push(capability);
             Item::Capability(self.capabilities.len() - 1)
-        } else if self.capabilities_only {
+        } else if let Some(statement) = Statement::parse(code) {
+            self.statements.push(statement);
+            Item::Statement(self.statements.len() - 1)
+        } else if self.profile_body {
             return None;
         } else if let Some(rule) = literal(code) {
             self.add(rule)
@@ -361,7 +374,7 @@ impl Shared {
             };
             let replaced = [
                 &self.text[slot.statement.start..slot.code.start],
-                &self.capability_code(slot, access),
+                &self.access_code(slot, access),
                 &self.text[slot.code.end..slot.statement.end],
             ]
             .concat();
@@ -395,7 +408,7 @@ impl Shared {
         Ok(edits)
     }
 
-    fn capability_code(&self, slot: &Slot, access: Access) -> String {
+    fn access_code(&self, slot: &Slot, access: Access) -> String {
         let code = &self.text[slot.code.clone()];
         let body = code.strip_prefix("audit deny ").unwrap_or(code);
         let prefix = if access == Access::Block {
@@ -434,6 +447,16 @@ impl Shared {
         edits: &[PathChange],
         capabilities: &[CapabilityChange],
     ) -> Result<Vec<u8>, Refusal> {
+        self.updated_with_statements(rules, edits, capabilities, &[])
+    }
+
+    pub fn updated_with_statements(
+        &self,
+        rules: &[Rule],
+        edits: &[PathChange],
+        capabilities: &[CapabilityChange],
+        statements: &[StatementChange],
+    ) -> Result<Vec<u8>, Refusal> {
         render(rules)?;
         let mut indices = BTreeSet::new();
         let mut kept = self.paths.iter().cloned().map(Some).collect::<Vec<_>>();
@@ -456,6 +479,16 @@ impl Shared {
                 ));
             }
         }
+        let mut statement_edits = BTreeMap::new();
+        for edit in statements {
+            if edit.index >= self.statements.len()
+                || statement_edits.insert(edit.index, edit.access).is_some()
+            {
+                return Err(Refusal::new(
+                    "Review the selected AppArmor statements again.",
+                ));
+            }
+        }
         let mut text = String::new();
         let mut offset = 0;
         let mut pending = rules;
@@ -466,6 +499,15 @@ impl Shared {
                     .as_ref()
                     .map(|path| path.replace(&self.text[slot.code.clone()])),
                 Item::Rule(index) => self.replacement(slot, index, &mut pending)?,
+                Item::Statement(index) => {
+                    let Some(&access) = statement_edits.get(&index) else {
+                        continue;
+                    };
+                    if access == Some(self.statements[index].access) {
+                        continue;
+                    }
+                    access.map(|access| self.access_code(slot, access))
+                }
                 Item::Capability(index) => {
                     let Some(&access) = capability_edits.get(&index) else {
                         continue;
@@ -474,7 +516,7 @@ impl Shared {
                     if access == Some(original.access) {
                         continue;
                     }
-                    access.map(|access| self.capability_code(slot, access))
+                    access.map(|access| self.access_code(slot, access))
                 }
             };
             let range = if replacement.is_some() {
@@ -496,7 +538,7 @@ impl Shared {
             text.push_str(&managed(rule)?);
             text.push('\n');
         }
-        let result = Self::parse_statements(text.as_bytes(), self.capabilities_only)?;
+        let result = Self::parse_statements(text.as_bytes(), self.profile_body)?;
         let expected_capabilities =
             self.capabilities
                 .iter()
@@ -511,9 +553,21 @@ impl Shared {
                             access,
                         })
                 });
+        let expected_statements =
+            self.statements
+                .iter()
+                .enumerate()
+                .filter_map(|(index, original)| {
+                    statement_edits
+                        .get(&index)
+                        .copied()
+                        .unwrap_or(Some(original.access))
+                        .map(|access| original.with_access(access))
+                });
         if result.rules != rules
             || !kept.iter().flatten().eq(&result.paths)
             || !expected_capabilities.eq(result.capabilities)
+            || !expected_statements.eq(result.statements)
         {
             return Err(Refusal::new(
                 "Cannot preserve the other shared rules in this file.",
@@ -648,6 +702,9 @@ pub struct CapabilityChange {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub access: Option<Access>,
 }
+
+/// Access edits for existing non-capability statements use a separate indexed list.
+pub type StatementChange = CapabilityChange;
 
 fn capability(code: &str) -> Option<Capability> {
     use serde::de::value::{Error, StrDeserializer};
@@ -1014,7 +1071,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             "# leading comment\n/usr/bin/selected {{\n{repeated}  capability chown, # kept\n}}\n\n/usr/bin/sibling {{\n  capability chown,\n}}\n"
         );
         let scoped = Scoped::parse("profiles", text.as_bytes(), "/usr/bin/selected").unwrap();
-        let body = Shared::parse_capabilities(&text.as_bytes()[scoped.body.clone()]).unwrap();
+        let body = Shared::parse_profile_body(&text.as_bytes()[scoped.body.clone()]).unwrap();
         assert_eq!(body.capabilities.len(), 1);
         assert!(body.rules.is_empty() && body.paths.is_empty());
         let next = body
@@ -1062,6 +1119,67 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 .access
                 .is_none()
         );
+    }
+
+    #[test]
+    fn handwritten_statement_edits_preserve_operands_and_other_source() {
+        let saved = "# rules\n  network, # all sockets\n  network inet,\n  signal send set=(cont) peer=\"worker\",\n  audit deny ptrace read peer=\"worker\", # note\n  mount fstype=tmpfs \"none\" -> \"/srv/test/\",\n  umount \"/srv/test/\",\n  pivot_root,\n";
+        let shared = Shared::parse(saved.as_bytes()).unwrap();
+        assert_eq!(shared.statements.len(), 5);
+        assert!(
+            shared.statements[0]
+                .verification_rule(Access::Block)
+                .is_none()
+        );
+        assert_eq!(shared.sources().statements[0], "  network, # all sockets\n");
+        assert!(matches!(shared.rules.as_slice(), [Rule::Network(_)]));
+        let body = Shared::parse_profile_body(saved.as_bytes()).unwrap();
+        assert_eq!(body.statements, shared.statements);
+        assert!(body.rules.is_empty());
+        let edits = [
+            StatementChange {
+                index: 0,
+                access: Some(Access::Block),
+            },
+            StatementChange {
+                index: 2,
+                access: None,
+            },
+            StatementChange {
+                index: 3,
+                access: Some(Access::Block),
+            },
+        ];
+        let expected = saved
+            .replace("  network,", "  audit deny network,")
+            .replace("audit deny ptrace read peer=\"worker\",", "")
+            .replace("  mount fstype=", "  audit deny mount fstype=");
+        for policy in [&shared, &body] {
+            assert_eq!(
+                policy
+                    .updated_with_statements(&policy.rules, &[], &[], &edits)
+                    .unwrap(),
+                expected.as_bytes()
+            );
+            assert!(
+                policy
+                    .updated_with_statements(
+                        &policy.rules,
+                        &[],
+                        &[],
+                        &[edits[0].clone(), edits[0].clone()]
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn handwritten_signal_labels_use_the_linux_signal_name() {
+        let saved = b"signal send set=(stp) peer=\"worker\",\n";
+        let shared = Shared::parse(saved).unwrap();
+        assert_eq!(shared.statements[0].title, "Send SIGTSTP to worker");
+        assert_eq!(shared.sources().statements[0].as_bytes(), saved);
     }
 
     #[test]

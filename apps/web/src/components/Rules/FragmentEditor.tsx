@@ -17,8 +17,8 @@ import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { AffectedProfiles, ReviewFragmentFiles } from "@web/components/Rules/ReviewFragmentFiles";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
-import { capabilityAccess, SharedCapabilities } from "@web/components/Rules/SharedCapabilities";
 import { permission, SharedPaths } from "@web/components/Rules/SharedPaths";
+import { StatementAccessRows, statementAccess } from "@web/components/Rules/StatementAccessRows";
 import { findChanges, ruleKey } from "@web/rules/changes";
 import { capabilityLabel } from "@web/rules/fields";
 import { visiblePath } from "@web/rules/names";
@@ -94,7 +94,12 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
   const [reviewing, setReviewing] = useState(false);
   const key = JSON.stringify(target);
   const draft = fragments[key];
-  const { rules, paths, capabilities } = draft ?? {
+  const {
+    rules,
+    paths,
+    capabilities,
+    statements = [],
+  } = draft ?? {
     rules: fragment.rules,
     paths: [],
     capabilities: [],
@@ -107,10 +112,19 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
   const sources = new Map(
     fragment.rules.map((rule, index) => [ruleKey(rule), fragment.sources?.rules[index]])
   );
-  const update = (next: Rule[], edits = paths, nextCapabilities = capabilities) => {
+  const update = (
+    next: Rule[],
+    edits = paths,
+    nextCapabilities = capabilities,
+    nextStatements = statements
+  ) => {
     const diff = findChanges(fragment.rules, next);
     const changed =
-      diff.added.length + diff.removed.length + edits.length + nextCapabilities.length;
+      diff.added.length +
+      diff.removed.length +
+      edits.length +
+      nextCapabilities.length +
+      nextStatements.length;
     saveFragment(
       key,
       changed
@@ -120,13 +134,15 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
             rules: next,
             paths: edits,
             capabilities: nextCapabilities,
+            statements: nextStatements,
             accept_high_impact: false,
           }
         : undefined
     );
   };
   const count = rules.length + changes.removed.length;
-  const hasStatementRows = fragment.paths.length + fragment.capabilities.length > 0;
+  const rows = fragment.statements ?? [];
+  const hasStatementRows = fragment.paths.length + fragment.capabilities.length + rows.length > 0;
   const { title, empty } = section(target);
   return (
     <>
@@ -173,11 +189,26 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
           change={(next) => update(rules, next)}
         />
       )}
-      <SharedCapabilities
-        fragment={fragment}
+      <StatementAccessRows
+        title="Capability Statements"
+        revision={fragment.revision}
+        rows={fragment.capabilities.map(({ name, access }) => ({
+          title: capabilityLabel(name),
+          access,
+        }))}
+        sources={fragment.sources?.capabilities}
         edits={capabilities}
         disabled={disabled}
         onChange={(next) => update(rules, paths, next)}
+      />
+      <StatementAccessRows
+        title="Other AppArmor Statements"
+        revision={fragment.revision}
+        rows={rows}
+        sources={fragment.sources?.statements}
+        edits={statements}
+        disabled={disabled}
+        onChange={(next) => update(rules, paths, capabilities, next)}
       />
       {draft && (
         <div className="sticky bottom-0 flex shrink-0 items-center justify-end gap-2 rounded-lg border border-line bg-white p-2 shadow-md dark:bg-slate-800">
@@ -324,10 +355,22 @@ function Review({
           <li key={`capability-${index}`} className="px-4 py-3 text-sm">
             <p>{capabilityLabel(original.capabilities[index].name)}</p>
             <p className="hint">
-              {capabilityAccess(original.capabilities[index].access)} → {capabilityAccess(access)}
+              {statementAccess(original.capabilities[index].access)} → {statementAccess(access)}
             </p>
           </li>
         ))}
+        {edit.statements?.map(({ index, access }) => {
+          const row = original.statements?.[index];
+          if (!row) return null;
+          return (
+            <li key={`statement-${index}`} className="px-4 py-3 text-sm [overflow-wrap:anywhere]">
+              <p>{visiblePath(row.title)}</p>
+              <p className="hint">
+                {statementAccess(row.access)} → {statementAccess(access)}
+              </p>
+            </li>
+          );
+        })}
         {edit.paths.map(({ index, access }) => (
           <li key={index} className="px-4 py-3 text-sm">
             <p className="[overflow-wrap:anywhere]">

@@ -16,7 +16,7 @@ use std::time::Duration;
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
-use palladium_domain::fragment::CapabilityChange;
+use palladium_domain::fragment::{CapabilityChange, StatementChange};
 use palladium_domain::rule::{Access, Rule};
 use palladium_native::System;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
@@ -32,6 +32,8 @@ const PROBE: &str = "/srv/probe";
 const HELPER: &str = "/usr/lib/palladium/apply";
 const SHARED_CAPABILITY: &str = "/etc/apparmor.d/abstractions/palladium-capability-test";
 const PACKAGE_QUERY: &str = "/usr/bin/dpkg-query";
+const PROFILE_NETWORK: &str = "/etc/apparmor.d/palladium-network-body-test";
+const SHARED_NETWORK: &str = "/etc/apparmor.d/abstractions/palladium-network-test";
 const PROFILE_CAPABILITY: &str = "/etc/apparmor.d/palladium-capability-body-test";
 const HANDWRITTEN_GRANT: &str = "  capability chown, # handwritten
 ";
@@ -382,7 +384,7 @@ fn isolation_cases() -> Vec<Case> {
 }
 
 fn main() {
-    // The guest has no package database. Only the two capability fixtures are administrator-owned.
+    // The guest has no package database. Only the handwritten fixtures are administrator-owned.
     let arguments: Vec<_> = std::env::args().collect();
     if arguments
         .first()
@@ -391,7 +393,10 @@ fn main() {
         if let [_, search, separator, path] = arguments.as_slice()
             && search == "-S"
             && separator == "--"
-            && matches!(path.as_str(), SHARED_CAPABILITY | PROFILE_CAPABILITY)
+            && matches!(
+                path.as_str(),
+                SHARED_CAPABILITY | PROFILE_CAPABILITY | SHARED_NETWORK | PROFILE_NETWORK
+            )
         {
             let _ = writeln!(
                 io::stderr(),
@@ -513,11 +518,13 @@ fn check() -> Outcome<usize> {
     writeln!(io::stdout(), "ok     handwritten shared capability")?;
     check_profile_capability(&system)?;
     writeln!(io::stdout(), "ok     handwritten profile capability")?;
+    check_handwritten_statements(&system, peer.id())?;
+    writeln!(io::stdout(), "ok     handwritten rule statements")?;
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 8)
+    Ok(cases.len() + 9)
 }
 
 fn check_shared_capability(system: &System) -> Outcome {
@@ -616,6 +623,7 @@ fn check_capability_edits(
         target: target.clone(),
         rules: vec![],
         paths: vec![],
+        statements: vec![],
         capabilities: vec![CapabilityChange {
             index: 0,
             access: Some(Access::Block),
@@ -668,6 +676,167 @@ fn check_capability_edits(
     }
     if fs::read_to_string(path)? != original || !allowed(edited)? || !allowed(unaffected)? {
         return Err("Confirmed capability restoration must reload its consumer".into());
+    }
+    Ok(())
+}
+
+fn check_handwritten_statements(system: &System, peer: u32) -> Outcome {
+    const GRANT: &str = "  network, # all sockets\n";
+    const SIGNAL: &str = "  signal send set=(cont) peer=\"palladium-peer\", # one peer\n";
+    let rules = format!("{GRANT}{SIGNAL}");
+    fs::write(SHARED_NETWORK, &rules)?;
+    let policy = |name, rules| -> Outcome<String> {
+        let path = format!("/srv/{name}");
+        fs::copy(PROBE, &path)?;
+        Ok(format!("{path} {{\n  {path} mr,\n{rules}}}\n"))
+    };
+    let shared_policy = policy(
+        "network-shared",
+        "  #include <abstractions/palladium-network-test>\n",
+    )?;
+    let profile_policy = policy("network-profile", &rules)?;
+    let sibling_policy = policy("network-sibling", &rules)?;
+    let combined = format!("abi <abi/4.0>,\n{profile_policy}{sibling_policy}");
+    fs::write(
+        "/etc/apparmor.d/palladium-network-shared-consumer",
+        format!("abi <abi/4.0>,\n{shared_policy}"),
+    )?;
+    fs::write(PROFILE_NETWORK, &combined)?;
+    load("/etc/apparmor.d/palladium-network-shared-consumer")?;
+    load(PROFILE_NETWORK)?;
+
+    let sockets = |name| -> Outcome<[bool; 3]> {
+        let mut allowed = [false; 3];
+        for (index, family) in ["inet", "inet6", "netlink"].into_iter().enumerate() {
+            let status = Command::new(format!("/srv/{name}"))
+                .args(["socket", family, "dgram"])
+                .status()?;
+            allowed[index] = match status.code() {
+                Some(0) => true,
+                Some(1) => false,
+                _ => return Err(format!("Socket probe {family} terminated unexpectedly.").into()),
+            };
+        }
+        Ok(allowed)
+    };
+    for (target, file, name) in [
+        (
+            Target::Shared {
+                name: "palladium-network-test".into(),
+            },
+            SHARED_NETWORK,
+            "network-shared",
+        ),
+        (
+            Target::Profile {
+                filename: "palladium-network-body-test".into(),
+                label: "/srv/network-profile".into(),
+            },
+            PROFILE_NETWORK,
+            "network-profile",
+        ),
+    ] {
+        if sockets(name)? != [true; 3] || sockets("network-sibling")? != [true; 3] {
+            return Err("The original network grants did not allow every test socket.".into());
+        }
+        let original = fs::read_to_string(file)?;
+        let signal = |program| -> Outcome<bool> {
+            let status = Command::new(format!("/srv/{program}"))
+                .args(["signal", &peer.to_string(), "SIGCONT"])
+                .status()?;
+            match status.code() {
+                Some(0) => Ok(true),
+                Some(1) => Ok(false),
+                _ => Err("Signal probe terminated unexpectedly.".into()),
+            }
+        };
+        let mut edit = FragmentEdit {
+            revision: system.fragment(&target)?.revision,
+            target: target.clone(),
+            rules: vec![],
+            paths: vec![],
+            capabilities: vec![],
+            statements: vec![StatementChange {
+                index: 1,
+                access: Some(Access::Block),
+            }],
+            accept_high_impact: false,
+        };
+        if !signal(name)? || !signal("network-sibling")? {
+            return Err("Both original signal permissions must be enforced.".into());
+        }
+        edit.accept_high_impact = true;
+        if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+            return Err(refusal.into());
+        }
+        let expected = original.replacen(
+            SIGNAL,
+            &SIGNAL.replacen("  signal", "  audit deny signal", 1),
+            1,
+        );
+        if fs::read_to_string(file)? != expected || signal(name)? || !signal("network-sibling")? {
+            return Err("The signal denial must apply only to its consumer.".into());
+        }
+        edit.revision = system.fragment(&target)?.revision;
+        edit.statements[0].access = Some(Access::Allow);
+        if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+            return Err(refusal.into());
+        }
+        if fs::read_to_string(file)? != original || !signal(name)? {
+            return Err("Restored signal permissions did not reload.".into());
+        }
+        writeln!(io::stdout(), "ok     specific signal in {name}")?;
+
+        edit.revision = system.fragment(&target)?.revision;
+        edit.statements[0] = StatementChange {
+            index: 0,
+            access: Some(Access::Block),
+        };
+        if let Err(error) = system.preview_fragment(&edit) {
+            let error = error.to_string();
+            if !error.contains("does not enforce one of the rules")
+                || send(&Change::Fragment(edit.clone()))?.as_deref() != Some(error.as_str())
+                || fs::read_to_string(file)? != original
+                || sockets(name)? != [true; 3]
+            {
+                return Err(error.into());
+            }
+            writeln!(
+                io::stdout(),
+                "refused broad networking in {name}: unavailable kernel or profile ABI feature"
+            )?;
+            continue;
+        }
+        edit.accept_high_impact = false;
+        if !send(&Change::Fragment(edit.clone()))?
+            .is_some_and(|message| message.contains("Confirm"))
+            || fs::read_to_string(file)? != original
+        {
+            return Err("Unconfirmed network changes must leave the policy unchanged.".into());
+        }
+        edit.accept_high_impact = true;
+        if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+            return Err(refusal.into());
+        }
+        if fs::read_to_string(file)?
+            != original.replacen(GRANT, "  audit deny network, # all sockets\n", 1)
+            || sockets(name)? != [false; 3]
+            || sockets("network-sibling")? != [true; 3]
+        {
+            return Err(
+                "The broad network denial must block the three families only in its consumer."
+                    .into(),
+            );
+        }
+        edit.revision = system.fragment(&target)?.revision;
+        edit.statements[0].access = Some(Access::Allow);
+        if let Some(refusal) = send(&Change::Fragment(edit))? {
+            return Err(refusal.into());
+        }
+        if fs::read_to_string(file)? != original || sockets(name)? != [true; 3] {
+            return Err("Restored network permissions did not reload.".into());
+        }
+        writeln!(io::stdout(), "ok     broad networking in {name}")?;
     }
     Ok(())
 }
