@@ -206,7 +206,6 @@ pub(super) fn with_records<T>(
         return Err(RECORDS);
     }
     let directory = RestoreDirectory::open(store::ROOT)?;
-    let journal = Journal::new(&directory, id);
     let marker = lease::marker(id);
     let file = store.completed(&marker)?;
     let bytes = store::read(&file, 4096)?;
@@ -220,6 +219,7 @@ pub(super) fn with_records<T>(
         let attempt = receipt
             .client
             .completed(&file, &bytes, plan, binding(staged)?, mode)?;
+        let journal = Journal::for_attempt(&directory, plan, &attempt.label);
         if journal.outcome(receipt.client)? != receipt {
             return Err(RECORDS);
         }

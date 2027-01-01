@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify packaged Podman enrollment and first egress in an offline QEMU guest."""
+import argparse
 from contextlib import ExitStack
 import hashlib
 import http.client
@@ -68,7 +69,7 @@ def refuse_enrollment(subject, manifest, receipt, pin):
                 "Refused enrollment must not emit a service or attach a guard")
 
 
-def main():
+def main(*, redundant_guard=False):
     proof.require_guest()
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -79,7 +80,7 @@ def main():
         networks = []
         proof.IMAGE = image.image_id
         subject = proof.prepare(nonce, parent, start_receivers=networks.append,
-                                repository=image.repository)
+                                repository=image.repository, redundant_guard=redundant_guard)
         approval = hashlib.sha256(b"palladium.podman.approval.v2")
         for path in (proof.RESTORE / f"{subject}.assignment", proof.RESTORE / f"{subject}.podman",
                      proof.ANCHOR / "store-id", proof.CONFIG):
@@ -112,6 +113,7 @@ def main():
             + receipt.read_bytes()
         ).digest()
         program = proof.pinned(parent, nonce)
+        proof.check(isinstance(program, tuple) == redundant_guard, "Enrollment used the wrong guard profile")
         network, = networks
         counters = stack.enter_context(proof.bridge_receivers(network, nonce))
         attempt = proof.RESTORE / f"{subject}.attempt"
@@ -137,4 +139,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--redundant-guard", action="store_true")
+    main(redundant_guard=parser.parse_args().redundant_guard)

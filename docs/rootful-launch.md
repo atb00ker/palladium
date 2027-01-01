@@ -27,6 +27,10 @@ engine's default runtime.
    confirmed rule in the assignment. Prepare the dedicated empty systemd slice
    and stage the same assignment in `/run/palladium-rootful` as described below.
    Leave guard installation to enrollment.
+   To test the redundant guard on a fresh parent, select
+   `"guard_profile":"redundant"` in the approved assignment before taking the
+   snapshot. Admission checks both attached hooks and the dispatcher's bound
+   policy on the requested container's cgroup.
 2. Obtain the raw manifest and image configuration from the independently
    verified repository. In `/etc/palladium/rootful-restore`, write them as
    `<full-id>.podman-origin-manifest.json` and

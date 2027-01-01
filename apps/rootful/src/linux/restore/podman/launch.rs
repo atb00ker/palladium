@@ -300,6 +300,8 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         acquisition,
     )?;
     drop(admission);
+    let journal = Journal::for_attempt(&directory, &source.plan, &attempt.label);
+    journal.require(0)?;
     let supervise = || {
         let client = dispatch(staged, &journal, &attempt, &file, program)?;
         let current = Assignment::open(id)?;
