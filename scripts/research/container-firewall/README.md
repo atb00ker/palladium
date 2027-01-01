@@ -1563,3 +1563,31 @@ stale boot ID, and a single egress hook matching the pinned program on the
 empty slice. Duplicate installation and ordinary launch must fail. Both
 subjects must remain stopped with unchanged attempts and no launch records.
 This test cannot prove that Docker has no queued requests or authorize a retry.
+
+## Verify Rootless Podman Image Acquisition
+
+Use an offline disposable Debian guest with the existing guarded-create
+fixture, Podman 5.4.2, an empty owner 1141 image store, and the debug rootless
+and inventory binaries. Place `podman_acquisition_fixture.py` next to
+`rootless-owners.py`. After the host imports the original fixture image into
+its rootful store, call `acquire(owner)`. It fetches a distinct synthetic
+image by digest from a temporary loopback TLS registry, verifies the OCI
+manifest, config and layers, then checks the actual imported image in the
+owner's conventional store.
+
+Use the returned image ID and manifest digest in the guarded-create approval.
+Call `acquisition.publish(plans, approval_bytes)` with the exact already
+staged approval. Set the debug v2 plan's `acquisition_sha256` to the returned
+fingerprint. The approval and protected record both belong to the disposable
+guest. The fixture writes one receipt exclusively and has no standalone CLI.
+
+First try a wrong record fingerprint and a record with the correct fingerprint
+that names a different approval. Both must refuse before intent and leave
+the container list empty. Then verify the genuine record produces a stable
+guard receipt, two stopped observations, zero egress counters, and an
+unchanged receipt on duplicate submission. Never request a start. These
+observations verify the existing experimental producer and consumer. They do
+not establish production repository admission.
+
+The fixture's offline checks run with
+`python3 -m unittest discover -s scripts/research/container-firewall -p test_podman_acquisition_fixture.py`.
