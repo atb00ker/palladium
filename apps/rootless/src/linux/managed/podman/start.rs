@@ -44,6 +44,20 @@ fn check_approval(bytes: &[u8], evidence: [u8; 32]) -> Result<(), Error> {
     )
 }
 
+pub(super) fn approval(uid: u32, evidence: [u8; 32]) -> Result<Held, Error> {
+    let file = Held::pin(format!("{PLANS}/{uid}.podman-start.json"), 4096)?;
+    check_approval(file.bytes(), evidence)?;
+    Ok(file)
+}
+
+pub(super) fn attempt_bytes(uid: u32, subject: &str, approval: [u8; 32]) -> String {
+    json!({
+        "version": 1, "kind": "podman-guarded-start", "inhibited": true,
+        "owner_uid": uid, "container_id": subject, "approval_sha256": approval,
+    })
+    .to_string()
+}
+
 fn fixture_command(document: &Value) -> Result<(), Error> {
     require(document["process"]["args"] == json!(["/bin/true"]))
 }
@@ -72,8 +86,7 @@ impl Trial<'_> {
     ) -> Result<(), Error> {
         let uid = self.setup.uid;
         let subject = &self.plan.container_id;
-        let approved = Held::pin(format!("{PLANS}/{uid}.podman-start.json"), 4096)?;
-        check_approval(approved.bytes(), self.evidence)?;
+        let approved = approval(uid, self.evidence)?;
         self.barrier.callback_probe()?.fresh()?;
         let attempt = self.barrier.guarded_start()?;
         let permit = self.barrier.start_permit()?;
@@ -88,11 +101,7 @@ impl Trial<'_> {
             approved.check()?;
             verify_sources()
         };
-        let bytes = json!({
-            "version": 1, "kind": "podman-guarded-start", "inhibited": true,
-            "owner_uid": uid, "container_id": subject, "approval_sha256": approved.digest(),
-        })
-        .to_string();
+        let bytes = attempt_bytes(uid, subject, approved.digest());
         let listener = probe::Listener::open(start_path(uid))?;
         let record = attempt.persist_checked(bytes.as_bytes(), || {
             empty()?;

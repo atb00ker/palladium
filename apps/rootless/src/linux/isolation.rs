@@ -177,6 +177,44 @@ impl Plan {
         Ok(())
     }
 
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(crate) fn verify_retained_podman_init(
+        &self,
+        tuple: [u64; 3],
+    ) -> Result<rustix::fd::OwnedFd, Error> {
+        if self.engine != Engine::Podman {
+            return Err(Error::Placement("managed init engine"));
+        }
+        let pid = u32::try_from(tuple[0]).map_err(|_| Error::Placement("managed init PID"))?;
+        let handle = i32::try_from(pid)
+            .ok()
+            .filter(|raw| *raw > 1)
+            .and_then(Pid::from_raw)
+            .ok_or(Error::Placement("managed init PID"))?;
+        let pidfd = pidfd_open(handle, PidfdFlags::empty())?;
+        let bundle = self.runtime().bundle();
+        let slice = self.slice();
+        let expected = self.expected(&slice, &bundle);
+        if expected.verify_init_placement(pid)? != tuple {
+            return Err(Error::Placement("managed init process"));
+        }
+        let netns = identity(&fs::metadata(format!("/proc/{pid}/ns/net"))?);
+        let userns = identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?);
+        membership::verify(self, pid, netns, userns)?;
+        let instant = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if expected.verify_init_placement(pid)? != tuple
+            || identity(&fs::metadata(format!("/proc/{pid}/ns/net"))?) != netns
+            || identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?) != userns
+            || poll(&mut [PollFd::new(&pidfd, PollFlags::IN)], Some(&instant))? != 0
+        {
+            return Err(Error::Placement("managed init process changed"));
+        }
+        Ok(pidfd)
+    }
+
     pub(crate) fn prepared(
         &self,
         peer: &Peer,

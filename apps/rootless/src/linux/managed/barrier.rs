@@ -115,6 +115,13 @@ pub(super) struct Barrier {
     pending: String,
 }
 
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+pub(super) enum PermitRecord {
+    Absent,
+    Pending(File, Vec<u8>),
+    Published(File, Vec<u8>),
+}
+
 impl Barrier {
     pub(super) fn open(uid: u32) -> Result<Self, Error> {
         Self::at(directory()?, uid)
@@ -172,6 +179,50 @@ impl Barrier {
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn read_start_permit(&self) -> Result<PermitRecord, Error> {
+        let permit = self.sidecar_path("podman-start-permit")?;
+        let pending = permit.read_optional(&permit.pending)?;
+        let published = permit.read_optional(&permit.name)?;
+        let record = match (pending, published) {
+            (None, None) => PermitRecord::Absent,
+            (Some((file, bytes)), None) => PermitRecord::Pending(file, bytes),
+            (None, Some((file, bytes))) => PermitRecord::Published(file, bytes),
+            (Some(_), Some(_)) => return Err(Error::Approval),
+        };
+        self.check_start_permit(&record)?;
+        Ok(record)
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn read_optional(&self, name: &str) -> Result<Option<(File, Vec<u8>)>, Error> {
+        match protected(&self.dir, name) {
+            Ok(file) => {
+                let bytes = read(&file, 4096)?;
+                Ok(Some((file, bytes)))
+            }
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn check_start_permit(&self, record: &PermitRecord) -> Result<(), Error> {
+        let permit = self.sidecar_path("podman-start-permit")?;
+        require(identity(&directory()?.metadata()?) == identity(&permit.dir.metadata()?))?;
+        match record {
+            PermitRecord::Absent => {
+                absent(&permit.dir, &permit.pending)?;
+                absent(&permit.dir, &permit.name)
+            }
+            PermitRecord::Pending(file, bytes) => {
+                absent(&permit.dir, &permit.name)?;
+                matches(&permit.dir, &permit.pending, file, bytes)
+            }
+            PermitRecord::Published(file, bytes) => permit.verify(file, bytes),
+        }
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn restore_attempt(&self, boot: &str) -> Result<Self, Error> {
         require(valid_boot(boot))?;
         self.sidecar(&format!("podman-restore-attempt.{boot}"))
@@ -185,9 +236,15 @@ impl Barrier {
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
     fn sidecar(&self, kind: &str) -> Result<Self, Error> {
+        let result = self.sidecar_path(kind)?;
+        absent(&result.dir, &result.pending)?;
+        Ok(result)
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    fn sidecar_path(&self, kind: &str) -> Result<Self, Error> {
         let name = format!("{}.{kind}", self.name);
         let pending = format!(".{name}.pending");
-        absent(&self.dir, &pending)?;
         Ok(Self {
             dir: self.dir.try_clone()?,
             name,

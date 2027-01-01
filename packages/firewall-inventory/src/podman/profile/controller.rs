@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 use crate::config::{Binding, Config, Instance, full_id, identifier};
 use crate::digest;
 use crate::podman::profile::preflight::Approval;
-use crate::podman::profile::{Check, Session, Subject, require, token};
+use crate::podman::profile::{Check, Session, Subject, fields, require, token};
 use crate::podman::{Named, host_root};
 
 pub struct Ready<'a> {
@@ -45,12 +45,48 @@ impl Approval {
         source: &'a dyn Fn() -> io::Result<()>,
         expected_defaults: &str,
     ) -> io::Result<Sent<'a>> {
+        self.observe(instance, source, expected_defaults, true)
+            .await
+    }
+
+    /// Reopen a read-only observation after a fixture attempt may have
+    /// populated its guarded parent.
+    pub async fn observe_fixture_attempt<'a>(
+        &'a self,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+        expected_defaults: &str,
+    ) -> io::Result<Sent<'a>> {
+        self.observe(instance, source, expected_defaults, false)
+            .await
+    }
+
+    async fn observe<'a>(
+        &'a self,
+        instance: &'a Instance,
+        source: &'a dyn Fn() -> io::Result<()>,
+        expected_defaults: &str,
+        empty_parent: bool,
+    ) -> io::Result<Sent<'a>> {
         require(full_id(expected_defaults))?;
         let session = self.pin_session(instance, source)?;
-        let defaults = session.info(1).await?;
+        let check = || {
+            if empty_parent {
+                session.check()
+            } else {
+                session.check_custody()
+            }
+        };
+        let info = async || {
+            let bytes = session.get_with("/v5.4.2/libpod/info", &check).await?;
+            fields::info(session.setup, &bytes, 1)
+        };
+        let defaults = info().await?;
         require(digest(&defaults)? == expected_defaults)?;
-        session.verify_image(self).await?;
-        require(session.info(1).await? == defaults)?;
+        let image = format!("/v5.4.2/libpod/images/{}/json", session.setup.image_id);
+        self.image(&session.get_with(&image, &check).await?)?;
+        self.image(&session.get_with(&image, &check).await?)?;
+        require(info().await? == defaults)?;
         self.check()?;
         Ok(Sent(Ready { session, defaults }))
     }
@@ -155,15 +191,8 @@ impl Sent<'_> {
         created: &str,
         manifest: &str,
     ) -> io::Result<()> {
-        require(full_id(container) && manifest.strip_prefix("sha256:").is_some_and(full_id))?;
-        let session = &self.0.session;
-        let path = format!("/v5.4.2/libpod/containers/{container}/json");
         for _ in 0..10 {
-            let bytes = session.get_with(&path, || session.check_custody()).await?;
-            require(stopped_identity(&bytes, Some(manifest))? == created)?;
-            let row: serde_json::Value = serde_json::from_slice(&bytes)?;
-            require(row["Id"] == container && row["RestartCount"] == 0)?;
-            let state = &row["State"];
+            let state = self.fixture_state(container, created, manifest).await?;
             // Podman can report a completed process as stopped before cleanup.
             if matches!(state["Status"].as_str(), Some("stopped" | "exited")) {
                 return require(
@@ -179,6 +208,42 @@ impl Sent<'_> {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         Err(io::ErrorKind::TimedOut.into())
+    }
+
+    /// Check the native state without deriving a live PID from the API. Podman
+    /// may still report PID zero before Start is acknowledged.
+    pub async fn verify_fixture_not_started(
+        &self,
+        container: &str,
+        created: &str,
+        manifest: &str,
+        pid: u32,
+    ) -> io::Result<()> {
+        let state = self.fixture_state(container, created, manifest).await?;
+        require(
+            matches!(
+                state["Status"].as_str(),
+                Some("created" | "initialized" | "configured")
+            ) && state["Running"] == false
+                && (state["Pid"] == 0 || state["Pid"] == pid)
+                && state["StartedAt"] == "0001-01-01T00:00:00Z",
+        )
+    }
+
+    async fn fixture_state(
+        &self,
+        container: &str,
+        created: &str,
+        manifest: &str,
+    ) -> io::Result<serde_json::Value> {
+        require(full_id(container) && manifest.strip_prefix("sha256:").is_some_and(full_id))?;
+        let session = &self.0.session;
+        let path = format!("/v5.4.2/libpod/containers/{container}/json");
+        let bytes = session.get_with(&path, || session.check_custody()).await?;
+        require(stopped_identity(&bytes, Some(manifest))? == created)?;
+        let row: serde_json::Value = serde_json::from_slice(&bytes)?;
+        require(row["Id"] == container && row["RestartCount"] == 0)?;
+        Ok(row["State"].clone())
     }
 
     pub async fn verify_stopped(

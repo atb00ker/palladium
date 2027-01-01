@@ -347,6 +347,20 @@ impl Guard {
         self.admit_on(Some(parent))
     }
 
+    /// Hold the current rootless Podman guard while observing a retained init.
+    /// A populated parent provides no launch authority.
+    pub fn observe_rootless_podman_guard(&self, parent: &fs::File) -> Result<Admission, Error> {
+        if self.redundant
+            || self.binding.owner_uid == 0
+            || !matches!(self.binding.engine, Engine::Podman)
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        let (group, _, program) = self.verified()?;
+        group.check_parent(parent)?;
+        Ok(Admission { group, program })
+    }
+
     /// Recheck the same single-program attachment and empty pinned parent while holding admission.
     pub fn recheck_pinned_admission(
         &self,
@@ -366,6 +380,27 @@ impl Guard {
         admission: &Admission,
         parent: Option<&fs::File>,
     ) -> Result<(), Error> {
+        self.recheck_held_program(admission, parent)?;
+        admission.group.require_empty()
+    }
+
+    /// Recheck the observed program and parent without requiring an empty cgroup.
+    pub fn recheck_observed_podman_guard(
+        &self,
+        admission: &Admission,
+        parent: &fs::File,
+    ) -> Result<(), Error> {
+        if self.binding.owner_uid == 0 || !matches!(self.binding.engine, Engine::Podman) {
+            return Err(Error::InvalidIdentity);
+        }
+        self.recheck_held_program(admission, Some(parent))
+    }
+
+    fn recheck_held_program(
+        &self,
+        admission: &Admission,
+        parent: Option<&fs::File>,
+    ) -> Result<(), Error> {
         let expected = admission.program.ok_or(Error::Mismatch)?;
         let group = &admission.group;
         group.check_binding(&self.binding)?;
@@ -375,7 +410,7 @@ impl Guard {
         if self.verify_attachment(group, &self.pins(group.inode))? != Some(expected) {
             return Err(Error::Mismatch);
         }
-        group.require_empty()
+        Ok(())
     }
 
     fn admit_on(&self, parent: Option<&fs::File>) -> Result<Admission, Error> {
