@@ -10,7 +10,7 @@ pub(super) fn docker_26(
     endpoint: &Value,
     network_id: &str,
 ) -> Result<(Value, Value), Error> {
-    if info["ServerVersion"] != "26.1.5"
+    if info["ServerVersion"] != "26.1.5+dfsg1"
         || info["CgroupVersion"] != "2"
         || info["OomKillDisable"] != false
     {

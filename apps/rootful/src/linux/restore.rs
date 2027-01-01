@@ -709,6 +709,7 @@ mod tests {
         let (mut before, mut info, networks) = metadata(&plan);
         let bridge = networks[0]["Id"].clone();
         let short = &plan.container_id[..12];
+        info["ServerVersion"] = json!("26.1.5+dfsg1");
         info["OomKillDisable"] = json!(false);
         before["HostConfig"]["OomKillDisable"] = json!(false);
         before["Config"]["Hostname"] = json!(short);

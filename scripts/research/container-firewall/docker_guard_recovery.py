@@ -269,7 +269,7 @@ def stopped_evidence(case, seal, previous, phase):
         measured_exited = (status == "exited" and host_config.get("OomKillDisable") is None
                            and endpoint.get("NetworkID") == network["Id"] and endpoint.get("DNSNames") == names)
         if not (
-            engine["ServerVersion"] == "26.1.5" and engine["CgroupVersion"] == "2"
+            engine["ServerVersion"] == "26.1.5+dfsg1" and engine["CgroupVersion"] == "2"
             and engine["OomKillDisable"] is False
             and hostname in ("", case["name"], short_id)
             and endpoint.get("Aliases") in (None, [])
