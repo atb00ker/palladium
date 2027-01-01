@@ -153,7 +153,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
         sources.authorize()?;
         observed.configuration(&sources.config)?;
         check_rule()?;
-        observed.check()?;
+        observed.check_custody()?;
         verify_records()?;
         sources.current()
     };
@@ -165,7 +165,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     };
     verify()?;
     if matches!(mode, Mode::Callback | Mode::Start) {
-        let stream = profile.connect_fixture_start(&instance, &source).await?;
+        let stream = observed.connect_fixture_start().await?;
         let domain: &[u8] = if matches!(mode, Mode::Start) {
             b"palladium.podman.guarded-start.v1"
         } else {

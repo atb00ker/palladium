@@ -86,8 +86,8 @@ fn parent_pid(status: &str) -> Result<i32, Error> {
         .ok_or(Error::Peer)
 }
 
-// The direct listener is already pinned by the approval. Require the live
-// wrapper and its immediate conmon parent to be in that same trusted scope.
+// The approval pins the listener. Create is called by conmon, while Start
+// must come from the pinned listener itself.
 pub(super) fn check_origin(peer: &Peer, setup: &PodmanSetup, start: bool) -> Result<(), Error> {
     peer.check()?;
     let process = peer.process_path();
@@ -96,12 +96,16 @@ pub(super) fn check_origin(peer: &Peer, setup: &PodmanSetup, start: bool) -> Res
     let monitor = format!("/proc/{before}");
     let dir = peer::open(&monitor, OFlags::DIRECTORY | OFlags::PATH)?;
     let expected_group = fs::read_to_string(format!("/proc/{}/cgroup", setup.pid))?;
-    let executable = identity(&fs::metadata(format!("{monitor}/exe"))?);
-    let trusted_monitor = peer::trusted("/usr/bin/conmon")?;
+    let expected_parent = if start {
+        before == setup.pid
+    } else {
+        let trusted = peer::trusted("/usr/bin/conmon")?;
+        trusted.is_file()
+            && identity(&fs::metadata(format!("{monitor}/exe"))?) == identity(&trusted)
+    };
     require(
         dir.metadata()?.uid() == setup.uid
-            && trusted_monitor.is_file()
-            && (executable == identity(&trusted_monitor) || (start && before == setup.pid))
+            && expected_parent
             && identity(&fs::metadata(&monitor)?) == identity(&dir.metadata()?)
             && parent()? == before,
     )?;

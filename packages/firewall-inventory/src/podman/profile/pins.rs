@@ -94,7 +94,7 @@ impl Pins {
         })
     }
 
-    pub(super) fn check(&self, subject: &Setup, listener: &Listener) -> io::Result<()> {
+    pub(super) fn check_custody(&self, subject: &Setup, listener: &Listener) -> io::Result<()> {
         for path in [
             "/",
             "/etc",
@@ -137,7 +137,10 @@ impl Pins {
             [group.dev(), group.ino()] == subject.parent
                 && group.uid() == subject.uid
                 && fstatfs(&self.group.file)?.f_type == 0x63677270,
-        )?;
+        )
+    }
+
+    pub(super) fn empty_parent(&self) -> io::Result<()> {
         for (name, expected) in [
             ("cgroup.events", "populated 0"),
             ("cgroup.stat", "nr_descendants 0"),
