@@ -445,6 +445,30 @@ mod tests {
     }
 
     #[test]
+    fn late_guard_refusal_keeps_the_original_pending_attempt() {
+        use palladium_firewall_guard::Error as GuardError;
+
+        let temp = TestDirectory::new();
+        let directory = temp.protected();
+        let id = "b".repeat(64);
+        enroll(&directory, &id);
+        let attempt = begin(&temp, &id, (1, 2)).unwrap();
+        let store = IntentStore::existing(temp.protected(), &id).unwrap();
+        let name = marker(&id);
+        let pending = format!(".{name}.pending");
+        let original = std::fs::read(temp.0.join(&name)).unwrap();
+        let refused = attempt.finish(&store, &id, Outcome::Exited, [3; 32], || {
+            assert!(!directory.absent(&pending)?);
+            Err(GuardError::Mismatch.into())
+        });
+        assert!(matches!(refused, Err(Error::Guard(GuardError::Mismatch))));
+        assert_eq!(std::fs::read(temp.0.join(&name)).unwrap(), original);
+        assert!(!directory.absent(&pending).unwrap());
+        assert!(matches!(Completed::read(&store, &id), Err(Error::Pending)));
+        assert!(authorize(&directory, &id, (1, 2), None).is_err());
+    }
+
+    #[test]
     fn altered_record_blocks_callbacks_and_completion() {
         let temp = TestDirectory::new();
         let directory = temp.protected();
