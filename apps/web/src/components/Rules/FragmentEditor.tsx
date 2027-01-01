@@ -17,8 +17,10 @@ import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
+import { capabilityAccess, SharedCapabilities } from "@web/components/Rules/SharedCapabilities";
 import { permission, SharedPaths } from "@web/components/Rules/SharedPaths";
 import { findChanges, ruleKey } from "@web/rules/changes";
+import { capabilityLabel } from "@web/rules/fields";
 import { MODES } from "@web/rules/limits";
 import { visiblePath } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
@@ -93,8 +95,11 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
   const [reviewing, setReviewing] = useState(false);
   const key = JSON.stringify(target);
   const draft = fragments[key];
-  const rules = draft?.rules ?? fragment.rules;
-  const paths = draft?.paths ?? [];
+  const { rules, paths, capabilities } = draft ?? {
+    rules: fragment.rules,
+    paths: [],
+    capabilities: [],
+  };
   const { preview, problem } = usePreview(rules);
   const { preview: original } = usePreview(fragment.rules);
   if (!overview) return null;
@@ -103,9 +108,10 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
   const sources = new Map(
     fragment.rules.map((rule, index) => [ruleKey(rule), fragment.sources?.rules[index]])
   );
-  const update = (next: Rule[], edits = paths) => {
+  const update = (next: Rule[], edits = paths, nextCapabilities = capabilities) => {
     const diff = findChanges(fragment.rules, next);
-    const changed = diff.added.length + diff.removed.length + edits.length;
+    const changed =
+      diff.added.length + diff.removed.length + edits.length + nextCapabilities.length;
     saveFragment(
       key,
       changed
@@ -114,6 +120,7 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
             revision: fragment.revision,
             rules: next,
             paths: edits,
+            capabilities: nextCapabilities,
             accept_high_impact: false,
           }
         : undefined
@@ -166,6 +173,12 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
           change={(next) => update(rules, next)}
         />
       )}
+      <SharedCapabilities
+        fragment={fragment}
+        edits={capabilities}
+        disabled={disabled}
+        onChange={(next) => update(rules, paths, next)}
+      />
       {draft && (
         <div className="sticky bottom-0 flex shrink-0 items-center justify-end gap-2 rounded-lg border border-line bg-white p-2 shadow-md dark:bg-slate-800">
           <Button variant="white" disabled={isApplying} onClick={() => saveFragment(key)}>
@@ -323,6 +336,14 @@ function Review({
             review={before?.rules[original.rules.indexOf(rule)]}
             change="removed"
           />
+        ))}
+        {edit.capabilities.map(({ index, access }) => (
+          <li key={`capability-${index}`} className="px-4 py-3 text-sm">
+            <p>{capabilityLabel(original.capabilities[index].name)}</p>
+            <p className="hint">
+              {capabilityAccess(original.capabilities[index].access)} → {capabilityAccess(access)}
+            </p>
+          </li>
         ))}
         {edit.paths.map(({ index, access }) => (
           <li key={index} className="px-4 py-3 text-sm">

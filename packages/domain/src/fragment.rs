@@ -1,6 +1,6 @@
 //! Small, reversible changes to administrator-authored AppArmor files.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::Refusal;
 use crate::policy::{SIZE_LIMIT, Source, check_filename, declarations, digest};
 use crate::rule::{
-    Access, Family, Network, PathAccess, PathRule, Rule, Transport, Userns, check_path, render,
+    Access, Capability, Family, Network, PathAccess, PathRule, Rule, Transport, Userns, check_path,
+    render,
 };
 
 /// The complete file for disk and the one declaration to replace in the kernel.
@@ -162,6 +163,7 @@ pub struct Shared {
     pub rules: Vec<Rule>,
     /// Existing paths stay on the host. Requests identify a slot and a fixed permission.
     pub paths: Vec<PathEntry>,
+    pub capabilities: Vec<Capability>,
     text: String,
     slots: Vec<Slot>,
 }
@@ -170,6 +172,7 @@ pub struct Shared {
 pub struct SharedSources {
     pub rules: Vec<String>,
     pub paths: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -184,6 +187,7 @@ struct Slot {
 enum Item {
     Rule(usize),
     Path(usize),
+    Capability(usize),
 }
 
 // Each generated rule is checked independently. This lets one handwritten statement expand to
@@ -208,6 +212,7 @@ impl Shared {
         let mut shared = Self {
             rules: Vec::new(),
             paths: Vec::new(),
+            capabilities: Vec::new(),
             text: text.to_owned(),
             slots: Vec::new(),
         };
@@ -249,12 +254,14 @@ impl Shared {
         let mut sources = SharedSources {
             rules: Vec::with_capacity(self.rules.len()),
             paths: Vec::with_capacity(self.paths.len()),
+            capabilities: Vec::with_capacity(self.capabilities.len()),
         };
         for slot in &self.slots {
             let text = self.text[slot.statement.clone()].to_owned();
             match slot.item {
                 Item::Rule(_) => sources.rules.push(text),
                 Item::Path(_) => sources.paths.push(text),
+                Item::Capability(_) => sources.capabilities.push(text),
             }
         }
         sources
@@ -292,6 +299,9 @@ impl Shared {
         }
         let item = if let Some(rule) = literal(code) {
             self.add(rule)
+        } else if let Some(capability) = capability(code) {
+            self.capabilities.push(capability);
+            Item::Capability(self.capabilities.len() - 1)
         } else {
             self.paths.push(PathEntry::parse(code)?);
             Item::Path(self.paths.len() - 1)
@@ -321,7 +331,12 @@ impl Shared {
         Ok(lines)
     }
 
-    pub fn updated(&self, rules: &[Rule], edits: &[PathChange]) -> Result<Vec<u8>, Refusal> {
+    pub fn updated(
+        &self,
+        rules: &[Rule],
+        edits: &[PathChange],
+        capabilities: &[CapabilityChange],
+    ) -> Result<Vec<u8>, Refusal> {
         render(rules)?;
         let mut indices = BTreeSet::new();
         let mut kept = self.paths.iter().cloned().map(Some).collect::<Vec<_>>();
@@ -334,6 +349,16 @@ impl Shared {
                 ..self.paths[edit.index].clone()
             });
         }
+        let mut capability_edits = BTreeMap::new();
+        for edit in capabilities {
+            if edit.index >= self.capabilities.len()
+                || capability_edits.insert(edit.index, edit.access).is_some()
+            {
+                return Err(Refusal::new(
+                    "Review the selected shared capability statements again.",
+                ));
+            }
+        }
         let mut text = String::new();
         let mut offset = 0;
         let mut pending = rules;
@@ -344,6 +369,25 @@ impl Shared {
                     .as_ref()
                     .map(|path| path.replace(&self.text[slot.code.clone()])),
                 Item::Rule(index) => self.replacement(slot, index, &mut pending)?,
+                Item::Capability(index) => {
+                    let Some(&access) = capability_edits.get(&index) else {
+                        continue;
+                    };
+                    let original = &self.capabilities[index];
+                    if access == Some(original.access) {
+                        continue;
+                    }
+                    access.map(|access| {
+                        let code = &self.text[slot.code.clone()];
+                        let body = code.strip_prefix("audit deny ").unwrap_or(code);
+                        let prefix = if access == Access::Block {
+                            "audit deny "
+                        } else {
+                            ""
+                        };
+                        format!("{prefix}{body}")
+                    })
+                }
             };
             let range = if replacement.is_some() {
                 &slot.code
@@ -365,7 +409,24 @@ impl Shared {
             text.push('\n');
         }
         let result = Self::parse(text.as_bytes())?;
-        if result.rules != rules || !kept.iter().flatten().eq(&result.paths) {
+        let expected_capabilities =
+            self.capabilities
+                .iter()
+                .enumerate()
+                .filter_map(|(index, original)| {
+                    capability_edits
+                        .get(&index)
+                        .copied()
+                        .unwrap_or(Some(original.access))
+                        .map(|access| Capability {
+                            name: original.name,
+                            access,
+                        })
+                });
+        if result.rules != rules
+            || !kept.iter().flatten().eq(&result.paths)
+            || !expected_capabilities.eq(result.capabilities)
+        {
             return Err(Refusal::new(
                 "Cannot preserve the other shared rules in this file.",
             ));
@@ -489,6 +550,24 @@ impl Permission {
 pub struct PathChange {
     pub index: usize,
     pub access: Option<Permission>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityChange {
+    pub index: usize,
+    pub access: Option<Access>,
+}
+
+fn capability(code: &str) -> Option<Capability> {
+    use serde::de::value::{Error, StrDeserializer};
+
+    let (access, code) = code
+        .strip_prefix("audit deny ")
+        .map_or((Access::Allow, code), |body| (Access::Block, body));
+    let name = code.strip_prefix("capability ")?.strip_suffix(',')?;
+    let name = Deserialize::deserialize(StrDeserializer::<Error>::new(name.trim_ascii())).ok()?;
+    Some(Capability { name, access })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -706,7 +785,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
     fn handwritten_edits_preserve_unrelated_bytes_and_comments() {
         let text = b"#include <abstractions/base>\n  /tmp/a r,  # first\n  owner \"/tmp/space here/\" rwk,\ncapability chown,\nnetwork inet6 stream, # net\nnetwork,\n";
         let original = Shared::parse(text).unwrap();
-        assert_eq!(original.updated(&original.rules, &[]).unwrap(), text);
+        assert_eq!(original.updated(&original.rules, &[], &[]).unwrap(), text);
         let [
             Rule::File(_),
             Rule::Directory(directory),
@@ -716,13 +795,14 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             panic!()
         };
         assert!(directory.owner);
+        assert_eq!(original.capabilities.len(), 1);
         assert_eq!(net.family, Some(Family::Ipv6));
         let mut changed = original.rules.clone();
         let Rule::File(file) = &mut changed[0] else {
             panic!()
         };
         file.access = PathAccess::Write;
-        let updated = original.updated(&changed, &[]).unwrap();
+        let updated = original.updated(&changed, &[], &[]).unwrap();
         assert_eq!(
             updated,
             String::from_utf8_lossy(text)
@@ -730,7 +810,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 .as_bytes()
         );
         assert_eq!(Shared::parse(&updated).unwrap().rules, changed);
-        let removed = original.updated(&changed[1..], &[]).unwrap();
+        let removed = original.updated(&changed[1..], &[], &[]).unwrap();
         assert_eq!(
             removed,
             String::from_utf8_lossy(text)
@@ -748,12 +828,12 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             panic!()
         };
         file.access = PathAccess::Readonly;
-        let edited = source.updated(&rules, &[]).unwrap();
+        let edited = source.updated(&rules, &[], &[]).unwrap();
         assert!(edited.ends_with(b" # before\n# note\nnetwork inet,\n/tmp/b r,"));
         let reopened = Shared::parse(&edited).unwrap();
         assert_eq!(reopened.rules, rules);
         assert_eq!(
-            reopened.updated(&rules[1..], &[]).unwrap(),
+            reopened.updated(&rules[1..], &[], &[]).unwrap(),
             b" # before\n# note\nnetwork inet,\n/tmp/b r,"
         );
     }
@@ -768,11 +848,11 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             index,
             access: None,
         };
-        assert!(original.updated(&[], &[remove(4)]).is_err());
-        assert!(original.updated(&[], &[remove(0), remove(0)]).is_err());
-        assert_eq!(original.updated(&[], &[]).unwrap(), text);
+        assert!(original.updated(&[], &[remove(4)], &[]).is_err());
+        assert!(original.updated(&[], &[remove(0), remove(0)], &[]).is_err());
+        assert_eq!(original.updated(&[], &[], &[]).unwrap(), text);
         assert_eq!(
-            original.updated(&[], &[remove(1), remove(0)]).unwrap(),
+            original.updated(&[], &[remove(1), remove(0)], &[]).unwrap(),
             b"# keep\n # keep this\n/tmp/a rw,\n/tmp/c* rw,\n"
         );
     }
@@ -789,13 +869,13 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let shared = Shared::parse(text.as_bytes()).unwrap();
         assert_eq!(shared.paths.len(), 145);
         assert!(shared.paths[0].requires_confirmation(None));
-        assert_eq!(shared.updated(&[], &[]).unwrap(), text.as_bytes());
+        assert_eq!(shared.updated(&[], &[], &[]).unwrap(), text.as_bytes());
         for choice in Permission::choices() {
             let changes = [PathChange {
                 index: 1,
                 access: Some(choice.access),
             }];
-            let updated = shared.updated(&[], &changes).unwrap();
+            let updated = shared.updated(&[], &changes, &[]).unwrap();
             let parsed = Shared::parse(&updated).unwrap();
             assert_eq!(parsed.paths[1].access, choice.access);
             assert!(parsed.paths[1].owner);
@@ -806,7 +886,8 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                         &[PathChange {
                             index: 1,
                             access: Some(Permission::WriteRun)
-                        }]
+                        }],
+                        &[],
                     )
                     .unwrap(),
                 text.as_bytes()
@@ -825,6 +906,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                         access: Some(Permission::Read),
                     },
                 ],
+                &[],
             )
             .unwrap();
         assert_eq!(
@@ -832,6 +914,56 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             text.replace("deny /home/example/private/** rw,", "")
                 .replace("tool142* ix,", "tool142* r,")
                 .as_bytes()
+        );
+    }
+
+    #[test]
+    fn handwritten_capabilities_keep_statement_indices_and_spelling() {
+        let text = b"  capability  chown, # first\r\n  capability,\r\n  capability chown sys_admin,\r\n\taudit deny capability chown, # second\r\n  capability unknown_value,";
+        let shared = Shared::parse(text).unwrap();
+        assert_eq!(shared.capabilities.len(), 2);
+        assert!(shared.rules.is_empty());
+        assert_eq!(shared.updated(&[], &[], &[]).unwrap(), text);
+        assert_eq!(
+            shared.sources().capabilities,
+            [
+                "  capability  chown, # first\r\n",
+                "\taudit deny capability chown, # second\r\n",
+            ]
+        );
+        let edit = CapabilityChange {
+            index: 1,
+            access: Some(Access::Allow),
+        };
+        let updated = shared.updated(&[], &[], &[edit.clone()]).unwrap();
+        assert_eq!(
+            updated,
+            String::from_utf8_lossy(text)
+                .replace("\taudit deny capability chown,", "\tcapability chown,")
+                .as_bytes()
+        );
+        assert!(shared.updated(&[], &[], &[edit.clone(), edit]).is_err());
+        let remove = CapabilityChange {
+            index: 1,
+            access: None,
+        };
+        assert_eq!(
+            shared.updated(&[], &[], &[remove]).unwrap(),
+            String::from_utf8_lossy(text)
+                .replace("audit deny capability chown,", "")
+                .as_bytes()
+        );
+        assert!(
+            shared
+                .updated(
+                    &[],
+                    &[],
+                    &[CapabilityChange {
+                        index: 2,
+                        access: None
+                    }]
+                )
+                .is_err()
         );
     }
 
@@ -846,12 +978,12 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 access: Access::Allow
             })]
         );
-        assert_eq!(shared.updated(&shared.rules, &[]).unwrap(), text);
+        assert_eq!(shared.updated(&shared.rules, &[], &[]).unwrap(), text);
         let block = Rule::Userns(Userns {
             access: Access::Block,
         });
         assert_eq!(
-            shared.updated(&[block], &[]).unwrap(),
+            shared.updated(&[block], &[], &[]).unwrap(),
             b"  ptrace (trace) peer=@{profile_name},\n  audit deny userns create, # Sandbox startup\n  network,\n  capability,\n"
         );
     }
@@ -867,11 +999,11 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             owner: false,
             protect_location: false,
         })];
-        let updated = original.updated(&rules, &[]).unwrap();
+        let updated = original.updated(&rules, &[], &[]).unwrap();
         assert!(updated.starts_with(text));
         let parsed = Shared::parse(&updated).unwrap();
         assert_eq!(parsed.rules, rules);
-        assert_eq!(parsed.updated(&rules, &[]).unwrap(), updated);
+        assert_eq!(parsed.updated(&rules, &[], &[]).unwrap(), updated);
         let edited = String::from_utf8(updated).unwrap().replace(" r,", " rwk,");
         assert!(Shared::parse(edited.as_bytes()).is_err());
     }

@@ -41,6 +41,10 @@ const ACCESS: Field = {
   ],
 };
 
+export function capabilityLabel(name: string) {
+  return CAPABILITIES.find((capability) => capability.value === name)?.label ?? name;
+}
+
 const PEER: Field = {
   type: "text",
   name: "peer",

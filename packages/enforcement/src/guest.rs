@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -16,10 +16,12 @@ use std::time::Duration;
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
-use palladium_domain::rule::Rule;
+use palladium_domain::fragment::CapabilityChange;
+use palladium_domain::rule::{Access, Rule};
 use palladium_native::System;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
+use palladium_native::fragment::{FragmentEdit, Target};
 use palladium_native::mode::{Mode, Status, Switch};
 use serde_json::{Value, json};
 
@@ -28,6 +30,8 @@ type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 const FILENAME: &str = "palladium.probe";
 const PROBE: &str = "/srv/probe";
 const HELPER: &str = "/usr/lib/palladium/apply";
+const SHARED_CAPABILITY: &str = "/etc/apparmor.d/abstractions/palladium-capability-test";
+const PACKAGE_QUERY: &str = "/usr/bin/dpkg-query";
 
 /// The starting profile. `{abi}` and `{extra}` differ per case.
 const PROFILE: &str = r#"{abi}
@@ -375,6 +379,18 @@ fn isolation_cases() -> Vec<Case> {
 }
 
 fn main() {
+    // The guest has no package database. Only the test abstraction is administrator-owned.
+    let arguments: Vec<_> = std::env::args().collect();
+    if arguments
+        .first()
+        .is_some_and(|program| program == PACKAGE_QUERY)
+    {
+        if arguments[1..] == ["-S", "--", SHARED_CAPABILITY] {
+            eprintln!("dpkg-query: no path found matching pattern {SHARED_CAPABILITY}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Palladium asks this program for the system log, because the machine has no journal.
     if std::env::args().len() > 1 {
         let _ = print_log();
@@ -483,11 +499,90 @@ fn check() -> Outcome<usize> {
     let problems = check_denials()?;
     writeln!(io::stdout(), "from watching to enforcing: {problems:?}")?;
     failures += usize::from(!problems.is_empty());
+    check_shared_capability(&system)?;
+    writeln!(io::stdout(), "ok     handwritten shared capability")?;
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 6)
+    Ok(cases.len() + 7)
+}
+
+fn check_shared_capability(system: &System) -> Outcome {
+    symlink("/init", PACKAGE_QUERY)?;
+    fs::write(SHARED_CAPABILITY, "  capability chown, # handwritten\n")?;
+    for (name, policy) in [
+        (
+            "cap-edited",
+            "include <abstractions/palladium-capability-test>",
+        ),
+        ("cap-unrelated", "capability chown,"),
+    ] {
+        let program = format!("/srv/{name}");
+        let file = format!("/etc/apparmor.d/{name}");
+        fs::copy(PROBE, &program)?;
+        fs::write(
+            &file,
+            format!(
+                "abi <abi/4.0>,\n{program} {{\n  {program} mr,\n  /srv/owned rw,\n  {policy}\n}}\n"
+            ),
+        )?;
+        load(&file)?;
+    }
+    let allowed = |name| -> Outcome<bool> {
+        std::os::unix::fs::chown("/srv/owned", Some(0), None)?;
+        Ok(Command::new(format!("/srv/{name}"))
+            .args(["own", "/srv/owned"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success())
+    };
+    if !allowed("cap-edited")? || !allowed("cap-unrelated")? {
+        return Err("Both original capability permissions must be enforced".into());
+    }
+    let target = Target::Shared {
+        name: "palladium-capability-test".into(),
+    };
+    let block = FragmentEdit {
+        revision: system.fragment(&target)?.revision,
+        target: target.clone(),
+        rules: vec![],
+        paths: vec![],
+        capabilities: vec![CapabilityChange {
+            index: 0,
+            access: Some(Access::Block),
+        }],
+        accept_high_impact: false,
+    };
+    if let Some(refusal) = send(&Change::Fragment(block.clone()))? {
+        return Err(refusal.into());
+    }
+    let blocked = fs::read_to_string(SHARED_CAPABILITY)?;
+    if blocked != "  audit deny capability chown, # handwritten\n"
+        || allowed("cap-edited")?
+        || !allowed("cap-unrelated")?
+    {
+        return Err("Edited capability denial must affect only its consumer".into());
+    }
+    let mut restore = block;
+    restore.revision = system.fragment(&target)?.revision;
+    restore.capabilities[0].access = Some(Access::Allow);
+    if !send(&Change::Fragment(restore.clone()))?.is_some_and(|message| message.contains("Confirm"))
+        || fs::read_to_string(SHARED_CAPABILITY)? != blocked
+        || allowed("cap-edited")?
+        || !allowed("cap-unrelated")?
+    {
+        return Err("Unconfirmed capability change must leave policy and kernel unchanged".into());
+    }
+    restore.accept_high_impact = true;
+    if let Some(refusal) = send(&Change::Fragment(restore))? {
+        return Err(refusal.into());
+    }
+    if !allowed("cap-edited")? || !allowed("cap-unrelated")? {
+        return Err("Confirmed capability restoration must reload its consumer".into());
+    }
+    Ok(())
 }
 
 fn start_bus() -> Outcome {

@@ -6,12 +6,12 @@ use std::path::Path;
 
 use palladium_domain::Refusal;
 use palladium_domain::fragment::{
-    Choice, PathChange, PathEntry, Permission, Scoped, Shared, SharedSources,
+    CapabilityChange, Choice, PathChange, PathEntry, Permission, Scoped, Shared, SharedSources,
 };
 use palladium_domain::policy::{
     Policy, Source, check_filename, declarations, digest, is_loadable_profile_filename,
 };
-use palladium_domain::rule::{Rule, render};
+use palladium_domain::rule::{Access, Capability, Rule, render};
 use serde::{Deserialize, Serialize};
 
 use crate::abstraction::{include_name, include_token, includes};
@@ -36,6 +36,8 @@ pub struct FragmentEdit {
     pub revision: String,
     pub rules: Vec<Rule>,
     pub paths: Vec<PathChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<CapabilityChange>,
     pub accept_high_impact: bool,
 }
 
@@ -44,6 +46,7 @@ pub struct Fragment {
     pub revision: String,
     pub rules: Vec<Rule>,
     pub paths: Vec<PathEntry>,
+    pub capabilities: Vec<Capability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<SharedSources>,
     pub choices: Vec<Choice>,
@@ -332,21 +335,27 @@ impl System {
         let file = target.file()?;
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
-        let (rules, paths, sources) = match target {
+        let (rules, paths, capabilities, sources) = match target {
             Target::Profile { filename, label } => {
                 self.check_unique_label(filename)?;
                 let (_, policy) = scoped(&snapshot, filename, label)?;
-                (policy.rules, Vec::new(), None)
+                (policy.rules, Vec::new(), Vec::new(), None)
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
                 let sources = shared.sources();
-                (shared.rules, shared.paths, Some(sources))
+                (
+                    shared.rules,
+                    shared.paths,
+                    shared.capabilities,
+                    Some(sources),
+                )
             }
         };
         Ok(Fragment {
             rules,
             paths,
+            capabilities,
             sources,
             choices: Permission::choices(),
             revision: snapshot.revision,
@@ -385,10 +394,11 @@ impl System {
         let mut changes = Files::new();
         let mut confirmations = 0;
         let mut path_rules = String::new();
+        let mut capability_rules = Vec::new();
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
-                if !edit.paths.is_empty() {
+                if !edit.paths.is_empty() || !edit.capabilities.is_empty() {
                     return Err(Error::refused("Select rules from this profile."));
                 }
                 if !scoped.installed {
@@ -402,11 +412,26 @@ impl System {
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
-                let updated = shared.updated(&edit.rules, &edit.paths)?;
+                let updated = shared.updated(&edit.rules, &edit.paths, &edit.capabilities)?;
                 for change in &edit.paths {
                     let path = &shared.paths[change.index];
                     if path.requires_confirmation(change.access) {
                         confirmations += 1;
+                    }
+                }
+                for change in &edit.capabilities {
+                    let original = &shared.capabilities[change.index];
+                    if change.access == Some(original.access) {
+                        continue;
+                    }
+                    if original.access == Access::Block {
+                        confirmations += 1;
+                    }
+                    if let Some(access) = change.access {
+                        capability_rules.push(Rule::Capability(Capability {
+                            name: original.name,
+                            access,
+                        }));
                     }
                 }
                 path_rules = shared.changed_lines(&edit.paths)?;
@@ -449,6 +474,7 @@ impl System {
             stage: &proposed,
             previous: &previous,
             path_rules: &path_rules,
+            capability_rules: &capability_rules,
             new_rules: &new_rules,
             trust,
         };
@@ -511,6 +537,7 @@ struct Loader<'a> {
     stage: &'a Path,
     previous: &'a Path,
     path_rules: &'a str,
+    capability_rules: &'a [Rule],
     new_rules: &'a [Rule],
     edit: &'a FragmentEdit,
     trust: Trust,
@@ -628,6 +655,14 @@ impl Loader<'_> {
         }
         self.system
             .check_rules(&old.source, self.new_rules, &BTreeMap::new(), self.trust)?;
+        for capability in self.capability_rules {
+            self.system.check_rules(
+                &old.source,
+                std::slice::from_ref(capability),
+                &BTreeMap::new(),
+                self.trust,
+            )?;
+        }
         if !self.path_rules.is_empty() {
             self.system.verify(&old.source.alone(self.path_rules))?;
         }
