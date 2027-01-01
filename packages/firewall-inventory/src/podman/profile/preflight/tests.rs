@@ -125,6 +125,44 @@ fn held(file: &mut NamedTempFile) -> Approval {
     }
 }
 
+#[cfg(feature = "research-podman-create")]
+#[test]
+fn historical_image_requires_the_original_digest_and_all_three_identity_fields() {
+    use sha2::{Digest, Sha256};
+
+    let mut file = NamedTempFile::new().unwrap();
+    let current = held(&mut file);
+    let mut old = approval();
+    old["setup"]["pid"] = json!(61);
+    old["setup"]["socket"] = json!([11, 12, 13, 14]);
+    old["setup"]["parent"] = json!([15, 16]);
+    let bytes = |document: &Value| serde_json::to_vec(document).unwrap();
+    let bound = |data: &[u8]| Sha256::digest(data).into();
+    current
+        .check_historical_image(&bytes(&old), bound(&bytes(&old)))
+        .unwrap();
+    assert!(
+        current
+            .check_historical_image(&bytes(&old), current.fingerprint())
+            .is_err()
+    );
+    for (field, value) in [
+        ("/setup/image_id", json!("a".repeat(64))),
+        ("/image_digest", json!(format!("sha256:{}", "a".repeat(64)))),
+        ("/image_config_digest", json!("a".repeat(64))),
+    ] {
+        let mut changed = old.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        let bytes = bytes(&changed);
+        assert!(
+            current
+                .check_historical_image(&bytes, bound(&bytes))
+                .is_err(),
+            "{field}"
+        );
+    }
+}
+
 #[test]
 fn refuse_stream_writable_descriptor_and_changed_source() {
     assert!(Approval::read(UnixStream::pair().unwrap().0).is_err());

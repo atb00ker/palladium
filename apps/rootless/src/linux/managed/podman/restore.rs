@@ -69,7 +69,7 @@ fn record<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
 
 pub(super) enum Operation {
     Restore,
-    CheckBinding,
+    CheckBinding { image_continuity: bool },
 }
 
 pub(super) async fn run(
@@ -97,6 +97,16 @@ pub(super) async fn run(
         setup.uid,
         &setup.instance,
     )?;
+    let original_approval = if matches!(
+        operation,
+        Operation::CheckBinding {
+            image_continuity: true
+        }
+    ) {
+        Some(sources.original_image_approval(&original)?)
+    } else {
+        None
+    };
     let checkpoint = barrier.checkpoint()?;
     let (checkpoint_file, checkpoint_bytes) = checkpoint.previous()?;
     let stopped: Checkpoint = record(&checkpoint_bytes)?;
@@ -106,6 +116,9 @@ pub(super) async fn run(
     require(receipt_bytes == stopped.guarded_receipt()?.into_bytes())?;
     let verify_prior = || {
         original_file.check()?;
+        if let Some(approval) = &original_approval {
+            approval.check()?;
+        }
         barrier.verify(&intent_file, &intent_bytes)?;
         checkpoint.verify(&checkpoint_file, &checkpoint_bytes)?;
         receipt.verify(&receipt_file, &receipt_bytes)
@@ -134,7 +147,7 @@ pub(super) async fn run(
             result.fresh()?;
             None
         }
-        Operation::CheckBinding => {
+        Operation::CheckBinding { .. } => {
             let (attempt_file, attempt_bytes) = attempt.previous()?;
             require(attempt_bytes == bytes.as_bytes())?;
             let (receipt_file, receipt_bytes) = result.previous()?;
@@ -192,6 +205,9 @@ pub(super) async fn run(
         check()?;
         guard.recheck_pinned_admission(&admission, observed.parent())?;
         observed.check()?;
+        if let Some(approval) = &original_approval {
+            approval.check()?;
+        }
         return sources.current();
     }
 
