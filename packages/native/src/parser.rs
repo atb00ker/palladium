@@ -98,17 +98,56 @@ impl System {
         if child.wait()?.success() {
             return Ok(output);
         }
-        let errors = String::from_utf8_lossy(&errors);
-        Err(Error::refused(
-            if errors.contains("not enforced") || errors.contains("downgrading") {
-                "This profile's feature ABI or this kernel does not enforce one of the rules. No changes were made."
-            } else if errors.contains("conflicting x modifiers") {
-                "The profile already runs this program in another way. No changes were made."
-            } else {
-                "AppArmor rejected this policy. Ask an administrator to check the profile."
-            },
-        ))
+        Err(Error::refused(parser_hint(&String::from_utf8_lossy(
+            &errors,
+        ))))
     }
+}
+
+fn parser_hint(errors: &str) -> &'static str {
+    if errors.contains("not enforced") || errors.contains("downgrading") {
+        return "This profile's feature ABI or this kernel does not enforce one of the rules. No changes were made.";
+    }
+    if errors.contains("conflicting x modifiers") {
+        return "The profile already runs this program in another way. No changes were made.";
+    }
+
+    // The parser can print source text and paths from its temporary staging directory.
+    // Give the user the recognized cause without exposing those values.
+    for line in errors.lines() {
+        if line.starts_with("Found reference to variable ")
+            && line.ends_with(", but is never declared")
+        {
+            return "AppArmor found an undefined variable. Check the profile's tunables and included rules.";
+        }
+        let Some(error) = line.strip_prefix("AppArmor parser error") else {
+            continue;
+        };
+        let detail = error.strip_prefix(": ").or_else(|| {
+            let (_, location) = error.rsplit_once(" at line ")?;
+            let (line_number, message) = location.split_once(": ")?;
+            (!line_number.is_empty() && line_number.bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some(message)
+        });
+        let Some(detail) = detail else {
+            continue;
+        };
+        if detail.starts_with("Could not open 'abi/") {
+            return "AppArmor could not read the selected feature ABI. Check that its file is installed.";
+        }
+        if detail.starts_with("Could not open ") {
+            return "AppArmor could not open an included file. Check its path and whether the file exists.";
+        }
+        if detail.starts_with("syntax error")
+            || detail.starts_with("missing an end of line character")
+        {
+            return "AppArmor found invalid syntax. Check the edited statement and its includes for missing commas, quotes, or braces.";
+        }
+        if detail.starts_with("Invalid network entry") {
+            return "AppArmor rejected a network statement. Check its socket family, type, and protocol.";
+        }
+    }
+    "AppArmor rejected this policy. Ask an administrator to check the profile."
 }
 
 fn read(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
@@ -121,4 +160,48 @@ fn read(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parser_hint;
+
+    #[test]
+    fn known_parser_errors_are_actionable_without_copying_source() {
+        let noise =
+            "Warning from stdin (line 1): config file '/etc/apparmor/parser.conf' not found";
+        for (error, hint) in [
+            (
+                "AppArmor parser error at line 3: missing an end of line character? (entry: /fixture/private)",
+                "invalid syntax",
+            ),
+            (
+                "AppArmor parser error at line 2: Could not open 'abstractions/fixture-private'",
+                "could not open an included file",
+            ),
+            (
+                "Found reference to variable fixture-private, but is never declared",
+                "undefined variable",
+            ),
+            (
+                "AppArmor parser error at line 2: Invalid network entry.",
+                "rejected a network statement",
+            ),
+            (
+                "AppArmor parser error at line 2: Could not open 'abi/fixture-private'",
+                "could not read the selected feature ABI",
+            ),
+            ("conflicting x modifiers", "already runs this program"),
+            ("rule was not enforced", "does not enforce"),
+        ] {
+            let message = parser_hint(&format!("{noise}\n{error}"));
+            assert!(message.contains(hint), "{message}");
+            assert!(!message.contains("fixture-private"));
+            assert!(!message.contains("/fixture/private"));
+        }
+        assert_eq!(
+            parser_hint("diagnostic with unexpected format: Could not open 'private'"),
+            "AppArmor rejected this policy. Ask an administrator to check the profile."
+        );
+    }
 }
