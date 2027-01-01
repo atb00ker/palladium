@@ -38,7 +38,7 @@ concurrency:
 jobs:
   scope:
     name: Check Windows firewall scope
-    if: vars.ENABLE_EXE != 'true'
+    if: github.event_name != 'workflow_dispatch' && vars.ENABLE_EXE != 'true'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
@@ -59,7 +59,10 @@ jobs:
   firewall:
     name: Build and exercise WFP enforcement
     needs: scope
-    if: ${{ !cancelled() && (vars.ENABLE_EXE == 'true' || needs.scope.outputs.first == 'true') }}
+    if: >-
+      ${{ !cancelled() &&
+          (github.event_name == 'workflow_dispatch' ||
+           vars.ENABLE_EXE == 'true' || needs.scope.outputs.first == 'true') }}
     runs-on: windows-2025
     timeout-minutes: 20
     env:
