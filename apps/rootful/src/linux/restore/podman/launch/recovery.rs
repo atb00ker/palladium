@@ -153,7 +153,7 @@ pub(crate) fn recover(id: &str, boot: &str) -> Result<(), Error> {
         &transient,
         boot,
         || observe(&prior.plan, prior.digest),
-        || inspect(&prior.plan, &socket),
+        || inspect(&prior.plan, &socket, |_, _| Ok(())),
         || Ok(guard.install()?),
         || {
             let admission = guard.admit()?;

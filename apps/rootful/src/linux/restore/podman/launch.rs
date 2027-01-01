@@ -1,5 +1,7 @@
 //! Single explicit first launch. A durable attempt is never consumed or reset,
 //! even when both runtime phases and the supervisor report success.
+#[cfg(debug_assertions)]
+mod acquisition;
 mod owner_stop;
 mod phases;
 mod proof;
@@ -16,6 +18,8 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
+#[cfg(debug_assertions)]
+pub(crate) use crate::linux::restore::podman::launch::acquisition::verify_acquisition;
 pub(crate) use crate::linux::restore::podman::launch::owner_stop::stop_post;
 use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
@@ -79,7 +83,11 @@ fn local_projection(
     Ok(local)
 }
 
-fn inspect(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {
+fn inspect(
+    plan: &Plan,
+    socket: &Endpoint,
+    check: impl FnOnce(&Value, &Value) -> Result<(), Error>,
+) -> Result<[u8; 32], Error> {
     plan.verify_stopped()?;
     let remote = plan.inspect_at(socket)?;
     fresh(&remote)?;
@@ -107,6 +115,7 @@ fn inspect(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {
     {
         return Err(Error::Engine);
     }
+    check(&projected, &remote)?;
     socket.recheck()?;
     Ok(expected)
 }
@@ -238,7 +247,7 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
     for _ in 0..2 {
         compare(&store, id, || {
-            source.snapshot(|plan| inspect(plan, &socket))
+            source.snapshot(|plan| inspect(plan, &socket, |_, _| Ok(())))
         })?;
         if binding(&staged)? != approved || boot != boot_id()? {
             return Err(Error::Approval);
