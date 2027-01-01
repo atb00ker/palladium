@@ -1,21 +1,15 @@
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 
-use palladium_firewall_guard::Guard;
 use rustix::fs::OFlags;
 use serde_json::Value;
 
+use crate::linux::restore::completion::{Completed, Envelope, Outcome, Request};
 use crate::linux::restore::lease::Attempt;
 use crate::linux::restore::record::Record;
-use crate::linux::restore::{IntentStore, pidfd};
+use crate::linux::restore::{Intent, IntentStore, pidfd};
 use crate::linux::store::{self, Assignment};
 use crate::linux::{Error, Plan};
-
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    Running,
-    Exited,
-}
 
 enum Observation<T> {
     Running { handle: T, record: Value },
@@ -29,7 +23,7 @@ impl<T> Observation<T> {
         placement: impl Fn(&T) -> Result<(), Error>,
         guard: impl FnOnce() -> Result<(), Error>,
         receipt: impl FnOnce() -> Result<(), Error>,
-        release: impl FnOnce() -> Result<(), Error>,
+        release: impl FnOnce(Outcome) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
         let outcome = match &self {
             Self::Running { handle, record } => {
@@ -47,8 +41,8 @@ impl<T> Observation<T> {
                 Outcome::Exited
             }
         };
-        // Keep the original process handle until the durable barrier is removed.
-        release()?;
+        // Keep the original process handle through completion publication.
+        release(outcome)?;
         Ok(outcome)
     }
 }
@@ -156,10 +150,10 @@ impl Plan {
 }
 
 impl Assignment {
-    pub(crate) fn supervised_start(self, guard: &Guard) -> Result<(), Error> {
-        let socket = self.restore_endpoint()?;
+    pub(crate) fn supervised_start(self, request: Request) -> Result<(), Error> {
+        let guard = self.plan.guard()?;
         let id = self.plan.container_id.clone();
-        let store = IntentStore::new(&id)?;
+        let store = IntentStore::existing(IntentStore::directory()?, &id)?;
         let enrollment = store.completed(&store.assignment)?;
         let bytes = self.bytes()?;
         store.recheck(
@@ -168,15 +162,43 @@ impl Assignment {
             store::MAX_ASSIGNMENT,
             &bytes,
         )?;
+        let predecessor = Completed::read(&store, &id)?;
+        let seal = store.read_seal(&self.plan, self.digest())?;
+        if let Some(prior) = &predecessor {
+            prior.approve(&store, &self.plan, self.digest(), &seal)?;
+            store.recheck(
+                &store.assignment,
+                &enrollment,
+                store::MAX_ASSIGNMENT,
+                &bytes,
+            )?;
+            if let Some(outcome) = prior.successor(&request)? {
+                let _ = writeln!(io::stdout().lock(), "replayed {}", outcome.name());
+                return Ok(());
+            }
+        } else {
+            request.initial()?;
+        }
+        let socket = self.restore_endpoint()?;
         let prior = self.plan.inspect_at(&socket)?;
         let before = started(&prior["State"])?;
-        let seal = store.check_seal(&self.plan, self.digest(), &socket)?;
+        if seal.intent != Intent::current(&self.plan, self.digest(), &socket, seal.intent.version)?
+        {
+            return Err(Error::Restore);
+        }
+        seal.recheck(&store)?;
         let admission = guard.admit()?;
         self.plan.verify_image_repository()?;
         self.recheck()?;
         self.require_idle()?;
         let record = Record::new(&self.plan, self.digest(), &seal)?;
-        let attempt = Attempt::begin(&store.directory, &id, self.identity()?, &record)?;
+        let attempt = Attempt::begin(
+            &store,
+            &id,
+            self.identity()?,
+            Envelope::active(record, request),
+            predecessor.as_ref(),
+        )?;
         // Never unlink an unresolved attempt on drop. A timeout does not cancel
         // the engine's work, and a later callback must fail after the owner dies.
         let result = (|| {
@@ -193,7 +215,7 @@ impl Assignment {
             drop(self);
             socket.start(&id)?;
             let current = Self::open(&id)?;
-            let receipt = current.consume("started")?;
+            let (receipt, receipt_digest) = current.consume_receipt("started")?;
             if receipt.lease != Some(attempt.lease)
                 || receipt.config.is_none()
                 || current.bytes()? != bytes
@@ -233,18 +255,15 @@ impl Assignment {
                 placement,
                 effective_guard,
                 || receipt.check(&current),
-                || attempt.finish(&store.directory, &id),
+                |outcome| {
+                    attempt.finish(&store, &id, outcome, receipt_digest, || {
+                        receipt.check(&current)
+                    })
+                },
             )
         })();
         let outcome = result.map_err(|_: Error| Error::Pending)?;
-        let _ = writeln!(
-            io::stdout().lock(),
-            "{}",
-            match outcome {
-                Outcome::Running => "running",
-                Outcome::Exited => "exited",
-            }
-        );
+        let _ = writeln!(io::stdout().lock(), "{}", outcome.name());
         Ok(())
     }
 }
@@ -387,7 +406,7 @@ mod tests {
                 |_| panic!("a changed record cannot reach placement"),
                 || panic!("a changed record cannot reach the guard"),
                 || panic!("a changed record cannot reach receipt checks"),
-                || panic!("the unresolved attempt must stay in place"),
+                |_| panic!("the unresolved attempt must stay in place"),
             ),
             Err(Error::Runtime)
         ));
@@ -437,7 +456,7 @@ mod tests {
                 |_| step("placement"),
                 || step("guard"),
                 || step("receipt"),
-                || step("release"),
+                |_| step("release"),
             );
             if fail_at == 0 {
                 assert_eq!(result.unwrap(), Outcome::Running);
@@ -483,7 +502,7 @@ mod tests {
                 |_| panic!("clean exit needs no live placement"),
                 || panic!("clean exit needs no child guard"),
                 || Ok(()),
-                || Ok(()),
+                |_| Ok(()),
             );
             assert_eq!(result.unwrap(), Outcome::Exited);
             assert_eq!(records.len(), 2 - expected_reads);

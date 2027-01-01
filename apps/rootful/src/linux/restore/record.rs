@@ -6,11 +6,12 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::linux::restore::{Intent, IntentStore, Seal, VERSION, inventory, lease};
+use crate::linux::restore::completion::{Envelope, Outcome, token};
+use crate::linux::restore::{Intent, IntentStore, Seal, inventory, lease};
 use crate::linux::store::RestoreDirectory;
 use crate::linux::{Engine, Error, Plan, full_id, store};
 
-const MAX_RECORD: u64 = 4096;
+pub(super) const MAX_RECORD: u64 = 4096;
 const RECORD_VERSION: u32 = 1;
 
 #[derive(Deserialize, Serialize)]
@@ -63,7 +64,7 @@ impl Record {
 
     pub(super) fn check(&self, plan: &Plan, digest: [u8; 32], seal: &Seal) -> Result<(), Error> {
         if self.instance != plan.instance()?
-            || self.subject != Intent::new(plan, digest, seal.intent.metadata)
+            || self.subject != Intent::new(plan, digest, seal.intent.metadata, seal.intent.version)
             || self.seal != <[u8; 32]>::from(Sha256::digest(&seal.bytes))
         {
             return Err(Error::Approval);
@@ -77,12 +78,17 @@ impl Record {
 
     pub(super) fn parse(id: &str, bytes: &[u8]) -> Result<Self, Error> {
         let record: Self = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
-        let subject = &record.subject;
-        if record.version != RECORD_VERSION
-            || !valid_boot(&record.boot_id)
-            || record.nonce == [0; 32]
-            || !inventory::valid_instance(&record.instance)
-            || subject.version != VERSION
+        record.validate(id)?;
+        Ok(record)
+    }
+
+    pub(super) fn validate(&self, id: &str) -> Result<(), Error> {
+        let subject = &self.subject;
+        if self.version != RECORD_VERSION
+            || !valid_boot(&self.boot_id)
+            || self.nonce == [0; 32]
+            || !inventory::valid_instance(&self.instance)
+            || !subject.supported()
             || subject.engine != Engine::Docker
             || subject.target.kind != WorkloadKind::Container
             || !full_id(&subject.target.id)
@@ -93,9 +99,14 @@ impl Record {
         {
             return Err(Error::Approval);
         }
-        Ok(record)
+        Ok(())
     }
 
+    pub(super) fn same_boot(&self) -> Result<bool, Error> {
+        Ok(self.boot_id == boot_id()?)
+    }
+
+    #[cfg(test)]
     pub(super) fn current(id: &str, file: &File, digest: [u8; 32]) -> Result<Self, Error> {
         let bytes = store::read(file, MAX_RECORD)?;
         let record = Self::parse(id, &bytes)?;
@@ -111,11 +122,15 @@ pub(super) struct Pending {
     file: File,
     bytes: Vec<u8>,
     pub(super) record: Option<Record>,
+    pub(super) completion: Option<(Outcome, String)>,
 }
 
 impl Pending {
     pub(super) fn read(directory: RestoreDirectory, id: &str) -> Result<Option<Self>, Error> {
         let marker = lease::marker(id);
+        if !directory.absent(&format!(".{marker}.pending"))? {
+            return Err(Error::Restore);
+        }
         if directory.absent(&marker)? {
             return Ok(None);
         }
@@ -124,16 +139,24 @@ impl Pending {
         let file = store.completed(&marker)?;
         let bytes = store::read(&file, MAX_RECORD)?;
         // Nonce-only records are observable but can never prove a boot or an approval.
-        let record = if bytes.len() == 32 {
-            None
+        let (record, completion) = if bytes.len() == 32 {
+            (None, None)
+        } else if let Ok(state) = Envelope::parse(id, &bytes) {
+            (
+                Some(state.attempt),
+                state
+                    .completed
+                    .map(|completed| (completed.outcome, token(&bytes))),
+            )
         } else {
-            Some(Record::parse(id, &bytes)?)
+            (Some(Record::parse(id, &bytes)?), None)
         };
         Ok(Some(Self {
             store,
             file,
             bytes,
             record,
+            completion,
         }))
     }
 
@@ -158,11 +181,12 @@ impl Pending {
 mod tests {
     use super::*;
     use crate::linux::fixture;
+    use crate::linux::restore::completion::{Request, ResultRecord};
     use crate::linux::restore::tests::TestDirectory;
     use serde_json::json;
 
     fn seal(temp: &TestDirectory, plan: &Plan) -> Seal {
-        let intent = Intent::new(plan, [1; 32], [2; 32]);
+        let intent = Intent::new(plan, [1; 32], [2; 32], crate::linux::restore::VERSION);
         let bytes = serde_json::to_vec(&intent).unwrap();
         let directory = temp.protected();
         directory.publish("seal", &bytes, || Ok(())).unwrap();
@@ -241,5 +265,40 @@ mod tests {
         let file = directory.private("attempt", OFlags::RDONLY).unwrap();
         Record::parse(&plan.container_id, &bytes).unwrap();
         assert!(Record::current(&plan.container_id, &file, Sha256::digest(bytes).into()).is_err());
+    }
+
+    #[test]
+    fn new_markers_are_ineligible_for_legacy_guard_only_recovery() {
+        for completed in [false, true] {
+            let temp = TestDirectory::new();
+            let plan = fixture(Engine::Docker);
+            let id = &plan.container_id;
+            let seal = seal(&temp, &plan);
+            let mut original = Record::new(&plan, [1; 32], &seal).unwrap();
+            let boot = boot_id().unwrap();
+            original
+                .boot_id
+                .replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
+            let mut envelope =
+                Envelope::active(original, Request::new(&"a".repeat(64), "initial").unwrap());
+            if completed {
+                envelope.completed = Some(ResultRecord {
+                    outcome: Outcome::Exited,
+                    receipt: [2; 32],
+                    approval: [3; 32],
+                });
+            }
+            let store = IntentStore::lock_subject(temp.protected(), id).unwrap();
+            let bytes = envelope.bytes().unwrap();
+            assert!(Record::parse(id, &bytes).is_err());
+            store
+                .directory
+                .publish(&lease::marker(id), &bytes, || Ok(()))
+                .unwrap();
+            drop(store);
+            let status = Pending::read(temp.protected(), id).unwrap().unwrap();
+            assert_eq!(status.completion.is_some(), completed);
+            assert!(status.prior(&boot).is_err());
+        }
     }
 }

@@ -120,6 +120,7 @@ impl RestoreDirectory {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
         self.recheck()?;
         rustix::fs::unlinkat(&self.file, name, AtFlags::empty()).map_err(io::Error::from)?;
@@ -132,7 +133,21 @@ impl RestoreDirectory {
         bytes: &[u8],
         before_rename: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        if !self.absent(name)? {
+        self.publish_record(name, bytes, false, before_rename, || self.sync())?;
+        Ok(())
+    }
+
+    // The caller holds the stable restore lock. In a replacement it checks
+    // the original inode and bytes immediately before the atomic rename.
+    pub(super) fn publish_record(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        replace: bool,
+        before_rename: impl FnOnce() -> Result<(), Error>,
+        sync_directory: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<File, Error> {
+        if self.absent(name)? == replace {
             return Err(Error::Restore);
         }
         let pending = format!(".{name}.pending");
@@ -147,15 +162,19 @@ impl RestoreDirectory {
             &*pending,
             &self.file,
             name,
-            RenameFlags::NOREPLACE,
+            if replace {
+                RenameFlags::empty()
+            } else {
+                RenameFlags::NOREPLACE
+            },
         )
         .map_err(|_| Error::Restore)?;
-        self.file.sync_all()?;
+        sync_directory()?;
         let current = self.private(name, OFlags::RDONLY)?;
         if identity(&current)? != identity(&file)? || read(&current, bytes.len() as u64)? != bytes {
             return Err(Error::Restore);
         }
-        Ok(())
+        Ok(file)
     }
 }
 
@@ -314,13 +333,17 @@ impl Assignment {
     }
 
     pub(crate) fn consume(&self, step: &str) -> Result<Ticket, Error> {
+        self.consume_receipt(step).map(|(ticket, _)| ticket)
+    }
+
+    pub(crate) fn consume_receipt(&self, step: &str) -> Result<(Ticket, [u8; 32]), Error> {
         let path = self.path(step);
         let file = private(&path)?;
         fs::remove_file(path)?;
-        let ticket: Ticket =
-            serde_json::from_slice(&read(&file, MAX_TICKET)?).map_err(|_| Error::Approval)?;
+        let bytes = read(&file, MAX_TICKET)?;
+        let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| Error::Approval)?;
         ticket.check(self)?;
-        Ok(ticket)
+        Ok((ticket, Sha256::digest(&bytes).into()))
     }
 }
 

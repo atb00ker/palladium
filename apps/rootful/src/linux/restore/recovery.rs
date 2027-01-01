@@ -79,7 +79,14 @@ pub(crate) fn install(id: &str, boot: &str) -> Result<(), Error> {
     source.install(
         &transient,
         boot,
-        || Intent::current(&source.plan, source.digest, &socket),
+        || {
+            Intent::current(
+                &source.plan,
+                source.digest,
+                &socket,
+                source.seal.intent.version,
+            )
+        },
         || Ok(guard.install()?),
         || {
             let admission = guard.admit()?;
@@ -132,7 +139,13 @@ mod tests {
             }))
             .unwrap();
             let (plan, digest) = store::parse_assignment(&id, &bytes).unwrap();
-            let seal = serde_json::to_vec(&Intent::new(&plan, digest, [4; 32])).unwrap();
+            let seal = serde_json::to_vec(&Intent::new(
+                &plan,
+                digest,
+                [4; 32],
+                crate::linux::restore::VERSION,
+            ))
+            .unwrap();
             store
                 .directory
                 .publish(&store.seal, &seal, || Ok(()))
