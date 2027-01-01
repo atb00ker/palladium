@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 
+use palladium_firewall_guard::Error as GuardError;
 use rustix::fs::OFlags;
 use serde_json::Value;
 
@@ -23,9 +24,9 @@ impl<T> Observation<T> {
         placement: impl Fn(&T) -> Result<(), Error>,
         guard: impl FnOnce() -> Result<(), Error>,
         receipt: impl FnOnce() -> Result<(), Error>,
-        release: impl FnOnce(Outcome) -> Result<(), Error>,
+        release: impl FnOnce(Outcome, Option<&T>) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
-        let outcome = match &self {
+        let (outcome, handle) = match &self {
             Self::Running { handle, record } => {
                 if read()? != *record {
                     return Err(Error::Runtime);
@@ -34,15 +35,15 @@ impl<T> Observation<T> {
                 guard()?;
                 receipt()?;
                 placement(handle)?;
-                Outcome::Running
+                (Outcome::Running, Some(handle))
             }
             Self::Exited => {
                 receipt()?;
-                Outcome::Exited
+                (Outcome::Exited, None)
             }
         };
         // Keep the original process handle through completion publication.
-        release(outcome)?;
+        release(outcome, handle)?;
         Ok(outcome)
     }
 }
@@ -188,6 +189,7 @@ impl Assignment {
         }
         seal.recheck(&store)?;
         let admission = guard.admit()?;
+        let program = admission.program_identity().ok_or(GuardError::Mismatch)?;
         self.plan.verify_image_repository()?;
         self.recheck()?;
         self.require_idle()?;
@@ -210,6 +212,7 @@ impl Assignment {
             )?;
             seal.recheck(&store)?;
             self.recheck()?;
+            guard.recheck_admission(&admission)?;
             self.arm(socket.identity(), Some(attempt.lease))?;
             drop(admission);
             drop(self);
@@ -230,7 +233,12 @@ impl Assignment {
                 plan.running_identity(process)?;
                 pidfd::alive(handle)
             };
-            let effective_guard = || Ok(guard.verify_docker_init(process[2])?);
+            let effective_guard = || {
+                if guard.docker_init_program(process[2])? != program {
+                    return Err(GuardError::Mismatch.into());
+                }
+                Ok(())
+            };
             let observation = observe(
                 inspect,
                 before,
@@ -239,7 +247,7 @@ impl Assignment {
                 placement,
                 effective_guard,
             )?;
-            guard.verify()?;
+            guard.verify_program(program)?;
             socket.recheck()?;
             store.recheck(
                 &store.assignment,
@@ -255,8 +263,15 @@ impl Assignment {
                 placement,
                 effective_guard,
                 || receipt.check(&current),
-                |outcome| {
+                |outcome, handle| {
                     attempt.finish(&store, &id, outcome, receipt_digest, || {
+                        if let Some(handle) = handle {
+                            placement(handle)?;
+                            effective_guard()?;
+                            placement(handle)?;
+                        } else {
+                            guard.verify_program(program)?;
+                        }
                         receipt.check(&current)
                     })
                 },
@@ -406,7 +421,7 @@ mod tests {
                 |_| panic!("a changed record cannot reach placement"),
                 || panic!("a changed record cannot reach the guard"),
                 || panic!("a changed record cannot reach receipt checks"),
-                |_| panic!("the unresolved attempt must stay in place"),
+                |_, _| panic!("the unresolved attempt must stay in place"),
             ),
             Err(Error::Runtime)
         ));
@@ -456,7 +471,11 @@ mod tests {
                 |_| step("placement"),
                 || step("guard"),
                 || step("receipt"),
-                |_| step("release"),
+                |outcome, handle| {
+                    assert_eq!(outcome, Outcome::Running);
+                    assert!(handle.is_some());
+                    step("release")
+                },
             );
             if fail_at == 0 {
                 assert_eq!(result.unwrap(), Outcome::Running);
@@ -469,6 +488,26 @@ mod tests {
             }
             assert!(!alive.get());
         }
+    }
+
+    #[test]
+    fn an_exited_workload_can_refuse_completion_at_publication() {
+        let checked_receipt = Cell::new(false);
+        let result = Observation::<()>::Exited.finish(
+            || panic!("no live inspection for an exited init"),
+            |_| panic!("no live placement for an exited init"),
+            || panic!("no live child guard for an exited init"),
+            || {
+                checked_receipt.set(true);
+                Ok(())
+            },
+            |outcome, handle| {
+                assert_eq!(outcome, Outcome::Exited);
+                assert!(handle.is_none() && checked_receipt.get());
+                Err(GuardError::Mismatch.into())
+            },
+        );
+        assert!(matches!(result, Err(Error::Guard(GuardError::Mismatch))));
     }
 
     #[test]
@@ -502,7 +541,11 @@ mod tests {
                 |_| panic!("clean exit needs no live placement"),
                 || panic!("clean exit needs no child guard"),
                 || Ok(()),
-                |_| Ok(()),
+                |outcome, handle| {
+                    assert_eq!(outcome, Outcome::Exited);
+                    assert!(handle.is_none());
+                    Ok(())
+                },
             );
             assert_eq!(result.unwrap(), Outcome::Exited);
             assert_eq!(records.len(), 2 - expected_reads);

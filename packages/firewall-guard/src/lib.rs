@@ -233,13 +233,26 @@ impl Guard {
         self.verified().map(|_| ())
     }
 
+    /// Recheck the direct program observed earlier on the guarded parent.
+    pub fn verify_program(&self, expected: ProgramIdentity) -> Result<(), Error> {
+        if self.verified()?.2 != Some(expected) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
     /// Verify the direct rootful Docker guard and sole effective egress on
     /// the exact scope recorded by the caller's OCI placement check.
     pub fn verify_docker_init(&self, inode: u64) -> Result<(), Error> {
+        self.docker_init_program(inode).map(|_| ())
+    }
+
+    /// Identify the direct guard verified on the exact rootful Docker init scope.
+    pub fn docker_init_program(&self, inode: u64) -> Result<ProgramIdentity, Error> {
         if self.binding.owner_uid != 0 || !matches!(self.binding.engine, Engine::Docker) {
             return Err(Error::InvalidIdentity);
         }
-        self.init_egress(inode, Egress::Sole).map(|_| ())
+        self.init_egress(inode, Egress::Sole).map(ProgramIdentity)
     }
 
     /// Snapshot of the direct rootful Podman guard and the effective egress
@@ -307,10 +320,25 @@ impl Guard {
         admission: &Admission,
         parent: &fs::File,
     ) -> Result<(), Error> {
+        self.recheck_admission_on(admission, Some(parent))
+    }
+
+    /// Recheck the same direct program and empty parent without reacquiring its lock.
+    pub fn recheck_admission(&self, admission: &Admission) -> Result<(), Error> {
+        self.recheck_admission_on(admission, None)
+    }
+
+    fn recheck_admission_on(
+        &self,
+        admission: &Admission,
+        parent: Option<&fs::File>,
+    ) -> Result<(), Error> {
         let expected = admission.program.ok_or(Error::Mismatch)?;
         let group = &admission.group;
         group.check_binding(&self.binding)?;
-        group.check_parent(parent)?;
+        if let Some(parent) = parent {
+            group.check_parent(parent)?;
+        }
         if self.verify_attachment(group, &self.pins(group.inode))? != Some(expected) {
             return Err(Error::Mismatch);
         }
