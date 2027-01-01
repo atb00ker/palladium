@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
+use crate::linux::restore::podman::launch::restart::Successor;
 use crate::linux::restore::podman::origin::{
     self, CONMON, Controller, Identity, Mode, PODMAN, Process,
 };
@@ -25,6 +26,7 @@ use crate::linux::{Engine, Error, Plan, full_id, runtime};
 const VERSION: u32 = 2;
 const OWNER_STOP_VERSION: u32 = 3;
 const ACQUISITION_VERSION: u32 = 4;
+const SUCCESSOR_VERSION: u32 = 5;
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     serde_json::to_vec(value).map_err(|_| Error::Approval)
@@ -158,6 +160,8 @@ pub(super) struct Attempt {
     pub(super) mode: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     acquisition: Option<[u8; 32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -230,10 +234,10 @@ impl Attempt {
         store: &IntentStore,
         staged: &Assignment,
         boot: &str,
-        approval: Approval,
         controller: Controller,
         mode: Option<Mode>,
-        acquisition: Option<[u8; 32]>,
+        (approval, acquisition): (Approval, Option<[u8; 32]>),
+        successor: Option<&Successor>,
     ) -> Result<(Self, File), Error> {
         let id = &staged.plan.container_id;
         let mut label = String::new();
@@ -249,10 +253,12 @@ impl Attempt {
         let mut published = None;
         let file = store.directory.publish_record_with(
             &lease::marker(id),
-            false,
+            successor.is_some(),
             |file| {
                 let mut attempt = Self {
-                    version: if acquisition.is_some() {
+                    version: if successor.is_some() {
+                        SUCCESSOR_VERSION
+                    } else if acquisition.is_some() {
                         ACQUISITION_VERSION
                     } else if mode.is_some() {
                         OWNER_STOP_VERSION
@@ -271,6 +277,7 @@ impl Attempt {
                     checksum: [0; 32],
                     mode,
                     acquisition,
+                    predecessor: successor.map(Successor::proof),
                 };
                 attempt.checksum = attempt.checksum()?;
                 let bytes = encode(&attempt)?;
@@ -279,6 +286,9 @@ impl Attempt {
             },
             || {
                 store.recheck_lock()?;
+                if let Some(successor) = successor {
+                    successor.before_attempt(store)?;
+                }
                 if boot_id()? != boot || binding(staged)? != approval {
                     return Err(Error::Approval);
                 }
@@ -292,7 +302,9 @@ impl Attempt {
     // Detect corruption of the historical fields as well as both digests.
     // The host administrator and protected store remain trust boundaries.
     fn checksum(&self) -> Result<[u8; 32], Error> {
-        let domain = if self.acquisition.is_some() {
+        let domain = if self.predecessor.is_some() {
+            "palladium.podman.attempt.v5"
+        } else if self.acquisition.is_some() {
             "palladium.podman.attempt.v4"
         } else if self.mode.is_some() {
             "palladium.podman.attempt.v3"
@@ -319,16 +331,26 @@ impl Attempt {
         if let Some(acquisition) = self.acquisition {
             digest.update(acquisition);
         }
+        if let Some(predecessor) = self.predecessor {
+            digest.update(predecessor);
+        }
         Ok(digest.finalize().into())
     }
 
     fn validate(&self, plan: &Plan) -> Result<(), Error> {
-        let format_valid = match (self.version, self.mode, self.acquisition) {
-            (VERSION, None, None) | (OWNER_STOP_VERSION, Some(Mode::StopOnOwnerDeath), None) => {
+        let format_valid = match (self.version, self.mode, self.acquisition, self.predecessor) {
+            (VERSION, None, None, None)
+            | (OWNER_STOP_VERSION, Some(Mode::StopOnOwnerDeath), None, None) => {
                 plan.image_repository.is_none()
             }
-            (ACQUISITION_VERSION, Some(Mode::StopOnOwnerDeath), Some(digest)) => {
+            (ACQUISITION_VERSION, Some(Mode::StopOnOwnerDeath), Some(digest), None) => {
                 digest != [0; 32] && plan.image_repository.is_some()
+            }
+            (SUCCESSOR_VERSION, Some(Mode::StopOnOwnerDeath), Some(digest), Some(predecessor)) => {
+                digest != [0; 32]
+                    && predecessor != [0; 32]
+                    && plan.image_repository.is_some()
+                    && matches!(plan.guard_profile, crate::linux::GuardProfile::Redundant)
             }
             _ => false,
         };
@@ -431,6 +453,7 @@ pub(super) mod tests {
             checksum: [0; 32],
             mode: None,
             acquisition: None,
+            predecessor: None,
         }
     }
 

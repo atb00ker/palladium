@@ -13,7 +13,7 @@ use crate::linux::restore::{IntentStore, pidfd};
 use crate::linux::store::Assignment;
 use crate::linux::{Error, runtime};
 
-fn require_absent(completion: &Completion, owner: u32) -> Result<(), Error> {
+pub(super) fn require_absent(completion: &Completion, owner: u32) -> Result<(), Error> {
     let init = u32::try_from(completion.receipt.process[0]).map_err(|_| Error::OwnerStop)?;
     for pid in [init, completion.receipt.monitor.pid, owner] {
         if pid <= 1 || !matches!(pidfd::pin(pid), Err(error) if pidfd::is_absent(&error)) {

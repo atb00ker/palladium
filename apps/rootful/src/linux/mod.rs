@@ -218,6 +218,9 @@ fn restore_command(args: &[String], id: &str) -> Option<Result<(), Error>> {
             let request = restore::completion::Request::new(request, after)?;
             Assignment::open(id)?.supervised_start(request)
         })(),
+        [verb, boot, predecessor, _] if verb == "podman-authorize-restart" => {
+            restore::podman::authorize(id, boot, predecessor)
+        }
         [verb, boot, _] => match verb.as_str() {
             "podman-supervised-start" => restore::podman::start(id, boot),
             "podman-managed-start" => restore::podman::start_managed(id, boot),

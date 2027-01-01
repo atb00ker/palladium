@@ -2,6 +2,7 @@
 """Verify packaged Podman enrollment and first egress in an offline QEMU guest."""
 import argparse
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
@@ -70,7 +71,7 @@ def refuse_enrollment(subject, manifest, receipt, pin):
                 "Refused enrollment must not emit a service or attach a guard")
 
 
-def main(*, redundant_guard=False):
+def main(*, redundant_guard=False, restart=False):
     proof.require_guest()
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -119,9 +120,9 @@ def main(*, redundant_guard=False):
         counters = stack.enter_context(proof.bridge_receivers(network, nonce))
         attempt = proof.RESTORE / f"{subject}.attempt"
         result = proof.RESTORE / f"{subject}.podman-result"
-        proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
-                         installed_unit=True, acquisition=acquisition,
-                         egress_evidence=(counters, counters(), proof.tcp_guard_counts(nonce)))
+        sibling = proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
+                                   installed_unit=True, acquisition=acquisition,
+                                   egress_evidence=(counters, counters(), proof.tcp_guard_counts(nonce)))
         evidence = proof.launch_evidence(nonce)
         refused = subprocess.run([proof.ADAPTER, "podman-reconcile-stopped", "wrong-boot", subject],
                                  env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
@@ -144,9 +145,47 @@ def main(*, redundant_guard=False):
         proof.check(replay.returncode != 0 and attempt.read_bytes() == previous
                     and proof.pinned(parent, nonce) == program, "A second launch changed the durable barrier or guard")
         print("PASS packaged Podman enrollment, first-packet rule, owner loss, reconciliation and replay refusal")
+        if restart:
+            preceding = predecessors[0]
+            command = [proof.ADAPTER, "podman-authorize-restart", boot]
+            refused = subprocess.run([*command, "0" * 64, subject], env=proof.ENV,
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            proof.check(refused.returncode != 0 and not refused.stdout
+                        and proof.launch_evidence(nonce) == evidence, "A wrong predecessor changed launch evidence")
+            original = json.loads(previous)
+            started = json.loads(result.read_bytes())["started_at"]
+            original_phases = {path: stamped for path, stamped in evidence[0].items()
+                               if f".podman-{original['label']}-" in path.name}
+            proof.check(len(original_phases) == 5, "Expected the original completed journal")
+            since = datetime.now(timezone.utc).isoformat()
+            output = proof.run(*command, preceding, subject, timeout=60)
+            proof.check(output.startswith("podman_restart_authorized ")
+                        and attempt.read_bytes() == previous, "Authorization changed the current attempt")
+            proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
+                             installed_unit=True, acquisition=acquisition, predecessor=preceding,
+                             sibling=sibling, egress_evidence=(counters, counters(),
+                                                             proof.tcp_guard_counts(nonce), since))
+            second = attempt.read_bytes()
+            reconciled_evidence = proof.launch_evidence(nonce)[0]
+            proof.check(second != previous and json.loads(result.read_bytes())["started_at"] != started
+                        and all(reconciled_evidence.get(path) == stamped
+                                for path, stamped in original_phases.items()),
+                        "The successor failed to preserve the original phases or start a fresh init")
+            output = proof.run(proof.ADAPTER, "podman-reconcile-stopped", boot, subject, timeout=60)
+            proof.check("podman_predecessor " in output and f"podman_predecessor {preceding}" not in output,
+                        "The same predecessor became available twice")
+            refused = subprocess.run([*command, preceding, subject], env=proof.ENV,
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            proof.check(refused.returncode != 0 and not refused.stdout and attempt.read_bytes() == second,
+                        "The consumed predecessor authorized another start")
+            print("PASS a fresh one-use Podman restart preserved first-packet enforcement and the original journal")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--redundant-guard", action="store_true")
-    main(redundant_guard=parser.parse_args().redundant_guard)
+    parser.add_argument("--restart", action="store_true")
+    args = parser.parse_args()
+    if args.restart and not args.redundant_guard:
+        parser.error("--restart requires --redundant-guard")
+    main(redundant_guard=args.redundant_guard, restart=args.restart)

@@ -67,6 +67,11 @@ local and socket inspection. The original launch barrier remains active.
 For a redundant guard, reconciliation can also report a predecessor reference
 when the stopped deployment matches both the original bridge configuration and
 the configuration Podman generated during the preceding verified launch.
+To start it again, pass that reference to
+`/usr/lib/palladium/palladium-rootful podman-authorize-restart <boot-id> <predecessor> <full-id>`,
+then start the installed service explicitly. The short-lived approval is tied
+to the completed attempt. After it is consumed, the old reference expires
+and the original phase records remain available for inspection.
 
 ### Opt in to a confirmed image policy for supervised launches
 

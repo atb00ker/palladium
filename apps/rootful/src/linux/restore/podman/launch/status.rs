@@ -32,7 +32,7 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
             .is_some_and(|networks| networks.len() == 1 && networks.contains_key(&plan.network))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Completion {
     version: u8,
@@ -43,7 +43,7 @@ pub(super) struct Completion {
     restart: Option<RestartComparison>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RestartComparison {
     stopped_base: [u8; 32],

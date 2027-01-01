@@ -17,8 +17,8 @@ use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
 pub(crate) use crate::linux::restore::podman::launch::enroll_acquisition;
 pub(crate) use crate::linux::restore::podman::launch::{
-    callback, labelled, reconcile, recover, report, start, start_managed, start_with_stop,
-    stop_post,
+    authorize, callback, labelled, reconcile, recover, report, start, start_managed,
+    start_with_stop, stop_post,
 };
 #[cfg(debug_assertions)]
 pub(crate) use crate::linux::restore::podman::launch::{publish_acquisition, verify_acquisition};
@@ -156,9 +156,15 @@ impl<'a> Source<'a> {
         id: &str,
         anchors: &'a RestoreDirectory,
     ) -> Result<Self, Error> {
-        if !store.directory.absent(&lease::marker(id))? {
-            return Err(Error::Pending);
-        }
+        lease::require_absent(&store.directory, id)?;
+        Self::read(store, id, anchors)
+    }
+
+    fn read(
+        store: &'a IntentStore,
+        id: &str,
+        anchors: &'a RestoreDirectory,
+    ) -> Result<Self, Error> {
         let assignment = store.completed(&store.assignment)?;
         let bytes = store::read(&assignment, store::MAX_ASSIGNMENT)?;
         let (plan, digest) = store::parse_assignment(id, &bytes)?;
@@ -186,13 +192,14 @@ impl<'a> Source<'a> {
     }
 
     fn recheck(&self) -> Result<(), Error> {
+        lease::require_absent(&self.store.directory, &self.plan.container_id)?;
+        self.recheck_inputs()
+    }
+
+    fn recheck_inputs(&self) -> Result<(), Error> {
         let current = self.anchors.private(ANCHOR, OFlags::RDONLY)?;
         if store::identity(&current)? != store::identity(&self.anchor)?
             || store::read(&current, 32)? != self.token
-            || !self
-                .store
-                .directory
-                .absent(&lease::marker(&self.plan.container_id))?
         {
             return Err(Error::Restore);
         }

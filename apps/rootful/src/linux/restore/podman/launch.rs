@@ -6,6 +6,7 @@ mod phases;
 mod proof;
 mod reconcile;
 mod recovery;
+mod restart;
 mod status;
 
 use std::fs::File;
@@ -29,6 +30,8 @@ pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelle
 use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
 pub(crate) use crate::linux::restore::podman::launch::reconcile::reconcile;
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
+use crate::linux::restore::podman::launch::restart::Successor;
+pub(crate) use crate::linux::restore::podman::launch::restart::authorize;
 pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, Mode, PODMAN, Process};
 use crate::linux::restore::podman::{Source, anchors, compare, metadata, metadata_digest};
@@ -267,13 +270,22 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     let (controller, service_group) = Controller::claim(id, boot, mode)?;
     let store = IntentStore::existing(IntentStore::directory()?, id)?;
     let anchors = anchors()?;
-    let source = Source::open(&store, id, &anchors)?;
     let staged = Assignment::open(id)?;
+    let successor = if mode == Some(Mode::StopOnOwnerDeath) {
+        Successor::open(&store, &staged, boot)?
+    } else {
+        None
+    };
+    let source = if successor.is_some() {
+        Source::read(&store, id, &anchors)?
+    } else {
+        Source::open(&store, id, &anchors)?
+    };
     let directory = RestoreDirectory::open(store::ROOT)?;
     let journal = Journal::new(&directory, id);
     let result = format!("{id}.podman-result");
     if staged.bytes()? != source.bytes
-        || !store.directory.absent(&result)?
+        || store.directory.absent(&result)? != successor.is_none()
         || !store.directory.absent(&format!(".{result}.pending"))?
     {
         return Err(Error::Restore);
@@ -299,22 +311,37 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     let admission = source.guard.admit()?;
     let program = admission.program_identity();
     let mut restart_base = None;
-    for _ in 0..2 {
-        compare(&store, id, || {
-            source.snapshot(|plan| {
-                let observed = inspect(plan, &socket, |_local, _remote| {
-                    if let Some(evidence) = &evidence {
-                        evidence.verify_runtime(&socket, _local, _remote)?;
-                        if Some(evidence.binding(&store.directory)?) != acquisition {
-                            return Err(Error::ImageProvenance);
-                        }
+    let observe_stopped = |plan: &Plan| {
+        inspect_stopped(
+            plan,
+            &socket,
+            successor.as_ref().map(Successor::completion),
+            |local, remote| {
+                if let Some(evidence) = &evidence {
+                    evidence.verify_runtime(&socket, local, remote)?;
+                    if Some(evidence.binding(&store.directory)?) != acquisition {
+                        return Err(Error::ImageProvenance);
                     }
-                    Ok(())
-                })?;
-                restart_base = observed.restart_base;
-                Ok(observed.fingerprint)
-            })
-        })?;
+                }
+                Ok(())
+            },
+        )
+    };
+    for _ in 0..2 {
+        if let Some(successor) = &successor {
+            successor.verify(&store, &staged, &source.guard, &admission)?;
+            restart_base = observe_stopped(&source.plan)?.restart_base;
+            successor.verify(&store, &staged, &source.guard, &admission)?;
+            source.recheck_inputs()?;
+        } else {
+            compare(&store, id, || {
+                source.snapshot(|plan| {
+                    let observed = observe_stopped(plan)?;
+                    restart_base = observed.restart_base;
+                    Ok(observed.fingerprint)
+                })
+            })?;
+        }
         if binding(&staged)? != approved || boot != boot_id()? {
             return Err(Error::Approval);
         }
@@ -322,7 +349,12 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     controller.verify(id, boot, mode)?;
     controller.exclusive(id)?;
     journal.require(0)?;
-    source.recheck()?;
+    if let Some(successor) = &successor {
+        successor.verify(&store, &staged, &source.guard, &admission)?;
+        source.recheck_inputs()?;
+    } else {
+        source.recheck()?;
+    }
     if let Some(repository) = &source.plan.image_repository {
         palladium_firewall_guard::verify_confirmed_image_rule(repository, &source.plan.rule)
             .map_err(|_| Error::ImagePolicy)?;
@@ -331,10 +363,10 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         &store,
         &staged,
         boot,
-        approved,
         controller,
         mode,
-        acquisition,
+        (approved, acquisition),
+        successor.as_ref(),
     )?;
     drop(admission);
     let journal = Journal::for_attempt(&directory, &source.plan, &attempt.label);
@@ -351,9 +383,11 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
             attempt.controller.active_monitor(id, receipt.monitor)
         };
         let mut processes = None;
-        store
-            .directory
-            .publish(&result, &encode(&completion)?, || {
+        store.directory.publish_record(
+            &result,
+            &encode(&completion)?,
+            successor.is_some(),
+            || {
                 let verified = status::verify_live(
                     &source.plan,
                     &completion,
@@ -369,10 +403,15 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
                         active()
                     },
                 )?;
+                if let Some(successor) = &successor {
+                    successor.before_result(&store)?;
+                }
                 check_deadline(store::seconds()?, attempt.deadline)?;
                 processes = Some(verified);
                 Ok(())
-            })?;
+            },
+            || store.directory.sync(),
+        )?;
         processes.ok_or(Error::Pending)
     };
     Ok(LiveRun {
