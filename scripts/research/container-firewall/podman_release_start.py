@@ -119,12 +119,21 @@ def main():
         proof.owner_loss(subject, boot, nonce, parent, program, unit, attempt, result,
                          installed_unit=True, acquisition=acquisition,
                          egress_evidence=(counters, counters(), proof.tcp_guard_counts(nonce)))
+        evidence = proof.launch_evidence(nonce)
+        refused = subprocess.run([proof.ADAPTER, "podman-reconcile-stopped", "wrong-boot", subject],
+                                 env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        proof.check(refused.returncode != 0 and not refused.stdout
+                    and proof.launch_evidence(nonce) == evidence, "A stale boot changed launch evidence")
+        for _ in range(2):
+            output = proof.run(proof.ADAPTER, "podman-reconcile-stopped", boot, subject, timeout=60)
+            proof.check(output.startswith("podman_stopped ") and proof.launch_evidence(nonce) == evidence,
+                        "Reconciliation must preserve the guard and original launch evidence")
         previous = attempt.read_bytes()
         replay = subprocess.run(["/usr/bin/systemctl", "start", "--wait", unit],
                                 env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
         proof.check(replay.returncode != 0 and attempt.read_bytes() == previous
                     and proof.pinned(parent, nonce) == program, "A second launch changed the durable barrier or guard")
-        print("PASS packaged Podman enrollment, first-packet rule, owner loss and replay refusal")
+        print("PASS packaged Podman enrollment, first-packet rule, owner loss, reconciliation and replay refusal")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,10 @@ pub(super) fn pin(pid: u32) -> Result<OwnedFd, Error> {
     Ok(pidfd_open(pid, PidfdFlags::empty()).map_err(std::io::Error::from)?)
 }
 
+pub(super) fn is_absent(error: &Error) -> bool {
+    matches!(error, Error::Io(source) if source.raw_os_error() == Some(Errno::SRCH.raw_os_error()))
+}
+
 pub(super) fn alive(handle: &OwnedFd) -> Result<(), Error> {
     if poll(
         &mut [PollFd::new(handle, PollFlags::IN)],

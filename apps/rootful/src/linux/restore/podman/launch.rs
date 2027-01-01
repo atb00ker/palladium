@@ -4,6 +4,7 @@ mod acquisition;
 mod owner_stop;
 mod phases;
 mod proof;
+mod reconcile;
 mod recovery;
 mod status;
 
@@ -26,6 +27,7 @@ pub(crate) use crate::linux::restore::podman::launch::owner_stop::stop_post;
 use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};
 use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, encode};
+pub(crate) use crate::linux::restore::podman::launch::reconcile::reconcile;
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
 pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, Mode, PODMAN, Process};

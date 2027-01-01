@@ -24,11 +24,6 @@ enum Outcome {
     Stopped,
 }
 
-fn process_absent(error: &Error) -> bool {
-    matches!(error, Error::Io(source)
-        if source.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()))
-}
-
 fn verify_original_exit(
     observe_exit: impl Fn() -> Result<String, Error>,
     check_authority: impl FnOnce() -> Result<(), Error>,
@@ -70,7 +65,7 @@ fn stop_original(id: &str, boot: &str) -> Result<Outcome, Error> {
                 .filter(|pid| *pid > 1)
                 .ok_or(Error::OwnerStop)?;
             let init = match pidfd::pin(pid) {
-                Err(error) if process_absent(&error) => {
+                Err(error) if pidfd::is_absent(&error) => {
                     let socket = plan.engine.endpoint()?;
                     verify_original_exit(
                         || completion.stopped_finish(plan, &socket),
@@ -80,7 +75,7 @@ fn stop_original(id: &str, boot: &str) -> Result<Outcome, Error> {
                         },
                         || {
                             socket.recheck()?;
-                            if !matches!(pidfd::pin(pid), Err(error) if process_absent(&error)) {
+                            if !matches!(pidfd::pin(pid), Err(error) if pidfd::is_absent(&error)) {
                                 return Err(Error::OwnerStop);
                             }
                             Ok(())

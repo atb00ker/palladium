@@ -75,10 +75,7 @@ impl Completion {
         plan.expected(&plan.slice(), &plan.bundle())
             .verify_init_privileges(pid)?;
         let program = guard.verify_podman_init(self.receipt.process[2])?;
-        if self.receipt.client.program_comparison(program) != self.program {
-            return Err(GUARD);
-        }
-        Ok(())
+        self.verify_program(program)
     }
 
     fn verify_running(&self, plan: &Plan, socket: &Endpoint) -> Result<Value, Error> {
@@ -99,6 +96,32 @@ impl Completion {
         let finished = stopped_state(&self.started_at, &local, &remote)?;
         socket.recheck()?;
         Ok(finished.to_owned())
+    }
+
+    pub(super) fn verify_program(&self, program: ProgramIdentity) -> Result<(), Error> {
+        if self.receipt.client.program_comparison(program) != self.program {
+            return Err(GUARD);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_stale_running(&self, plan: &Plan, socket: &Endpoint) -> Result<(), Error> {
+        let remote = plan.record(socket)?;
+        let local = local(plan)?;
+        for record in [&local, &remote] {
+            if !matches_image_network(plan, record)
+                || record["State"]["ConmonPid"] != self.receipt.monitor.pid
+                || record["HostConfig"]["RestartPolicy"]["Name"] != "no"
+                || record["HostConfig"]["AutoRemove"] != false
+            {
+                return Err(Error::Engine);
+            }
+            self.receipt.running_metadata(plan, record)?;
+        }
+        if agreed_start(&local, &remote)? != self.started_at {
+            return Err(INIT);
+        }
+        socket.recheck()
     }
 }
 
