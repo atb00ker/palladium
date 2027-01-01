@@ -289,6 +289,11 @@ Read the post-stop outcome in the original service journal.
 
 Keep starts inhibited and preserve the original records and pins for all outcomes. The post-stop observation covers the original workload's exit. Cleanup, a new start, an incomplete launch and containment after loss of the guard require independent reconciliation. The v2 entry points continue to use their existing profiles.
 
+An offline Debian 13 trial on `9f6f368` verified the owner-loss post-stop
+path. It observed exit of the original private init and preserved the guard
+and sibling. The guest used current locally built rootful, inventory and
+guard artifacts alongside a previously verified helper package.
+
 ### Observe a running Podman init
 
 After the supervised service exits successfully, run `palladium-rootful podman-observe-init <full-id>` as root. This experimental snapshot covers the enrolled init from a completed **current-boot v2** attempt. It reads the existing records under nonblocking locks and uses local Podman and its API. Socket activation may start the API service. It never acquires the marker lease, publishes a receipt, changes guards or requests a workload transition.
@@ -315,6 +320,12 @@ Keep one reviewed binary set throughout each trial. Stop and reconcile old contr
 4. Require `guard_installed`, an unchanged attempt, an empty parent with the expected egress policy and a stopped subject. Repeated installation must fail. On any failure keep starts inhibited and retain the marker and any pins, including partially installed guards.
 
 Use the [two-boot test specification](../scripts/research/container-firewall/README.md#check-podman-guard-only-recovery-across-two-boots) to test this path separately from a successful launch.
+
+The `9f6f368` native trial interrupted a registered v2 attempt before the
+workload started. Same-boot recovery refused. After an actual reboot,
+guard-only recovery installed the expected guard on the empty parent and
+preserved the original unresolved attempt. The workload stayed stopped,
+with no launch result or new start authority.
 
 ## Reproduce in a disposable guest
 

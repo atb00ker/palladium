@@ -369,7 +369,14 @@ then installs the guard only after verifying the stopped container. It
 checks the original parent and stopped identity again before publishing
 a version 2 receipt with `guard_installed: true`. Starts stay inhibited.
 If the attachment or readback fails, retain the intent and any pins for
-manual reconciliation. Native verification of version 2 remains pending.
+manual reconciliation.
+
+On `9f6f368`, an offline Debian 13 guest with Podman 5.4.2 verified one
+version 2 guarded receipt. It refused a wrong approval hash and descriptor
+before recording intent. The accepted attempt left one stopped workload
+under the expected direct and effective guard, with zero traffic counters.
+A duplicate create left the intent, checkpoint, receipt and guard unchanged.
+The fixture issued no workload start.
 
 The version 2 controller records `UID.inhibited.podman-stopped` before
 attempting guard attachment. With the same live supervisor and unexpired
@@ -381,6 +388,13 @@ installs one on the original unclaimed empty parent. It sends no create
 or start request. An absent checkpoint, partial unverifiable guard or
 pending final receipt requires manual reconciliation. Recovery leaves
 the original intent and checkpoint in place.
+
+In a separate same-boot trial, installation stopped at the checkpoint
+because the egress object had yet to be provisioned. After provisioning
+the checked object, recovery used the original live approval, preserved
+the intent and checkpoint, and published a guarded receipt. It refused
+repeat recovery while the approval was still current. The fixture
+requested neither a second create nor a workload start.
 
 To restore an empty guard after reboot, keep the original version 2 plan,
 intent, checkpoint and completed guard receipt. Provision the new boot's
@@ -395,7 +409,12 @@ controller checks the original receipt and the same stopped workload
 before attaching the guard to the newly pinned empty parent. A durable
 attempt permits one restore per boot. Preserve it and any pins on
 failure. The original records and start barrier stay in place.
-Native reboot acceptance remains pending.
+
+The `9f6f368` two-boot trial restored the guard on the exact stopped
+Podman workload with a fresh version 3 approval. The boot ID changed,
+the original records stayed byte-identical, and the new receipt matched
+the boot-specific attempt. A second restore request was refused. The
+workload stayed stopped, with zero traffic counters.
 
 Before publishing either guarded receipt, the controller rechecks the
 same attached program and verifies the parent is still empty. A changed
