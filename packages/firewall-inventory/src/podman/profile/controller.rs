@@ -4,11 +4,19 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
+use rustix::fs::OFlags;
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
 
-use crate::config::{Binding, Config, Instance, full_id, identifier};
+use crate::MAX_INSPECT_BYTES;
+use crate::config::{Binding, Config, Instance, full_id, identifier, open};
 use crate::digest;
 use crate::podman::profile::preflight::Approval;
 use crate::podman::profile::{
@@ -353,22 +361,124 @@ impl Sent<'_> {
         let sample = async || {
             reserved()?;
             require(session.info(1).await? == self.0.defaults)?;
-            let bytes = session
-                .stopped(
+            let created = if let Some(mode) = &mode {
+                fields::list(&subject, &session.get(super::NATIVE_LIST).await?)?;
+                let bytes = inspect_local(&subject).await?;
+                session.check()?;
+                fields::inspect(
                     &subject,
                     &self.0.defaults,
                     PODMAN_FIXTURE_COMMAND,
-                    mode.as_deref().unwrap_or("pasta"),
-                )
-                .await?;
+                    mode,
+                    &bytes,
+                )?;
+                stopped_identity(&bytes, manifest)?
+            } else {
+                let bytes = session
+                    .stopped(&subject, &self.0.defaults, PODMAN_FIXTURE_COMMAND)
+                    .await?;
+                stopped_identity(&bytes, manifest)?
+            };
             reserved()?;
-            stopped_identity(&bytes, manifest)
+            Ok::<_, io::Error>(created)
         };
         let first = sample().await?;
         require(sample().await? == first)?;
         self.check()?;
         Ok((subject.target, first))
     }
+}
+
+struct InspectChild(Child);
+
+impl InspectChild {
+    fn kill_group(&self) {
+        // The group ID remains reserved while its direct child is unreaped.
+        if let Some(group) = self
+            .0
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(Pid::from_raw)
+        {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+impl Drop for InspectChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+// Podman inspect can enter the reserved namespace. Use a short-lived owner
+// process so the pinned API listener cannot keep a task there after inspection.
+async fn inspect_local(subject: &Subject) -> io::Result<Vec<u8>> {
+    const PODMAN: &str = "/usr/bin/podman";
+    require(full_id(&subject.container))?;
+    let meta = open(Path::new(PODMAN), OFlags::PATH)?.metadata()?;
+    require(meta.is_file() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o022 == 0)?;
+    let run = format!("/run/user/{}", subject.uid);
+    let child = Command::new(PODMAN)
+        .env_clear()
+        .env("HOME", &subject.home)
+        .env("PATH", "/usr/bin:/usr/sbin")
+        .env(
+            "CONTAINERS_CONF",
+            format!("/run/palladium-rootless/{}.podman.conf", subject.uid),
+        )
+        .env("XDG_RUNTIME_DIR", &run)
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={run}/bus"))
+        .current_dir("/")
+        .gid(subject.gid)
+        .uid(subject.uid)
+        .process_group(0)
+        .kill_on_drop(true)
+        .args([
+            "--remote=false",
+            "inspect",
+            "--type",
+            "container",
+            "--",
+            &subject.container,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut inspect = InspectChild(child);
+    let mut bytes = Vec::new();
+    let result = timeout(Duration::from_secs(8), async {
+        inspect
+            .0
+            .stdout
+            .take()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .take((MAX_INSPECT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        require(bytes.len() <= MAX_INSPECT_BYTES)?;
+        require(inspect.0.wait().await?.success())
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)
+    .and_then(|result| result.map_err(|error| error.kind()));
+    if let Err(error) = result {
+        inspect.kill_group();
+        let _ = timeout(Duration::from_secs(1), inspect.0.wait()).await;
+        return Err(error.into());
+    }
+    Ok(local_inspect_row(&bytes)?.to_vec())
+}
+
+fn local_inspect_row(bytes: &[u8]) -> io::Result<&[u8]> {
+    let array = std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+    let row = array
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .strip_prefix('[')
+        .and_then(|array| array.strip_suffix(']'))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(row.as_bytes())
 }
 
 fn stopped_identity(bytes: &[u8], manifest: Option<&str>) -> io::Result<String> {
@@ -378,6 +488,19 @@ fn stopped_identity(bytes: &[u8], manifest: Option<&str>) -> io::Result<String> 
             && manifest.is_none_or(|expected| row.manifest.as_deref() == Some(expected)),
     )?;
     Ok(row.created)
+}
+
+#[test]
+fn local_inspect_keeps_duplicate_and_extra_rows_visible_to_the_parser() {
+    let valid = br#"[{"Created":"2026-01-01T00:00:00Z"}]"#;
+    assert!(stopped_identity(local_inspect_row(valid).unwrap(), None).is_ok());
+    for input in [
+        br#"[{"Created":"2026-01-01T00:00:00Z","Created":"2026-01-02T00:00:00Z"}]"#.as_slice(),
+        br#"[{"Created":"2026-01-01T00:00:00Z"},{"Created":"2026-01-01T00:00:00Z"}]"#,
+        b"[]",
+    ] {
+        assert!(stopped_identity(local_inspect_row(input).unwrap(), None).is_err());
+    }
 }
 
 #[test]
