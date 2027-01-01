@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod statement;
 
-pub use statement::Statement;
+pub use statement::{Statement, StatementVerification};
 
 use crate::Refusal;
 use crate::policy::{SIZE_LIMIT, Source, check_filename, declarations, digest};
@@ -1174,13 +1174,16 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
 
     #[test]
     fn handwritten_statement_edits_preserve_operands_and_other_source() {
-        let saved = "# rules\n  network, # all sockets\n  network inet,\n  signal send set=(cont) peer=\"worker\",\n  audit deny ptrace read peer=\"worker\", # note\n  mount fstype=tmpfs \"none\" -> \"/srv/test/\",\n  umount \"/srv/test/\",\n  pivot_root,\n";
+        let saved = "# rules\n  network, # all sockets\n  network inet,\n  signal send set=(cont) peer=\"worker\",\n  audit deny ptrace read peer=\"worker\", # note\n  mount fstype=tmpfs \"none\" -> \"/srv/test/\",\n  umount \"/srv/test/\",\n  pivot_root, # root filesystem\n  pivot_root oldroot=/srv/old/ /srv/new/,\n";
         let shared = Shared::parse(saved.as_bytes()).unwrap();
-        assert_eq!(shared.statements.len(), 5);
-        assert!(
-            shared.statements[0]
-                .verification_rule(Access::Block)
-                .is_none()
+        assert_eq!(shared.statements.len(), 6);
+        assert_eq!(
+            shared.statements[0].verification(Access::Block),
+            StatementVerification::AllSockets
+        );
+        assert_eq!(
+            shared.statements[5].verification(Access::Block),
+            StatementVerification::PivotRoot
         );
         assert_eq!(shared.sources().statements[0], "  network, # all sockets\n");
         assert!(matches!(shared.rules.as_slice(), [Rule::Network(_)]));
@@ -1200,11 +1203,16 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 index: 3,
                 access: Some(Access::Block),
             },
+            StatementChange {
+                index: 5,
+                access: Some(Access::Block),
+            },
         ];
         let expected = saved
             .replace("  network,", "  audit deny network,")
             .replace("audit deny ptrace read peer=\"worker\",", "")
-            .replace("  mount fstype=", "  audit deny mount fstype=");
+            .replace("  mount fstype=", "  audit deny mount fstype=")
+            .replace("  pivot_root,", "  audit deny pivot_root,");
         for policy in [&shared, &body] {
             assert_eq!(
                 policy
@@ -1222,6 +1230,36 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                     )
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn pivot_root_changes_preserve_the_rest_of_each_scope() {
+        let saved = b"# prior\r\n\taudit deny pivot_root, # reason\r\n  pivot_root oldroot=/old/ /new/,\r\n";
+        for policy in [
+            Shared::parse(saved).unwrap(),
+            Shared::parse_profile_body(saved).unwrap(),
+        ] {
+            assert_eq!(policy.statements.len(), 1);
+            for (access, expected) in [
+                (
+                    Some(Access::Allow),
+                    &b"# prior\r\n\tpivot_root, # reason\r\n  pivot_root oldroot=/old/ /new/,\r\n"
+                        [..],
+                ),
+                (
+                    None,
+                    &b"# prior\r\n\t # reason\r\n  pivot_root oldroot=/old/ /new/,\r\n"[..],
+                ),
+            ] {
+                let edit = StatementChange { index: 0, access };
+                assert_eq!(
+                    policy
+                        .updated_with_statements(&[], &[], &[], &[edit])
+                        .unwrap(),
+                    expected,
+                );
+            }
         }
     }
 
