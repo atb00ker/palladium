@@ -158,6 +158,15 @@ upgrade still need acceptance coverage before distribution or default
 activation. A host supervisor must own configuration, recovery and admission
 for every managed runtime.
 
+## Experimental Podman Enrollment With Starts Inhibited
+
+The [managed Podman fixture](../scripts/research/container-firewall/README.md#test-the-inhibited-podman-metadata-controller)
+checks one stopped workload under a trusted host supervisor. Its version 2
+controller installs and verifies an empty guard before recording a receipt.
+The experimental recovery commands keep starts inhibited. This workflow
+requires the dedicated managed profile and protected records described in
+the fixture.
+
 ## Experimental Docker Enrollment With Starts Inhibited
 
 An administrator can install a guard on one empty parent for a never-started
