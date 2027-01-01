@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import subprocess
@@ -126,10 +127,17 @@ def main(*, redundant_guard=False):
                                  env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
         proof.check(refused.returncode != 0 and not refused.stdout
                     and proof.launch_evidence(nonce) == evidence, "A stale boot changed launch evidence")
+        predecessors = []
         for _ in range(2):
             output = proof.run(proof.ADAPTER, "podman-reconcile-stopped", boot, subject, timeout=60)
             proof.check(output.startswith("podman_stopped ") and proof.launch_evidence(nonce) == evidence,
                         "Reconciliation must preserve the guard and original launch evidence")
+            if redundant_guard:
+                token, = [line.split()[1] for line in output.splitlines() if line.startswith("podman_predecessor ")]
+                proof.check(re.fullmatch("[0-9a-f]{64}", token), "Expected an exact predecessor reference")
+                predecessors.append(token)
+        if redundant_guard:
+            proof.check(predecessors[0] == predecessors[1], "Reconciliation changed the same predecessor reference")
         previous = attempt.read_bytes()
         replay = subprocess.run(["/usr/bin/systemctl", "start", "--wait", unit],
                                 env=proof.ENV, stdin=subprocess.DEVNULL, capture_output=True, timeout=45)

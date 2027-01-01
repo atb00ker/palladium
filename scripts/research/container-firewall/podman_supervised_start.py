@@ -331,10 +331,18 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
     private(result)
     record = json.loads(attempt.read_bytes())
     completion = json.loads(result.read_bytes())
-    check(type(completion) is dict and set(completion) == {"version", "receipt", "started_at", "program"}
+    expected_fields = {"version", "receipt", "started_at", "program"}
+    if isinstance(program, tuple):
+        expected_fields.add("restart")
+    check(type(completion) is dict and set(completion) == expected_fields
           and type(completion["version"]) is int and completion["version"] == 1
           and type(completion["started_at"]) is str and 1 <= len(completion["started_at"].encode()) <= 64
           and not completion["started_at"].startswith("0001-"), "Unexpected completion record")
+    if isinstance(program, tuple):
+        restart = completion["restart"]
+        check(set(restart) == {"stopped_base", "generated_config"}
+              and all(len(bytes(value)) == 32 and any(value) for value in restart.values()),
+              "Unexpected restart comparison")
     receipt = completion["receipt"]
     client = receipt["client"]
     programs = program if isinstance(program, tuple) else (program,)

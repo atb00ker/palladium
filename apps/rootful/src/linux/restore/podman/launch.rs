@@ -31,11 +31,11 @@ pub(crate) use crate::linux::restore::podman::launch::reconcile::reconcile;
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
 pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, Mode, PODMAN, Process};
-use crate::linux::restore::podman::{Source, anchors, compare, fingerprint};
+use crate::linux::restore::podman::{Source, anchors, compare, metadata, metadata_digest};
 use crate::linux::restore::record::boot_id;
 use crate::linux::restore::{IntentStore, pidfd};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
-use crate::linux::{Error, Plan, runtime};
+use crate::linux::{Error, GuardProfile, Plan, runtime};
 
 fn local(plan: &Plan) -> Result<Value, Error> {
     let Value::Array(values) = runtime::inspect(
@@ -87,16 +87,32 @@ fn local_projection(
     Ok(local)
 }
 
+struct StoppedObservation {
+    fingerprint: [u8; 32],
+    restart_base: Option<[u8; 32]>,
+}
+
 fn inspect(
     plan: &Plan,
     socket: &Endpoint,
     check: impl FnOnce(&Value, &Value) -> Result<(), Error>,
-) -> Result<[u8; 32], Error> {
+) -> Result<StoppedObservation, Error> {
+    inspect_stopped(plan, socket, None, check)
+}
+
+fn inspect_stopped(
+    plan: &Plan,
+    socket: &Endpoint,
+    predecessor: Option<&status::Completion>,
+    check: impl FnOnce(&Value, &Value) -> Result<(), Error>,
+) -> Result<StoppedObservation, Error> {
     plan.verify_stopped()?;
     let remote = plan.inspect_at(socket)?;
-    fresh(&remote)?;
+    if predecessor.is_none() {
+        fresh(&remote)?;
+    }
     let remote_info = socket.inspect(&["info", "--format=json"])?;
-    let expected = fingerprint(
+    let mut expected = metadata(
         plan,
         &remote,
         &remote_info,
@@ -104,10 +120,13 @@ fn inspect(
     )?;
     let local = local(plan)?;
     plan.check_container(&local)?;
-    fresh(&local)?;
+    if predecessor.is_none() {
+        fresh(&local)?;
+    }
     let local_info = runtime::inspect(PODMAN, &["--remote=false", "info", "--format=json"])?;
     let projected = local_projection(local, &local_info, &remote, &remote_info)?;
-    if fingerprint(
+    let fingerprint = metadata_digest(&expected)?;
+    let local_metadata = metadata(
         plan,
         &projected,
         &local_info,
@@ -115,13 +134,28 @@ fn inspect(
             PODMAN,
             &["--remote=false", "network", "inspect", "--", &plan.network],
         )?,
-    )? != expected
-    {
+    )?;
+    if metadata_digest(&local_metadata)? != fingerprint {
         return Err(Error::Engine);
     }
     check(&projected, &remote)?;
     socket.recheck()?;
-    Ok(expected)
+    let restart_base = if matches!(plan.guard_profile, GuardProfile::Redundant) {
+        // Podman preserves the generated configuration after stopping.
+        // Compare it separately from the original bridge and endpoint.
+        expected["config"].take();
+        expected["host_config"].take();
+        Some(metadata_digest(&expected)?)
+    } else {
+        None
+    };
+    if let Some(predecessor) = predecessor {
+        predecessor.verify_restart_observation(&projected, &remote, restart_base)?;
+    }
+    Ok(StoppedObservation {
+        fingerprint,
+        restart_base,
+    })
 }
 
 fn check_deadline(now: u64, deadline: u64) -> Result<(), Error> {
@@ -264,10 +298,11 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     }
     let admission = source.guard.admit()?;
     let program = admission.program_identity();
+    let mut restart_base = None;
     for _ in 0..2 {
         compare(&store, id, || {
             source.snapshot(|plan| {
-                inspect(plan, &socket, |_local, _remote| {
+                let observed = inspect(plan, &socket, |_local, _remote| {
                     if let Some(evidence) = &evidence {
                         evidence.verify_runtime(&socket, _local, _remote)?;
                         if Some(evidence.binding(&store.directory)?) != acquisition {
@@ -275,7 +310,9 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
                         }
                     }
                     Ok(())
-                })
+                })?;
+                restart_base = observed.restart_base;
+                Ok(observed.fingerprint)
             })
         })?;
         if binding(&staged)? != approved || boot != boot_id()? {
@@ -307,7 +344,8 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         let current = Assignment::open(id)?;
         let receipt = journal.outcome(client)?;
         receipt.require_mode(mode)?;
-        let completion = status::Completion::capture(&source.plan, receipt, &socket, program)?;
+        let completion =
+            status::Completion::capture(&source.plan, receipt, &socket, program, restart_base)?;
         let active = || {
             attempt.verify(&current)?;
             attempt.controller.active_monitor(id, receipt.monitor)

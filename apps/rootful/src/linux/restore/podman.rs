@@ -47,6 +47,15 @@ fn fingerprint(
     info: &Value,
     networks: &Value,
 ) -> Result<[u8; 32], Error> {
+    metadata_digest(&metadata(plan, container, info, networks)?)
+}
+
+fn metadata(
+    plan: &Plan,
+    container: &Value,
+    info: &Value,
+    networks: &Value,
+) -> Result<Value, Error> {
     let [network] = networks.as_array().ok_or(Error::Engine)?.as_slice() else {
         return Err(Error::Engine);
     };
@@ -104,7 +113,11 @@ fn fingerprint(
         "bridge": bridge,
     });
     metadata.sort_all_objects();
-    Ok(Sha256::digest(serde_json::to_vec(&metadata).map_err(|_| Error::Restore)?).into())
+    Ok(metadata)
+}
+
+fn metadata_digest(value: &Value) -> Result<[u8; 32], Error> {
+    Ok(Sha256::digest(serde_json::to_vec(value).map_err(|_| Error::Restore)?).into())
 }
 
 fn sample(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {

@@ -64,6 +64,9 @@ as root. Use the boot ID from `/proc/sys/kernel/random/boot_id`. The command
 requires the original completed launch and an empty, unchanged guarded cgroup.
 It reconciles Podman's state and verifies the stopped instance through both
 local and socket inspection. The original launch barrier remains active.
+For a redundant guard, reconciliation can also report a predecessor reference
+when the stopped deployment matches both the original bridge configuration and
+the configuration Podman generated during the preceding verified launch.
 
 ### Opt in to a confirmed image policy for supervised launches
 
