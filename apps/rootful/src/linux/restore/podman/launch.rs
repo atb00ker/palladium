@@ -1,6 +1,5 @@
 //! Single explicit first launch. A durable attempt is never consumed or reset,
 //! even when both runtime phases and the supervisor report success.
-#[cfg(debug_assertions)]
 mod acquisition;
 mod owner_stop;
 mod phases;
@@ -18,6 +17,7 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
+pub(crate) use crate::linux::restore::podman::launch::acquisition::enroll_acquisition;
 #[cfg(debug_assertions)]
 pub(crate) use crate::linux::restore::podman::launch::acquisition::{
     publish_acquisition, verify_acquisition,
@@ -245,7 +245,6 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     journal.require(0)?;
     let socket = source.plan.engine.endpoint()?;
     let approved = binding(&staged)?;
-    #[cfg(debug_assertions)]
     let evidence = match (&source.plan.image_repository, mode) {
         (Some(_), Some(Mode::StopOnOwnerDeath)) => Some(acquisition::StoppedEvidence::pin(
             &store.directory,
@@ -254,13 +253,10 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         )?),
         _ => None,
     };
-    #[cfg(debug_assertions)]
     let acquisition = evidence
         .as_ref()
         .map(|evidence| evidence.binding(&store.directory))
         .transpose()?;
-    #[cfg(not(debug_assertions))]
-    let acquisition = None;
     if acquisition.is_none() {
         source.plan.verify_image_repository()?;
     }
@@ -270,7 +266,6 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
         compare(&store, id, || {
             source.snapshot(|plan| {
                 inspect(plan, &socket, |_local, _remote| {
-                    #[cfg(debug_assertions)]
                     if let Some(evidence) = &evidence {
                         evidence.verify_runtime(&socket, _local, _remote)?;
                         if Some(evidence.binding(&store.directory)?) != acquisition {
@@ -289,7 +284,6 @@ fn launch(id: &str, boot: &str, mode: Option<Mode>) -> Result<LiveRun, Error> {
     controller.exclusive(id)?;
     journal.require(0)?;
     source.recheck()?;
-    #[cfg(debug_assertions)]
     if let Some(repository) = &source.plan.image_repository {
         palladium_firewall_guard::verify_confirmed_image_rule(repository, &source.plan.rule)
             .map_err(|_| Error::ImagePolicy)?;

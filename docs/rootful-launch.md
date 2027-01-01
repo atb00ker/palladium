@@ -10,6 +10,49 @@ The test uses one approved bridge, an overlay image, no additional mounts or dev
 
 Only select this runtime explicitly on disposable managed containers. Keep the system's normal runtime as the default. The fixture uses no in-container helper. It exercises no existing deployments, published services or application firewall settings.
 
+## Packaged rootful Podman enrollment
+
+The Linux helper package supplies the rootful adapter and guard objects.
+Enrollment is an opt-in first-launch path for an administrator-controlled
+Podman 5.4.2 container on one Netavark bridge. It requires systemd with
+`busctl`, cgroup v2, mounted bpffs, bpftool, crun, conmon, a root-owned Podman
+socket, and a confirmed address or CIDR rule in the local firewall daemon.
+Use this path on an isolated host while restart and guard-loss acceptance
+are pending. The package does not enable a container service or alter the
+engine's default runtime.
+
+1. Follow [stopped Podman preparation](#compare-a-stopped-podman-store) to
+   provision the independently approved assignment, store anchor, and Podman
+   baseline. Include the canonical `image_repository` and the matching
+   confirmed rule in the assignment. Prepare the dedicated empty systemd slice
+   and stage the same assignment in `/run/palladium-rootful` as described below.
+   Leave guard installation to enrollment.
+2. Obtain the raw manifest and image configuration from the independently
+   verified repository. In `/etc/palladium/rootful-restore`, write them as
+   `<full-id>.podman-origin-manifest.json` and
+   `<full-id>.podman-origin-config.json` with a separate root-owned
+   `<full-id>.podman-origin.json` acquisition authority, all mode `0600`.
+   The authority records `version: 1`, the verified `repository`, the
+   `manifest_digest`, and the 32-byte `approval_sha256` array. The approval is
+   SHA-256 over `palladium.podman.approval.v2` followed by the raw SHA-256
+   digests of the approved assignment, Podman snapshot, store ID and inventory
+   configuration, in that order. Keep the repository from the independent
+   acquisition. Matching bytes or a local tag alone cannot prove its origin.
+3. As root, run `/usr/lib/palladium/palladium-rootful podman-enroll
+   <sha256:manifest-digest> <full-id>`. The adapter verifies the stopped
+   subject and the confirmed rule, attaches the guard, and publishes the
+   receipt. It prints a complete systemd unit on success. Capture it in a
+   private temporary file and install it as a new
+   `/etc/systemd/system/palladium-podman-<full-id>.service` only after a
+   successful command. Run `systemctl daemon-reload`. Keep the unit disabled
+   for automatic activation.
+4. Start that unit explicitly for the first-launch test. Use the
+   [owner-loss verification](#observe-init-exit-after-owner-loss) to check
+   the original workload. The unit is tied to the enrollment boot and the
+   supervisor consumes the launch authority. Preserve the records and guard
+   if enrollment or launch fails. Establish an exact stopped result before
+   any cleanup.
+
 ### Opt in to a confirmed image policy for supervised launches
 
 For an experimental rootful Docker or Podman assignment, set `image_repository` to

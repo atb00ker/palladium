@@ -11,18 +11,27 @@ use serde_json::Value;
 use crate::linux::engine::Endpoint;
 use sha2::{Digest, Sha256};
 
-use crate::linux::restore::IntentStore;
 use crate::linux::restore::podman::launch::phases::Journal;
 use crate::linux::restore::podman::launch::proof::{binding, decode, encode};
 use crate::linux::restore::podman::launch::{PODMAN, inspect};
+use crate::linux::restore::podman::{OWNER_START, OWNER_STOP};
 use crate::linux::restore::podman::{Source, anchors, compare};
+use crate::linux::restore::record::boot_id;
+use crate::linux::restore::{IntentStore, lease, require_no_tickets};
+use crate::linux::runtime::ADAPTER_RUNTIME;
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Error, Plan, full_id, runtime};
 
 const MAX_RECORD: u64 = 4096;
 
-enum Action {
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Enroll {
+        manifest_digest: &'a str,
+    },
+    #[cfg(debug_assertions)]
     Verify,
+    #[cfg(debug_assertions)]
     Publish,
 }
 
@@ -202,15 +211,26 @@ fn verify_runtime(
     record.verify_image(&runtime::inspect(PODMAN, &args)?)
 }
 
+pub(crate) fn enroll_acquisition(id: &str, manifest_digest: &str) -> Result<(), Error> {
+    if !manifest_digest.strip_prefix("sha256:").is_some_and(full_id) {
+        return Err(Error::ImageProvenance);
+    }
+    preflight(id, Action::Enroll { manifest_digest })
+}
+
+#[cfg(debug_assertions)]
 pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
     preflight(id, Action::Verify)
 }
 
+#[cfg(debug_assertions)]
 pub(crate) fn publish_acquisition(id: &str) -> Result<(), Error> {
     preflight(id, Action::Publish)
 }
 
-fn preflight(id: &str, action: Action) -> Result<(), Error> {
+fn preflight(id: &str, action: Action<'_>) -> Result<(), Error> {
+    let enroll = matches!(action, Action::Enroll { .. });
+    let boot = boot_id()?;
     let store = IntentStore::existing(IntentStore::directory()?, id)?;
     let anchor = anchors()?;
     let source = Source::open(&store, id, &anchor)?;
@@ -222,6 +242,8 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
     let journal = Journal::new(&directory, id);
     let result = format!("{id}.podman-result");
     let require_idle = || {
+        lease::require_absent(&store.directory, id)?;
+        require_no_tickets(&directory, id)?;
         journal.require(0)?;
         if !store.directory.absent(&result)?
             || !store.directory.absent(&format!(".{result}.pending"))?
@@ -234,23 +256,19 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
     let approved = binding(&staged)?;
     let name = format!("{id}.podman-acquisition.json");
     let (record, evidence) = match action {
+        #[cfg(debug_assertions)]
         Action::Verify => {
             let file = Held::pin(&store.directory, name.clone(), MAX_RECORD)?;
             let record: Record = decode(&file.bytes)?;
             record.verify_approval(&source.plan, approved.persistent)?;
             (record, vec![file])
         }
-        Action::Publish => {
+        _ => {
             if !store.directory.absent(&name)?
                 || !store.directory.absent(&format!(".{name}.pending"))?
             {
                 return Err(Error::Approval);
             }
-            let authority = Held::pin(
-                &store.directory,
-                format!("{id}.podman-origin.json"),
-                MAX_RECORD,
-            )?;
             let manifest = Held::pin(
                 &store.directory,
                 format!("{id}.podman-origin-manifest.json"),
@@ -261,7 +279,12 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
                 format!("{id}.podman-origin-config.json"),
                 MAX_DOCUMENT_BYTES,
             )?;
-            if authority
+            let held_authority = Held::pin(
+                &store.directory,
+                format!("{id}.podman-origin.json"),
+                MAX_RECORD,
+            )?;
+            if held_authority
                 .bytes
                 .iter()
                 .find(|byte| !byte.is_ascii_whitespace())
@@ -269,15 +292,23 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
             {
                 return Err(Error::ImageProvenance);
             }
-            let staged_authority: Authority =
-                serde_json::from_slice(&authority.bytes).map_err(|_| Error::ImageProvenance)?;
-            let record = staged_authority.receipt(
+            let authority: Authority = serde_json::from_slice(&held_authority.bytes)
+                .map_err(|_| Error::ImageProvenance)?;
+            match action {
+                Action::Enroll { manifest_digest }
+                    if authority.manifest_digest != manifest_digest =>
+                {
+                    return Err(Error::ImageProvenance);
+                }
+                _ => {}
+            }
+            let record = authority.receipt(
                 &source.plan,
                 approved.persistent,
                 &manifest.bytes,
                 &config.bytes,
             )?;
-            (record, vec![authority, manifest, config])
+            (record, vec![manifest, config, held_authority])
         }
     };
 
@@ -285,9 +316,11 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
         &format!("/sys/fs/cgroup/{}", source.plan.slice()),
         OFlags::PATH | OFlags::DIRECTORY,
     )?;
-    let guard = source.guard.admit_pinned(&parent)?;
     let socket = source.plan.engine.endpoint()?;
     let observe = || {
+        if boot_id()? != boot {
+            return Err(Error::Approval);
+        }
         compare(&store, id, || {
             source.snapshot(|plan| {
                 inspect(plan, &socket, |local, remote| {
@@ -304,24 +337,60 @@ fn preflight(id: &str, action: Action) -> Result<(), Error> {
         }
         require_idle()?;
         source.recheck()?;
-        source.guard.recheck_pinned_admission(&guard, &parent)?;
+        if enroll {
+            palladium_firewall_guard::verify_confirmed_image_rule(
+                &record.repository,
+                &source.plan.rule,
+            )
+            .map_err(|_| Error::ImagePolicy)?;
+        }
         Ok(())
     };
-    observe()?;
-    let message = match action {
-        Action::Verify => {
-            observe()?;
-            "The stopped Podman image matches the acquisition approval."
-        }
-        Action::Publish => {
-            store.directory.publish(&name, &encode(&record)?, observe)?;
-            "Published evidence for the stopped Podman image."
-        }
+    if enroll {
+        observe()?;
+        source.guard.install_pinned(&parent)?;
+    }
+    let guard = source.guard.admit_pinned(&parent)?;
+    let verify = || {
+        observe()?;
+        Ok(source.guard.recheck_pinned_admission(&guard, &parent)?)
     };
-    writeln!(io::stdout().lock(), "{message}")?;
+    verify()?;
+    let mut output = io::stdout().lock();
+    match action {
+        Action::Enroll { .. } => {
+            store.directory.publish(&name, &encode(&record)?, verify)?;
+            write!(output, "{}", owner_unit(id, &boot))?;
+        }
+        #[cfg(debug_assertions)]
+        Action::Verify => {
+            verify()?;
+            writeln!(
+                output,
+                "The stopped Podman image matches the acquisition approval."
+            )?;
+        }
+        #[cfg(debug_assertions)]
+        Action::Publish => {
+            store.directory.publish(&name, &encode(&record)?, verify)?;
+            writeln!(output, "Published evidence for the stopped Podman image.")?;
+        }
+    }
     Ok(())
 }
 
+fn owner_unit(id: &str, boot: &str) -> String {
+    format!(
+        "[Unit]\nDescription=Palladium guarded Podman workload {id}\n\
+         After=podman.socket palladium-firewalld.service\n\n\
+         [Service]\nType=exec\nExitType=main\nSlice=system.slice\n\
+         Delegate=no\nRestart=no\nRemainAfterExit=no\nKillMode=control-group\n\
+         TimeoutStopSec=30s\nKillSignal=SIGTERM\nFinalKillSignal=SIGKILL\n\
+         SendSIGKILL=yes\nSendSIGHUP=no\n\
+         ExecStart={ADAPTER_RUNTIME} {OWNER_START} {boot} {id}\n\
+         ExecStopPost={ADAPTER_RUNTIME} {OWNER_STOP} {boot} {id}\n"
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +398,21 @@ mod tests {
     use serde_json::json;
 
     use crate::linux::Engine;
+
+    #[test]
+    fn enrolled_unit_names_only_the_supervised_boot_and_subject() {
+        let id = "a".repeat(64);
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let unit = owner_unit(&id, boot);
+        assert!(unit.contains(&format!(
+            "ExecStart={ADAPTER_RUNTIME} {OWNER_START} {boot} {id}\n"
+        )));
+        assert!(unit.contains(&format!(
+            "ExecStopPost={ADAPTER_RUNTIME} {OWNER_STOP} {boot} {id}\n"
+        )));
+        assert!(unit.contains("\nRestart=no\n"));
+        assert!(!unit.contains("[Install]"));
+    }
 
     fn proof() -> (Plan, Record) {
         let mut plan = crate::linux::fixture(Engine::Podman);

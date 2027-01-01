@@ -178,7 +178,7 @@ def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_bef
     check(dropped > guard_before[0] and passed > guard_before[1], "Guard must count TCP drops and allows")
 
 
-def prepare(nonce, parent, *, start_receivers=None):
+def prepare(nonce, parent, *, start_receivers=None, repository=None):
     for directory in (STAGED, PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
     RESTORE.mkdir(mode=0o700)
@@ -212,9 +212,12 @@ def prepare(nonce, parent, *, start_receivers=None):
     run(INVENTORY, "--verify-rootful-stopped-binding", "podman", INSTANCE, target["id"], subject)
     # This fixture provisions approvals only for its own newly created test subject.
     assignment = RESTORE / f"{subject}.assignment"
-    save(assignment, {"engine": "podman", "instance": INSTANCE, "container_id": subject,
-                      "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(nonce)),
-                      "network": name, "generation": 1, "rule": rule})
+    plan = {"engine": "podman", "instance": INSTANCE, "container_id": subject,
+            "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(nonce)),
+            "network": name, "generation": 1, "rule": rule}
+    if repository is not None:
+        plan["image_repository"] = repository
+    save(assignment, plan)
     save(RESTORE / f"{subject}.lock", b"")
     snapshot = run(ADAPTER, "podman-snapshot", subject)
     save(RESTORE / f"{subject}.podman", snapshot.encode() + b"\n")
@@ -297,7 +300,7 @@ def verify_released_locks(subject, deadline):
                     time.sleep(min(0.05, remaining(deadline)))
 
 
-def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_owner_death=False):
+def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_owner_death=False, acquisition=None):
     private(attempt)
     private(result)
     record = json.loads(attempt.read_bytes())
@@ -312,7 +315,9 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
                                 + program.to_bytes(8, "big")).digest()
     check(type(completion["program"]) is list and bytes(completion["program"]) == comparison,
           "Unexpected recorded guard comparison")
-    version = 3 if stop_on_owner_death else 2
+    version = 4 if acquisition is not None else (3 if stop_on_owner_death else 2)
+    if acquisition is not None:
+        check(bytes(record["acquisition"]) == acquisition, "Expected the original acquisition binding")
     if stop_on_owner_death:
         namespace = receipt.get("pid_namespace")
         check(record.get("mode") == "stop_on_owner_death" and isinstance(namespace, list)
@@ -1064,12 +1069,17 @@ def signal_original_owner(owner_fd, owner_proc, owner_directory, poll, deadline)
     signal.pidfd_send_signal(owner_fd, signal.SIGKILL)
 
 
-def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
+def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
+               installed_unit=False, egress_evidence=None, acquisition=None):
     assignment = staged_assignment(subject)
     network = assignment["network"]
-    check(assignment["rule"] == {"mode": "block", "sites": []}, "Expected the restrictive sleeper assignment")
-    # Use only an ordinary receiver on the fixture bridge, without a host listener or counters.
-    sibling = podman("run", "-d", "--pull=never", f"--network={network}", "--cap-drop=ALL",
+    if egress_evidence is None:
+        check(assignment["rule"] == {"mode": "block", "sites": []}, "Expected the restrictive sleeper assignment")
+    else:
+        check(assignment["rule"] == {"mode": "limit", "sites": [EGRESS_GATEWAY]},
+              "Expected the address-rule assignment")
+    sibling_address = ("--ip=198.18.138.4",) if egress_evidence is not None else ()
+    sibling = podman("run", "-d", "--pull=never", f"--network={network}", *sibling_address, "--cap-drop=ALL",
                      "--security-opt=no-new-privileges", "--restart=no", IMAGE, "python", "-c",
                      bridge_program(["0.0.0.0"], f"serve({EGRESS_PORT})"), timeout=10)
     check(re.fullmatch("[0-9a-f]{64}", sibling) and sibling != subject, "Expected a distinct full sibling ID")
@@ -1085,13 +1095,17 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
     post = (ADAPTER, STOP_POST, boot, subject)
     # The subject's existing 140-second sleep cannot finish naturally in this trial window.
     deadline = time.monotonic() + 100
-    run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=ExitType=main",
-        "--property=RemainAfterExit=no", "--property=Restart=no", "--property=Delegate=no",
-        "--property=KillMode=control-group", "--property=KillSignal=SIGTERM", "--property=FinalKillSignal=SIGKILL",
-        "--property=SendSIGKILL=yes", "--property=SendSIGHUP=no", "--property=TimeoutStopSec=30s",
-        f"--property=ExecStopPost={' '.join(post)}", *start, timeout=min(10, remaining(deadline)))
+    if installed_unit:
+        run("systemctl", "start", unit, timeout=min(10, remaining(deadline)))
+    else:
+        run("systemd-run", f"--unit={unit}", "--property=Type=exec", "--property=ExitType=main",
+            "--property=RemainAfterExit=no", "--property=Restart=no", "--property=Delegate=no",
+            "--property=KillMode=control-group", "--property=KillSignal=SIGTERM", "--property=FinalKillSignal=SIGKILL",
+            "--property=SendSIGKILL=yes", "--property=SendSIGHUP=no", "--property=TimeoutStopSec=30s",
+            f"--property=ExecStopPost={' '.join(post)}", *start, timeout=min(10, remaining(deadline)))
     owner = wait_result(unit, result, deadline=deadline, live=True)
-    completion = verify_records(subject, boot, owner, attempt, result, program, stop_on_owner_death=True)
+    completion = verify_records(subject, boot, owner, attempt, result, program,
+                                stop_on_owner_death=True, acquisition=acquisition)
     receipt = completion["receipt"]
     init = receipt["process"][0]
     peer_pid, _, _, peer_net, peer_cgroup, _ = peer
@@ -1104,6 +1118,8 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result):
     check(peer_net != receipt["network"] and peer_cgroup.startswith("0::/") and unit not in peer_cgroup
           and parent not in peer_cgroup, "The sibling must be outside both controlled cgroups")
     guard_parent = identity(CGROUP / parent)
+    if egress_evidence is not None:
+        verify_bridge_egress(subject, nonce, deadline, *egress_evidence)
     evidence = launch_evidence(nonce)
 
     def execute(*args):

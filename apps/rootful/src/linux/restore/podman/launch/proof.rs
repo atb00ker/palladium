@@ -10,6 +10,7 @@ use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
 use crate::linux::restore::podman::origin::{
     self, CONMON, Controller, Identity, Mode, PODMAN, Process,
 };
@@ -366,24 +367,17 @@ impl Attempt {
         if self.acquisition.is_none() {
             return plan.verify_confirmed_image_rule();
         }
-        #[cfg(debug_assertions)]
-        {
-            use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
-
-            let directory = IntentStore::directory()?;
-            let receipt = StoppedEvidence::pin(&directory, plan, self.approval.persistent)?;
-            if self.acquisition != Some(receipt.binding(&directory)?) {
-                return Err(Error::ImageProvenance);
-            }
-            let repository = plan
-                .image_repository
-                .as_ref()
-                .ok_or(Error::ImageProvenance)?;
-            palladium_firewall_guard::verify_confirmed_image_rule(repository, &plan.rule)
-                .map_err(|_| Error::ImagePolicy)
+        let directory = IntentStore::directory()?;
+        let receipt = StoppedEvidence::pin(&directory, plan, self.approval.persistent)?;
+        if self.acquisition != Some(receipt.binding(&directory)?) {
+            return Err(Error::ImageProvenance);
         }
-        #[cfg(not(debug_assertions))]
-        Err(Error::ImageProvenance)
+        let repository = plan
+            .image_repository
+            .as_ref()
+            .ok_or(Error::ImageProvenance)?;
+        palladium_firewall_guard::verify_confirmed_image_rule(repository, &plan.rule)
+            .map_err(|_| Error::ImagePolicy)
     }
 
     fn check_lock(&self, directory: &RestoreDirectory) -> Result<(), Error> {

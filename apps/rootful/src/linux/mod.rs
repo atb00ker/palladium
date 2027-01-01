@@ -209,6 +209,7 @@ fn restore_command(args: &[String], id: &str) -> Option<Result<(), Error>> {
             restore::podman::OWNER_STOP => restore::podman::stop_post(id, boot),
             "podman-recover-guard" => restore::podman::recover(id, boot),
             "podman-install-guard" => restore::podman::install(id, boot),
+            "podman-enroll" => restore::podman::enroll_acquisition(id, boot),
             "docker-recover-guard" => restore::recovery::install(id, boot),
             _ => return None,
         },
