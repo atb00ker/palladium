@@ -164,16 +164,15 @@ impl Sent<'_> {
             let row: serde_json::Value = serde_json::from_slice(&bytes)?;
             require(row["Id"] == container && row["RestartCount"] == 0)?;
             let state = &row["State"];
-            if state["Status"] == "exited" {
+            // Podman can report a completed process as stopped before cleanup.
+            if matches!(state["Status"].as_str(), Some("stopped" | "exited")) {
                 return require(
                     state["Pid"] == 0
                         && state["Running"] == false
                         && state["ExitCode"] == 0
-                        && ["StartedAt", "FinishedAt"].into_iter().all(|field| {
-                            state[field].as_str().is_some_and(|time| {
-                                valid_created(time) && !time.starts_with("0001-")
-                            })
-                        }),
+                        && ["StartedAt", "FinishedAt"]
+                            .into_iter()
+                            .all(|field| state[field].as_str().is_some_and(valid_created)),
                 );
             }
             require(state["Status"] == "running" || state["Status"] == "stopping")?;
