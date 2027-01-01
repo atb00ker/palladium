@@ -1600,3 +1600,11 @@ approval on standard input and the initial v2 guarded-create plan staged without
 `UID.podman-acquisition.json` record in the guarded-create plan. The verifier
 reads local files and the pinned Podman endpoint. The fixture owns the HTTPS
 connection.
+
+For the rootful experiment, stage the same documents using
+`acquisition.stage_rootful_origin(restore, full_id, persistent_approval)`.
+Here `persistent_approval` is the 32-byte digest for the exact sealed assignment,
+baseline, store anchor and inventory. Run
+`podman-publish-stopped-acquisition FULL_ID` to verify the stopped workload and
+publish its acquisition record. Use `podman-verify-stopped-acquisition FULL_ID`
+to check the published record again.

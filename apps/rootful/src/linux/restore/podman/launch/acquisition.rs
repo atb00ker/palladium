@@ -1,20 +1,28 @@
-//! Check staged evidence while the rootful workload remains stopped.
+//! Publish or check evidence while the rootful workload remains stopped.
+use std::fs::File;
 use std::io::{self, Write};
 
+use palladium_firewall::image_origin::{MAX_DOCUMENT_BYTES, verify_documents};
 use palladium_firewall::image_repository::ImageRepository;
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::linux::restore::IntentStore;
 use crate::linux::restore::podman::launch::phases::Journal;
-use crate::linux::restore::podman::launch::proof::{binding, decode};
+use crate::linux::restore::podman::launch::proof::{binding, decode, encode};
 use crate::linux::restore::podman::launch::{PODMAN, inspect};
 use crate::linux::restore::podman::{Source, anchors, compare};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
 use crate::linux::{Error, Plan, full_id, runtime};
 
 const MAX_RECORD: u64 = 4096;
+
+enum Action {
+    Verify,
+    Publish,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +73,77 @@ impl Record {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Authority {
+    version: u8,
+    repository: ImageRepository,
+    manifest_digest: String,
+    approval_sha256: [u8; 32],
+}
+
+impl Authority {
+    fn receipt(
+        &self,
+        plan: &Plan,
+        approval: [u8; 32],
+        manifest: &[u8],
+        config: &[u8],
+    ) -> Result<Record, Error> {
+        let record = Record {
+            version: self.version,
+            repository: self.repository.clone(),
+            image_id: plan.image_id.clone(),
+            manifest_digest: self.manifest_digest.clone(),
+            approval_sha256: self.approval_sha256,
+        };
+        record.verify_approval(plan, approval)?;
+        if !verify_documents(
+            manifest,
+            config,
+            &record.manifest_digest,
+            &record.image_id,
+            |bytes| Sha256::digest(bytes).into(),
+        ) {
+            return Err(Error::ImageProvenance);
+        }
+        Ok(record)
+    }
+}
+
+struct Held {
+    name: String,
+    file: File,
+    bytes: Vec<u8>,
+    limit: u64,
+}
+
+impl Held {
+    fn pin(store: &IntentStore, name: String, limit: u64) -> Result<Self, Error> {
+        let file = store.completed(&name)?;
+        let bytes = store::read(&file, limit)?;
+        Ok(Self {
+            name,
+            file,
+            bytes,
+            limit,
+        })
+    }
+
+    fn check(&self, store: &IntentStore) -> Result<(), Error> {
+        store.recheck(&self.name, &self.file, self.limit, &self.bytes)
+    }
+}
+
 pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
+    preflight(id, Action::Verify)
+}
+
+pub(crate) fn publish_acquisition(id: &str) -> Result<(), Error> {
+    preflight(id, Action::Publish)
+}
+
+fn preflight(id: &str, action: Action) -> Result<(), Error> {
     let store = IntentStore::existing(IntentStore::directory()?, id)?;
     let anchor = anchors()?;
     let source = Source::open(&store, id, &anchor)?;
@@ -88,10 +166,49 @@ pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
     require_idle()?;
     let approved = binding(&staged)?;
     let name = format!("{id}.podman-acquisition.json");
-    let file = store.completed(&name)?;
-    let bytes = store::read(&file, MAX_RECORD)?;
-    let record: Record = decode(&bytes)?;
-    record.verify_approval(&source.plan, approved.persistent)?;
+    let (record, evidence) = match action {
+        Action::Verify => {
+            let file = Held::pin(&store, name.clone(), MAX_RECORD)?;
+            let record: Record = decode(&file.bytes)?;
+            record.verify_approval(&source.plan, approved.persistent)?;
+            (record, vec![file])
+        }
+        Action::Publish => {
+            if !store.directory.absent(&name)?
+                || !store.directory.absent(&format!(".{name}.pending"))?
+            {
+                return Err(Error::Approval);
+            }
+            let authority = Held::pin(&store, format!("{id}.podman-origin.json"), MAX_RECORD)?;
+            let manifest = Held::pin(
+                &store,
+                format!("{id}.podman-origin-manifest.json"),
+                MAX_DOCUMENT_BYTES,
+            )?;
+            let config = Held::pin(
+                &store,
+                format!("{id}.podman-origin-config.json"),
+                MAX_DOCUMENT_BYTES,
+            )?;
+            if authority
+                .bytes
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                != Some(&b'{')
+            {
+                return Err(Error::ImageProvenance);
+            }
+            let staged_authority: Authority =
+                serde_json::from_slice(&authority.bytes).map_err(|_| Error::ImageProvenance)?;
+            let record = staged_authority.receipt(
+                &source.plan,
+                approved.persistent,
+                &manifest.bytes,
+                &config.bytes,
+            )?;
+            (record, vec![authority, manifest, config])
+        }
+    };
 
     let parent = store::open(
         &format!("/sys/fs/cgroup/{}", source.plan.slice()),
@@ -106,7 +223,7 @@ pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
         "--",
         record.image_id.as_str(),
     ];
-    for _ in 0..2 {
+    let observe = || {
         compare(&store, id, || {
             source.snapshot(|plan| {
                 inspect(plan, &socket, |local, remote| {
@@ -116,18 +233,29 @@ pub(crate) fn verify_acquisition(id: &str) -> Result<(), Error> {
                 })
             })
         })?;
-        store.recheck(&name, &file, MAX_RECORD, &bytes)?;
+        for file in &evidence {
+            file.check(&store)?;
+        }
         if binding(&staged)? != approved {
             return Err(Error::Approval);
         }
         require_idle()?;
         source.recheck()?;
         source.guard.recheck_pinned_admission(&guard, &parent)?;
-    }
-    writeln!(
-        io::stdout().lock(),
-        "The stopped Podman image matches the acquisition approval."
-    )?;
+        Ok(())
+    };
+    observe()?;
+    let message = match action {
+        Action::Verify => {
+            observe()?;
+            "The stopped Podman image matches the acquisition approval."
+        }
+        Action::Publish => {
+            store.directory.publish(&name, &encode(&record)?, observe)?;
+            "Published evidence for the stopped Podman image."
+        }
+    };
+    writeln!(io::stdout().lock(), "{message}")?;
     Ok(())
 }
 

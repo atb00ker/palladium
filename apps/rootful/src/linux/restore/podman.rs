@@ -15,11 +15,11 @@ use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
-#[cfg(debug_assertions)]
-pub(crate) use crate::linux::restore::podman::launch::verify_acquisition;
 pub(crate) use crate::linux::restore::podman::launch::{
     callback, labelled, recover, report, start, start_managed, start_with_stop, stop_post,
 };
+#[cfg(debug_assertions)]
+pub(crate) use crate::linux::restore::podman::launch::{publish_acquisition, verify_acquisition};
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
 use crate::linux::{Engine, Error, Plan, full_id};

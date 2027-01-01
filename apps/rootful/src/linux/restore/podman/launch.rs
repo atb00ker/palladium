@@ -19,7 +19,9 @@ use serde_json::Value;
 
 use crate::linux::engine::Endpoint;
 #[cfg(debug_assertions)]
-pub(crate) use crate::linux::restore::podman::launch::acquisition::verify_acquisition;
+pub(crate) use crate::linux::restore::podman::launch::acquisition::{
+    publish_acquisition, verify_acquisition,
+};
 pub(crate) use crate::linux::restore::podman::launch::owner_stop::stop_post;
 use crate::linux::restore::podman::launch::phases::Journal;
 pub(crate) use crate::linux::restore::podman::launch::phases::{callback, labelled};

@@ -189,20 +189,31 @@ class Acquisition:
 
     def stage_origin(self, directory, approval):
         self.approved_setup(approval)
-        require(digest(self.manifest) == self.manifest_digest
-                and digest(self.config) == f"sha256:{self.image_id}", "Unverified origin documents")
-        authority = encode({
+        self.stage_documents(directory, OWNER, {
             "version": 1, "repository": self.repository,
             "approval_sha256": list(hashlib.sha256(approval).digest()),
         })
+
+    def stage_rootful_origin(self, directory, subject, approval_sha256):
+        require(re.fullmatch(r"[a-f0-9]{64}", subject)
+                and isinstance(approval_sha256, bytes) and len(approval_sha256) == 32,
+                "Invalid rootful subject or approval")
+        self.stage_documents(directory, subject, {
+            "version": 1, "repository": self.repository, "manifest_digest": self.manifest_digest,
+            "approval_sha256": list(approval_sha256),
+        })
+
+    def stage_documents(self, directory, prefix, authority):
+        require(digest(self.manifest) == self.manifest_digest
+                and digest(self.config) == f"sha256:{self.image_id}", "Unverified origin documents")
         publish_private(directory, (
             ("podman-origin-manifest.json", self.manifest),
             ("podman-origin-config.json", self.config),
-            ("podman-origin.json", authority),
-        ))
+            ("podman-origin.json", encode(authority)),
+        ), prefix=prefix)
 
 
-def publish_private(directory, files):
+def publish_private(directory, files, *, prefix=OWNER):
     require_fixture()
     parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -211,7 +222,7 @@ def publish_private(directory, files):
                 "Unsafe acquisition directory")
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         for name, raw in files:
-            descriptor = os.open(f"{OWNER}.{name}", flags, 0o600, dir_fd=parent)
+            descriptor = os.open(f"{prefix}.{name}", flags, 0o600, dir_fd=parent)
             with os.fdopen(descriptor, "w+b") as file:
                 file.write(raw)
                 file.flush()

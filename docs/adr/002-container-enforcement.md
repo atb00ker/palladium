@@ -140,8 +140,10 @@ digest to the persistent approval for that stopped workload. The debug
 `podman-verify-stopped-acquisition CONTAINER_ID` command checks the empty guard
 and sealed baseline. It reads the local CLI and pinned Podman API twice and
 compares the image and stopped container manifest identity to that record.
-The command reports an observation. The supervisor retains its existing
-repository policy interlock.
+The debug `podman-publish-stopped-acquisition CONTAINER_ID` command reads the
+protected origin authority, manifest and config staged by the host fixture. It
+checks the exact digests and publishes the acquisition record after the same
+two stopped observations. The supervisor retains its repository policy interlock.
 
 ## Preconditions and recovery
 
