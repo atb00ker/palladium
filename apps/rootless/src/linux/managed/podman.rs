@@ -4,6 +4,7 @@ mod launcher;
 mod request;
 mod restore;
 mod sources;
+mod verify_binding;
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ pub(in crate::linux) enum Action {
     Create,
     Recover,
     Restore,
+    CheckBinding,
 }
 
 impl Action {
@@ -48,13 +50,17 @@ impl Action {
         broker::host_root(uid)?;
         roots()?;
         require_manual_wrapper()?;
-        let owner = incarnation::reserve_owner(uid)?;
+        let owner = if matches!(self, Self::CheckBinding) {
+            incarnation::hold_owner(uid)?
+        } else {
+            incarnation::reserve_owner(uid)?
+        };
         Attempt::fresh(uid)?;
         let barrier = Barrier::open(uid)?;
         if matches!(self, Self::Create) {
             barrier.fresh()?;
         }
-        if !matches!(self, Self::Restore) {
+        if matches!(self, Self::Create | Self::Recover) {
             barrier.receipt()?.fresh()?;
         }
         let deadline = Instant::now() + LIMIT;
@@ -72,6 +78,7 @@ impl Action {
                     Self::Create => create(&sources, &barrier).await,
                     Self::Recover => recover(&sources, &barrier).await,
                     Self::Restore => restore::run(&sources, &barrier).await,
+                    Self::CheckBinding => verify_binding::run(&sources, &barrier).await,
                 }
             })
             .await

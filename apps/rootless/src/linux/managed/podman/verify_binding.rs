@@ -1,0 +1,177 @@
+//! Check a proposed inventory binding without publishing it or authorizing a start.
+use std::io;
+
+use palladium_firewall::contract::v2::{Target, WorkloadKind};
+use palladium_firewall_guard::{Binding, Engine, Guard};
+use palladium_firewall_inventory::{
+    Scope, StoppedBinding, binding_matches,
+    config::{Binding as InventoryBinding, Config, Runtime},
+};
+
+use super::{Checkpoint, Payload, Sources, guard_nonce, intent, sources::Held};
+use crate::linux::Error;
+use crate::linux::managed::{PLANS, barrier::Barrier, require};
+
+fn proposed_binding(
+    mut baseline: Config,
+    proposed: &Config,
+    uid: u32,
+    record: &Checkpoint,
+) -> Result<(), Error> {
+    let instance = baseline
+        .instances
+        .iter_mut()
+        .find(|instance| {
+            instance.id == record.instance
+                && instance.owner_uid == uid
+                && instance.runtime == Runtime::Podman
+        })
+        .ok_or(Error::Approval)?;
+    require(instance.bindings.is_empty())?;
+    instance.bindings.push(InventoryBinding {
+        deployment: record.deployment.clone(),
+        container_id: record.container_id.clone(),
+        compose: None,
+    });
+    let binding = StoppedBinding {
+        scope: Scope::Rootless(Runtime::Podman, uid),
+        instance: &record.instance,
+        target: &record.target,
+        container: &record.container_id,
+    };
+    binding_matches(&binding, instance)?;
+    require(&baseline == proposed)
+}
+
+pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
+    let profile = &sources.profile;
+    let setup = profile.setup();
+    let plan = &sources.plan;
+    let rule = plan.guard_rule.as_ref().ok_or(Error::Approval)?;
+    let nonce = guard_nonce(&setup.slice)?;
+    let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
+    let payload = Payload::new(setup, label)?;
+
+    let (intent_file, intent_bytes) = barrier.previous()?;
+    require(intent_bytes == intent(sources, &payload, 2).as_bytes())?;
+    let checkpoint = barrier.checkpoint()?;
+    let (checkpoint_file, checkpoint_bytes) = checkpoint.previous()?;
+    require(checkpoint_bytes.first() == Some(&b'{') && checkpoint_bytes.len() <= 4096)?;
+    let record: Checkpoint =
+        serde_json::from_slice(&checkpoint_bytes).map_err(|_| Error::Approval)?;
+    record.matches(&intent_bytes, &setup.instance, &plan.deployment)?;
+    let receipt = barrier.receipt()?;
+    let (receipt_file, receipt_bytes) = receipt.previous()?;
+    require(receipt_bytes == record.guarded_receipt()?.as_bytes())?;
+
+    let proposed = Held::pin(
+        format!("{PLANS}/{}.podman-binding.json", setup.uid),
+        256 * 1024,
+    )?;
+    proposed_binding(
+        Config::parse(sources.inventory())?,
+        &Config::parse(proposed.bytes())?,
+        setup.uid,
+        &record,
+    )?;
+
+    let verify_records = || {
+        barrier.verify(&intent_file, &intent_bytes)?;
+        checkpoint.verify(&checkpoint_file, &checkpoint_bytes)?;
+        receipt.verify(&receipt_file, &receipt_bytes)?;
+        proposed.check()
+    };
+    let source = || {
+        sources
+            .check()
+            .and_then(|()| verify_records())
+            .map_err(|_| io::ErrorKind::PermissionDenied.into())
+    };
+    let instance = profile.unbound(sources.inventory())?;
+    let observed = profile
+        .observe_stopped(&instance, &source, &record.defaults_sha256)
+        .await?;
+    let guard = Guard::new(
+        Binding {
+            engine: Engine::Podman,
+            owner_uid: setup.uid,
+            target: Target {
+                kind: WorkloadKind::Container,
+                id: record.target.clone(),
+            },
+            container_id: record.container_id.clone(),
+            nonce,
+            generation: plan.generation,
+        },
+        rule,
+    )?;
+    let admission = guard.admit_pinned(observed.parent())?;
+    record.verify_stopped(&observed, label).await?;
+    sources.authorize()?;
+    observed.configuration(&sources.config)?;
+    observed.check()?;
+    verify_records()?;
+    guard.recheck_pinned_admission(&admission, observed.parent())?;
+    sources.current()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_the_recorded_binding_may_be_added_to_the_inventory() {
+        let baseline = json!({
+            "version": 1,
+            "instances": [
+                {"id": "owner", "owner_uid": 1141, "runtime": "podman", "socket": "/run/user/1141/podman.sock"},
+                {"id": "other", "owner_uid": 1142, "runtime": "podman", "socket": "/run/user/1142/podman.sock"}
+            ]
+        });
+        let parse =
+            |value: &serde_json::Value| Config::parse(&serde_json::to_vec(value).unwrap()).unwrap();
+        let container_id = "a".repeat(64);
+        let mut proposed = baseline.clone();
+        proposed["instances"][0]["bindings"] =
+            json!([{"deployment": "browser", "container_id": container_id}]);
+        let config = parse(&proposed);
+        let instance = &config.instances[0];
+        let mut record = Checkpoint {
+            version: 2,
+            kind: "podman-stopped-checkpoint".into(),
+            inhibited: true,
+            intent_sha256: [1; 32],
+            response_sha256: [2; 32],
+            container_id,
+            created: "recorded".into(),
+            instance: "owner".into(),
+            deployment: "browser".into(),
+            target: instance
+                .target_id(instance.bindings[0].target_key())
+                .unwrap(),
+            defaults_sha256: "b".repeat(64),
+        };
+        let check = |candidate: &Config, uid, stopped: &Checkpoint| {
+            proposed_binding(parse(&baseline), candidate, uid, stopped)
+        };
+        assert!(check(&config, 1141, &record).is_ok());
+        assert!(check(&config, 1142, &record).is_err());
+        assert!(check(&parse(&baseline), 1141, &record).is_err());
+
+        let mut altered = proposed.clone();
+        altered["instances"][1]["socket"] = json!("/run/user/1142/replacement.sock");
+        assert!(check(&parse(&altered), 1141, &record).is_err());
+        altered = proposed.clone();
+        altered["instances"][0]["bindings"][0]["container_id"] = json!("c".repeat(64));
+        assert!(check(&parse(&altered), 1141, &record).is_err());
+        altered = proposed.clone();
+        altered["instances"][0]["bindings"][0]["compose"] =
+            json!({"project": "demo", "service": "browser", "replica": 1});
+        assert!(check(&parse(&altered), 1141, &record).is_err());
+
+        record.target = "d".repeat(64);
+        assert!(check(&config, 1141, &record).is_err());
+    }
+}
