@@ -134,6 +134,15 @@ acquisition history or fresh recovery approval.
 Reboot restore checks guard and image continuity under its existing approval.
 It does not recheck or renew the original acquisition record.
 
+For the rootful experiment, a protected `CONTAINER_ID.podman-acquisition.json`
+record in the restore directory binds the repository, full image ID and manifest
+digest to the persistent approval for that stopped workload. The debug
+`podman-verify-stopped-acquisition CONTAINER_ID` command checks the empty guard
+and sealed baseline. It reads the local CLI and pinned Podman API twice and
+compares the image and stopped container manifest identity to that record.
+The command reports an observation. The supervisor retains its existing
+repository policy interlock.
+
 ## Preconditions and recovery
 
 1. Require a trusted host administrator, a trusted runtime and, for delegated rootless placement, a trusted runtime owner. Treat workload code as untrusted. Refuse privileged workloads, mutable placement, transferred sockets and unverified network or process paths until separately contained. The proof covers ordinary TCP and UDP sockets only.
