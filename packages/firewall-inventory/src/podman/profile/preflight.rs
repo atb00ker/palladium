@@ -121,6 +121,27 @@ impl Approval {
         Sha256::digest(&self.bytes).into()
     }
 
+    /// Compare image identity from the historical approval bound to the original plan.
+    /// The historical descriptors describe a different boot and grant no current custody.
+    #[cfg(feature = "research-podman-create")]
+    pub fn check_historical_image(
+        &self,
+        bytes: &[u8],
+        original_sha256: [u8; 32],
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        require(
+            (1..=MAX_REQUEST).contains(&bytes.len())
+                && <[u8; 32]>::from(Sha256::digest(bytes)) == original_sha256,
+        )?;
+        let original = Request::parse(bytes)?;
+        require(
+            original.setup.0.image_id == self.request.setup.0.image_id
+                && original.image_digest == self.request.image_digest
+                && original.image_config_digest == self.request.image_config_digest,
+        )
+    }
+
     pub fn setup(&self) -> &Setup {
         &self.request.setup.0
     }

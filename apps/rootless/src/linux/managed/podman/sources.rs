@@ -253,6 +253,14 @@ impl Sources {
         Ok((held, plan))
     }
 
+    pub(super) fn original_image_approval(&self, original: &Plan) -> Result<Held, Error> {
+        let uid = self.plan.owner_uid;
+        let held = Held::pin(format!("{PLANS}/{uid}.podman-original-approval.json"), 4096)?;
+        self.profile
+            .check_historical_image(held.bytes(), original.approval_sha256)?;
+        Ok(held)
+    }
+
     pub(super) fn inventory(&self) -> &[u8] {
         &self.inventory.bytes
     }

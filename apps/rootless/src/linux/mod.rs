@@ -103,11 +103,16 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
                 .map_err(|_| Error::Approval)
         }
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
-        ["research-check-restored-podman-binding", uid, instance] => {
-            managed::podman::Action::CheckRestoredBinding
-                .run(uid.parse().map_err(|_| Error::Operation)?, instance)
-                .map_err(|_| Error::Approval)
+        [
+            action @ ("research-check-restored-podman-binding"
+            | "research-check-restored-podman-image"),
+            uid,
+            instance,
+        ] => managed::podman::Action::CheckRestoredBinding {
+            image_continuity: *action == "research-check-restored-podman-image",
         }
+        .run(uid.parse().map_err(|_| Error::Operation)?, instance)
+        .map_err(|_| Error::Approval),
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
         ["enroll-inhibited", uid, id, instance] => managed::Action::Enroll.install(
             uid.parse().map_err(|_| Error::Operation)?,
