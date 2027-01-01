@@ -349,13 +349,13 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
               record["approval"]["persistent"], record["approval"]["live"], record["checksum"]))
           and client["marker"] == [attempt.stat().st_dev, attempt.stat().st_ino]
           and bytes(client["digest"]).hex() == digest(attempt), "Unrelated launch result")
+    scope = f"{record['label']}-" if isinstance(program, tuple) else ""
     for phase in ("client", "create", "created", "start", "started"):
-        path = STAGED / f"{subject}.podman-{phase}"
+        path = STAGED / f"{subject}.podman-{scope}{phase}"
         private(path)
         expected = client if phase in ("client", "create") else receipt
         check(json.loads(path.read_bytes()) == expected, "Unexpected phase record")
-    suffix = f"{record['label']}-delete" if isinstance(program, tuple) else "delete"
-    check(not os.path.lexists(STAGED / f"{subject}.podman-{suffix}"), "Unexpected cleanup")
+    check(not os.path.lexists(STAGED / f"{subject}.podman-{scope}delete"), "Unexpected cleanup")
     return completion
 
 
@@ -1128,6 +1128,9 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
     owner = wait_result(unit, result, deadline=deadline, live=True)
     completion = verify_records(subject, boot, owner, attempt, result, program,
                                 stop_on_owner_death=True, acquisition=acquisition)
+    # Give the live workload a separate observation window after launch.
+    # Systemd still bounds the stop-post action itself.
+    deadline = time.monotonic() + 70
     receipt = completion["receipt"]
     init = receipt["process"][0]
     peer_pid, _, _, peer_net, peer_cgroup, _ = peer
