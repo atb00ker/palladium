@@ -189,6 +189,7 @@ pub struct SharedSources {
 pub struct SourceChanges {
     pub capabilities: Vec<CapabilityChange>,
     pub paths: Vec<PathChange>,
+    pub statements: Vec<StatementChange>,
 }
 
 #[derive(Debug)]
@@ -351,8 +352,11 @@ impl Shared {
         let mut tail = draft;
         let mut offset = 0;
         let mut edits = SourceChanges::default();
-        for slot in &self.slots {
-            if !matches!(slot.item, Item::Capability(_) | Item::Path(_)) {
+        for (position, slot) in self.slots.iter().enumerate() {
+            if !matches!(
+                slot.item,
+                Item::Capability(_) | Item::Path(_) | Item::Statement(_)
+            ) {
                 continue;
             }
             let unsupported = || {
@@ -374,23 +378,45 @@ impl Shared {
                 tail = rest;
                 continue;
             }
+            let removed = [
+                &self.text[slot.statement.start..slot.removal.start],
+                &self.text[slot.removal.end..slot.statement.end],
+            ]
+            .concat();
             match slot.item {
-                Item::Capability(index) => {
-                    let access = match self.capabilities[index].access {
+                Item::Capability(index) | Item::Statement(index) => {
+                    let (saved_access, changes) = match slot.item {
+                        Item::Capability(_) => {
+                            (self.capabilities[index].access, &mut edits.capabilities)
+                        }
+                        _ => (self.statements[index].access, &mut edits.statements),
+                    };
+                    let access = match saved_access {
                         Access::Allow => Access::Block,
                         Access::Block => Access::Allow,
                     };
                     let replacement =
                         self.with_statement_code(slot, &self.access_code(slot, access));
                     if let Some(rest) = tail.strip_prefix(&replacement) {
-                        edits.capabilities.push(CapabilityChange {
-                            index,
-                            access: Some(access),
+                        // Two opposite statements can render the same draft after a
+                        // removal. Keep the next original statement when it still matches.
+                        let keeps_next = self.slots.get(position + 1).is_some_and(|next| {
+                            let anchor = &self.text[slot.statement.end..next.statement.end];
+                            !rest.starts_with(anchor)
+                                && tail
+                                    .strip_prefix(&removed)
+                                    .is_some_and(|tail| tail.starts_with(anchor))
                         });
-                        tail = rest;
-                        continue;
+                        if !keeps_next {
+                            changes.push(CapabilityChange {
+                                index,
+                                access: Some(access),
+                            });
+                            tail = rest;
+                            continue;
+                        }
                     }
-                    edits.capabilities.push(CapabilityChange {
+                    changes.push(CapabilityChange {
                         index,
                         access: None,
                     });
@@ -411,16 +437,18 @@ impl Shared {
                 }
                 _ => continue,
             }
-            let removed = [
-                &self.text[slot.statement.start..slot.removal.start],
-                &self.text[slot.removal.end..slot.statement.end],
-            ]
-            .concat();
             tail = tail.strip_prefix(&removed).ok_or_else(unsupported)?;
         }
         if tail != &self.text[offset..]
-            || (edits.capabilities.is_empty() && edits.paths.is_empty())
-            || self.updated(&self.rules, &edits.paths, &edits.capabilities)? != draft.as_bytes()
+            || (edits.capabilities.is_empty()
+                && edits.paths.is_empty()
+                && edits.statements.is_empty())
+            || self.updated_with_statements(
+                &self.rules,
+                &edits.paths,
+                &edits.capabilities,
+                &edits.statements,
+            )? != draft.as_bytes()
         {
             return Err(Refusal::new(
                 "Edit or remove an existing, editable statement. Keep its operands and other source unchanged.",
@@ -1293,6 +1321,58 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         ] {
             assert!(shared.source_changes(&unexpected).is_err());
         }
+    }
+
+    #[test]
+    fn source_typed_statements_keep_the_exact_operands_and_scope() {
+        let original = "# unchanged\r\n  signal send set=(cont) peer=\"worker\", # note\r\n  audit deny pivot_root,\r\n";
+        let draft =
+            "# unchanged\r\n  audit deny signal send set=(cont) peer=\"worker\", # note\r\n";
+        for source in [
+            Shared::parse(original.as_bytes()).unwrap(),
+            Shared::parse_profile_body(original.as_bytes()).unwrap(),
+        ] {
+            let edits = source.source_changes(draft).unwrap();
+            assert_eq!(
+                edits
+                    .statements
+                    .iter()
+                    .map(|edit| (edit.index, edit.access))
+                    .collect::<Vec<_>>(),
+                [(0, Some(Access::Block)), (1, None)]
+            );
+            assert!(edits.capabilities.is_empty() && edits.paths.is_empty());
+            assert!(
+                source
+                    .source_changes(&draft.replace("worker", "other"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn source_removal_preserves_an_adjacent_opposite_statement() {
+        let allow = "  pivot_root,\n";
+        let block = "  audit deny pivot_root,\n";
+        let source = Shared::parse(format!("{allow}{block}").as_bytes()).unwrap();
+        let removed = source.source_changes(block).unwrap();
+        assert_eq!(
+            removed
+                .statements
+                .iter()
+                .map(|edit| (edit.index, edit.access))
+                .collect::<Vec<_>>(),
+            [(0, None)]
+        );
+        let flipped = source.source_changes(&format!("{block}{block}")).unwrap();
+        assert_eq!(
+            flipped
+                .statements
+                .iter()
+                .map(|edit| (edit.index, edit.access))
+                .collect::<Vec<_>>(),
+            [(0, Some(Access::Block))]
+        );
     }
 
     #[test]

@@ -428,6 +428,54 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
 }
 
 #[test]
+fn shared_statement_source_changes_apply_through_the_same_kernel_gate() {
+    let machine = machine();
+    notes_uses_cursor(&machine);
+    let system = &machine.system;
+    let fragment = system.profiles.join("abstractions/cursor");
+    let original = "  pivot_root, # keep\n";
+    let changed = "  audit deny pivot_root, # keep\n";
+    fs::write(&fragment, original).unwrap();
+    let target = shared();
+    let source = system.fragment_source(&target).unwrap();
+    let draft = SourceDraft {
+        target,
+        revision: source.revision,
+        text: changed.into(),
+    };
+    assert!(
+        system
+            .preview_fragment_source(&draft)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("does not enforce changes to the root filesystem")
+    );
+
+    let mount = system.security.join("features/mount");
+    fs::create_dir(&mount).unwrap();
+    fs::write(mount.join("mask"), "mount umount pivot_root").unwrap();
+    let mut reviewed = system.preview_fragment_source(&draft).unwrap().edit;
+    let [statement] = reviewed.statements.as_slice() else {
+        panic!("expected one reviewed statement");
+    };
+    assert_eq!(
+        (statement.index, statement.access),
+        (0, Some(Access::Block))
+    );
+    assert!(
+        machine
+            .send(&Change::Source(reviewed.clone()))
+            .unwrap_err()
+            .contains("confirm")
+    );
+    assert_eq!(fs::read_to_string(&fragment).unwrap(), original);
+    reviewed.confirmed = true;
+    machine.send(&Change::Source(reviewed)).unwrap();
+    assert_eq!(fs::read_to_string(&fragment).unwrap(), changed);
+}
+
+#[test]
 fn shared_source_path_changes_apply_only_the_reviewed_permission() {
     let machine = machine();
     notes_uses_cursor(&machine);
