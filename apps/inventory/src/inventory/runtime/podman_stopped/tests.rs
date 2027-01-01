@@ -3,6 +3,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::Command;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::inventory::config::{Config, Runtime};
@@ -26,7 +27,7 @@ const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const FIXTURE_CONFIG: &str = "/run/palladium-rootless/native-stopped-binding.json";
 
-pub(super) fn check_stock_response() {
+fn fixture_config() -> Config {
     assert!(rustix::process::getuid().is_root() && rustix::process::geteuid().is_root());
     let vm = Command::new("/usr/bin/systemd-detect-virt")
         .arg("--vm")
@@ -37,7 +38,10 @@ pub(super) fn check_stock_response() {
         "Expected a QEMU guest"
     );
 
-    let approved = Config::read(Path::new(FIXTURE_CONFIG)).expect("read protected fixture config");
+    Config::read(Path::new(FIXTURE_CONFIG)).expect("read protected fixture config")
+}
+
+fn fixture_request<'a>(approved: &'a Config, target: &'a str) -> StoppedBinding<'a> {
     let [instance] = approved.instances.as_slice() else {
         panic!("Expected one configured fixture instance");
     };
@@ -45,19 +49,30 @@ pub(super) fn check_stock_response() {
         panic!("Expected one configured fixture binding");
     };
     assert!(instance.id == "pause-proof" && binding.deployment == "reservation-proof");
-    let target = configured_target(&approved);
-    let expected = StoppedBinding {
+    StoppedBinding {
         scope: Scope::Rootless(Runtime::Podman, instance.owner_uid),
         instance: &instance.id,
-        target: &target,
+        target,
         container: &binding.container_id,
-    };
+    }
+}
+
+fn fixture_input() -> Vec<u8> {
     let mut raw = Vec::new();
     io::stdin()
         .lock()
         .take((MAX_LIST_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .expect("read private native response");
+    assert!(raw.len() <= MAX_LIST_BYTES);
+    raw
+}
+
+pub(super) fn check_stock_response() {
+    let approved = fixture_config();
+    let target = configured_target(&approved);
+    let expected = fixture_request(&approved, &target);
+    let raw = fixture_input();
     assert!(
         verify_native_list(&expected, approved.clone(), &raw).is_ok(),
         "Native response did not match the protected stopped binding"
@@ -74,6 +89,58 @@ pub(super) fn check_stock_response() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalInspect {
+    target: String,
+    image: String,
+    path: String,
+    row: [Value; 1],
+}
+
+impl LocalInspect {
+    fn verify(&self, approved: &Config) -> io::Result<()> {
+        let binding = fixture_request(approved, &self.target);
+        let instance = binding.select(approved.clone())?;
+        binding_matches(&binding, &instance)?;
+        let [row] = &self.row;
+        let state = &row["State"];
+        if row["Id"] != binding.container
+            || row["Image"]
+                .as_str()
+                .is_none_or(|image| image.strip_prefix("sha256:").unwrap_or(image) != self.image)
+            || row["HostConfig"]["NetworkMode"] != format!("ns:{}", self.path)
+            || row["Created"].as_str().is_none_or(str::is_empty)
+            || state["Status"] != "created"
+            || state["Pid"] != 0
+            || state["Running"] != false
+            || state["StartedAt"] != "0001-01-01T00:00:00Z"
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_owner_local_inspect() {
+    let approved = fixture_config();
+    let mut inspected: LocalInspect =
+        serde_json::from_slice(&fixture_input()).expect("read exact owner-local inspect fixture");
+    inspected
+        .verify(&approved)
+        .expect("verify exact stopped binding");
+
+    let id = inspected.row[0]["Id"].clone();
+    inspected.row[0]["Id"] = json!(if id == ID { OTHER } else { ID });
+    assert!(inspected.verify(&approved).is_err());
+    inspected.row[0]["Id"] = id;
+    let path = std::mem::replace(&mut inspected.path, "/run/wrong-namespace".into());
+    assert!(inspected.verify(&approved).is_err());
+    inspected.path = path;
+    inspected.target = if inspected.target == ID { OTHER } else { ID }.into();
+    assert!(inspected.verify(&approved).is_err());
 }
 
 fn instance() -> Value {

@@ -8,3 +8,9 @@ mod tests;
 fn stock_native_list_matches_protected_binding() {
     tests::check_stock_response();
 }
+
+#[test]
+#[ignore = "requires root in the disposable offline QEMU Podman inventory fixture"]
+fn owner_local_inspect_matches_protected_binding() {
+    tests::check_owner_local_inspect();
+}
