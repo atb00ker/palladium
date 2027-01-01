@@ -2,6 +2,7 @@
 """Verify first egress through the Docker supervisor in an offline QEMU guest."""
 
 import argparse
+import errno
 import json
 import os
 import secrets
@@ -55,29 +56,43 @@ def dual_counts(command, table, addresses):
 
 @contextmanager
 def dual_receivers(nonce):
+    start = f"""
+deadline = time.monotonic() + 12
+while True:
+    try:
+        with channel(ADDRESSES[-1], socket.SOCK_DGRAM) as readiness:
+            readiness.bind((ADDRESSES[-1], 0))
+        break
+    except OSError as error:
+        if error.errno != {errno.EADDRNOTAVAIL} or time.monotonic() >= deadline:
+            raise
+        time.sleep(.1)
+serve({EGRESS_PORT})
+"""
     with ExitStack() as resources:
         peer = docker("run", "-d", "--pull=never", "--network=pd131",
                       f"--ip={DUAL_PEERS[0]}", f"--ip6={DUAL_PEERS[1]}",
                       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no", IMAGE,
-                      "python", "-c", bridge_program(DUAL_PEERS, f"serve({EGRESS_PORT})"))
+                      "python", "-c", bridge_program(DUAL_PEERS, start))
         resources.callback(docker, "rm", "-f", peer)
         pid = docker("inspect", "--format", "{{.State.Pid}}", peer)
         check(pid.isdecimal() and int(pid) > 1, "Missing the fixed receiver namespace")
         listener = resources.enter_context(subprocess.Popen(
-            ["/usr/bin/python3", "-B", "-c", bridge_program(DUAL_HOSTS, f"serve({EGRESS_PORT})")],
-            env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["/usr/bin/python3", "-B", "-c", bridge_program(DUAL_HOSTS, start)],
+            env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         ))
         resources.callback(listener.terminate)
         table = f"pd138_{nonce[:12]}"
         remote = resources.enter_context(dual_counts(["nsenter", "-t", pid, "-n", "nft"], table, DUAL_PEERS))
         local = resources.enter_context(dual_counts(["nft"], table, DUAL_HOSTS))
-        deadline = time.monotonic() + 18
+        deadline = time.monotonic() + 25
         hello = client_hello()
         for dest in DUAL_DESTINATIONS:
             for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-                while probe(dest, protocol, EGRESS_PORT, hello) != "reply":
-                    check(listener.poll() is None and time.monotonic() < deadline,
-                          "Both receivers must answer TCP and UDP in each family before launch")
+                while (reply := probe(dest, protocol, EGRESS_PORT, hello)) != "reply":
+                    if listener.poll() is not None or time.monotonic() >= deadline:
+                        logs = docker("logs", "--tail=5", peer, timeout=5)
+                        raise RuntimeError(f"Receiver readiness failed for {dest} {protocol.name}: {reply}. {logs}")
         yield lambda: (remote(), local())
 
 

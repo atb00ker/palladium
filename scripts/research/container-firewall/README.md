@@ -498,6 +498,11 @@ Require a clean exit, positive BPF drop and pass counters for TCP and UDP in
 both families, zero denied arrivals and positive allowed arrivals at the
 receiver. The original guard and approvals must survive, and replay must
 leave the recorded launch and receiver counts unchanged.
+If the launch readback times out after publishing the permit, use the
+status command below with the original approval while it is current.
+Require its verified clean-exit result before counting the trial as a
+success. Keep the original one-use record and use a fresh guest for any
+further launch.
 
 While the original approval and supervisor are still live on the same boot,
 feed the approval to `palladium-rootless research-check-podman-start-status
