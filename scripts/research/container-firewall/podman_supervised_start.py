@@ -129,14 +129,15 @@ def receiver_syns(command, table, destination):
 
 
 @contextmanager
-def bridge_receivers(network, nonce):
+def bridge_receivers(network, nonce, *, engine=None):
+    engine = podman if engine is None else engine
     with ExitStack() as resources:
-        peer = podman("run", "-d", "--pull=never", f"--network={network}", f"--ip={EGRESS_PEER}",
+        peer = engine("run", "-d", "--pull=never", f"--network={network}", f"--ip={EGRESS_PEER}",
                       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no", IMAGE,
                       "python", "-c", bridge_program([EGRESS_PEER], f"serve({EGRESS_PORT})"))
-        check(re.fullmatch("[0-9a-f]{64}", peer), "Expected the ordinary receiver's full Podman ID")
-        resources.callback(podman, "rm", "-f", peer)
-        peer_pid = podman("inspect", "--format", "{{.State.Pid}}", peer)
+        check(re.fullmatch("[0-9a-f]{64}", peer), "Expected the ordinary receiver's full container ID")
+        resources.callback(engine, "rm", "-f", peer)
+        peer_pid = engine("inspect", "--format", "{{.State.Pid}}", peer)
         check(peer_pid.isdecimal() and int(peer_pid) > 1, "Missing receiver network namespace")
         listener = resources.enter_context(subprocess.Popen(
             ["/usr/bin/python3", "-B", "-c", bridge_program([EGRESS_GATEWAY], f"serve({EGRESS_PORT})")],
@@ -167,10 +168,11 @@ def tcp_guard_counts(nonce):
 
 
 def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_before, guard_before,
-                         since=None):
+                         since=None, *, engine=None):
+    engine = podman if engine is None else engine
     log_args = ("--since", since) if since else ()
     while True:
-        output = podman("logs", *log_args, subject, timeout=min(10, remaining(deadline))).splitlines()
+        output = engine("logs", *log_args, subject, timeout=min(10, remaining(deadline))).splitlines()
         if output:
             break
         time.sleep(0.05)
