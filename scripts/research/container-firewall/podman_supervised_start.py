@@ -157,7 +157,9 @@ def bridge_receivers(network, nonce):
 
 
 def tcp_guard_counts(nonce):
-    rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(PINS / nonce / "counts")))
+    directory = PINS / nonce
+    counts_pin = directory / "direct/counts" if (directory / "direct").is_dir() else directory / "counts"
+    rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(counts_pin)))
     counts = {row["formatted"]["key"]: row["formatted"]["value"] for row in rows}
     check(set(counts) == set(range(8)) and all(type(n) is int and n >= 0 for n in counts.values()),
           "Invalid guard packet counters")
@@ -178,7 +180,7 @@ def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_bef
     check(dropped > guard_before[0] and passed > guard_before[1], "Guard must count TCP drops and allows")
 
 
-def prepare(nonce, parent, *, start_receivers=None, repository=None):
+def prepare(nonce, parent, *, start_receivers=None, repository=None, redundant_guard=False):
     for directory in (STAGED, PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
     RESTORE.mkdir(mode=0o700)
@@ -217,6 +219,8 @@ def prepare(nonce, parent, *, start_receivers=None, repository=None):
             "network": name, "generation": 1, "rule": rule}
     if repository is not None:
         plan["image_repository"] = repository
+    if redundant_guard:
+        plan["guard_profile"] = "redundant"
     save(assignment, plan)
     save(RESTORE / f"{subject}.lock", b"")
     snapshot = run(ADAPTER, "podman-snapshot", subject)
@@ -242,13 +246,27 @@ def staged_target(subject):
 
 def pinned(parent, nonce, *, execute=None):
     execute = run if execute is None else execute
-    hook, = json.loads(execute("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
-    pin, = [item for item in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
-    program = json.loads(execute("bpftool", "-j", "prog", "show", "pinned", str(pin)))
-    check(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi"
-          and hook["id"] == program["id"] and program["name"] == "pd_egress",
-          "Unexpected parent attachment or pinned program")
-    return program["id"]
+    hooks = json.loads(execute("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
+    check(all(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi" for hook in hooks),
+          "Unexpected parent attachment flags")
+    directory = PINS / nonce
+
+    def read_program(location, expected):
+        pin, = [item for item in location.iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
+        program = json.loads(execute("bpftool", "-j", "prog", "show", "pinned", str(pin)))
+        check(program["name"] == expected, "Unexpected pinned program")
+        return program["id"]
+
+    if (directory / "dispatcher").is_dir():
+        direct = read_program(directory / "direct", "pd_egress")
+        dispatcher = read_program(directory / "dispatcher", "pd_dispatch")
+        routed = read_program(directory / "routed", "pd_egress")
+        check(sorted(hook["id"] for hook in hooks) == sorted([direct, dispatcher])
+              and len({direct, dispatcher, routed}) == 3, "Unexpected redundant parent programs")
+        return direct, dispatcher, routed
+    program = read_program(directory, "pd_egress")
+    check([hook["id"] for hook in hooks] == [program], "Unexpected direct parent program")
+    return program
 
 
 def service_status(unit, deadline):
@@ -311,8 +329,10 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
           and not completion["started_at"].startswith("0001-"), "Unexpected completion record")
     receipt = completion["receipt"]
     client = receipt["client"]
-    comparison = hashlib.sha256(b"palladium.guard.program.v1" + bytes(client["digest"])
-                                + program.to_bytes(8, "big")).digest()
+    programs = program if isinstance(program, tuple) else (program,)
+    domain = b"palladium.guard.program.v2" if isinstance(program, tuple) else b"palladium.guard.program.v1"
+    comparison = hashlib.sha256(domain + bytes(client["digest"])
+                                + b"".join(item.to_bytes(8, "big") for item in programs)).digest()
     check(type(completion["program"]) is list and bytes(completion["program"]) == comparison,
           "Unexpected recorded guard comparison")
     version = 4 if acquisition is not None else (3 if stop_on_owner_death else 2)
@@ -334,7 +354,8 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
         private(path)
         expected = client if phase in ("client", "create") else receipt
         check(json.loads(path.read_bytes()) == expected, "Unexpected phase record")
-    check(not os.path.lexists(STAGED / f"{subject}.podman-delete"), "Unexpected cleanup")
+    suffix = f"{record['label']}-delete" if isinstance(program, tuple) else "delete"
+    check(not os.path.lexists(STAGED / f"{subject}.podman-{suffix}"), "Unexpected cleanup")
     return completion
 
 
@@ -372,7 +393,8 @@ def verify_child(subject, parent, receipt, program, *, deadline=None, started_at
           "Incorrect init cgroup or network namespace")
     command = ("bpftool", "-j", "cgroup", "show", str(child), "effective")
     effective = json.loads(run(*command) if deadline is None else run(*command, timeout=min(10, remaining(deadline))))
-    check([entry["id"] for entry in effective if entry["attach_type"] == EGRESS] == [program],
+    attached = sorted(program[:2]) if isinstance(program, tuple) else [program]
+    check(sorted(entry["id"] for entry in effective if entry["attach_type"] == EGRESS) == attached,
           "Unexpected effective egress on the live init")
     check((proc / "cgroup").read_text() == expected
           and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
@@ -593,7 +615,7 @@ def launch_evidence(nonce):
     pin_directory = PINS / nonce
     records = [CONFIG, ANCHOR / "store-id", *RESTORE.iterdir(), *STAGED.iterdir()]
     return ({path: (identity(path), digest(path)) for path in records},
-            {path: identity(path) for path in [pin_directory, *pin_directory.iterdir()]})
+            {path: identity(path) for path in [pin_directory, *pin_directory.rglob("*")]})
 
 
 def policy_sample(pid, deadline):

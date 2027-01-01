@@ -11,7 +11,7 @@ use crate::linux::restore::podman::origin::{
 };
 use crate::linux::runtime::{self, Operation};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
-use crate::linux::{Engine, Error, Plan, full_id};
+use crate::linux::{Engine, Error, GuardProfile, Plan, full_id};
 
 const PREFIX: &str = "--palladium-request=";
 const PHASES: [&str; 5] = ["client", "create", "created", "start", "started"];
@@ -148,14 +148,36 @@ fn private_pid_namespace(pid: u64) -> Result<Identity, Error> {
 pub(super) struct Journal<'a> {
     directory: &'a RestoreDirectory,
     id: &'a str,
+    label: Option<&'a str>,
 }
 
 impl<'a> Journal<'a> {
     pub(super) fn new(directory: &'a RestoreDirectory, id: &'a str) -> Self {
-        Self { directory, id }
+        Self {
+            directory,
+            id,
+            label: None,
+        }
     }
+
+    pub(super) fn for_attempt(
+        directory: &'a RestoreDirectory,
+        plan: &'a Plan,
+        label: &'a str,
+    ) -> Self {
+        let label = matches!(plan.guard_profile, GuardProfile::Redundant).then_some(label);
+        Self {
+            directory,
+            id: &plan.container_id,
+            label,
+        }
+    }
+
     fn name(&self, phase: &str) -> String {
-        format!("{}.podman-{phase}", self.id)
+        match self.label {
+            Some(label) => format!("{}.podman-{label}-{phase}", self.id),
+            None => format!("{}.podman-{phase}", self.id),
+        }
     }
     pub(super) fn require(&self, count: usize) -> Result<(), Error> {
         for (index, phase) in PHASES.into_iter().chain(["delete"]).enumerate() {
@@ -221,7 +243,7 @@ pub(crate) fn callback(staged: &Assignment, args: &[String]) -> Result<(), Error
     let id = &plan.container_id;
     let (operation, label, clean) = parse(plan, args)?;
     let directory = RestoreDirectory::open(store::ROOT)?;
-    let journal = Journal::new(&directory, id);
+    let journal = Journal::for_attempt(&directory, plan, label);
     let client: Client = journal.read("client")?;
     let attempt = client.check(staged, label)?;
     let origin = Origin::pin(&attempt.controller, client.child)?;
@@ -405,6 +427,26 @@ mod tests {
             )
             .unwrap();
         assert!(journal.outcome(current).is_err());
+    }
+
+    #[test]
+    fn redundant_attempts_keep_distinct_phase_records() {
+        let root = TestDirectory::new();
+        let directory = root.protected();
+        let mut plan = fixture(Engine::Podman);
+        plan.guard_profile = GuardProfile::Redundant;
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        let original = Journal::for_attempt(&directory, &plan, &first);
+        let successor = Journal::for_attempt(&directory, &plan, &second);
+        let legacy = Journal::new(&directory, &plan.container_id);
+        original.write("client", &7_u8).unwrap();
+        successor.require(0).unwrap();
+        legacy.require(0).unwrap();
+        assert!(original.require(0).is_err());
+        successor.write("client", &9_u8).unwrap();
+        assert_eq!(original.read::<u8>("client").unwrap(), 7);
+        assert_eq!(successor.read::<u8>("client").unwrap(), 9);
     }
 
     #[test]
