@@ -1,5 +1,5 @@
-//! The manual broker accepts only its original wrapper. A managed copy must
-//! refuse Create and Start locally even when host enrollment state is gone.
+//! The manual broker accepts only its original wrapper. Managed runtime
+//! operations remain inhibited independently of host enrollment state.
 mod barrier;
 mod docker;
 mod identity;
@@ -24,7 +24,7 @@ use crate::linux::store::{Plan, boot, private, read};
 use crate::linux::{Engine, broker, full_id, incarnation};
 use crate::linux::{Error, ROOT, WRAPPER};
 
-const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
+pub(super) const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
 const PLANS: &str = "/etc/palladium/rootless-managed";
 const STATE: &str = "/var/lib/palladium/rootless";
 

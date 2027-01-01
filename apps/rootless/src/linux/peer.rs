@@ -35,6 +35,7 @@ pub(crate) fn trusted(path: &str) -> Result<Metadata, Error> {
 }
 
 pub(crate) struct Peer {
+    wrapper: &'static str,
     pid: String,
     pidfd: OwnedFd,
     proc: File,
@@ -44,6 +45,14 @@ pub(crate) struct Peer {
 
 impl Peer {
     pub(crate) fn new(channel: &Channel, owner: u32) -> Result<Self, Error> {
+        Self::for_wrapper(channel, owner, WRAPPER)
+    }
+
+    pub(super) fn for_wrapper(
+        channel: &Channel,
+        owner: u32,
+        wrapper: &'static str,
+    ) -> Result<Self, Error> {
         let credentials = channel.credential;
         if credentials.uid.as_raw() != owner || credentials.pid == Pid::INIT {
             return Err(Error::Peer);
@@ -61,6 +70,7 @@ impl Peer {
         .into();
         let mountns = identity(&fs::metadata(format!("{pid}/ns/mnt"))?);
         let peer = Self {
+            wrapper,
             pid,
             pidfd,
             proc,
@@ -92,7 +102,7 @@ impl Peer {
             || identity(&self.proc.metadata()?) != identity(&fs::metadata(&self.pid)?)
             || identity(&self.proc_link("root")?) != identity(&self.root.metadata()?)
             || self.namespace("mnt")? != self.mountns
-            || identity(&self.proc_link("exe")?) != identity(&trusted(WRAPPER)?)
+            || identity(&self.proc_link("exe")?) != identity(&trusted(self.wrapper)?)
         {
             return Err(Error::Peer);
         }
@@ -100,6 +110,11 @@ impl Peer {
             return Err(Error::Peer);
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn process_path(&self) -> &str {
+        &self.pid
     }
 
     /// Path components below the selected peer root may never be symlinks.

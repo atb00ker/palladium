@@ -157,6 +157,11 @@ impl Barrier {
     }
 
     #[cfg(all(feature = "research-podman-create", debug_assertions))]
+    pub(super) fn callback_probe(&self) -> Result<Self, Error> {
+        self.sidecar("podman-callback-probe")
+    }
+
+    #[cfg(all(feature = "research-podman-create", debug_assertions))]
     pub(super) fn restore_attempt(&self, boot: &str) -> Result<Self, Error> {
         require(valid_boot(boot))?;
         self.sidecar(&format!("podman-restore-attempt.{boot}"))

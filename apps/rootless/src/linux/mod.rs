@@ -95,6 +95,9 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         ] => managed::podman::Action::VerifyAcquisition((*repository).to_owned())
             .run(uid.parse().map_err(|_| Error::Operation)?, instance),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
+        ["research-probe-podman-callback", uid, instance] => managed::podman::Action::ProbeCallback
+            .run(uid.parse().map_err(|_| Error::Operation)?, instance),
+        #[cfg(all(feature = "research-podman-create", debug_assertions))]
         ["research-create-inhibited-podman", uid, instance] => managed::podman::Action::Create
             .run(uid.parse().map_err(|_| Error::Operation)?, instance)
             .map_err(|_| Error::Approval),
