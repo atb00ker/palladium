@@ -180,6 +180,10 @@ routes in the held namespace. It reaps pasta and requires the TAP and routes
 to disappear. The probe checks the original pidfd for exit and rechecks the
 guarded stopped init. Guard and receiver counters must remain zero.
 
+Use `--case transport-local` with `--native-stopped-test-sha256` to
+repeat those checks inside a host-retained namespace using owner-local
+stopped inventory. Podman receives the retained namespace path at create.
+
 The user manager owns the actual Podman scopes. Their identities corroborate
 the caller under the trusted-owner model. None of these cases sends an OCI start,
 publishes ordinary permits or grants the installed broker a new network
