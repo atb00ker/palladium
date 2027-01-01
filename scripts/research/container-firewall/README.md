@@ -497,6 +497,19 @@ previous abort attempt refuses the operation. The command preserves the
 guard and all evidence. Podman may still show its earlier state or PID
 after the kernel confirms exit.
 
+In a disposable Debian 13 guest with Podman 5.4.2, the original container
+still read back as `initialized` with its old PID after a successful abort.
+The owning user ran an ordinary `podman stop --time 1 <full-id>` against the
+same rootless store. Two subsequent reads agreed on `exited`, PID zero, and
+the original never-started timestamp. The guard and abort record remained
+intact, the sibling process stayed alive, and a repeated launch was refused.
+
+For this observation, require a successful guarded abort, confirm that the
+original PID has exited and the guarded parent is empty, then use the exact
+container ID and owner from the recorded attempt. Verify the result through
+the pinned Podman endpoint. Treat a command's success and a confirmed
+stopped observation as separate checks before any new approval.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.
