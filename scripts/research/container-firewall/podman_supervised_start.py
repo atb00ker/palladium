@@ -208,9 +208,17 @@ def prepare(nonce, parent, *, start_receivers=None, repository=None, redundant_g
     check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Podman ID")
     save(CONFIG, {"version": 1, "instances": [{"id": INSTANCE, "owner_uid": 0, "runtime": "podman",
           "socket": str(SOCKET), "bindings": [{"deployment": name, "container_id": subject}]}]})
-    rows = json.loads(run(INVENTORY))["workloads"]
-    target, = [row["target"] for row in rows if row["instance"] == INSTANCE
-               and row["display_name"] == name and row["reason"] == "container_stopped"]
+    inventory_deadline = time.monotonic() + 15
+    while True:
+        rows = json.loads(run(INVENTORY, timeout=min(10, remaining(inventory_deadline))))["workloads"]
+        matches = [row for row in rows if row["instance"] == INSTANCE and row["display_name"] == name]
+        check(len(matches) <= 1, "The stopped fixture binding was ambiguous")
+        if matches and matches[0]["reason"] == "container_stopped":
+            target = matches[0]["target"]
+            break
+        reason = matches[0]["reason"] if matches else "missing"
+        check(time.monotonic() < inventory_deadline, f"The stopped fixture was unavailable: {reason}")
+        time.sleep(0.25)
     run(INVENTORY, "--verify-rootful-stopped-binding", "podman", INSTANCE, target["id"], subject)
     # This fixture provisions approvals only for its own newly created test subject.
     assignment = RESTORE / f"{subject}.assignment"

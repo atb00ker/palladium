@@ -1,7 +1,9 @@
 //! A boot-local client record identifies the one direct child. Neither the
 //! record nor the visible CLI label suffices without the live controller.
 use std::fs::{File, TryLockError};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 
@@ -244,38 +246,47 @@ impl Attempt {
         let deadline = store::seconds()?
             .checked_add(store::WINDOW_SECONDS)
             .ok_or(Error::Approval)?;
-        let mut file = store.directory.private(
+        let mut published = None;
+        let file = store.directory.publish_record_with(
             &lease::marker(id),
-            OFlags::CREATE | OFlags::WRONLY | OFlags::EXCL,
-        )?;
-        let mut attempt = Self {
-            version: if acquisition.is_some() {
-                ACQUISITION_VERSION
-            } else if mode.is_some() {
-                OWNER_STOP_VERSION
-            } else {
-                VERSION
+            false,
+            |file| {
+                let mut attempt = Self {
+                    version: if acquisition.is_some() {
+                        ACQUISITION_VERSION
+                    } else if mode.is_some() {
+                        OWNER_STOP_VERSION
+                    } else {
+                        VERSION
+                    },
+                    boot: boot.to_owned(),
+                    id: id.clone(),
+                    instance,
+                    nonce,
+                    label,
+                    controller,
+                    descriptor: file.as_raw_fd(),
+                    deadline,
+                    approval,
+                    checksum: [0; 32],
+                    mode,
+                    acquisition,
+                };
+                attempt.checksum = attempt.checksum()?;
+                let bytes = encode(&attempt)?;
+                published = Some(attempt);
+                Ok(bytes)
             },
-            boot: boot.to_owned(),
-            id: id.clone(),
-            instance,
-            nonce,
-            label,
-            controller,
-            descriptor: file.as_raw_fd(),
-            deadline,
-            approval,
-            checksum: [0; 32],
-            mode,
-            acquisition,
-        };
-        attempt.checksum = attempt.checksum()?;
-        file.try_lock().map_err(|_| Error::Pending)?;
-        file.write_all(&encode(&attempt)?)
-            .map_err(|_| Error::Pending)?;
-        file.sync_all().map_err(|_| Error::Pending)?;
-        store.directory.sync().map_err(|_| Error::Pending)?;
-        Ok((attempt, file))
+            || {
+                store.recheck_lock()?;
+                if boot_id()? != boot || binding(staged)? != approval {
+                    return Err(Error::Approval);
+                }
+                Ok(())
+            },
+            || store.directory.sync(),
+        )?;
+        Ok((published.ok_or(Error::Pending)?, file))
     }
 
     // Detect corruption of the historical fields as well as both digests.
