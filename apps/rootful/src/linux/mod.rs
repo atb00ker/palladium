@@ -224,6 +224,8 @@ fn restore_command(args: &[String], id: &str) -> Option<Result<(), Error>> {
             "podman-preflight" => restore::podman::preflight(id),
             #[cfg(debug_assertions)]
             "podman-verify-stopped-acquisition" => restore::podman::verify_acquisition(id),
+            #[cfg(debug_assertions)]
+            "podman-publish-stopped-acquisition" => restore::podman::publish_acquisition(id),
             _ => return None,
         },
         _ => return None,
