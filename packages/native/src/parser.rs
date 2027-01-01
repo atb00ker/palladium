@@ -164,7 +164,7 @@ fn read(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parser_hint;
+    use crate::parser::parser_hint;
 
     #[test]
     fn known_parser_errors_are_actionable_without_copying_source() {
