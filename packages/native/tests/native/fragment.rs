@@ -217,6 +217,103 @@ cat > .input"#,
 }
 
 #[test]
+fn profile_body_capability_changes_compose_with_private_rules() {
+    let machine = machine();
+    let system = &machine.system;
+    let parser = crate::machine::PARSER
+        .replace("-N) step=names", "-p) step=preprocess ;; -N) step=names")
+        .replace("  compile)", "  preprocess) cat .input ;;\n  compile)");
+    write_script(&system.parsers[0], &parser);
+    let profile = system.profiles.join("usr.bin.notes");
+    let original = "/usr/bin/notes {\n  audit deny capability chown, # keep\n}\n";
+    fs::write(&profile, original).unwrap();
+    let caps = system.security.join("features/caps");
+    fs::create_dir(&caps).unwrap();
+    fs::write(caps.join("mask"), "chown\n").unwrap();
+    let target = Target::Profile {
+        filename: "usr.bin.notes".into(),
+        label: "/usr/bin/notes".into(),
+    };
+    let slot_source = system.fragment(&target).unwrap().sources.unwrap();
+    assert_eq!(
+        slot_source.capabilities,
+        ["  audit deny capability chown, # keep\n"]
+    );
+    assert!(slot_source.rules.is_empty() && slot_source.paths.is_empty());
+
+    let mut edit = draft(&machine, target.clone());
+    edit.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: Some(Access::Allow),
+    }];
+    let preview = serde_json::to_value(system.preview_fragment(&edit).unwrap()).unwrap();
+    assert_eq!(preview["confirmations"], 1);
+    assert_eq!(preview["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        preview["files"][0]["after"],
+        "/usr/bin/notes {\n  capability chown, # keep\n}\n"
+    );
+    assert!(
+        machine
+            .send(&Change::Fragment(edit.clone()))
+            .unwrap_err()
+            .contains("Confirm")
+    );
+    assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+    edit.accept_high_impact = true;
+    machine.send(&Change::Fragment(edit)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&profile).unwrap(),
+        "/usr/bin/notes {\n  capability chown, # keep\n}\n"
+    );
+    assert_eq!(
+        fs::read_dir(system.profiles.join("local")).unwrap().count(),
+        0
+    );
+
+    let mut mixed = draft(&machine, target.clone());
+    mixed.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: Some(Access::Block),
+    }];
+    mixed.rules = machine
+        .request(serde_json::json!([
+            {"kind": "file", "path": "/tmp/read", "access": "read"}
+        ]))
+        .rules;
+    let preview = serde_json::to_value(system.preview_fragment(&mixed).unwrap()).unwrap();
+    assert_eq!(preview["confirmations"], 0);
+    assert_eq!(preview["files"].as_array().unwrap().len(), 2);
+    machine.send(&Change::Fragment(mixed)).unwrap();
+    let body = fs::read_to_string(&profile).unwrap();
+    assert!(
+        body.contains(
+            "audit deny capability chown, # keep\n    #include if exists <local/palladium-"
+        )
+    );
+    let local = fs::read_dir(system.profiles.join("local"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let local_bytes = fs::read(&local).unwrap();
+
+    let mut remove = draft(&machine, target);
+    remove.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: None,
+    }];
+    remove.accept_high_impact = true;
+    machine.send(&Change::Fragment(remove)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&profile).unwrap(),
+        body.replace("audit deny capability chown,", "")
+    );
+    assert_eq!(fs::read(local).unwrap(), local_bytes);
+}
+
+#[test]
 fn ambiguous_or_package_owned_targets_are_not_editable() {
     let machine = machine();
     let system = &machine.system;

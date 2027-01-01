@@ -22,6 +22,7 @@ pub struct Scoped {
     pub updated: Vec<u8>,
     pub source: Source,
     pub original: Vec<u8>,
+    pub body: Range<usize>,
 }
 
 fn unsupported() -> Refusal {
@@ -75,6 +76,7 @@ impl Scoped {
         checked_size(bytes.len() + insert.len())?;
         let updated = [&bytes[..end], insert.as_bytes(), &bytes[end..]].concat();
         let original = [preamble.as_bytes(), block.as_bytes()].concat();
+        let body = start + first_line(block).len()..end;
         let portion = &updated[start..start + block.len() + insert.len()];
         let source = Source::parse(&local, [preamble.as_bytes(), portion].concat())?;
         Ok(Self {
@@ -83,6 +85,7 @@ impl Scoped {
             updated,
             source,
             original,
+            body,
         })
     }
 }
@@ -164,6 +167,7 @@ pub struct Shared {
     /// Existing paths stay on the host. Requests identify a slot and a fixed permission.
     pub paths: Vec<PathEntry>,
     pub capabilities: Vec<Capability>,
+    capabilities_only: bool,
     text: String,
     slots: Vec<Slot>,
 }
@@ -206,6 +210,15 @@ fn managed(rule: &Rule) -> Result<String, Refusal> {
 
 impl Shared {
     pub fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        Self::parse_statements(bytes, false)
+    }
+
+    /// The caller has already checked the declaration's profile-body boundaries.
+    pub fn parse_capabilities(bytes: &[u8]) -> Result<Self, Refusal> {
+        Self::parse_statements(bytes, true)
+    }
+
+    fn parse_statements(bytes: &[u8], capabilities_only: bool) -> Result<Self, Refusal> {
         checked_size(bytes.len())?;
         let text = std::str::from_utf8(bytes)
             .map_err(|_| Refusal::new("This abstraction is not UTF-8 text."))?;
@@ -213,6 +226,7 @@ impl Shared {
             rules: Vec::new(),
             paths: Vec::new(),
             capabilities: Vec::new(),
+            capabilities_only,
             text: text.to_owned(),
             slots: Vec::new(),
         };
@@ -223,7 +237,7 @@ impl Shared {
             let content = rest.trim_start_matches([' ', '\t']);
             let start = text.len() - content.len();
             let line = first_line(content);
-            if let Some(json) = line.strip_prefix(MARKER) {
+            if !capabilities_only && let Some(json) = line.strip_prefix(MARKER) {
                 let rule = serde_json::from_str(json).map_err(|_| damaged())?;
                 let expected = managed(&rule)?;
                 let tail = content.strip_prefix(&expected).ok_or_else(damaged)?;
@@ -297,11 +311,13 @@ impl Shared {
         if !safe_suffix(&line[code.len()..]) {
             return None;
         }
-        let item = if let Some(rule) = literal(code) {
-            self.add(rule)
-        } else if let Some(capability) = capability(code) {
+        let item = if let Some(capability) = capability(code) {
             self.capabilities.push(capability);
             Item::Capability(self.capabilities.len() - 1)
+        } else if self.capabilities_only {
+            return None;
+        } else if let Some(rule) = literal(code) {
+            self.add(rule)
         } else {
             self.paths.push(PathEntry::parse(code)?);
             Item::Path(self.paths.len() - 1)
@@ -408,7 +424,7 @@ impl Shared {
             text.push_str(&managed(rule)?);
             text.push('\n');
         }
-        let result = Self::parse(text.as_bytes())?;
+        let result = Self::parse_statements(text.as_bytes(), self.capabilities_only)?;
         let expected_capabilities =
             self.capabilities
                 .iter()
@@ -916,6 +932,43 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             text.replace("deny /home/example/private/** rw,", "")
                 .replace("tool142* ix,", "tool142* r,")
                 .as_bytes()
+        );
+    }
+
+    #[test]
+    fn scoped_body_capabilities_ignore_other_rule_limits_and_preserve_sibling_profiles() {
+        let repeated = "  /tmp/read r,\n".repeat(66);
+        let text = format!(
+            "# leading comment\n/usr/bin/selected {{\n{repeated}  capability chown, # kept\n}}\n\n/usr/bin/sibling {{\n  capability chown,\n}}\n"
+        );
+        let scoped = Scoped::parse("profiles", text.as_bytes(), "/usr/bin/selected").unwrap();
+        let body = Shared::parse_capabilities(&text.as_bytes()[scoped.body.clone()]).unwrap();
+        assert_eq!(body.capabilities.len(), 1);
+        assert!(body.rules.is_empty() && body.paths.is_empty());
+        let next = body
+            .updated(
+                &[],
+                &[],
+                &[CapabilityChange {
+                    index: 0,
+                    access: Some(Access::Block),
+                }],
+            )
+            .unwrap();
+        let original = text.as_bytes();
+        let changed = [
+            &original[..scoped.body.start],
+            &next,
+            &original[scoped.body.end..],
+        ]
+        .concat();
+        assert_eq!(
+            changed,
+            text.replace(
+                "capability chown, # kept",
+                "audit deny capability chown, # kept"
+            )
+            .into_bytes()
         );
     }
 

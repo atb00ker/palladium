@@ -32,6 +32,9 @@ const PROBE: &str = "/srv/probe";
 const HELPER: &str = "/usr/lib/palladium/apply";
 const SHARED_CAPABILITY: &str = "/etc/apparmor.d/abstractions/palladium-capability-test";
 const PACKAGE_QUERY: &str = "/usr/bin/dpkg-query";
+const PROFILE_CAPABILITY: &str = "/etc/apparmor.d/palladium-capability-body-test";
+const HANDWRITTEN_GRANT: &str = "  capability chown, # handwritten
+";
 
 /// The starting profile. `{abi}` and `{extra}` differ per case.
 const PROFILE: &str = r#"{abi}
@@ -385,10 +388,14 @@ fn main() {
         .first()
         .is_some_and(|program| program == PACKAGE_QUERY)
     {
-        if arguments[1..] == ["-S", "--", SHARED_CAPABILITY] {
+        if let [_, search, separator, path] = arguments.as_slice()
+            && search == "-S"
+            && separator == "--"
+            && matches!(path.as_str(), SHARED_CAPABILITY | PROFILE_CAPABILITY)
+        {
             let _ = writeln!(
                 io::stderr(),
-                "dpkg-query: no path found matching pattern {SHARED_CAPABILITY}"
+                "dpkg-query: no path found matching pattern {path}"
             );
             std::process::exit(1);
         }
@@ -504,11 +511,13 @@ fn check() -> Outcome<usize> {
     failures += usize::from(!problems.is_empty());
     check_shared_capability(&system)?;
     writeln!(io::stdout(), "ok     handwritten shared capability")?;
+    check_profile_capability(&system)?;
+    writeln!(io::stdout(), "ok     handwritten profile capability")?;
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 7)
+    Ok(cases.len() + 8)
 }
 
 fn check_shared_capability(system: &System) -> Outcome {
@@ -532,6 +541,60 @@ fn check_shared_capability(system: &System) -> Outcome {
         )?;
         load(&file)?;
     }
+    let target = Target::Shared {
+        name: "palladium-capability-test".into(),
+    };
+    check_capability_edits(
+        system,
+        target,
+        SHARED_CAPABILITY,
+        "cap-edited",
+        "cap-unrelated",
+    )
+}
+
+fn check_profile_capability(system: &System) -> Outcome {
+    for name in ["body-edited", "body-unrelated"] {
+        fs::copy(PROBE, format!("/srv/{name}"))?;
+    }
+    fs::write(
+        PROFILE_CAPABILITY,
+        format!(
+            "abi <abi/4.0>,
+/srv/body-edited {{
+  /srv/body-edited mr,
+  /srv/owned rw,
+{HANDWRITTEN_GRANT}}}
+/srv/body-unrelated {{
+  /srv/body-unrelated mr,
+  /srv/owned rw,
+  capability chown,
+}}
+"
+        ),
+    )?;
+    load(PROFILE_CAPABILITY)?;
+    let target = Target::Profile {
+        filename: "palladium-capability-body-test".into(),
+        label: "/srv/body-edited".into(),
+    };
+    check_capability_edits(
+        system,
+        target,
+        PROFILE_CAPABILITY,
+        "body-edited",
+        "body-unrelated",
+    )
+}
+
+fn check_capability_edits(
+    system: &System,
+    target: Target,
+    path: &str,
+    edited: &str,
+    unaffected: &str,
+) -> Outcome {
+    let original = fs::read_to_string(path)?;
     let allowed = |name| -> Outcome<bool> {
         std::os::unix::fs::chown("/srv/owned", Some(0), None)?;
         let status = Command::new(format!("/srv/{name}"))
@@ -545,12 +608,9 @@ fn check_shared_capability(system: &System) -> Outcome {
             _ => Err(format!("Capability probe {name} terminated unexpectedly: {status}").into()),
         }
     };
-    if !allowed("cap-edited")? || !allowed("cap-unrelated")? {
+    if !allowed(edited)? || !allowed(unaffected)? {
         return Err("Both original capability permissions must be enforced".into());
     }
-    let target = Target::Shared {
-        name: "palladium-capability-test".into(),
-    };
     let block = FragmentEdit {
         revision: system.fragment(&target)?.revision,
         target: target.clone(),
@@ -565,10 +625,14 @@ fn check_shared_capability(system: &System) -> Outcome {
     if let Some(refusal) = send(&Change::Fragment(block.clone()))? {
         return Err(refusal.into());
     }
-    let blocked = fs::read_to_string(SHARED_CAPABILITY)?;
-    if blocked != "  audit deny capability chown, # handwritten\n"
-        || allowed("cap-edited")?
-        || !allowed("cap-unrelated")?
+    let blocked = fs::read_to_string(path)?;
+    if blocked
+        != original.replace(
+            HANDWRITTEN_GRANT,
+            "  audit deny capability chown, # handwritten\n",
+        )
+        || allowed(edited)?
+        || !allowed(unaffected)?
     {
         return Err("Edited capability denial must affect only its consumer".into());
     }
@@ -576,9 +640,9 @@ fn check_shared_capability(system: &System) -> Outcome {
     restore.revision = system.fragment(&target)?.revision;
     restore.capabilities[0].access = Some(Access::Allow);
     if !send(&Change::Fragment(restore.clone()))?.is_some_and(|message| message.contains("Confirm"))
-        || fs::read_to_string(SHARED_CAPABILITY)? != blocked
-        || allowed("cap-edited")?
-        || !allowed("cap-unrelated")?
+        || fs::read_to_string(path)? != blocked
+        || allowed(edited)?
+        || !allowed(unaffected)?
     {
         return Err("Unconfirmed capability change must leave policy and kernel unchanged".into());
     }
@@ -586,7 +650,7 @@ fn check_shared_capability(system: &System) -> Outcome {
     if let Some(refusal) = send(&Change::Fragment(restore))? {
         return Err(refusal.into());
     }
-    if !allowed("cap-edited")? || !allowed("cap-unrelated")? {
+    if fs::read_to_string(path)? != original || !allowed(edited)? || !allowed(unaffected)? {
         return Err("Confirmed capability restoration must reload its consumer".into());
     }
     Ok(())
