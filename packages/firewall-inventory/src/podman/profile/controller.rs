@@ -55,8 +55,8 @@ impl Approval {
         Ok(Sent(Ready { session, defaults }))
     }
 
-    /// Open the verified API endpoint for the separate refusal-only callback probe.
-    pub async fn connect_callback_probe(
+    /// Open the verified API endpoint for a single debug fixture start request.
+    pub async fn connect_fixture_start(
         &self,
         instance: &Instance,
         source: &dyn Fn() -> io::Result<()>,
@@ -145,6 +145,40 @@ impl Sent<'_> {
 
     pub fn configuration(&self, held: &File) -> io::Result<()> {
         self.0.configuration(held)
+    }
+
+    /// Read the exact fixture's clean exit through the original pinned API.
+    pub async fn verify_fixture_exit(
+        &self,
+        container: &str,
+        created: &str,
+        manifest: &str,
+    ) -> io::Result<()> {
+        require(full_id(container) && manifest.strip_prefix("sha256:").is_some_and(full_id))?;
+        let session = &self.0.session;
+        let path = format!("/v5.4.2/libpod/containers/{container}/json");
+        for _ in 0..10 {
+            let bytes = session.get(&path).await?;
+            require(stopped_identity(&bytes, Some(manifest))? == created)?;
+            let row: serde_json::Value = serde_json::from_slice(&bytes)?;
+            require(row["Id"] == container && row["RestartCount"] == 0)?;
+            let state = &row["State"];
+            if state["Status"] == "exited" {
+                return require(
+                    state["Pid"] == 0
+                        && state["Running"] == false
+                        && state["ExitCode"] == 0
+                        && ["StartedAt", "FinishedAt"].into_iter().all(|field| {
+                            state[field].as_str().is_some_and(|time| {
+                                valid_created(time) && !time.starts_with("0001-")
+                            })
+                        }),
+                );
+            }
+            require(state["Status"] == "running" || state["Status"] == "stopping")?;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        Err(io::ErrorKind::TimedOut.into())
     }
 
     pub async fn verify_stopped(

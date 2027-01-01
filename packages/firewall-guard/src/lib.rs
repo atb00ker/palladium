@@ -282,6 +282,39 @@ impl Guard {
         self.init_egress(inode, Egress::Required).map(|_| ())
     }
 
+    /// Verify a prepared rootless Podman init under the original pinned admission.
+    /// Keep the admission lock held as the parent changes from empty to populated.
+    pub fn recheck_rootless_podman_init(
+        &self,
+        admission: &Admission,
+        parent: &fs::File,
+        inode: u64,
+    ) -> Result<(), Error> {
+        if self.redundant
+            || self.binding.owner_uid == 0
+            || !matches!(self.binding.engine, Engine::Podman)
+            || inode == 0
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        let expected = admission.program.ok_or(Error::Mismatch)?;
+        let group = &admission.group;
+        group.check_binding(&self.binding)?;
+        group.check_parent(parent)?;
+        let child = group.init(&self.binding, inode)?;
+        let pins = self.pins(group.inode);
+        if self.verify_attachment(group, &pins)? != Some(expected) {
+            return Err(Error::Mismatch);
+        }
+        kernel::verify_effective(&child, expected.0, Egress::Required)?;
+        group.check_parent(parent)?;
+        let child = group.init(&self.binding, inode)?;
+        if self.verify_attachment(group, &pins)? != Some(expected) {
+            return Err(Error::Mismatch);
+        }
+        kernel::verify_effective(&child, expected.0, Egress::Required)
+    }
+
     fn init_egress(&self, inode: u64, mode: Egress) -> Result<u64, Error> {
         if self.redundant || inode == 0 {
             return Err(Error::InvalidIdentity);

@@ -6,6 +6,7 @@ mod probe;
 mod request;
 mod restore;
 mod sources;
+mod start;
 mod verify_binding;
 
 use std::io;
@@ -25,6 +26,7 @@ use crate::linux::managed::{require, require_manual_wrapper, roots};
 use crate::linux::{Error, broker, full_id, incarnation};
 
 pub(in crate::linux) use crate::linux::managed::podman::probe::probe_path;
+pub(in crate::linux) use crate::linux::managed::podman::start::{ManagedStart, start_path};
 
 const LIMIT: Duration = Duration::from_secs(75);
 
@@ -49,6 +51,7 @@ pub(in crate::linux) enum Action {
     Restore,
     CheckBinding { first_start: bool },
     ProbeCallback,
+    StartOnce,
     CheckRestoredBinding { image_continuity: bool },
 }
 
@@ -59,7 +62,10 @@ impl Action {
         require_manual_wrapper()?;
         let owner = if matches!(
             self,
-            Self::CheckBinding { .. } | Self::CheckRestoredBinding { .. } | Self::ProbeCallback
+            Self::CheckBinding { .. }
+                | Self::CheckRestoredBinding { .. }
+                | Self::ProbeCallback
+                | Self::StartOnce
         ) {
             incarnation::hold_owner(uid)?
         } else {
@@ -67,8 +73,10 @@ impl Action {
         };
         Attempt::fresh(uid)?;
         let barrier = Barrier::open(uid)?;
-        if matches!(self, Self::ProbeCallback) {
+        if matches!(self, Self::ProbeCallback | Self::StartOnce) {
             barrier.callback_probe()?.fresh()?;
+            barrier.guarded_start()?.fresh()?;
+            barrier.start_permit()?.fresh()?;
         }
         if matches!(self, Self::Create | Self::VerifyAcquisition(_)) {
             barrier.fresh()?;
@@ -115,6 +123,9 @@ impl Action {
                     Self::ProbeCallback => {
                         verify_binding::run(&sources, &barrier, verify_binding::Mode::Callback)
                             .await
+                    }
+                    Self::StartOnce => {
+                        verify_binding::run(&sources, &barrier, verify_binding::Mode::Start).await
                     }
                 }
             })

@@ -25,16 +25,15 @@ pub(in crate::linux) fn probe_path(uid: u32) -> String {
     format!("{ROOT}/{uid}.podman-probe.sock")
 }
 
-struct Listener {
+pub(super) struct Listener {
     fd: OwnedFd,
     path: String,
     inode: Identity,
 }
 
 impl Listener {
-    fn open(uid: u32) -> Result<Self, Error> {
+    pub(super) fn open(path: String) -> Result<Self, Error> {
         require(peer::trusted(ROOT)?.is_dir())?;
-        let path = probe_path(uid);
         let fd = protocol::listener(&path)?;
         let metadata = fs::symlink_metadata(&path)?;
         require(metadata.uid() == 0 && metadata.file_type().is_socket())?;
@@ -48,7 +47,7 @@ impl Listener {
         Ok(listener)
     }
 
-    async fn accept(&self) -> Result<Channel, Error> {
+    pub(super) async fn accept(&self) -> Result<Channel, Error> {
         let listener = self.fd.try_clone()?;
         tokio::task::spawn_blocking(move || {
             let timeout = Timespec {
@@ -74,13 +73,13 @@ impl Drop for Listener {
     }
 }
 
-fn parent_pid(status: &str) -> Result<u32, Error> {
+fn parent_pid(status: &str) -> Result<i32, Error> {
     status
         .lines()
         .find_map(|line| {
             line.strip_prefix("PPid:")?
                 .trim()
-                .parse::<u32>()
+                .parse::<i32>()
                 .ok()
                 .filter(|pid| *pid > 1)
         })
@@ -89,7 +88,7 @@ fn parent_pid(status: &str) -> Result<u32, Error> {
 
 // The direct listener is already pinned by the approval. Require the live
 // wrapper and its immediate conmon parent to be in that same trusted scope.
-fn check_origin(peer: &Peer, setup: &PodmanSetup) -> Result<(), Error> {
+pub(super) fn check_origin(peer: &Peer, setup: &PodmanSetup, start: bool) -> Result<(), Error> {
     peer.check()?;
     let process = peer.process_path();
     let parent = || parent_pid(&fs::read_to_string(format!("{process}/status"))?);
@@ -97,11 +96,12 @@ fn check_origin(peer: &Peer, setup: &PodmanSetup) -> Result<(), Error> {
     let monitor = format!("/proc/{before}");
     let dir = peer::open(&monitor, OFlags::DIRECTORY | OFlags::PATH)?;
     let expected_group = fs::read_to_string(format!("/proc/{}/cgroup", setup.pid))?;
+    let executable = identity(&fs::metadata(format!("{monitor}/exe"))?);
     let trusted_monitor = peer::trusted("/usr/bin/conmon")?;
     require(
         dir.metadata()?.uid() == setup.uid
             && trusted_monitor.is_file()
-            && identity(&fs::metadata(format!("{monitor}/exe"))?) == identity(&trusted_monitor)
+            && (executable == identity(&trusted_monitor) || (start && before == setup.pid))
             && identity(&fs::metadata(&monitor)?) == identity(&dir.metadata()?)
             && parent()? == before,
     )?;
@@ -113,7 +113,11 @@ fn check_origin(peer: &Peer, setup: &PodmanSetup) -> Result<(), Error> {
     peer.check()
 }
 
-async fn dispatch(stream: UnixStream, subject: String) -> Result<(), Error> {
+pub(super) async fn dispatch(
+    stream: UnixStream,
+    subject: String,
+    status: StatusCode,
+) -> Result<(), Error> {
     require(full_id(&subject))?;
     let (mut client, connection) = http1::Builder::new()
         .max_headers(64)
@@ -142,7 +146,7 @@ async fn dispatch(stream: UnixStream, subject: String) -> Result<(), Error> {
             .eq([value.as_bytes()])
     };
     require(
-        reply.status() == StatusCode::INTERNAL_SERVER_ERROR
+        reply.status() == status
             && exact("libpod-api-version", "5.4.2")
             && exact("server", "Libpod/5.4.2 (linux)"),
     )?;
@@ -169,17 +173,21 @@ pub(super) async fn run(
     })
     .to_string();
     let record = attempt.persist_checked(bytes.as_bytes(), &verify)?;
-    let listener = Listener::open(setup.uid)?;
+    let listener = Listener::open(probe_path(setup.uid))?;
     let recheck = || {
         attempt.verify(&record, bytes.as_bytes())?;
         verify()
     };
     recheck()?;
     let mut request = JoinSet::new();
-    request.spawn(dispatch(stream, subject.to_owned()));
+    request.spawn(dispatch(
+        stream,
+        subject.to_owned(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ));
     let channel = listener.accept().await?;
     let peer = Peer::for_wrapper(&channel, setup.uid, MANAGED)?;
-    check_origin(&peer, setup)?;
+    check_origin(&peer, setup, false)?;
     let expected = Runtime {
         engine: Engine::Podman,
         uid: setup.uid,
@@ -191,7 +199,7 @@ pub(super) async fn run(
     };
     require(id == subject && bundle == expected.bundle())?;
     recheck()?;
-    check_origin(&peer, setup)?;
+    check_origin(&peer, setup, false)?;
     drop(channel);
     request
         .join_next()
