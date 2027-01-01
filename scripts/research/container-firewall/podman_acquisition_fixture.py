@@ -162,13 +162,19 @@ class Acquisition:
     repository: str
     image_id: str
     manifest_digest: str
+    manifest: bytes = b""
+    config: bytes = b""
 
-    def record(self, approval):
+    def approved_setup(self, approval):
         request = json.loads(approval)
         setup = request["setup"]
         require(request["version"] == 1 and setup["uid"] == OWNER
                 and setup["image_id"] == self.image_id and request["image_digest"] == self.manifest_digest,
                 "Approval does not match the verified acquisition")
+        return setup
+
+    def record(self, approval):
+        setup = self.approved_setup(approval)
         return encode({
             "version": 1, "repository": self.repository, "owner_uid": OWNER,
             "instance": setup["instance"], "image_id": self.image_id,
@@ -177,26 +183,44 @@ class Acquisition:
         })
 
     def publish(self, directory, approval):
-        require_fixture()
         raw = self.record(approval)
-        name = f"{OWNER}.podman-acquisition.json"
-        parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            metadata = os.fstat(parent)
-            require(metadata.st_uid == 0 and stat.S_IMODE(metadata.st_mode) == 0o700,
-                    "Unsafe acquisition directory")
-            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-            descriptor = os.open(name, flags, 0o600, dir_fd=parent)
+        publish_private(directory, (("podman-acquisition.json", raw),))
+        return list(hashlib.sha256(raw).digest())
+
+    def stage_origin(self, directory, approval):
+        self.approved_setup(approval)
+        require(digest(self.manifest) == self.manifest_digest
+                and digest(self.config) == f"sha256:{self.image_id}", "Unverified origin documents")
+        authority = encode({
+            "version": 1, "repository": self.repository,
+            "approval_sha256": list(hashlib.sha256(approval).digest()),
+        })
+        publish_private(directory, (
+            ("podman-origin-manifest.json", self.manifest),
+            ("podman-origin-config.json", self.config),
+            ("podman-origin.json", authority),
+        ))
+
+
+def publish_private(directory, files):
+    require_fixture()
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(parent)
+        require(metadata.st_uid == 0 and stat.S_IMODE(metadata.st_mode) == 0o700,
+                "Unsafe acquisition directory")
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        for name, raw in files:
+            descriptor = os.open(f"{OWNER}.{name}", flags, 0o600, dir_fd=parent)
             with os.fdopen(descriptor, "w+b") as file:
                 file.write(raw)
                 file.flush()
                 os.fsync(file.fileno())
                 file.seek(0)
-                require(file.read() == raw, "Acquisition record readback mismatch")
-            os.fsync(parent)
-        finally:
-            os.close(parent)
-        return list(hashlib.sha256(raw).digest())
+                require(file.read() == raw, "Acquisition evidence readback mismatch")
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
 def require_fixture():
@@ -228,6 +252,11 @@ def acquire(owner):
         connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=trust)
         stack.callback(connection.close)
         image_id = verified_archive(connection, identifier, archive)
+        with tarfile.open(archive, "r") as verified_archive_file:
+            with verified_archive_file.extractfile(blob_path(identifier)) as manifest_file:
+                manifest = manifest_file.read()
+            with verified_archive_file.extractfile(blob_path(f"sha256:{image_id}")) as config_file:
+                config = config_file.read()
         require(image_id != owners.IMAGE, "Fixture image ID did not change")
         sandbox.chmod(0o711)
         archive.chmod(0o444)
@@ -237,4 +266,4 @@ def acquire(owner):
         require(verified["Id"] == image_id and verified["Digest"] == identifier
                 and [item.removeprefix("sha256:") for item in images] == [image_id],
                 "Imported image does not match the verified archive")
-    return Acquisition(f"127.0.0.1:{port}/{REPOSITORY}", image_id, identifier)
+    return Acquisition(f"127.0.0.1:{port}/{REPOSITORY}", image_id, identifier, manifest, config)

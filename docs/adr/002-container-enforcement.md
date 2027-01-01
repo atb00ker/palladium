@@ -118,13 +118,13 @@ The controller checks both the plan and record before create and during stopped
 readback. This binds the evidence to the existing plan, intent and receipt.
 
 The debug host-root `research-verify-podman-acquisition UID INSTANCE REPOSITORY`
-operation verifies the exact OCI manifest and configuration over HTTPS with a
-root-protected CA file for that owner. It checks the exact image in the pinned
-Podman store before writing the record. The verifier uses the initial plan and
-approval, and the administrator adds the record digest to the plan before
-requesting guarded creation. A pending record or an existing record without
-its matching digest prevents creation. Existing plans with neither file can
-omit the record.
+operation checks the root-protected origin documents and their binding to the
+initial approval. The host acquisition fixture fetches those documents over
+HTTPS and stages them for the owner. The verifier checks their exact digests
+against the image in the pinned Podman store before writing the record. The
+administrator adds the record digest to the plan before requesting guarded
+creation. Staged evidence or an existing record without a matching plan digest
+prevents creation. Legacy plans with no evidence can omit the record.
 
 The record establishes that the named origin serves the verified content and
 the selected store holds the same image. It does not establish where a local

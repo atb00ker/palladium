@@ -195,13 +195,14 @@ async fn create(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
     let version = if nonce.is_some() { 2 } else { 1 };
     let intent = intent(sources, &payload, version);
     require(intent.len() <= 4096)?;
-    sources.require_bound_acquisition()?;
-    let held = barrier.persist(intent.as_bytes())?;
+    let held =
+        barrier.persist_checked(intent.as_bytes(), || sources.require_bound_acquisition())?;
     let verify = || barrier.verify(&held, intent.as_bytes());
     verify()?;
     let (sent, stream) = ready.connect_once().await?;
     let recheck = || {
         sources.authorize()?;
+        sources.require_bound_acquisition()?;
         sent.configuration(&sources.config)?;
         sent.check()?;
         barrier.receipt()?.fresh()?;

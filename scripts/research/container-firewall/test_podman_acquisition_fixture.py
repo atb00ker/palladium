@@ -7,6 +7,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import podman_acquisition_fixture as fixture
 
@@ -96,6 +97,30 @@ class PodmanAcquisitionTest(unittest.TestCase):
         for key, value in (("image_id", "0" * 64), ("uid", fixture.OWNER + 1)):
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "does not match"):
                 source.record(fixture.encode(approval | {"setup": approval["setup"] | {key: value}}))
+
+    def test_stages_exact_origin_documents_before_the_authority_record(self):
+        manifest = fixture.encode(self.manifest)
+        source = fixture.Acquisition(
+            "127.0.0.1:44444/palladium-lab/named",
+            self.config_digest.removeprefix("sha256:"), fixture.digest(manifest),
+            manifest, self.config,
+        )
+        raw = fixture.encode({
+            "version": 1,
+            "setup": {"uid": fixture.OWNER, "instance": "fixture", "image_id": source.image_id},
+            "image_digest": source.manifest_digest,
+        })
+        with patch.object(fixture, "publish_private") as publish:
+            source.stage_origin(Path("plans"), raw)
+        _, entries = publish.call_args.args
+        self.assertEqual(entries[:2], (("podman-origin-manifest.json", manifest),
+                                       ("podman-origin-config.json", self.config)))
+        name, authority = entries[2]
+        self.assertEqual(name, "podman-origin.json")
+        self.assertEqual(json.loads(authority), {
+            "version": 1, "repository": source.repository,
+            "approval_sha256": list(hashlib.sha256(raw).digest()),
+        })
 
 
 if __name__ == "__main__":

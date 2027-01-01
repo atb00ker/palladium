@@ -286,9 +286,11 @@ impl Sources {
     }
 
     pub(super) fn require_bound_acquisition(&self) -> Result<(), Error> {
-        let destination = Barrier::acquisition(self.profile.setup().uid)?;
+        let uid = self.profile.setup().uid;
+        let destination = Barrier::acquisition(uid)?;
         if self.acquisition.is_none() {
             destination.fresh()?;
+            Acquisition::require_origin_absent(uid)?;
         }
         Ok(())
     }
