@@ -2,7 +2,7 @@
 use std::io;
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
-use palladium_firewall_guard::{Binding, Engine, Guard};
+use palladium_firewall_guard::{Binding, Engine, Guard, verify_confirmed_image_rule};
 use palladium_firewall_inventory::{
     Scope, StoppedBinding, binding_matches,
     config::{Binding as InventoryBinding, Config, Runtime},
@@ -10,7 +10,7 @@ use palladium_firewall_inventory::{
 
 use crate::linux::Error;
 use crate::linux::managed::podman::{
-    Checkpoint, Payload, Sources, guard_nonce, intent, sources::Held,
+    Checkpoint, Payload, Sources, guard_nonce, intent, request::NAME, sources::Held,
 };
 use crate::linux::managed::{PLANS, barrier::Barrier, require};
 
@@ -64,11 +64,22 @@ pub(super) fn proposal(sources: &Sources, record: &Checkpoint) -> Result<Held, E
     Ok(proposed)
 }
 
-pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
+pub(super) async fn run(
+    sources: &Sources,
+    barrier: &Barrier,
+    first_start: bool,
+) -> Result<(), Error> {
     let profile = &sources.profile;
     let setup = profile.setup();
     let plan = &sources.plan;
     let rule = plan.guard_rule.as_ref().ok_or(Error::Approval)?;
+    let check_rule = || {
+        if first_start {
+            verify_confirmed_image_rule(sources.acquired_repository()?, rule)?;
+        }
+        Ok::<(), Error>(())
+    };
+    check_rule()?;
     let nonce = guard_nonce(&setup.slice)?;
     let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
     let payload = Payload::new(setup, label)?;
@@ -118,9 +129,23 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
         rule,
     )?;
     let admission = guard.admit_pinned(observed.parent())?;
-    record.verify_stopped(&observed, label).await?;
+    if first_start {
+        let (target, created) = observed
+            .verify_stopped_origin(
+                &record.container_id,
+                &record.deployment,
+                NAME,
+                label,
+                profile.image_identity().1,
+            )
+            .await?;
+        require(target == record.target && created == record.created)?;
+    } else {
+        record.verify_stopped(&observed, label).await?;
+    }
     sources.authorize()?;
     observed.configuration(&sources.config)?;
+    check_rule()?;
     observed.check()?;
     verify_records()?;
     guard.recheck_pinned_admission(&admission, observed.parent())?;

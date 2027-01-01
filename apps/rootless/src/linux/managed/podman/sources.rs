@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
-use palladium_firewall::contract::v2::Rule;
+use palladium_firewall::{contract::v2::Rule, image_repository::ImageRepository};
 use palladium_firewall_inventory::{PodmanApproval, config::identifier};
 use rustix::fs::OFlags;
 use serde::Deserialize;
@@ -283,6 +283,13 @@ impl Sources {
     }
     pub(super) fn plan_digest(&self) -> [u8; 32] {
         self.plan_file.digest()
+    }
+
+    pub(super) fn acquired_repository(&self) -> Result<&ImageRepository, Error> {
+        let acquisition = self.acquisition.as_ref().ok_or(Error::ImageProvenance)?;
+        Barrier::acquisition(self.profile.setup().uid)?;
+        acquisition.check()?;
+        Ok(&acquisition.repository)
     }
 
     pub(super) fn require_bound_acquisition(&self) -> Result<(), Error> {

@@ -44,7 +44,7 @@ pub(in crate::linux) enum Action {
     Create,
     Recover,
     Restore,
-    CheckBinding,
+    CheckBinding { first_start: bool },
     CheckRestoredBinding { image_continuity: bool },
 }
 
@@ -53,7 +53,10 @@ impl Action {
         broker::host_root(uid)?;
         roots()?;
         require_manual_wrapper()?;
-        let owner = if matches!(self, Self::CheckBinding | Self::CheckRestoredBinding { .. }) {
+        let owner = if matches!(
+            self,
+            Self::CheckBinding { .. } | Self::CheckRestoredBinding { .. }
+        ) {
             incarnation::hold_owner(uid)?
         } else {
             incarnation::reserve_owner(uid)?
@@ -94,7 +97,9 @@ impl Action {
                         )
                         .await
                     }
-                    Self::CheckBinding => verify_binding::run(&sources, &barrier).await,
+                    Self::CheckBinding { first_start } => {
+                        verify_binding::run(&sources, &barrier, first_start).await
+                    }
                 }
             })
             .await
