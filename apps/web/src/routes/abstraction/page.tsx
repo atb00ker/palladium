@@ -2,6 +2,7 @@ import { type AbstractionSource, api, failureText } from "@web/api";
 import { Notice } from "@web/components/Layout/Notice";
 import { PageTitle } from "@web/components/Layout/PageTitle";
 import { FragmentEditor } from "@web/components/Rules/FragmentEditor";
+import { FragmentSourceEditor } from "@web/components/Rules/FragmentSourceEditor";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { abstractionPath, appPath, setPath } from "@web/routes/path";
 import { visiblePath } from "@web/rules/names";
@@ -94,6 +95,12 @@ function AbstractionView({ name }: { name: string }) {
               <LuChevronRight className="size-4 group-open:rotate-90" aria-hidden />
               Source Text
             </summary>
+            <div className="my-2">
+              <FragmentSourceEditor
+                target={{ shared: { name } }}
+                onApplied={() => setVersion((n) => n + 1)}
+              />
+            </div>
             <PolicyText label="Abstraction Source" text={source.text} />
           </details>
           <FragmentEditor

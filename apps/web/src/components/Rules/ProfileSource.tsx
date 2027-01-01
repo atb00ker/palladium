@@ -1,4 +1,5 @@
 import type { Profile } from "@web/api";
+import { FragmentSourceEditor } from "@web/components/Rules/FragmentSourceEditor";
 import { PolicyText } from "@web/components/Rules/PolicyText";
 import { abstractionPath, setPath } from "@web/routes/path";
 import { STATUS_LABELS } from "@web/rules/limits";
@@ -69,6 +70,14 @@ export const ProfileSource: FC<{ profile: Profile }> = ({ profile }) => {
             ))}
           </ul>
         </section>
+      )}
+      {declaration && (
+        <div>
+          <FragmentSourceEditor
+            key={declaration.label}
+            target={{ profile: { filename: profile.filename, label: declaration.label } }}
+          />
+        </div>
       )}
       <PolicyText
         label="Source Text"

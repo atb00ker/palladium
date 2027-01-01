@@ -42,6 +42,8 @@ fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<taur
             commands::abstraction,
             commands::fragment,
             commands::preview_fragment,
+            commands::fragment_source,
+            commands::preview_fragment_source,
             commands::check,
             commands::authorization,
             commands::apply,

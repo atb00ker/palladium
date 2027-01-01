@@ -33,21 +33,23 @@ impl System {
     fn summarize(&self, change: &Change, trust: Trust) -> Result<String, Error> {
         Ok(match change {
             Change::Fragment(edit) => {
-                let target = match &edit.target {
-                    crate::fragment::Target::Profile { filename, label } => {
-                        format!("profile {} in {}", short_name(label), short_name(filename))
-                    }
-                    crate::fragment::Target::Shared { name } => format!(
-                        "shared abstraction {} for all its profiles",
-                        short_name(name)
-                    ),
-                };
+                let target = fragment_target(&edit.target);
                 let bytes = serde_json::to_vec(edit)
                     .map_err(|_| Error::refused("Invalid rule changes."))?;
                 let id = palladium_domain::policy::digest(&bytes);
                 format!(
                     "Update {target} ({} in the editor, review {})",
                     rules(edit.rules.len() + edit.paths.len() + edit.capabilities.len()),
+                    &id[..12]
+                )
+            }
+            Change::Source(edit) => {
+                let target = fragment_target(&edit.target);
+                let bytes = serde_json::to_vec(edit)
+                    .map_err(|_| Error::refused("Invalid source changes."))?;
+                let id = palladium_domain::policy::digest(&bytes);
+                format!(
+                    "Apply reviewed AppArmor source changes to {target} (review {})",
                     &id[..12]
                 )
             }
@@ -106,6 +108,18 @@ impl System {
                 }
             }
         })
+    }
+}
+
+fn fragment_target(target: &crate::fragment::Target) -> String {
+    match target {
+        crate::fragment::Target::Profile { filename, label } => {
+            format!("profile {} in {}", short_name(label), short_name(filename))
+        }
+        crate::fragment::Target::Shared { name } => format!(
+            "shared abstraction {} for all its profiles",
+            short_name(name)
+        ),
     }
 }
 

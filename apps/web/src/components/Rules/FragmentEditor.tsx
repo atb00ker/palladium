@@ -14,19 +14,18 @@ import { Notice } from "@web/components/Layout/Notice";
 import { AuthorizationStatus } from "@web/components/Limits/AuthorizationStatus";
 import { EditableRule } from "@web/components/Rules/EditableRule";
 import { ImpactConfirmation } from "@web/components/Rules/ImpactConfirmation";
-import { PolicyText } from "@web/components/Rules/PolicyText";
+import { AffectedProfiles, ReviewFragmentFiles } from "@web/components/Rules/ReviewFragmentFiles";
 import { RuleDialog } from "@web/components/Rules/RuleDialog";
 import { RuleRow } from "@web/components/Rules/RuleRow";
 import { capabilityAccess, SharedCapabilities } from "@web/components/Rules/SharedCapabilities";
 import { permission, SharedPaths } from "@web/components/Rules/SharedPaths";
 import { findChanges, ruleKey } from "@web/rules/changes";
 import { capabilityLabel } from "@web/rules/fields";
-import { MODES } from "@web/rules/limits";
 import { visiblePath } from "@web/rules/names";
 import { useProfiles } from "@web/state/ProfilesProvider";
 import { usePreview } from "@web/state/usePreview";
 import { useEffect, useState } from "react";
-import { LuChevronRight, LuPlus } from "react-icons/lu";
+import { LuPlus } from "react-icons/lu";
 
 type Props = { target: FragmentTarget; onApplied?: () => void };
 
@@ -308,24 +307,7 @@ function Review({
           Checking profiles with AppArmor…
         </p>
       )}
-      {plan && (
-        <section>
-          <h3 className="mb-2 font-medium text-sm">Affected Profiles ({plan.users.length})</h3>
-          <ul className="row-list">
-            {plan.users.map((user) => (
-              <li
-                key={user.label}
-                className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
-              >
-                <span className="[overflow-wrap:anywhere]">{visiblePath(user.label)}</span>
-                <span className="badge shrink-0">
-                  {MODES.find((item) => item.mode === user.mode)?.label}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {plan && <AffectedProfiles users={plan.users} />}
       <ul className="row-list">
         {added.map((rule) => (
           <RuleRow key={ruleKey(rule)} rule={rule} review={addedReview(rule)} change="added" />
@@ -366,22 +348,7 @@ function Review({
           onChange={setAccepted}
         />
       )}
-      {plan?.files.map((file) => (
-        <details key={file.name}>
-          <summary className="nav-link group cursor-pointer list-none [overflow-wrap:anywhere]">
-            <LuChevronRight className="size-4 shrink-0 group-open:rotate-90" aria-hidden />
-            {visiblePath(file.name)}
-          </summary>
-          {file.before && (
-            <>
-              <p className="hint">Current</p>
-              <PolicyText label="Current Policy" text={file.before} />
-            </>
-          )}
-          <p className="hint">Proposed</p>
-          <PolicyText label="Proposed Policy" text={file.after} />
-        </details>
-      ))}
+      {plan && <ReviewFragmentFiles files={plan.files} />}
       {error && <Notice kind="error">{error}</Notice>}
     </Dialog>
   );

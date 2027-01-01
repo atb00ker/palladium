@@ -92,6 +92,7 @@ const ESSENTIAL: &[&str] = &[
 pub enum Change {
     Edit(Request),
     Fragment(crate::fragment::FragmentEdit),
+    Source(crate::fragment::SourceEdit),
     Add(Addition),
     Remove(Removal),
     SaveSet(SavedSet),
@@ -151,6 +152,7 @@ impl System {
             .and_then(|()| match &change {
                 Change::Edit(request) => self.commit(request),
                 Change::Fragment(edit) => self.commit_fragment(edit),
+                Change::Source(edit) => self.commit_fragment_source(edit),
                 Change::Add(addition) => self.add_programs(addition),
                 Change::Remove(removal) => self.remove_program(removal),
                 Change::SaveSet(saved) => self.write_set(saved),
