@@ -102,6 +102,12 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
                 .run(uid.parse().map_err(|_| Error::Operation)?, instance)
                 .map_err(|_| Error::Approval)
         }
+        #[cfg(all(feature = "research-podman-create", debug_assertions))]
+        ["research-check-restored-podman-binding", uid, instance] => {
+            managed::podman::Action::CheckRestoredBinding
+                .run(uid.parse().map_err(|_| Error::Operation)?, instance)
+                .map_err(|_| Error::Approval)
+        }
         ["serve", uid] => broker::serve(uid.parse().map_err(|_| Error::Operation)?),
         ["enroll-inhibited", uid, id, instance] => managed::Action::Enroll.install(
             uid.parse().map_err(|_| Error::Operation)?,
