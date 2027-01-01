@@ -14,8 +14,9 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
+use palladium_firewall::rules::Mode;
 use palladium_firewall_guard::{Binding, Engine, Guard};
-use palladium_firewall_inventory::PodmanObservation;
+use palladium_firewall_inventory::{PODMAN_EGRESS_FIXTURE, PodmanObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -28,6 +29,12 @@ use crate::linux::{Error, broker, full_id, incarnation};
 
 pub(in crate::linux) use crate::linux::managed::podman::probe::probe_path;
 pub(in crate::linux) use crate::linux::managed::podman::start::{ManagedStart, start_path};
+
+const GUARDED_CREATE_OPERATION: &str = if PODMAN_EGRESS_FIXTURE {
+    "trusted-system-podman-create-and-guard-egress"
+} else {
+    "trusted-system-podman-create-and-guard"
+};
 
 const LIMIT: Duration = Duration::from_secs(75);
 
@@ -60,6 +67,12 @@ pub(in crate::linux) enum Action {
 
 impl Action {
     pub(in crate::linux) fn run(self, uid: u32, instance: &str) -> Result<(), Error> {
+        // Cargo also enables dependency features through other workspace members.
+        require(PODMAN_EGRESS_FIXTURE == cfg!(feature = "research-podman-egress"))?;
+        require(
+            !PODMAN_EGRESS_FIXTURE
+                || !matches!(self, Self::Restore | Self::CheckRestoredBinding { .. }),
+        )?;
         broker::host_root(uid)?;
         roots()?;
         require_manual_wrapper()?;
@@ -98,6 +111,15 @@ impl Action {
         } else {
             Sources::pin(owner, uid, instance, deadline)?
         };
+        if PODMAN_EGRESS_FIXTURE {
+            require(sources.plan.is_guarded_create())?;
+            if !matches!(self, Self::VerifyAcquisition(_)) {
+                sources.acquired_repository()?;
+                require(sources.plan.guard_rule.as_ref().is_some_and(|rule| {
+                    rule.mode == Mode::Limit && rule.sites == ["10.211.0.2", "fdab::2"]
+                }))?;
+            }
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

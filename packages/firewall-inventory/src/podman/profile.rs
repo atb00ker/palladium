@@ -27,6 +27,22 @@ use crate::select;
 use crate::{CONFIG, Scope, StoppedBinding};
 use crate::{MAX_INSPECT_BYTES, SNAPSHOT_LIMIT};
 
+const BASELINE_COMMAND: &[&str] = &["/bin/true"];
+
+#[cfg(feature = "research-podman-create")]
+pub const PODMAN_EGRESS_FIXTURE: bool = cfg!(feature = "research-podman-egress");
+
+#[cfg(feature = "research-podman-create")]
+pub const PODMAN_FIXTURE_COMMAND: &[&str] = if PODMAN_EGRESS_FIXTURE {
+    &[
+        "/usr/local/bin/python3",
+        "-c",
+        include_str!("profile/fixture_egress.py"),
+    ]
+} else {
+    BASELINE_COMMAND
+};
+
 const MANAGED: &str = "/usr/lib/palladium/palladium-rootless-managed";
 const MAX_REQUEST: usize = 4096;
 
@@ -203,7 +219,9 @@ impl Setup {
         match probe {
             Check::Stopped(subject) => {
                 let defaults = session.info(1).await?;
-                session.stopped(subject, &defaults).await?;
+                session
+                    .stopped(subject, &defaults, BASELINE_COMMAND)
+                    .await?;
             }
             Check::Empty(approval) => {
                 session.empty(approval).await?;
@@ -287,11 +305,12 @@ impl<'a> Session<'a> {
         &self,
         subject: &Subject,
         defaults: &[String],
+        command: &[&str],
     ) -> io::Result<hyper::body::Bytes> {
         fields::list(subject, &self.get(NATIVE_LIST).await?)?;
         let path = format!("/v5.4.2/libpod/containers/{}/json", subject.container);
         let bytes = self.get(&path).await?;
-        fields::inspect(subject, defaults, &bytes)?;
+        fields::inspect(subject, defaults, command, &bytes)?;
         Ok(bytes)
     }
 

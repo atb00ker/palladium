@@ -1,7 +1,9 @@
 //! One debug-only launch of the stopped fixture with the existing guard.
 use hyper::StatusCode;
 use palladium_firewall_guard::{Admission, Guard};
-use palladium_firewall_inventory::{PodmanObservation, PodmanSetup};
+use palladium_firewall_inventory::{
+    PODMAN_EGRESS_FIXTURE, PODMAN_FIXTURE_COMMAND, PodmanObservation, PodmanSetup,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,12 @@ pub(in crate::linux) struct ManagedStart<T> {
     pub(in crate::linux) managed_start: T,
 }
 
+const START_OPERATION: &str = if PODMAN_EGRESS_FIXTURE {
+    "podman-guarded-egress-once"
+} else {
+    "podman-guarded-start-once"
+};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
@@ -39,7 +47,7 @@ fn check_approval(bytes: &[u8], evidence: [u8; 32]) -> Result<(), Error> {
     let approval: Approval = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
     require(
         approval.version == 1
-            && approval.operation == "podman-guarded-start-once"
+            && approval.operation == START_OPERATION
             && approval.evidence_sha256 == evidence,
     )
 }
@@ -59,7 +67,7 @@ pub(super) fn attempt_bytes(uid: u32, subject: &str, approval: [u8; 32]) -> Stri
 }
 
 fn fixture_command(document: &Value) -> Result<(), Error> {
-    require(document["process"]["args"] == json!(["/bin/true"]))
+    require(document["process"]["args"] == json!(PODMAN_FIXTURE_COMMAND))
 }
 
 fn reply(channel: &Channel, frame: Reply) -> Result<(), Error> {
@@ -224,14 +232,21 @@ mod tests {
         let evidence = [17u8; 32];
         let approval = json!({
             "version": 1,
-            "operation": "podman-guarded-start-once",
+            "operation": START_OPERATION,
             "evidence_sha256": evidence,
         });
         assert!(check_approval(approval.to_string().as_bytes(), evidence).is_ok());
         assert!(check_approval(approval.to_string().as_bytes(), [18; 32]).is_err());
         let positional = json!([1, "podman-guarded-start-once", evidence]);
         assert!(check_approval(positional.to_string().as_bytes(), evidence).is_err());
-        assert!(fixture_command(&json!({"process": {"args": ["/bin/true"]}})).is_ok());
+        assert!(fixture_command(&json!({"process": {"args": PODMAN_FIXTURE_COMMAND}})).is_ok());
+        let mut other = approval;
+        other["operation"] = if PODMAN_EGRESS_FIXTURE {
+            json!("podman-guarded-start-once")
+        } else {
+            json!("podman-guarded-egress-once")
+        };
+        assert!(check_approval(other.to_string().as_bytes(), evidence).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/true", "extra"]}})).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/false"]}})).is_err());
     }

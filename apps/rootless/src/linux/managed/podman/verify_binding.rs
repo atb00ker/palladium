@@ -4,7 +4,7 @@ use std::io;
 use palladium_firewall::contract::v2::{Target, WorkloadKind};
 use palladium_firewall_guard::verify_confirmed_image_rule;
 use palladium_firewall_inventory::{
-    Scope, StoppedBinding, binding_matches,
+    PODMAN_EGRESS_FIXTURE, Scope, StoppedBinding, binding_matches,
     config::{Binding as InventoryBinding, Config, Runtime},
 };
 use sha2::{Digest, Sha256};
@@ -164,7 +164,11 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .finalize()
             .into()
     };
-    let domain = b"palladium.podman.guarded-start.v1";
+    let domain: &[u8] = if PODMAN_EGRESS_FIXTURE {
+        b"palladium.podman.guarded-egress.v1"
+    } else {
+        b"palladium.podman.guarded-start.v1"
+    };
     if reconciliation {
         let operation = if matches!(mode, Mode::AbortPending) {
             status::Operation::AbortPending

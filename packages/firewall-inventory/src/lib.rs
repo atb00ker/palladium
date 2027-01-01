@@ -118,7 +118,7 @@ impl Binding {
 
 #[cfg(all(feature = "research-podman-create", debug_assertions))]
 pub use crate::podman::profile::{
-    Setup as PodmanSetup,
+    PODMAN_EGRESS_FIXTURE, PODMAN_FIXTURE_COMMAND, Setup as PodmanSetup,
     controller::{Ready, Sent},
     preflight::Approval as PodmanApproval,
 };

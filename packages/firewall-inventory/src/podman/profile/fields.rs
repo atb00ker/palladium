@@ -78,7 +78,12 @@ pub(super) fn list(subject: &Subject, bytes: &[u8]) -> io::Result<()> {
     )
 }
 
-pub(super) fn inspect(subject: &Subject, defaults: &[String], bytes: &[u8]) -> io::Result<()> {
+pub(super) fn inspect(
+    subject: &Subject,
+    defaults: &[String],
+    command: &[&str],
+    bytes: &[u8],
+) -> io::Result<()> {
     let row: Value = serde_json::from_slice(bytes)?;
     let state = &row["State"];
     let config = &row["Config"];
@@ -104,8 +109,8 @@ pub(super) fn inspect(subject: &Subject, defaults: &[String], bytes: &[u8]) -> i
             && ["CreateCommand", "StartupHealthCheck", "Healthcheck"]
                 .iter()
                 .all(|key| config.get(key).is_none())
-            && row["Path"] == "/bin/true"
-            && row["Args"] == json!(["/bin/true"])
+            && row["Path"] == command[0]
+            && row["Args"] == json!(command)
             && config["Cmd"] == row["Args"]
             && config.get("Entrypoint") == Some(&Value::Null)
             && (row.get("Mounts") == Some(&Value::Null) || row["Mounts"] == json!([])),

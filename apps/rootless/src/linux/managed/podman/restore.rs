@@ -244,7 +244,7 @@ mod tests {
         let old_boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let new_boot = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let mut plan = json!({
-            "version": 2, "operation": "trusted-system-podman-create-and-guard",
+            "version": 2, "operation": crate::linux::managed::podman::GUARDED_CREATE_OPERATION,
             "owner_uid": 1141, "instance": "owner", "deployment": "pinned", "generation": 1,
             "boot_id": old_boot, "issued_uptime": 100, "expires_uptime": 200,
             "launcher": {

@@ -477,6 +477,28 @@ for reconciliation after a refusal, interruption or ambiguous reply.
 Use a fresh enrollment for another trial. A callback probe and a guarded
 start cannot reuse the same enrollment.
 
+#### Check the managed Podman traffic fixture
+
+Build the debug controller with `--features research-podman-egress` and use
+a fresh offline guest. Install the same debug binary as both the controller
+and the managed OCI wrapper. Prepare the isolated receivers used by
+`rootless-owners.py` and confirm reachability with ordinary rootless pasta
+before taking the receiver counter baseline.
+
+Use a fresh version 2 plan with operation
+`trusted-system-podman-create-and-guard-egress`. Verify the image acquisition
+and bind its receipt before creation. Confirm the Limit rule for
+`10.211.0.2` and `fdab::2`. Use start operation
+`podman-guarded-egress-once` and digest domain
+`palladium.podman.guarded-egress.v1` with the same five input files as the
+ordinary guarded start.
+
+The fixed command tries both denied destinations before the allowed pair.
+Require a clean exit, positive BPF drop and pass counters for TCP and UDP in
+both families, zero denied arrivals and positive allowed arrivals at the
+receiver. The original guard and approvals must survive, and replay must
+leave the recorded launch and receiver counts unchanged.
+
 While the original approval and supervisor are still live on the same boot,
 feed the approval to `palladium-rootless research-check-podman-start-status
 <uid> <instance>`. The diagnostic keeps the recorded attempt inhibited.

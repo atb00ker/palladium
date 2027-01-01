@@ -10,6 +10,7 @@ license.workspace = true
 [features]
 research-podman-stopped-profile = []
 research-podman-create = ["research-podman-stopped-profile"]
+research-podman-egress = ["research-podman-create"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 http-body-util = "0.1.5"

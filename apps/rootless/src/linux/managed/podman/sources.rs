@@ -9,6 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::linux::managed::barrier::Barrier;
+use crate::linux::managed::podman::GUARDED_CREATE_OPERATION;
 use crate::linux::managed::podman::acquisition::Acquisition;
 use crate::linux::managed::podman::launcher::{self, Launcher};
 use crate::linux::managed::{
@@ -40,6 +41,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn is_guarded_create(&self) -> bool {
+        self.version == 2 && self.operation == GUARDED_CREATE_OPERATION
+    }
+
     pub(super) fn permits_acquisition(&self) -> bool {
         self.version == 2 && self.acquisition_sha256.is_none()
     }
@@ -61,7 +66,7 @@ impl Plan {
         let has_acquisition = shape.get("acquisition_sha256").is_some();
         let supported = match (plan.version, plan.operation.as_str()) {
             (1, "trusted-system-podman-create-only") => guard_rule.is_none() && !has_prior_intent,
-            (2, "trusted-system-podman-create-and-guard") => has_guard_rule && !has_prior_intent,
+            (2, GUARDED_CREATE_OPERATION) => has_guard_rule && !has_prior_intent,
             (3, "trusted-system-podman-restore-guard") => {
                 has_guard_rule
                     && plan
@@ -410,13 +415,22 @@ mod tests {
         let rule = json!({"mode":"block"});
         let mut approval = launch_approval();
         assert!(parse(&approval).unwrap().guard_rule.is_none());
+        let mut wrong_profile = approval.clone();
+        wrong_profile["version"] = json!(2);
+        wrong_profile["guard_rule"] = rule.clone();
+        wrong_profile["operation"] = if GUARDED_CREATE_OPERATION.ends_with("-egress") {
+            json!("trusted-system-podman-create-and-guard")
+        } else {
+            json!("trusted-system-podman-create-and-guard-egress")
+        };
+        assert!(parse(&wrong_profile).is_err());
         for value in [rule.clone(), serde_json::Value::Null] {
             approval["guard_rule"] = value;
             assert!(parse(&approval).is_err());
         }
 
         approval["guard_rule"] = rule.clone();
-        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        approval["operation"] = json!(GUARDED_CREATE_OPERATION);
         assert!(parse(&approval).is_err());
         approval["version"] = json!(2);
         assert_eq!(
@@ -445,7 +459,7 @@ mod tests {
         approval["acquisition_sha256"] = json!(vec![42u8; 32]);
         assert!(parse(&approval).is_err());
         approval["version"] = json!(2);
-        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        approval["operation"] = json!(GUARDED_CREATE_OPERATION);
         approval["guard_rule"] = json!({"mode":"block"});
         assert_eq!(
             parse(&approval).unwrap().acquisition_sha256,
@@ -473,7 +487,7 @@ mod tests {
             assert!(parse(&approval).is_err());
         }
         approval["version"] = json!(2);
-        approval["operation"] = json!("trusted-system-podman-create-and-guard");
+        approval["operation"] = json!(GUARDED_CREATE_OPERATION);
         approval["guard_rule"] = json!({"mode":"block"});
         for candidate in [json!(null), json!(prior)] {
             approval["prior_intent_sha256"] = candidate;
