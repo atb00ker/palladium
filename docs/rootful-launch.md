@@ -30,9 +30,14 @@ engine's default runtime.
 2. Obtain the raw manifest and image configuration from the independently
    verified repository. In `/etc/palladium/rootful-restore`, write them as
    `<full-id>.podman-origin-manifest.json` and
-   `<full-id>.podman-origin-config.json`, both owned by root with mode `0600`.
-   Keep the manifest digest from that acquisition. A local tag provides no
-   acquisition proof.
+   `<full-id>.podman-origin-config.json` with a separate root-owned
+   `<full-id>.podman-origin.json` acquisition authority, all mode `0600`.
+   The authority records `version: 1`, the verified `repository`, the
+   `manifest_digest`, and the 32-byte `approval_sha256` array. The approval is
+   SHA-256 over `palladium.podman.approval.v2` followed by the raw SHA-256
+   digests of the approved assignment, Podman snapshot, store ID and inventory
+   configuration, in that order. Keep the repository from the independent
+   acquisition. Matching bytes or a local tag alone cannot prove its origin.
 3. As root, run `/usr/lib/palladium/palladium-rootful podman-enroll
    <sha256:manifest-digest> <full-id>`. The adapter verifies the stopped
    subject and the confirmed rule, attaches the guard, and publishes the

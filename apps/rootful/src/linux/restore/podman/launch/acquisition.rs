@@ -279,44 +279,36 @@ fn preflight(id: &str, action: Action<'_>) -> Result<(), Error> {
                 format!("{id}.podman-origin-config.json"),
                 MAX_DOCUMENT_BYTES,
             )?;
-            let (authority, held_authority) = match action {
-                Action::Enroll { manifest_digest } => (
-                    Authority {
-                        version: 1,
-                        repository: source
-                            .plan
-                            .image_repository
-                            .clone()
-                            .ok_or(Error::ImageProvenance)?,
-                        manifest_digest: manifest_digest.into(),
-                        approval_sha256: approved.persistent,
-                    },
-                    None,
-                ),
-                #[cfg(debug_assertions)]
-                _ => {
-                    let file = Held::pin(
-                        &store.directory,
-                        format!("{id}.podman-origin.json"),
-                        MAX_RECORD,
-                    )?;
-                    if file.bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-                        return Err(Error::ImageProvenance);
-                    }
-                    let authority =
-                        serde_json::from_slice(&file.bytes).map_err(|_| Error::ImageProvenance)?;
-                    (authority, Some(file))
+            let held_authority = Held::pin(
+                &store.directory,
+                format!("{id}.podman-origin.json"),
+                MAX_RECORD,
+            )?;
+            if held_authority
+                .bytes
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                != Some(&b'{')
+            {
+                return Err(Error::ImageProvenance);
+            }
+            let authority: Authority = serde_json::from_slice(&held_authority.bytes)
+                .map_err(|_| Error::ImageProvenance)?;
+            match action {
+                Action::Enroll { manifest_digest }
+                    if authority.manifest_digest != manifest_digest =>
+                {
+                    return Err(Error::ImageProvenance);
                 }
-            };
+                _ => {}
+            }
             let record = authority.receipt(
                 &source.plan,
                 approved.persistent,
                 &manifest.bytes,
                 &config.bytes,
             )?;
-            let mut evidence = vec![manifest, config];
-            evidence.extend(held_authority);
-            (record, evidence)
+            (record, vec![manifest, config, held_authority])
         }
     };
 

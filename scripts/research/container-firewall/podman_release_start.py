@@ -80,10 +80,11 @@ def main():
         proof.IMAGE = image.image_id
         subject = proof.prepare(nonce, parent, start_receivers=networks.append,
                                 repository=image.repository)
-        origin.publish_private(proof.RESTORE, (
-            ("podman-origin-manifest.json", image.manifest),
-            ("podman-origin-config.json", image.config),
-        ), prefix=subject)
+        approval = hashlib.sha256(b"palladium.podman.approval.v2")
+        for path in (proof.RESTORE / f"{subject}.assignment", proof.RESTORE / f"{subject}.podman",
+                     proof.ANCHOR / "store-id", proof.CONFIG):
+            approval.update(hashlib.sha256(path.read_bytes()).digest())
+        image.stage_rootful_origin(proof.RESTORE, subject, approval.digest())
         receipt = proof.RESTORE / f"{subject}.podman-acquisition.json"
         pid = proof.daemon_pid()
         rule = proof.staged_assignment(subject)["rule"]
@@ -91,6 +92,11 @@ def main():
         refuse_enrollment(subject, image.manifest_digest, receipt, proof.PINS / nonce)
         confirmed_rule(pid, image.repository, rule)
         refuse_enrollment(subject, "sha256:" + "0" * 64, receipt, proof.PINS / nonce)
+        authority_path = proof.RESTORE / f"{subject}.podman-origin.json"
+        authority = authority_path.read_bytes()
+        authority_path.write_bytes(origin.encode(json.loads(authority) | {"repository": image.repository + "-other"}))
+        refuse_enrollment(subject, image.manifest_digest, receipt, proof.PINS / nonce)
+        authority_path.write_bytes(authority)
         unit = f"palladium-podman-{subject}.service"
         unit_path = Path("/run/systemd/system") / unit
         configuration = proof.run(proof.ADAPTER, "podman-enroll", image.manifest_digest, subject)
