@@ -1,6 +1,7 @@
 use std::fs;
 
-use palladium_domain::fragment::{PathChange, Permission};
+use palladium_domain::fragment::{CapabilityChange, PathChange, Permission};
+use palladium_domain::rule::Access;
 use palladium_native::change::Change;
 use palladium_native::fragment::{FragmentEdit, Target};
 
@@ -41,6 +42,7 @@ fn draft(machine: &Machine, target: Target) -> FragmentEdit {
         revision: fragment.revision,
         rules: fragment.rules,
         paths: vec![],
+        capabilities: vec![],
         accept_high_impact: false,
     }
 }
@@ -130,6 +132,87 @@ fn shared_rows_report_original_source_in_rule_and_path_order() {
             .unwrap()
             .sources
             .is_none()
+    );
+}
+
+#[test]
+fn shared_capability_changes_require_confirmation_to_lift_a_denial() {
+    let machine = machine();
+    let system = &machine.system;
+    let fragment = system.profiles.join("abstractions/cursor");
+    let mut other = draft(&machine, private("claude-versions"));
+    other.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: None,
+    }];
+    assert!(system.preview_fragment(&other).is_err());
+    fs::remove_file(system.profiles.join("claude")).unwrap();
+    fs::write(
+        system.profiles.join("usr.bin.notes"),
+        crate::machine::BASE.replace("  #include", "  #include <abstractions/cursor>\n  #include"),
+    )
+    .unwrap();
+    let parser = crate::machine::PARSER
+        .replace("-N) step=names", "-p) step=preprocess ;; -N) step=names")
+        .replace(
+            "cat > .input",
+            r#"previous=
+for arg in "$@"; do
+  [ "$previous" != -b ] || base="$arg"
+  previous="$arg"
+done
+cat > .input"#,
+        )
+        .replace(
+            "  compile)",
+            r#"  preprocess)
+    cat .input
+    if grep -Fq '<abstractions/cursor>' .input; then cat "$base/abstractions/cursor"; fi ;;
+  compile)"#,
+        );
+    write_script(&system.parsers[0], &parser);
+    let original = "  audit deny capability chown, # preserve\n";
+    fs::write(&fragment, original).unwrap();
+    let caps = system.security.join("features/caps");
+    fs::create_dir(&caps).unwrap();
+    fs::write(caps.join("mask"), "chown\n").unwrap();
+
+    let mut edit = draft(&machine, shared());
+    for access in [None, Some(Access::Allow)] {
+        edit.capabilities = vec![CapabilityChange { index: 0, access }];
+        let preview = serde_json::to_value(system.preview_fragment(&edit).unwrap()).unwrap();
+        assert_eq!(preview["confirmations"], 1);
+        assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
+        assert_eq!(preview["users"].as_array().unwrap().len(), 1);
+        assert!(
+            machine
+                .send(&Change::Fragment(edit.clone()))
+                .unwrap_err()
+                .contains("Confirm")
+        );
+        assert_eq!(fs::read_to_string(&fragment).unwrap(), original);
+    }
+    edit.capabilities[0].index = 1;
+    assert!(system.preview_fragment(&edit).is_err());
+
+    edit.capabilities[0].index = 0;
+    fs::write(&fragment, "  capability chown, # changed\n").unwrap();
+    assert!(system.preview_fragment(&edit).is_err());
+    let mut current = draft(&machine, shared());
+    current.capabilities = vec![CapabilityChange {
+        index: 0,
+        access: Some(Access::Block),
+    }];
+    let preview = serde_json::to_value(system.preview_fragment(&current).unwrap()).unwrap();
+    assert_eq!(preview["confirmations"], 0);
+    assert_eq!(
+        preview["files"][0]["after"],
+        "  audit deny capability chown, # changed\n"
+    );
+    machine.send(&Change::Fragment(current)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&fragment).unwrap(),
+        "  audit deny capability chown, # changed\n"
     );
 }
 

@@ -138,11 +138,14 @@ type Removal = { filename: string; revision: string };
 /** What the root helper can do. */
 export type FragmentTarget =
   { profile: { filename: string; label: string } } | { shared: { name: string } };
+export type CapabilityAccess = "allow" | "block";
+export type CapabilityEdit = { index: number; access: CapabilityAccess | null };
 export type Fragment = {
   revision: string;
   rules: Rule[];
   paths: { path: string; owner: boolean; access: string }[];
-  sources?: { rules: string[]; paths: string[] };
+  capabilities: { name: string; access: CapabilityAccess }[];
+  sources?: { rules: string[]; paths: string[]; capabilities: string[] };
   choices: { access: string; title: string }[];
 };
 export type FragmentEdit = {
@@ -150,6 +153,7 @@ export type FragmentEdit = {
   revision: string;
   rules: Rule[];
   paths: { index: number; access: string | null }[];
+  capabilities: CapabilityEdit[];
   accept_high_impact: boolean;
 };
 export type FragmentPreview = {

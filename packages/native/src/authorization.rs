@@ -47,7 +47,7 @@ impl System {
                 let id = palladium_domain::policy::digest(&bytes);
                 format!(
                     "Update {target} ({} in the editor, review {})",
-                    rules(edit.rules.len() + edit.paths.len()),
+                    rules(edit.rules.len() + edit.paths.len() + edit.capabilities.len()),
                     &id[..12]
                 )
             }
