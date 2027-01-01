@@ -487,6 +487,16 @@ parent. Permit publication alone leaves the outcome unresolved. The
 diagnostic sends read-only API requests and leaves the guard and records
 in place for the operator.
 
+The separate debug command
+`palladium-rootless research-abort-pending-podman-start <uid> <instance>`
+uses the same live, same-boot approval to end the exact verified init
+while its start permit is still pending. It records one abort attempt
+before signaling the pinned task. It reports task exit and whether the
+guarded parent is empty. A published permit, an unverified init or a
+previous abort attempt refuses the operation. The command preserves the
+guard and all evidence. Podman may still show its earlier state or PID
+after the kernel confirms exit.
+
 After the version 3 restore has completed in the new boot, the same proposal
 file can be checked with
 `palladium-rootless research-check-restored-podman-binding <uid> <instance>`.
