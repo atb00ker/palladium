@@ -186,7 +186,7 @@ def positive(owner, witness, selected, subject, selection):
     complete_init(owner, witness, selected, subject, output)
 
 
-def positive_local(owner, witness, selected, subject, selection):
+def local_init(owner, witness, selected, subject, selection, path, *, refuse):
     witness.stdin.write(json.dumps(selection).encode() + b"\n")
     witness.stdin.flush()
     marker(witness, b"PALLADIUM_LOCAL_INSPECT")
@@ -196,9 +196,19 @@ def positive_local(owner, witness, selected, subject, selection):
     fields = {key: row[key] for key in ("Id", "Image", "Created")}
     fields["HostConfig"] = {"NetworkMode": row["HostConfig"]["NetworkMode"]}
     fields["State"] = {key: row["State"][key] for key in ("Status", "Pid", "Running", "StartedAt")}
+    if refuse:
+        fields["Id"] = "a" * 64 if subject.container != "a" * 64 else "b" * 64
     data = json.dumps({"image": base.IMAGE, "row": [fields]}).encode() + b"\n"
     check(len(data) <= 4096, "Owner-local verification evidence exceeded the witness limit")
     output, _ = witness.communicate(input=data, timeout=100)
+    if refuse:
+        print(output.decode(errors="replace"), end="", flush=True)
+        check(witness.returncode != 0 and b"PALLADIUM_LOCAL_REFUSED_ID" in output.splitlines()
+              and b"PALLADIUM_INIT " not in output, "Expected the exact stopped binding refusal before init")
+        pause.verify_stopped(command, subject.container, path)
+        check(not base.members(subject.network), "Unexpected reserved namespace member after refusal")
+        print("PASS refused mismatched owner-local response before init", flush=True)
+        return
     complete_init(owner, witness, selected, subject, output, local=True)
 
 
@@ -487,8 +497,9 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
 def trial(owner, other, case, binding_digest=None):
     podman, unrelated = partial(owners.podman, owner), partial(owners.podman, other)
     before = unrelated("ps", "--all", "--quiet", "--no-trunc")
-    local = case == "init-local"
+    local = case in ("init-local", "init-local-refusal")
     init_cases = {"init": "guarded_podman_init", "init-local": "guarded_podman_local_init",
+                  "init-local-refusal": "guarded_podman_local_init",
                   "foreign": "refuses_foreign_init", "transport": "stopped_transport"}
     test = INVENTORY_TEST if case in INVENTORY_CASES else TEST + init_cases[case]
     with ExitStack() as stack, ExitStack() as probes:
@@ -530,7 +541,10 @@ def trial(owner, other, case, binding_digest=None):
         elif case == "transport":
             transport(owner, witness, selected, subject, selection, retained)
         elif local:
-            positive_local(owner, witness, selected, subject, dict(selection, inventory_probe_sha256=list(bytes.fromhex(binding_digest))))
+            local_init(owner, witness, selected, subject,
+                       dict(selection, inventory_probe_sha256=list(bytes.fromhex(binding_digest))),
+                       path,
+                       refuse=case == "init-local-refusal")
         else:
             positive(owner, witness, selected, subject, selection)
         selected.verify()
@@ -551,14 +565,16 @@ def main():
     parser.add_argument("--disposable-offline-guest", action="store_true", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--other-owner", required=True)
-    parser.add_argument("--case", choices=("init", "init-local", "foreign", "transport", *INVENTORY_CASES), required=True)
+    init_cases = ("init", "init-local", "init-local-refusal", "foreign", "transport")
+    parser.add_argument("--case", choices=(*init_cases, *INVENTORY_CASES), required=True)
     parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
     binding_digest = args.native_stopped_test_sha256
-    if args.case in ("inventory-local", "init-local") and binding_digest is None:
+    local_binding_cases = ("inventory-local", "init-local", "init-local-refusal")
+    if args.case in local_binding_cases and binding_digest is None:
         parser.error(f"--case {args.case} requires --native-stopped-test-sha256")
     if binding_digest is not None and (
-        args.case not in ("inventory-native", "inventory-local", "init-local") or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)
+        args.case not in ("inventory-native", *local_binding_cases) or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)
     ):
         parser.error("--native-stopped-test-sha256 requires a native or local binding case and a lowercase SHA256 digest")
     os.environ["PATH"] = "/usr/sbin:/usr/bin"

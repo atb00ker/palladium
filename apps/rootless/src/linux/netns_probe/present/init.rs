@@ -68,7 +68,10 @@ fn verify_local_inspect(plan: &Plan, reservation: &Reservation<'_>, sha256: &[u8
     announce("PALLADIUM_LOCAL_INSPECT");
     let observed: LocalInspect = serde_json::from_slice(&message(25)).unwrap();
     assert!(full_id(&observed.image));
-    assert_eq!(observed.row[0]["Id"], plan.container_id);
+    if observed.row[0]["Id"] != plan.container_id {
+        announce("PALLADIUM_LOCAL_REFUSED_ID");
+        panic!("Owner-local response did not match the assigned container");
+    }
     let proof = json!({
         "target": plan.target.id,
         "path": reservation.path(),
