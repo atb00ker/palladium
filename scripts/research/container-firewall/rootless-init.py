@@ -27,8 +27,9 @@ owners, check, run, identity = base.owners, pause.check, pause.command, base.ide
 ASSIGNMENTS = pause.ROOT / "assignments"
 TEST = "linux::netns_probe::present::init::"
 INVENTORY_TEST = "linux::netns_probe::present::stopped::observe_stopped_podman_inventory"
-INVENTORY_CASES = ("inventory-native", "inventory-compat", "inventory-diagnostic", "inventory-watch")
+INVENTORY_CASES = ("inventory-native", "inventory-local", "inventory-compat", "inventory-diagnostic", "inventory-watch")
 NATIVE_BINDING_PROBE = Path("/usr/lib/palladium/native-stopped-binding-test")
+LOCAL_BINDING_TEST = "inventory::runtime::podman_stopped::owner_local_inspect_matches_protected_binding"
 NATIVE_BINDING_TEST = "inventory::runtime::podman_stopped::stock_native_list_matches_protected_binding"
 
 
@@ -291,13 +292,13 @@ def pin_binding_probe(stack, expected_digest):
     return fd
 
 
-def verify_native_binding(owner, fd, cid, data):
+def verify_native_binding(owner, fd, cid, data, *, test=NATIVE_BINDING_TEST):
     with ExitStack() as stack:
         pause.inventory(stack, owner, cid, pause.ROOT / "native-stopped-binding.json")
-        result = subprocess.run((f"/proc/self/fd/{fd}", "--ignored", "--exact", NATIVE_BINDING_TEST),
+        result = subprocess.run((f"/proc/self/fd/{fd}", "--ignored", "--exact", test),
                                 input=data, capture_output=True, pass_fds=(fd,), timeout=15,
                                 env={"PATH": "/usr/bin:/usr/sbin"})
-        success = f"test {NATIVE_BINDING_TEST} ... ok".encode()
+        success = f"test {test} ... ok".encode()
         check(result.returncode == 0 and success in result.stdout.splitlines(),
               "The native response did not pass the exact stopped-binding test")
     print("PASS native bytes matched the protected binding and mismatched ID was refused", flush=True)
@@ -407,6 +408,16 @@ def observe_inventory(podman, unrelated, selected, witness, evidence, path, reta
         check(not sample("before_diagnostic"), "The selected listener was already in the reserved namespace")
         diagnose_native_binding(selected, cid)
         check(not sample("after_diagnostic"), "The diagnostic left the listener in the reserved namespace")
+    elif case == "inventory-local":
+        check(not sample("before_local"), "The selected listener was already in the reserved namespace")
+        data = podman("--remote=false", "inspect", "--type", "container", cid)
+        check(not sample("after_local"), "The local inspect changed namespace membership")
+        verify_binding(cid, json.dumps({
+            "target": fixture_target(selected),
+            "image": base.IMAGE,
+            "path": str(path),
+            "row": json.loads(data),
+        }).encode(), test=LOCAL_BINDING_TEST)
     elif case == "inventory-native":
         rows, parked, data = get("/v5.4.2/libpod/containers/json?all=true&namespace=false&size=false&sync=true",
                                  "sync_list", first=True)
@@ -510,8 +521,12 @@ def main():
     parser.add_argument("--native-stopped-test-sha256")
     args = parser.parse_args()
     binding_digest = args.native_stopped_test_sha256
-    if binding_digest is not None and (args.case != "inventory-native" or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)):
-        parser.error("--native-stopped-test-sha256 requires --case inventory-native and a lowercase SHA256 digest")
+    if args.case == "inventory-local" and binding_digest is None:
+        parser.error("--case inventory-local requires --native-stopped-test-sha256")
+    if binding_digest is not None and (
+        args.case not in ("inventory-native", "inventory-local") or not re.fullmatch(r"[a-f0-9]{64}", binding_digest)
+    ):
+        parser.error("--native-stopped-test-sha256 requires an inventory binding case and a lowercase SHA256 digest")
     os.environ["PATH"] = "/usr/sbin:/usr/bin"
     os.chdir("/")
     pause.offline_guest()
