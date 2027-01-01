@@ -100,6 +100,9 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
   if (!overview) return null;
   const disabled = !!overview.problem || isApplying;
   const changes = findChanges(fragment.rules, rules);
+  const sources = new Map(
+    fragment.rules.map((rule, index) => [ruleKey(rule), fragment.sources?.rules[index]])
+  );
   const update = (next: Rule[], edits = paths) => {
     const diff = findChanges(fragment.rules, next);
     const changed = diff.added.length + diff.removed.length + edits.length;
@@ -139,6 +142,7 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
               review={preview?.rules[i]}
               isNew={changes.added.includes(rule)}
               isDisabled={disabled}
+              source={sources.get(ruleKey(rule))}
               onEdit={() => setEditing(i)}
               onRemove={() => update(rules.filter((_, index) => index !== i))}
             />
@@ -149,6 +153,7 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
               rule={rule}
               review={original?.rules[fragment.rules.indexOf(rule)]}
               change="removed"
+              source={sources.get(ruleKey(rule))}
             />
           ))}
         </ul>

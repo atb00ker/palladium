@@ -1,6 +1,7 @@
 import type { Fragment, FragmentEdit } from "@web/api";
 import Button from "@web/components/Button/Button";
 import { Dialog } from "@web/components/Dialog/Dialog";
+import { OriginalStatement } from "@web/components/Rules/OriginalStatement";
 import { visiblePath } from "@web/rules/names";
 import { useState } from "react";
 import { LuCheck, LuFile, LuFolder, LuPencil, LuSearch, LuTrash2, LuUndo2 } from "react-icons/lu";
@@ -77,6 +78,7 @@ export function SharedPaths({ fragment, edits, disabled, change }: Props) {
                     .filter(Boolean)
                     .join(" · ")}
                 </p>
+                <OriginalStatement source={fragment.sources?.paths[index]} />
               </div>
               {edit && <span className="badge">{removed ? "Removed" : "Changed"}</span>}
               {!removed && (

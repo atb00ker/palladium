@@ -166,8 +166,15 @@ pub struct Shared {
     slots: Vec<Slot>,
 }
 
+#[derive(Serialize)]
+pub struct SharedSources {
+    pub rules: Vec<String>,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug)]
 struct Slot {
+    statement: Range<usize>,
     code: Range<usize>,
     removal: Range<usize>,
     item: Item,
@@ -237,6 +244,22 @@ impl Shared {
         Ok(shared)
     }
 
+    /// Source excerpts in the same order as the editable rules and paths.
+    pub fn sources(&self) -> SharedSources {
+        let mut sources = SharedSources {
+            rules: Vec::with_capacity(self.rules.len()),
+            paths: Vec::with_capacity(self.paths.len()),
+        };
+        for slot in &self.slots {
+            let text = self.text[slot.statement.clone()].to_owned();
+            match slot.item {
+                Item::Rule(_) => sources.rules.push(text),
+                Item::Path(_) => sources.paths.push(text),
+            }
+        }
+        sources
+    }
+
     fn add(&mut self, rule: Rule) -> Item {
         let index = self.rules.len();
         self.rules.push(rule);
@@ -251,6 +274,7 @@ impl Shared {
             code.clone()
         };
         self.slots.push(Slot {
+            statement: start..end,
             code,
             removal,
             item,

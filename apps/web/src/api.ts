@@ -142,6 +142,7 @@ export type Fragment = {
   revision: string;
   rules: Rule[];
   paths: { path: string; owner: boolean; access: string }[];
+  sources?: { rules: string[]; paths: string[] };
   choices: { access: string; title: string }[];
 };
 export type FragmentEdit = {

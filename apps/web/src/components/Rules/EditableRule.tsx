@@ -8,6 +8,7 @@ type EditableRuleProps = {
   review: Review | undefined;
   isNew: boolean;
   isDisabled: boolean;
+  source?: string;
   onEdit: () => void;
   onRemove: () => void;
 };
@@ -17,12 +18,13 @@ export const EditableRule: FC<EditableRuleProps> = ({
   review,
   isNew,
   isDisabled,
+  source,
   onEdit,
   onRemove,
 }) => {
   const name = review?.title ?? "Rule";
   return (
-    <RuleRow rule={rule} review={review} change={isNew ? "added" : undefined}>
+    <RuleRow rule={rule} review={review} change={isNew ? "added" : undefined} source={source}>
       <button
         type="button"
         className="icon-button"
