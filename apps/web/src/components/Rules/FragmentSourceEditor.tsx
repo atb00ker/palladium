@@ -104,6 +104,19 @@ function SourceDialog({
   return (
     <Dialog
       title={review ? "Review Source Changes" : "Edit AppArmor Source"}
+      details={
+        review ? undefined : (
+          <>
+            Change or remove existing editable statements. Use <code>audit deny</code> to block a
+            capability or an AppArmor statement.{" "}
+            {"shared" in target && (
+              <>
+                For paths, use <code>allow</code> or <code>deny</code>.
+              </>
+            )}
+          </>
+        )
+      }
       className="max-w-3xl"
       isLocked={busy}
       onClose={onClose}
@@ -151,34 +164,18 @@ function SourceDialog({
           </label>
         </>
       ) : (
-        <>
-          <p className="hint">
-            {"shared" in target ? (
-              <>
-                Edit or remove supported path and capability statements. Changed path permissions
-                use explicit <code>allow</code> or <code>deny</code>. Keep paths and comments
-                intact.
-              </>
-            ) : (
-              <>
-                Edit or remove existing capability statements. Add <code>audit deny</code> to block
-                a capability. Keep comments and other lines intact.
-              </>
-            )}
-          </p>
-          <textarea
-            aria-label="AppArmor Source"
-            className="field min-h-60 w-full resize-y font-mono text-sm"
-            value={text}
-            disabled={busy}
-            spellCheck={false}
-            wrap="off"
-            onChange={(event) => {
-              setText(event.target.value);
-              setError("");
-            }}
-          />
-        </>
+        <textarea
+          aria-label="AppArmor Source"
+          className="field min-h-60 w-full resize-y font-mono text-sm"
+          value={text}
+          disabled={busy}
+          spellCheck={false}
+          wrap="off"
+          onChange={(event) => {
+            setText(event.target.value);
+            setError("");
+          }}
+        />
       )}
       {error && <Notice kind="error">{error}</Notice>}
     </Dialog>

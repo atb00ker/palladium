@@ -66,6 +66,8 @@ pub struct SourceEdit {
     pub capabilities: Vec<CapabilityChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<StatementChange>,
     pub review: String,
     pub confirmed: bool,
 }
@@ -399,7 +401,7 @@ impl System {
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
         let (original, body, _) = editable_source(&snapshot, target, &file)?;
-        if body.capabilities.is_empty() && body.paths.is_empty() {
+        if body.capabilities.is_empty() && body.paths.is_empty() && body.statements.is_empty() {
             return Err(Error::refused(
                 "There are no supported statements to edit in this source.",
             ));
@@ -432,7 +434,7 @@ impl System {
             revision: draft.revision.clone(),
             rules,
             paths: changes.paths.clone(),
-            statements: Vec::new(),
+            statements: changes.statements.clone(),
             capabilities: changes.capabilities.clone(),
             accept_high_impact: false,
         };
@@ -445,6 +447,7 @@ impl System {
                 revision: draft.revision.clone(),
                 capabilities: changes.capabilities,
                 paths: changes.paths,
+                statements: changes.statements,
                 review,
                 confirmed: false,
             },
@@ -453,7 +456,9 @@ impl System {
     }
 
     pub(crate) fn commit_fragment_source(&self, edit: &SourceEdit) -> Result<(), Error> {
-        if !edit.confirmed || (edit.capabilities.is_empty() && edit.paths.is_empty()) {
+        if !edit.confirmed
+            || (edit.capabilities.is_empty() && edit.paths.is_empty() && edit.statements.is_empty())
+        {
             return Err(Error::refused(
                 "Review and confirm the AppArmor source changes first.",
             ));
@@ -478,7 +483,7 @@ impl System {
             revision: edit.revision.clone(),
             rules,
             paths: edit.paths.clone(),
-            statements: Vec::new(),
+            statements: edit.statements.clone(),
             capabilities: edit.capabilities.clone(),
             accept_high_impact: true,
         };
