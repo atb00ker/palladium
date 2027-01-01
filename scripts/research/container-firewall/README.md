@@ -1550,6 +1550,24 @@ tests one observation during each
 [supervised start](../../../docs/rootful-launch.md#experimental-supervised-start).
 Discard the guest after either success or failure.
 
+### Check First TCP Egress Through the Docker Supervisor
+
+Use a fresh offline guest with the same Docker prerequisites. For this test,
+create the empty `pd131` bridge on `198.18.138.0/29` with gateway
+`198.18.138.1`. Run from the copied research directory as root.
+
+```sh
+mkdir -m 700 /root/pd138-docker-proof
+python3 -B docker_supervised_egress.py --disposable-guest
+```
+
+The managed subject tries the denied bridge peer first and then the allowed
+host gateway. The effective guard must count a TCP drop and a pass. The
+independent receiver counters must show zero subject SYNs at the peer and
+at least one at the gateway. Replay must preserve the running process and
+guard. Retirement must leave the original receiver running. Discard the
+guest after either outcome.
+
 ## Check Completed Docker Records Across Reboot
 
 Use a fresh disposable and disconnected guest with the same Docker prerequisites.

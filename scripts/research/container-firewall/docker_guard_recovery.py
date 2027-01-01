@@ -52,8 +52,8 @@ def run(*args, refused=False, timeout=180):
     return result.stdout.strip()
 
 
-def docker(*args):
-    return run("/usr/bin/docker", "--host", "unix:///run/docker.sock", *args)
+def docker(*args, **kwargs):
+    return run("/usr/bin/docker", "--host", "unix:///run/docker.sock", *args, **kwargs)
 
 
 def private(path, directory=False):
@@ -470,14 +470,15 @@ def completed_after_reboot(boot):
           flush=True)
 
 
-def create(program, *args):
+def create(program, *args, address=None):
     nonce = secrets.token_hex(16)
     name = f"pd138-{nonce}"
     unit = f"palladium{nonce}.slice"
     run("systemctl", "start", unit)
+    network = (f"--ip={address}",) if address is not None else ()
     subject = docker(
         "create", "--pull=never", "--runtime=palladium", "--network=pd131",
-        f"--name={name}", "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        *network, f"--name={name}", "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--restart=no", f"--cgroup-parent={unit}", IMAGE, program, *args,
     )
     check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Docker ID")
@@ -505,14 +506,15 @@ def verify_record(subject, boot, assignment, request=None):
           "Attempt differs from approved subject")
 
 
-def enroll(case, rows, *, stable_metadata=False):
+def enroll(case, rows, *, stable_metadata=False, rule=None):
     subject = case["id"]
     target, = [row["target"] for row in rows if row["display_name"] == case["name"]
                and row["instance"] == INSTANCE and row["reason"] == "container_stopped"]
     assignment = STAGED / f"{subject}.json"
     save(assignment, {"engine": "docker", "instance": INSTANCE, "container_id": subject,
                       "image_id": IMAGE, "target": target, "nonce": list(bytes.fromhex(case["nonce"])),
-                      "network": "pd131", "generation": 1, "rule": {"mode": "block", "sites": []}})
+                      "network": "pd131", "generation": 1,
+                      "rule": {"mode": "block", "sites": []} if rule is None else rule})
     seal = "seal-docker-26-restore" if stable_metadata else "seal-restore"
     for verb in ("install", seal, "enroll-restore"):
         run(ADAPTER, verb, subject)
