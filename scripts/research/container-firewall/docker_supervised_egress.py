@@ -23,10 +23,10 @@ from podman_supervised_start import (
 )
 from traffic import client_hello, request as probe
 
-DUAL_SUBNETS = ("172.26.0.0/24", "fdff:26::/64")
-DUAL_HOSTS = ("172.26.0.1", "fdff:26::1")
-DUAL_SUBJECT = ("172.26.0.2", "fdff:26::2")
-DUAL_PEERS = ("172.26.0.80", "fdff:26::80")
+DUAL_SUBNETS = (EGRESS_SUBNET, "fd38:138::/64")
+DUAL_HOSTS = (EGRESS_GATEWAY, "fd38:138::1")
+DUAL_SUBJECT = (EGRESS_SUBJECT, "fd38:138::2")
+DUAL_PEERS = ("198.18.138.3", "fd38:138::3")
 DUAL_DESTINATIONS = (DUAL_HOSTS[0], DUAL_PEERS[0], DUAL_HOSTS[1], DUAL_PEERS[1])
 
 
@@ -91,8 +91,7 @@ serve({EGRESS_PORT})
             for protocol in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                 while (reply := probe(dest, protocol, EGRESS_PORT, hello)) != "reply":
                     if listener.poll() is not None or time.monotonic() >= deadline:
-                        logs = docker("logs", "--tail=5", peer, timeout=5)
-                        raise RuntimeError(f"Receiver readiness failed for {dest} {protocol.name}: {reply}. {logs}")
+                        raise RuntimeError(f"Receiver readiness failed for {dest} {protocol.name}: {reply}")
         yield lambda: (remote(), local())
 
 
