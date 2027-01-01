@@ -5,6 +5,7 @@ import {
   type FragmentPreview,
   type FragmentTarget,
   failureText,
+  type Preview,
   type Rule,
 } from "@web/api";
 import Button from "@web/components/Button/Button";
@@ -192,6 +193,8 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
         <Review
           edit={draft}
           original={fragment}
+          before={original}
+          after={preview}
           onClose={() => setReviewing(false)}
           onApplied={() => {
             saveFragment(key);
@@ -207,11 +210,15 @@ function Editor({ target, fragment, onApplied }: Props & { fragment: Fragment })
 function Review({
   edit,
   original,
+  before,
+  after,
   onClose,
   onApplied,
 }: {
   edit: FragmentEdit;
   original: Fragment;
+  before: Preview | null;
+  after: Preview | null;
   onClose: () => void;
   onApplied: () => void;
 }) {
@@ -220,9 +227,9 @@ function Review({
   const [error, setError] = useState("");
   const [accepted, setAccepted] = useState(false);
   const { added, removed } = findChanges(original.rules, edit.rules);
-  const { preview } = usePreview([...added, ...removed]);
+  const addedReview = (rule: Rule) => after?.rules[edit.rules.indexOf(rule)];
   const high =
-    (preview?.rules.slice(0, added.length).filter((item) => item.impact === "high").length ?? 0) +
+    added.filter((rule) => addedReview(rule)?.impact === "high").length +
     (plan?.confirmations ?? 0);
   useEffect(() => {
     let current = true;
@@ -260,7 +267,13 @@ function Review({
             Cancel
           </Button>
           <Button
-            disabled={isApplying || !plan || !preview || (high > 0 && !accepted)}
+            disabled={
+              isApplying ||
+              !plan ||
+              !after ||
+              (removed.length > 0 && !before) ||
+              (high > 0 && !accepted)
+            }
             onClick={apply}
           >
             Apply Changes
@@ -295,12 +308,15 @@ function Review({
         </section>
       )}
       <ul className="row-list">
-        {[...added, ...removed].map((rule, index) => (
+        {added.map((rule) => (
+          <RuleRow key={ruleKey(rule)} rule={rule} review={addedReview(rule)} change="added" />
+        ))}
+        {removed.map((rule) => (
           <RuleRow
             key={ruleKey(rule)}
             rule={rule}
-            review={preview?.rules[index]}
-            change={index < added.length ? "added" : "removed"}
+            review={before?.rules[original.rules.indexOf(rule)]}
+            change="removed"
           />
         ))}
         {edit.paths.map(({ index, access }) => (
