@@ -1590,6 +1590,16 @@ at least one at the gateway. Replay must preserve the running process and
 guard. Retirement must leave the original receiver running. Discard the
 guest after either outcome.
 
+For the dual-stack case, use a different fresh guest. Create `pd131` with
+IPv4 subnet `172.26.0.0/24` and IPv6 subnet `fdff:26::/64`, with gateway
+addresses `172.26.0.1` and `fdff:26::1`. Pass `--dual-stack` to the same
+fixture. Both host and peer receivers must answer unguarded readiness
+probes over both transports and families before launch. The supervised
+subject must see a refused peer and a responding gateway for each family
+and transport. Check all eight guard counters and zero first-packet
+arrivals at the denied peer. The case uses separate observer tables for
+the exact subject addresses and removes them at teardown.
+
 ## Check Completed Docker Records Across Reboot
 
 Use a fresh disposable and disconnected guest with the same Docker prerequisites.
