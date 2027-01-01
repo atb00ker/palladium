@@ -338,8 +338,10 @@ impl System {
         let (rules, paths, capabilities, sources) = match target {
             Target::Profile { filename, label } => {
                 self.check_unique_label(filename)?;
-                let (_, policy) = scoped(&snapshot, filename, label)?;
-                (policy.rules, Vec::new(), Vec::new(), None)
+                let (scoped, policy) = scoped(&snapshot, filename, label)?;
+                let body = Shared::parse_capabilities(&snapshot.get(filename)?[scoped.body])?;
+                let sources = (!body.capabilities.is_empty()).then(|| body.sources());
+                (policy.rules, Vec::new(), body.capabilities, sources)
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
@@ -398,16 +400,38 @@ impl System {
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
-                if !edit.paths.is_empty() || !edit.capabilities.is_empty() {
+                if !edit.paths.is_empty() {
                     return Err(Error::refused("Select rules from this profile."));
                 }
-                if !scoped.installed {
+                let needs_local = edit.capabilities.is_empty() || policy.rules != edit.rules;
+                if !edit.capabilities.is_empty() {
+                    let original = snapshot.get(filename)?;
+                    let body = Shared::parse_capabilities(&original[scoped.body.clone()])?;
+                    let updated = body.updated(&[], &[], &edit.capabilities)?;
+                    let revised = [
+                        &original[..scoped.body.start],
+                        &updated,
+                        &original[scoped.body.end..],
+                    ]
+                    .concat();
+                    let validated = Scoped::parse(filename, &revised, label)?;
+                    let next = if needs_local && !scoped.installed {
+                        validated.updated
+                    } else {
+                        revised
+                    };
+                    changes.insert(filename.clone(), next);
+                    confirmations +=
+                        capability_changes(&body, &edit.capabilities, &mut capability_rules);
+                } else if !scoped.installed {
                     changes.insert(filename.clone(), scoped.updated);
                 }
-                let local = policy
-                    .updated(&edit.rules)?
-                    .ok_or_else(|| Error::refused("Add a rule first."))?;
-                changes.insert(format!("local/{}", scoped.local), local);
+                if needs_local {
+                    let local = policy
+                        .updated(&edit.rules)?
+                        .ok_or_else(|| Error::refused("Add a rule first."))?;
+                    changes.insert(format!("local/{}", scoped.local), local);
+                }
                 policy.rules
             }
             Target::Shared { .. } => {
@@ -419,21 +443,8 @@ impl System {
                         confirmations += 1;
                     }
                 }
-                for change in &edit.capabilities {
-                    let original = &shared.capabilities[change.index];
-                    if change.access == Some(original.access) {
-                        continue;
-                    }
-                    if original.access == Access::Block {
-                        confirmations += 1;
-                    }
-                    if let Some(access) = change.access {
-                        capability_rules.push(Rule::Capability(Capability {
-                            name: original.name,
-                            access,
-                        }));
-                    }
-                }
+                confirmations +=
+                    capability_changes(&shared, &edit.capabilities, &mut capability_rules);
                 path_rules = shared.changed_lines(&edit.paths)?;
                 changes.insert(file, updated);
                 shared.rules
@@ -441,9 +452,7 @@ impl System {
         };
         if trust == Trust::Administrator {
             if confirmations > 0 && !edit.accept_high_impact {
-                return Err(Error::refused(
-                    "Confirm the shared permission changes first.",
-                ));
+                return Err(Error::refused("Confirm the permission changes first."));
             }
             self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
         }
@@ -498,6 +507,29 @@ impl System {
         }
         Ok((plan, preview))
     }
+}
+
+// The statement indices have already been checked by Shared::updated.
+fn capability_changes(
+    shared: &Shared,
+    changes: &[CapabilityChange],
+    rules: &mut Vec<Rule>,
+) -> usize {
+    let mut confirmations = 0;
+    for change in changes {
+        let original = &shared.capabilities[change.index];
+        if change.access == Some(original.access) {
+            continue;
+        }
+        confirmations += usize::from(original.access == Access::Block);
+        if let Some(access) = change.access {
+            rules.push(Rule::Capability(Capability {
+                name: original.name,
+                access,
+            }));
+        }
+    }
+    confirmations
 }
 
 fn text(bytes: &[u8]) -> Result<&str, Error> {
