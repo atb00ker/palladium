@@ -11,7 +11,9 @@ use tokio::net::UnixStream;
 use crate::config::{Binding, Config, Instance, full_id, identifier};
 use crate::digest;
 use crate::podman::profile::preflight::Approval;
-use crate::podman::profile::{Check, Session, Subject, fields, require, token};
+use crate::podman::profile::{
+    Check, PODMAN_FIXTURE_COMMAND, Session, Subject, fields, require, token,
+};
 use crate::podman::{Named, host_root};
 
 pub struct Ready<'a> {
@@ -306,7 +308,9 @@ impl Sent<'_> {
         };
         let sample = async || {
             require(session.info(1).await? == self.0.defaults)?;
-            let bytes = session.stopped(&subject, &self.0.defaults).await?;
+            let bytes = session
+                .stopped(&subject, &self.0.defaults, PODMAN_FIXTURE_COMMAND)
+                .await?;
             stopped_identity(&bytes, manifest)
         };
         let first = sample().await?;

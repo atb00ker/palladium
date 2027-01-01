@@ -470,12 +470,12 @@ def completed_after_reboot(boot):
           flush=True)
 
 
-def create(program, *args, address=None):
+def create(program, *args, address=None, address6=None):
     nonce = secrets.token_hex(16)
     name = f"pd138-{nonce}"
     unit = f"palladium{nonce}.slice"
     run("systemctl", "start", unit)
-    network = (f"--ip={address}",) if address is not None else ()
+    network = tuple(f"--{flag}={value}" for flag, value in (("ip", address), ("ip6", address6)) if value is not None)
     subject = docker(
         "create", "--pull=never", "--runtime=palladium", "--network=pd131",
         *network, f"--name={name}", "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges",

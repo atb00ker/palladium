@@ -2,7 +2,7 @@
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use palladium_firewall_inventory::{PodmanSetup, config::full_id};
+use palladium_firewall_inventory::{PODMAN_FIXTURE_COMMAND, PodmanSetup, config::full_id};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ impl Payload {
         let private = json!({"nsmode":"private"});
         let value = json!({
             "labels":{"org.palladium.fixture.inventory":label},
-            "image":profile.image_id, "name":NAME, "command":["/bin/true"],
+            "image":profile.image_id, "name":NAME, "command":PODMAN_FIXTURE_COMMAND,
             "netns":{"nsmode":"pasta"},"cgroup_parent":profile.slice,
             "cgroups_mode":"no-conmon","cap_drop":["ALL"],"privileged":false,
             "no_new_privileges":true,"restart_policy":"no","remove":false,
@@ -194,7 +194,7 @@ mod transport {
             assert_eq!(value["cap_drop"], json!(["ALL"]));
             assert_eq!(value["privileged"], false);
             assert_eq!(value["no_new_privileges"], true);
-            assert_eq!(value["command"], json!(["/bin/true"]));
+            assert_eq!(value["command"], json!(PODMAN_FIXTURE_COMMAND));
             assert_eq!(value["netns"], json!({"nsmode":"pasta"}));
             assert_eq!(value["restart_policy"], "no");
             assert!(reader.buffer().is_empty());

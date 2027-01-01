@@ -157,14 +157,18 @@ def bridge_receivers(network, nonce, *, engine=None):
         yield lambda: (peer_syns(), host_syns())
 
 
-def tcp_guard_counts(nonce):
+def guard_packet_counts(nonce):
     directory = PINS / nonce
     counts_pin = directory / "direct/counts" if (directory / "direct").is_dir() else directory / "counts"
     rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(counts_pin)))
     counts = {row["formatted"]["key"]: row["formatted"]["value"] for row in rows}
     check(set(counts) == set(range(8)) and all(type(n) is int and n >= 0 for n in counts.values()),
           "Invalid guard packet counters")
-    return counts[0], counts[1]
+    return tuple(counts[index] for index in range(8))
+
+
+def tcp_guard_counts(nonce):
+    return guard_packet_counts(nonce)[:2]
 
 
 def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_before, guard_before,

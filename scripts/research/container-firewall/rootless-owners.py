@@ -248,7 +248,7 @@ def setup_receiver(stack):
     )
     stack.callback(run, "systemctl", "stop", UNIT)
     wait_until(
-        lambda: "ready" in run("journalctl", "--no-pager", "-q", "-u", UNIT, "-n", "5"),
+        lambda: "ready" in run("journalctl", "--no-pager", "-q", "-o", "cat", "-u", UNIT, "-n", "5").splitlines(),
         "Receiver listeners did not become ready",
     )
 

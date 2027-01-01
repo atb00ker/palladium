@@ -78,11 +78,22 @@ pub(super) fn list(subject: &Subject, bytes: &[u8]) -> io::Result<()> {
     )
 }
 
-pub(super) fn inspect(subject: &Subject, defaults: &[String], bytes: &[u8]) -> io::Result<()> {
+pub(super) fn inspect(
+    subject: &Subject,
+    defaults: &[String],
+    command: &[&str],
+    bytes: &[u8],
+) -> io::Result<()> {
     let row: Value = serde_json::from_slice(bytes)?;
     let state = &row["State"];
     let config = &row["Config"];
     let host = &row["HostConfig"];
+    // Podman 5.4.2 keeps the full command in Cmd. Its multi-token Args
+    // projection omits Path, while the baseline single-token fixture echoes it.
+    let [path, args @ ..] = command else {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
+    let projected_args = if args.is_empty() { command } else { args };
     require(
         row["Id"] == subject.container
             && image(&row["Image"], &subject.image_id)
@@ -104,9 +115,9 @@ pub(super) fn inspect(subject: &Subject, defaults: &[String], bytes: &[u8]) -> i
             && ["CreateCommand", "StartupHealthCheck", "Healthcheck"]
                 .iter()
                 .all(|key| config.get(key).is_none())
-            && row["Path"] == "/bin/true"
-            && row["Args"] == json!(["/bin/true"])
-            && config["Cmd"] == row["Args"]
+            && row["Path"] == *path
+            && row["Args"] == json!(projected_args)
+            && config["Cmd"] == json!(command)
             && config.get("Entrypoint") == Some(&Value::Null)
             && (row.get("Mounts") == Some(&Value::Null) || row["Mounts"] == json!([])),
     )?;

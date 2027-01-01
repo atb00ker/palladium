@@ -179,7 +179,14 @@ fn require_one_never_started_subject_in_both_reads() {
             "NetworkMode":"pasta","PortBindings":{},"PublishAllPorts":false,"AutoRemove":false,
             "RestartPolicy":{"Name":"no"},"Privileged":false,"CapDrop":defaults,"CapAdd":[],
             "SecurityOpt":["no-new-privileges"]}});
-    let check = |row: &Value| fields::inspect(&request, &defaults, row.to_string().as_bytes());
+    let check = |row: &Value| {
+        fields::inspect(
+            &request,
+            &defaults,
+            super::BASELINE_COMMAND,
+            row.to_string().as_bytes(),
+        )
+    };
     check(&inspection).unwrap();
     for (path, value) in [
         ("/OCIRuntime", json!("crun")),
@@ -196,6 +203,31 @@ fn require_one_never_started_subject_in_both_reads() {
         let mut bad = inspection.clone();
         *bad.pointer_mut(path).unwrap() = value;
         assert!(check(&bad).is_err(), "{path}");
+    }
+    #[cfg(feature = "research-podman-egress")]
+    {
+        let command = super::PODMAN_FIXTURE_COMMAND;
+        let mut egress = inspection.clone();
+        egress["Path"] = json!(command[0]);
+        egress["Args"] = json!(command[1..]);
+        egress["Config"]["Cmd"] = json!(command);
+        let check_egress =
+            |row: &Value| fields::inspect(&request, &defaults, command, row.to_string().as_bytes());
+        assert!(check_egress(&egress).is_ok());
+        assert!(check(&egress).is_err());
+        assert!(check_egress(&inspection).is_err());
+        let mut extra = command[1..].to_vec();
+        extra.push("extra");
+        for (path, value) in [
+            ("/Path", json!("/bin/true")),
+            ("/Args", json!(extra)),
+            ("/Args", json!(command)),
+            ("/Config/Cmd", json!(super::BASELINE_COMMAND)),
+        ] {
+            let mut wrong = egress.clone();
+            *wrong.pointer_mut(path).unwrap() = value;
+            assert!(check_egress(&wrong).is_err(), "{path}");
+        }
     }
     let mut metadata = inspection;
     metadata["Config"]["CreateCommand"] = json!(["podman", "create", "--cgroups=no-conmon"]);

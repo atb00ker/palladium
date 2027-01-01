@@ -16,6 +16,8 @@ research-podman-create = [
     "dep:tokio",
 ]
 
+research-podman-egress = ["research-podman-create", "palladium-firewall-inventory/research-podman-egress"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 palladium-firewall-inventory = { path = "../../packages/firewall-inventory", features = ["research-podman-create"], optional = true }
 http-body-util = { version = "0.1.5", optional = true }
