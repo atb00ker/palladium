@@ -102,7 +102,7 @@ impl ProgramIdentity {
 /// Hold this across a single trusted launch. The pin and attachment survive drop.
 #[must_use]
 pub struct Admission {
-    _group: Group,
+    group: Group,
     program: Option<ProgramIdentity>,
 }
 
@@ -206,9 +206,18 @@ impl Guard {
     fn verified(&self) -> Result<(Group, Pins, Option<ProgramIdentity>), Error> {
         let group = Group::open(&self.binding)?;
         let pins = self.pins(group.inode);
+        let program = self.verify_attachment(&group, &pins)?;
+        Ok((group, pins, program))
+    }
+
+    fn verify_attachment(
+        &self,
+        group: &Group,
+        pins: &Pins,
+    ) -> Result<Option<ProgramIdentity>, Error> {
         group::private_directory(&pins.directory)?;
         let program = if self.redundant {
-            Redundant::new(&pins).verify(&group, &self.policy)?;
+            Redundant::new(pins).verify(group, &self.policy)?;
             None
         } else {
             Some(ProgramIdentity(
@@ -216,7 +225,7 @@ impl Guard {
             ))
         };
         group.recheck()?;
-        Ok((group, pins, program))
+        Ok(program)
     }
 
     /// Check the live guard while the workload may be running.
@@ -292,16 +301,29 @@ impl Guard {
         self.admit_on(Some(parent))
     }
 
+    /// Recheck the same single-program attachment and empty pinned parent while holding admission.
+    pub fn recheck_pinned_admission(
+        &self,
+        admission: &Admission,
+        parent: &fs::File,
+    ) -> Result<(), Error> {
+        let expected = admission.program.ok_or(Error::Mismatch)?;
+        let group = &admission.group;
+        group.check_binding(&self.binding)?;
+        group.check_parent(parent)?;
+        if self.verify_attachment(group, &self.pins(group.inode))? != Some(expected) {
+            return Err(Error::Mismatch);
+        }
+        group.require_empty()
+    }
+
     fn admit_on(&self, parent: Option<&fs::File>) -> Result<Admission, Error> {
         let (group, _, program) = self.verified()?;
         if let Some(parent) = parent {
             group.check_parent(parent)?;
         }
         group.require_empty()?;
-        Ok(Admission {
-            _group: group,
-            program,
-        })
+        Ok(Admission { group, program })
     }
 
     /// The supervisor must first inhibit starts and drain all workload sockets.

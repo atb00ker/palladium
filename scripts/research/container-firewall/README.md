@@ -397,6 +397,12 @@ attempt permits one restore per boot. Preserve it and any pins on
 failure. The original records and start barrier stay in place.
 Native reboot acceptance remains pending.
 
+Before publishing either guarded receipt, the controller rechecks the
+same attached program and verifies the parent is still empty. A changed
+or unverifiable guard, occupied parent or expired approval leaves the
+pending record in place for manual reconciliation. The receipt records
+the attachment check made just before publication.
+
 Run these tests without an engine or a VM.
 
 ```sh

@@ -304,16 +304,27 @@ async fn finish_guard(
     receipt.fresh()?;
     record.verify_stopped(observed, label).await?;
     check()?;
+    let recovered = recovery
+        .then(|| guard.admit_pinned(observed.parent()).ok())
+        .flatten();
     // Installation refuses existing pins or hooks; partial state needs manual reconciliation.
-    if !recovery || guard.admit_pinned(observed.parent()).is_err() {
+    if recovered.is_none() {
         guard.install_pinned(observed.parent())?;
     }
     record.verify_stopped(observed, label).await?;
-    let _admission = guard.admit_pinned(observed.parent())?;
+    let admission = match recovered {
+        Some(admission) => admission,
+        None => guard.admit_pinned(observed.parent())?,
+    };
     let bytes = record.guarded_receipt()?;
     require(bytes.len() <= 4096)?;
     check()?;
-    let published = receipt.persist_checked(bytes.as_bytes(), check)?;
+    let published = receipt.persist_guarded(
+        bytes.as_bytes(),
+        check,
+        || Ok(guard.recheck_pinned_admission(&admission, observed.parent())?),
+        || sources.current(),
+    )?;
     receipt.verify(&published, bytes.as_bytes())?;
     verify()?;
     observed.check()?;

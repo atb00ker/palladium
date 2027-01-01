@@ -125,6 +125,13 @@ impl Group {
         Ok(())
     }
 
+    pub(crate) fn check_binding(&self, binding: &Binding) -> Result<(), Error> {
+        if self.path != path(binding) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+
     fn read(&self, name: &str) -> Result<String, Error> {
         let mut events = String::new();
         let file: File = rustix::fs::openat(
