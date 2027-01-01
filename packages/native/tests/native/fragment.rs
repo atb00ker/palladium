@@ -104,6 +104,36 @@ fn each_target_and_every_dependency_have_a_distinct_revision() {
 }
 
 #[test]
+fn shared_rows_report_original_source_in_rule_and_path_order() {
+    let machine = machine();
+    let system = &machine.system;
+    fs::write(
+        system.profiles.join("abstractions/cursor"),
+        b"  /tmp/read r, # literal file\r\n\tdeny /tmp/write/** rw, # path only\r\n  network inet6 stream, # literal socket\n",
+    )
+    .unwrap();
+    let fragment = system.fragment(&shared()).unwrap();
+    let sources = fragment.sources.unwrap();
+    assert_eq!(
+        sources.rules,
+        [
+            "  /tmp/read r, # literal file\r\n",
+            "  network inet6 stream, # literal socket\n"
+        ]
+    );
+    assert_eq!(sources.paths, ["\tdeny /tmp/write/** rw, # path only\r\n"]);
+    assert_eq!(sources.rules.len(), fragment.rules.len());
+    assert_eq!(sources.paths.len(), fragment.paths.len());
+    assert!(
+        system
+            .fragment(&private("claude-versions"))
+            .unwrap()
+            .sources
+            .is_none()
+    );
+}
+
+#[test]
 fn ambiguous_or_package_owned_targets_are_not_editable() {
     let machine = machine();
     let system = &machine.system;

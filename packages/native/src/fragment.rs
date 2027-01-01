@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use palladium_domain::Refusal;
-use palladium_domain::fragment::{Choice, PathChange, PathEntry, Permission, Scoped, Shared};
+use palladium_domain::fragment::{
+    Choice, PathChange, PathEntry, Permission, Scoped, Shared, SharedSources,
+};
 use palladium_domain::policy::{
     Policy, Source, check_filename, declarations, digest, is_loadable_profile_filename,
 };
@@ -42,6 +44,8 @@ pub struct Fragment {
     pub revision: String,
     pub rules: Vec<Rule>,
     pub paths: Vec<PathEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SharedSources>,
     pub choices: Vec<Choice>,
 }
 
@@ -328,20 +332,22 @@ impl System {
         let file = target.file()?;
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
-        let (rules, paths) = match target {
+        let (rules, paths, sources) = match target {
             Target::Profile { filename, label } => {
                 self.check_unique_label(filename)?;
                 let (_, policy) = scoped(&snapshot, filename, label)?;
-                (policy.rules, Vec::new())
+                (policy.rules, Vec::new(), None)
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
-                (shared.rules, shared.paths)
+                let sources = shared.sources();
+                (shared.rules, shared.paths, Some(sources))
             }
         };
         Ok(Fragment {
             rules,
             paths,
+            sources,
             choices: Permission::choices(),
             revision: snapshot.revision,
         })
