@@ -192,6 +192,23 @@ pub struct SourceChanges {
     pub statements: Vec<StatementChange>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SourceState {
+    count: usize,
+    last: Option<usize>,
+}
+
+enum SourceOperation {
+    Capability(CapabilityChange),
+    Path(PathChange),
+    Statement(StatementChange),
+}
+
+struct SourceLink {
+    previous: Option<usize>,
+    operation: SourceOperation,
+}
+
 #[derive(Debug)]
 struct Slot {
     statement: Range<usize>,
@@ -349,100 +366,149 @@ impl Shared {
     /// Unchanged spans are compared as bytes, including whitespace, comments and includes.
     pub fn source_changes(&self, draft: &str) -> Result<SourceChanges, Refusal> {
         checked_size(draft.len())?;
-        let mut tail = draft;
         let mut offset = 0;
-        let mut edits = SourceChanges::default();
-        for (position, slot) in self.slots.iter().enumerate() {
+        let mut work = 0;
+        let mut states = BTreeMap::from([(0, SourceState::default())]);
+        let mut links = Vec::new();
+        for slot in &self.slots {
             if !matches!(
                 slot.item,
                 Item::Capability(_) | Item::Path(_) | Item::Statement(_)
             ) {
                 continue;
             }
-            let unsupported = || {
-                let line = self.text.as_bytes()[..slot.statement.start]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count()
-                    + 1;
-                Refusal::new(format!(
-                    "Source edits around line {line} must match an editable statement."
-                ))
-            };
-            tail = tail
-                .strip_prefix(&self.text[offset..slot.statement.start])
-                .ok_or_else(unsupported)?;
-            offset = slot.statement.end;
-            let original = &self.text[slot.statement.clone()];
-            if let Some(rest) = tail.strip_prefix(original) {
-                tail = rest;
-                continue;
+            work += states.len();
+            if work > SIZE_LIMIT {
+                return Err(Refusal::new(
+                    "Review these source changes in smaller groups.",
+                ));
             }
+            let original = &self.text[slot.statement.clone()];
+            let unchanged = &self.text[offset..slot.statement.start];
             let removed = [
                 &self.text[slot.statement.start..slot.removal.start],
                 &self.text[slot.removal.end..slot.statement.end],
             ]
             .concat();
-            match slot.item {
-                Item::Capability(index) | Item::Statement(index) => {
-                    let (saved_access, changes) = match slot.item {
-                        Item::Capability(_) => {
-                            (self.capabilities[index].access, &mut edits.capabilities)
-                        }
-                        _ => (self.statements[index].access, &mut edits.statements),
-                    };
-                    let access = match saved_access {
-                        Access::Allow => Access::Block,
-                        Access::Block => Access::Allow,
-                    };
-                    let replacement =
-                        self.with_statement_code(slot, &self.access_code(slot, access));
-                    if let Some(rest) = tail.strip_prefix(&replacement) {
-                        // Two opposite statements can render the same draft after a
-                        // removal. Keep the next original statement when it still matches.
-                        let keeps_next = self.slots.get(position + 1).is_some_and(|next| {
-                            let anchor = &self.text[slot.statement.end..next.statement.end];
-                            !rest.starts_with(anchor)
-                                && tail
-                                    .strip_prefix(&removed)
-                                    .is_some_and(|tail| tail.starts_with(anchor))
+            let mut next = BTreeMap::<usize, SourceState>::new();
+            for (position, state) in states {
+                let Some(tail) = draft[position..].strip_prefix(unchanged) else {
+                    continue;
+                };
+                let mut candidate = |rest: &str, operation: Option<SourceOperation>| {
+                    let position = draft.len() - rest.len();
+                    let count = state.count + usize::from(operation.is_some());
+                    if next
+                        .get(&position)
+                        .is_some_and(|existing| existing.count <= count)
+                    {
+                        return;
+                    }
+                    let last = operation.map_or(state.last, |operation| {
+                        let index = links.len();
+                        links.push(SourceLink {
+                            previous: state.last,
+                            operation,
                         });
-                        if !keeps_next {
-                            changes.push(CapabilityChange {
-                                index,
-                                access: Some(access),
-                            });
-                            tail = rest;
-                            continue;
+                        Some(index)
+                    });
+                    next.insert(position, SourceState { count, last });
+                };
+                if let Some(rest) = tail.strip_prefix(original) {
+                    candidate(rest, None);
+                }
+                match slot.item {
+                    Item::Capability(index) | Item::Statement(index) => {
+                        let (saved, kind): (_, fn(CapabilityChange) -> SourceOperation) =
+                            match slot.item {
+                                Item::Capability(_) => {
+                                    (self.capabilities[index].access, SourceOperation::Capability)
+                                }
+                                _ => (self.statements[index].access, SourceOperation::Statement),
+                            };
+                        let access = match saved {
+                            Access::Allow => Access::Block,
+                            Access::Block => Access::Allow,
+                        };
+                        let replacement =
+                            self.with_statement_code(slot, &self.access_code(slot, access));
+                        if let Some(rest) = tail.strip_prefix(&replacement) {
+                            candidate(
+                                rest,
+                                Some(kind(CapabilityChange {
+                                    index,
+                                    access: Some(access),
+                                })),
+                            );
+                        }
+                        if let Some(rest) = tail.strip_prefix(&removed) {
+                            candidate(
+                                rest,
+                                Some(kind(CapabilityChange {
+                                    index,
+                                    access: None,
+                                })),
+                            );
                         }
                     }
-                    changes.push(CapabilityChange {
-                        index,
-                        access: None,
-                    });
-                }
-                Item::Path(index) => {
-                    if let Some((access, rest)) = self.path_source_edit(slot, index, tail) {
-                        edits.paths.push(PathChange {
-                            index,
-                            access: Some(access),
-                        });
-                        tail = rest;
-                        continue;
+                    Item::Path(index) => {
+                        if let Some((access, rest)) = self.path_source_edit(slot, index, tail) {
+                            candidate(
+                                rest,
+                                Some(SourceOperation::Path(PathChange {
+                                    index,
+                                    access: Some(access),
+                                })),
+                            );
+                        }
+                        if let Some(rest) = tail.strip_prefix(&removed) {
+                            candidate(
+                                rest,
+                                Some(SourceOperation::Path(PathChange {
+                                    index,
+                                    access: None,
+                                })),
+                            );
+                        }
                     }
-                    edits.paths.push(PathChange {
-                        index,
-                        access: None,
-                    });
+                    _ => unreachable!("only editable statements were selected"),
                 }
-                _ => continue,
             }
-            tail = tail.strip_prefix(&removed).ok_or_else(unsupported)?;
+            if next.is_empty() {
+                let line = self.text.as_bytes()[..slot.statement.start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                return Err(Refusal::new(format!(
+                    "Source edits around line {line} must match an editable statement."
+                )));
+            }
+            offset = slot.statement.end;
+            states = next;
         }
-        if tail != &self.text[offset..]
-            || (edits.capabilities.is_empty()
-                && edits.paths.is_empty()
-                && edits.statements.is_empty())
+
+        // Two edits can render the same text. Prefer the path with fewer edits so
+        // removing a row does not turn into an unintended change to its neighbor.
+        let unchanged = &self.text[offset..];
+        let state = draft
+            .strip_suffix(unchanged)
+            .and_then(|head| states.get(&head.len()));
+        let mut last = state.and_then(|state| state.last);
+        let mut edits = SourceChanges::default();
+        while let Some(index) = last {
+            let link = &links[index];
+            match &link.operation {
+                SourceOperation::Capability(edit) => edits.capabilities.push(edit.clone()),
+                SourceOperation::Path(edit) => edits.paths.push(edit.clone()),
+                SourceOperation::Statement(edit) => edits.statements.push(edit.clone()),
+            }
+            last = link.previous;
+        }
+        edits.capabilities.reverse();
+        edits.paths.reverse();
+        edits.statements.reverse();
+        if state.is_none_or(|state| state.count == 0)
             || self.updated_with_statements(
                 &self.rules,
                 &edits.paths,
@@ -1372,6 +1438,15 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 .map(|edit| (edit.index, edit.access))
                 .collect::<Vec<_>>(),
             [(0, Some(Access::Block))]
+        );
+        let flipped_both = source.source_changes(&format!("{block}{allow}")).unwrap();
+        assert_eq!(
+            flipped_both
+                .statements
+                .iter()
+                .map(|edit| (edit.index, edit.access))
+                .collect::<Vec<_>>(),
+            [(0, Some(Access::Block)), (1, Some(Access::Allow))]
         );
     }
 
