@@ -88,6 +88,12 @@ pub(super) fn inspect(
     let state = &row["State"];
     let config = &row["Config"];
     let host = &row["HostConfig"];
+    // Podman 5.4.2 keeps the full command in Cmd. Its multi-token Args
+    // projection omits Path, while the baseline single-token fixture echoes it.
+    let [path, args @ ..] = command else {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    };
+    let projected_args = if args.is_empty() { command } else { args };
     require(
         row["Id"] == subject.container
             && image(&row["Image"], &subject.image_id)
@@ -109,9 +115,9 @@ pub(super) fn inspect(
             && ["CreateCommand", "StartupHealthCheck", "Healthcheck"]
                 .iter()
                 .all(|key| config.get(key).is_none())
-            && row["Path"] == command[0]
-            && row["Args"] == json!(command)
-            && config["Cmd"] == row["Args"]
+            && row["Path"] == *path
+            && row["Args"] == json!(projected_args)
+            && config["Cmd"] == json!(command)
             && config.get("Entrypoint") == Some(&Value::Null)
             && (row.get("Mounts") == Some(&Value::Null) || row["Mounts"] == json!([])),
     )?;
