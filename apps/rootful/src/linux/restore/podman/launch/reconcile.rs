@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 use std::process::Stdio;
 
+use crate::linux::restore::completion::token;
+use crate::linux::restore::podman::launch::inspect_stopped;
 use crate::linux::restore::podman::launch::proof::encode;
 use crate::linux::restore::podman::launch::status::{self, Completion};
 use crate::linux::restore::podman::origin::{Mode, PODMAN, trusted};
@@ -11,7 +13,7 @@ use crate::linux::restore::{IntentStore, pidfd};
 use crate::linux::store::Assignment;
 use crate::linux::{Error, runtime};
 
-fn require_absent(completion: &Completion, owner: u32) -> Result<(), Error> {
+pub(super) fn require_absent(completion: &Completion, owner: u32) -> Result<(), Error> {
     let init = u32::try_from(completion.receipt.process[0]).map_err(|_| Error::OwnerStop)?;
     for pid in [init, completion.receipt.monitor.pid, owner] {
         if pid <= 1 || !matches!(pidfd::pin(pid), Err(error) if pidfd::is_absent(&error)) {
@@ -76,7 +78,7 @@ pub(crate) fn reconcile(id: &str, boot: &str) -> Result<(), Error> {
         }
     }
     let staged = Assignment::open(id)?;
-    status::with_records(&store, &staged, mode, |completion, records| {
+    let predecessor = status::with_records(&store, &staged, mode, |completion, records| {
         let owner = records()?.controller.owner.pid;
         if encode(completion)? != observed {
             return Err(Error::Restore);
@@ -88,12 +90,25 @@ pub(crate) fn reconcile(id: &str, boot: &str) -> Result<(), Error> {
         if completion.stopped_finish(&staged.plan, &endpoint)? != finished {
             return Err(Error::Restore);
         }
+        let predecessor = if completion.has_restart_comparison()
+            && inspect_stopped(&staged.plan, &endpoint, Some(completion), |_, _| Ok(())).is_ok()
+        {
+            Some(token(&observed))
+        } else {
+            None
+        };
+        guard.recheck_admission(&admission)?;
+        require_absent(completion, owner)?;
         records()?;
-        Ok(())
+        Ok(predecessor)
     })?;
+    let mut output = io::stdout().lock();
     writeln!(
-        io::stdout().lock(),
+        output,
         "podman_stopped The original workload is stopped. Starts remain inhibited."
     )?;
+    if let Some(predecessor) = predecessor {
+        writeln!(output, "podman_predecessor {predecessor}")?;
+    }
     Ok(())
 }

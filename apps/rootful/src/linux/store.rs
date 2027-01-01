@@ -147,12 +147,27 @@ impl RestoreDirectory {
         before_rename: impl FnOnce() -> Result<(), Error>,
         sync_directory: impl FnOnce() -> Result<(), Error>,
     ) -> Result<File, Error> {
+        self.publish_record_with(name, replace, |_| Ok(bytes), before_rename, sync_directory)
+    }
+
+    // Podman identifies the locked attempt by the same descriptor that is
+    // retained across publication and dispatch.
+    pub(super) fn publish_record_with<B: AsRef<[u8]>>(
+        &self,
+        name: &str,
+        replace: bool,
+        record: impl FnOnce(&File) -> Result<B, Error>,
+        before_rename: impl FnOnce() -> Result<(), Error>,
+        sync_directory: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<File, Error> {
         if self.absent(name)? == replace {
             return Err(Error::Restore);
         }
         let pending = format!(".{name}.pending");
         let mut file = self.private(&pending, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
         file.try_lock().map_err(|_| Error::Restore)?;
+        let record = record(&file)?;
+        let bytes = record.as_ref();
         file.write_all(bytes)?;
         file.sync_all()?;
         before_rename()?;

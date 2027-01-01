@@ -326,6 +326,7 @@ fn preflight(id: &str, action: Action<'_>) -> Result<(), Error> {
                 inspect(plan, &socket, |local, remote| {
                     verify_runtime(&record, &socket, local, remote)
                 })
+                .map(|observed| observed.fingerprint)
             })
         })?;
         for file in &evidence {

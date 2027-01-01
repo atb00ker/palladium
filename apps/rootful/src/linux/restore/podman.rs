@@ -17,8 +17,8 @@ use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
 pub(crate) use crate::linux::restore::podman::launch::enroll_acquisition;
 pub(crate) use crate::linux::restore::podman::launch::{
-    callback, labelled, reconcile, recover, report, start, start_managed, start_with_stop,
-    stop_post,
+    authorize, callback, labelled, reconcile, recover, report, start, start_managed,
+    start_with_stop, stop_post,
 };
 #[cfg(debug_assertions)]
 pub(crate) use crate::linux::restore::podman::launch::{publish_acquisition, verify_acquisition};
@@ -47,6 +47,15 @@ fn fingerprint(
     info: &Value,
     networks: &Value,
 ) -> Result<[u8; 32], Error> {
+    metadata_digest(&metadata(plan, container, info, networks)?)
+}
+
+fn metadata(
+    plan: &Plan,
+    container: &Value,
+    info: &Value,
+    networks: &Value,
+) -> Result<Value, Error> {
     let [network] = networks.as_array().ok_or(Error::Engine)?.as_slice() else {
         return Err(Error::Engine);
     };
@@ -104,7 +113,11 @@ fn fingerprint(
         "bridge": bridge,
     });
     metadata.sort_all_objects();
-    Ok(Sha256::digest(serde_json::to_vec(&metadata).map_err(|_| Error::Restore)?).into())
+    Ok(metadata)
+}
+
+fn metadata_digest(value: &Value) -> Result<[u8; 32], Error> {
+    Ok(Sha256::digest(serde_json::to_vec(value).map_err(|_| Error::Restore)?).into())
 }
 
 fn sample(plan: &Plan, socket: &Endpoint) -> Result<[u8; 32], Error> {
@@ -143,9 +156,15 @@ impl<'a> Source<'a> {
         id: &str,
         anchors: &'a RestoreDirectory,
     ) -> Result<Self, Error> {
-        if !store.directory.absent(&lease::marker(id))? {
-            return Err(Error::Pending);
-        }
+        lease::require_absent(&store.directory, id)?;
+        Self::read(store, id, anchors)
+    }
+
+    fn read(
+        store: &'a IntentStore,
+        id: &str,
+        anchors: &'a RestoreDirectory,
+    ) -> Result<Self, Error> {
         let assignment = store.completed(&store.assignment)?;
         let bytes = store::read(&assignment, store::MAX_ASSIGNMENT)?;
         let (plan, digest) = store::parse_assignment(id, &bytes)?;
@@ -173,13 +192,14 @@ impl<'a> Source<'a> {
     }
 
     fn recheck(&self) -> Result<(), Error> {
+        lease::require_absent(&self.store.directory, &self.plan.container_id)?;
+        self.recheck_inputs()
+    }
+
+    fn recheck_inputs(&self) -> Result<(), Error> {
         let current = self.anchors.private(ANCHOR, OFlags::RDONLY)?;
         if store::identity(&current)? != store::identity(&self.anchor)?
             || store::read(&current, 32)? != self.token
-            || !self
-                .store
-                .directory
-                .absent(&lease::marker(&self.plan.container_id))?
         {
             return Err(Error::Restore);
         }

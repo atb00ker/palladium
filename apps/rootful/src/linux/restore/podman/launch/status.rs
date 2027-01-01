@@ -5,12 +5,13 @@ use std::io::{self, Write};
 use palladium_firewall_guard::{Guard, ProgramIdentity};
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::linux::engine::Endpoint;
 use crate::linux::restore::podman::launch::local;
 use crate::linux::restore::podman::launch::phases::{Journal, Receipt};
 use crate::linux::restore::podman::launch::proof::{Attempt, binding, decode};
+use crate::linux::restore::podman::metadata_digest;
 use crate::linux::restore::podman::origin::Mode;
 use crate::linux::restore::{IntentStore, lease, pidfd};
 use crate::linux::store::{self, Assignment, RestoreDirectory};
@@ -31,13 +32,35 @@ fn matches_image_network(plan: &Plan, record: &Value) -> bool {
             .is_some_and(|networks| networks.len() == 1 && networks.contains_key(&plan.network))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Completion {
     version: u8,
     pub(super) receipt: Receipt,
     started_at: String,
     program: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<RestartComparison>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RestartComparison {
+    stopped_base: [u8; 32],
+    generated_config: [u8; 32],
+}
+
+fn generated_config(local: &Value, remote: &Value) -> Result<[u8; 32], Error> {
+    let mut local = json!({"config":local["Config"], "host":local["HostConfig"]});
+    let mut remote = json!({"config":remote["Config"], "host":remote["HostConfig"]});
+    if local["config"]["Entrypoint"].is_null() && remote["config"]["Entrypoint"] == json!([]) {
+        local["config"]["Entrypoint"] = json!([]);
+    }
+    if local != remote {
+        return Err(Error::Engine);
+    }
+    remote.sort_all_objects();
+    metadata_digest(&remote)
 }
 
 impl Completion {
@@ -46,13 +69,23 @@ impl Completion {
         receipt: Receipt,
         socket: &Endpoint,
         program: ProgramIdentity,
+        restart_base: Option<[u8; 32]>,
     ) -> Result<Self, Error> {
         let (local, remote) = running_records(plan, &receipt, socket)?;
+        let restart = restart_base
+            .map(|stopped_base| {
+                Ok::<_, Error>(RestartComparison {
+                    stopped_base,
+                    generated_config: generated_config(&local, &remote)?,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             version: RESULT_VERSION,
             receipt,
             started_at: agreed_start(&local, &remote)?.to_owned(),
             program: receipt.client.program_comparison(program),
+            restart,
         })
     }
 
@@ -103,6 +136,26 @@ impl Completion {
             return Err(GUARD);
         }
         Ok(())
+    }
+
+    pub(super) fn verify_restart_observation(
+        &self,
+        local: &Value,
+        remote: &Value,
+        stopped_base: Option<[u8; 32]>,
+    ) -> Result<(), Error> {
+        let restart = self.restart.as_ref().ok_or(Error::Approval)?;
+        stopped_state(&self.started_at, local, remote)?;
+        if stopped_base != Some(restart.stopped_base)
+            || generated_config(local, remote)? != restart.generated_config
+        {
+            return Err(Error::Restore);
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_restart_comparison(&self) -> bool {
+        self.restart.is_some()
     }
 
     pub(super) fn verify_stale_running(&self, plan: &Plan, socket: &Endpoint) -> Result<(), Error> {
@@ -206,7 +259,6 @@ pub(super) fn with_records<T>(
         return Err(RECORDS);
     }
     let directory = RestoreDirectory::open(store::ROOT)?;
-    let journal = Journal::new(&directory, id);
     let marker = lease::marker(id);
     let file = store.completed(&marker)?;
     let bytes = store::read(&file, 4096)?;
@@ -220,6 +272,7 @@ pub(super) fn with_records<T>(
         let attempt = receipt
             .client
             .completed(&file, &bytes, plan, binding(staged)?, mode)?;
+        let journal = Journal::for_attempt(&directory, plan, &attempt.label);
         if journal.outcome(receipt.client)? != receipt {
             return Err(RECORDS);
         }
@@ -362,6 +415,7 @@ mod tests {
             receipt,
             started_at: "2026-01-01T00:00:00Z".into(),
             program: [91; 32],
+            restart: None,
         }
     }
 
@@ -384,6 +438,38 @@ mod tests {
             assert!(stopped_state(started, &sample, &changed).is_err());
             assert!(stopped_state(started, &changed, &sample).is_err());
         }
+    }
+
+    #[test]
+    fn restart_requires_both_the_original_base_and_generated_settings() {
+        let mut completion = completed();
+        let state = json!({
+            "Status": "exited", "StartedAt": completion.started_at,
+            "FinishedAt": "2026-01-01T00:00:04Z"
+        });
+        let local = json!({"State":state, "Config":{"Entrypoint":null,"Env":["HOME=/root"]}});
+        let remote = json!({"State":state, "Config":{"Entrypoint":[],"Env":["HOME=/root"]}});
+        completion.restart = Some(RestartComparison {
+            stopped_base: [51; 32],
+            generated_config: generated_config(&local, &remote).unwrap(),
+        });
+        assert!(
+            completion
+                .verify_restart_observation(&local, &remote, Some([51; 32]))
+                .is_ok()
+        );
+        assert!(
+            completion
+                .verify_restart_observation(&local, &remote, Some([50; 32]))
+                .is_err()
+        );
+        let mut changed = remote.clone();
+        changed["Config"]["Env"] = json!(["HOME=/other"]);
+        assert!(
+            completion
+                .verify_restart_observation(&changed, &changed, Some([51; 32]))
+                .is_err()
+        );
     }
 
     #[test]

@@ -157,20 +157,25 @@ def bridge_receivers(network, nonce):
 
 
 def tcp_guard_counts(nonce):
-    rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(PINS / nonce / "counts")))
+    directory = PINS / nonce
+    counts_pin = directory / "direct/counts" if (directory / "direct").is_dir() else directory / "counts"
+    rows = json.loads(run("bpftool", "-j", "map", "dump", "pinned", str(counts_pin)))
     counts = {row["formatted"]["key"]: row["formatted"]["value"] for row in rows}
     check(set(counts) == set(range(8)) and all(type(n) is int and n >= 0 for n in counts.values()),
           "Invalid guard packet counters")
     return counts[0], counts[1]
 
 
-def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_before, guard_before):
+def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_before, guard_before,
+                         since=None):
+    log_args = ("--since", since) if since else ()
     while True:
-        output = podman("logs", subject, timeout=min(10, remaining(deadline)))
+        output = podman("logs", *log_args, subject, timeout=min(10, remaining(deadline))).splitlines()
         if output:
             break
         time.sleep(0.05)
-    check(json.loads(output) == ["timeout", "reply"], "Expected denial first and a TCP reply second")
+    check(len(output) == 1 and json.loads(output[0]) == ["timeout", "reply"],
+          "Expected denial first and a TCP reply second")
     denied, allowed = receiver_counts()
     check(denied == receiver_before[0] and allowed > receiver_before[1],
           "Receiver must see no denied SYN and at least one allowed SYN")
@@ -178,7 +183,7 @@ def verify_bridge_egress(subject, nonce, deadline, receiver_counts, receiver_bef
     check(dropped > guard_before[0] and passed > guard_before[1], "Guard must count TCP drops and allows")
 
 
-def prepare(nonce, parent, *, start_receivers=None, repository=None):
+def prepare(nonce, parent, *, start_receivers=None, repository=None, redundant_guard=False):
     for directory in (STAGED, PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
     RESTORE.mkdir(mode=0o700)
@@ -206,9 +211,17 @@ def prepare(nonce, parent, *, start_receivers=None, repository=None):
     check(re.fullmatch("[0-9a-f]{64}", subject), "Expected full Podman ID")
     save(CONFIG, {"version": 1, "instances": [{"id": INSTANCE, "owner_uid": 0, "runtime": "podman",
           "socket": str(SOCKET), "bindings": [{"deployment": name, "container_id": subject}]}]})
-    rows = json.loads(run(INVENTORY))["workloads"]
-    target, = [row["target"] for row in rows if row["instance"] == INSTANCE
-               and row["display_name"] == name and row["reason"] == "container_stopped"]
+    inventory_deadline = time.monotonic() + 15
+    while True:
+        rows = json.loads(run(INVENTORY, timeout=min(10, remaining(inventory_deadline))))["workloads"]
+        matches = [row for row in rows if row["instance"] == INSTANCE and row["display_name"] == name]
+        check(len(matches) <= 1, "The stopped fixture binding was ambiguous")
+        if matches and matches[0]["reason"] == "container_stopped":
+            target = matches[0]["target"]
+            break
+        reason = matches[0]["reason"] if matches else "missing"
+        check(time.monotonic() < inventory_deadline, f"The stopped fixture was unavailable: {reason}")
+        time.sleep(0.25)
     run(INVENTORY, "--verify-rootful-stopped-binding", "podman", INSTANCE, target["id"], subject)
     # This fixture provisions approvals only for its own newly created test subject.
     assignment = RESTORE / f"{subject}.assignment"
@@ -217,6 +230,8 @@ def prepare(nonce, parent, *, start_receivers=None, repository=None):
             "network": name, "generation": 1, "rule": rule}
     if repository is not None:
         plan["image_repository"] = repository
+    if redundant_guard:
+        plan["guard_profile"] = "redundant"
     save(assignment, plan)
     save(RESTORE / f"{subject}.lock", b"")
     snapshot = run(ADAPTER, "podman-snapshot", subject)
@@ -242,13 +257,27 @@ def staged_target(subject):
 
 def pinned(parent, nonce, *, execute=None):
     execute = run if execute is None else execute
-    hook, = json.loads(execute("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
-    pin, = [item for item in (PINS / nonce).iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
-    program = json.loads(execute("bpftool", "-j", "prog", "show", "pinned", str(pin)))
-    check(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi"
-          and hook["id"] == program["id"] and program["name"] == "pd_egress",
-          "Unexpected parent attachment or pinned program")
-    return program["id"]
+    hooks = json.loads(execute("bpftool", "-j", "cgroup", "show", str(CGROUP / parent)))
+    check(all(hook["attach_type"] == EGRESS and hook["attach_flags"] == "multi" for hook in hooks),
+          "Unexpected parent attachment flags")
+    directory = PINS / nonce
+
+    def read_program(location, expected):
+        pin, = [item for item in location.iterdir() if re.fullmatch("[0-9a-f]{64}", item.name)]
+        program = json.loads(execute("bpftool", "-j", "prog", "show", "pinned", str(pin)))
+        check(program["name"] == expected, "Unexpected pinned program")
+        return program["id"]
+
+    if (directory / "dispatcher").is_dir():
+        direct = read_program(directory / "direct", "pd_egress")
+        dispatcher = read_program(directory / "dispatcher", "pd_dispatch")
+        routed = read_program(directory / "routed", "pd_egress")
+        check(sorted(hook["id"] for hook in hooks) == sorted([direct, dispatcher])
+              and len({direct, dispatcher, routed}) == 3, "Unexpected redundant parent programs")
+        return direct, dispatcher, routed
+    program = read_program(directory, "pd_egress")
+    check([hook["id"] for hook in hooks] == [program], "Unexpected direct parent program")
+    return program
 
 
 def service_status(unit, deadline):
@@ -258,7 +287,7 @@ def service_status(unit, deadline):
     ).splitlines())
 
 
-def wait_result(unit, path, *, deadline=None, live=False):
+def wait_result(unit, path, *, deadline=None, live=False, predecessor=None):
     if deadline is None:
         deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
@@ -268,7 +297,7 @@ def wait_result(unit, path, *, deadline=None, live=False):
             check(status["Result"] == "success" and status["SubState"] == "exited"
                   and status["ExecMainStatus"] == "0" and path.is_file(), "Missing verified completion")
             return int(status["ExecMainPID"])
-        if live and path.is_file():
+        if live and path.is_file() and (predecessor is None or digest(path) != predecessor):
             owner = int(status["MainPID"])
             check(owner > 1 and status["ExecMainPID"] == str(owner) and status["ActiveState"] == "active"
                   and status["SubState"] == "running", "Completion has no live managed supervisor")
@@ -300,22 +329,36 @@ def verify_released_locks(subject, deadline):
                     time.sleep(min(0.05, remaining(deadline)))
 
 
-def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_owner_death=False, acquisition=None):
+def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_owner_death=False,
+                   acquisition=None, predecessor=None):
     private(attempt)
     private(result)
     record = json.loads(attempt.read_bytes())
     completion = json.loads(result.read_bytes())
-    check(type(completion) is dict and set(completion) == {"version", "receipt", "started_at", "program"}
+    expected_fields = {"version", "receipt", "started_at", "program"}
+    if isinstance(program, tuple):
+        expected_fields.add("restart")
+    check(type(completion) is dict and set(completion) == expected_fields
           and type(completion["version"]) is int and completion["version"] == 1
           and type(completion["started_at"]) is str and 1 <= len(completion["started_at"].encode()) <= 64
           and not completion["started_at"].startswith("0001-"), "Unexpected completion record")
+    if isinstance(program, tuple):
+        restart = completion["restart"]
+        check(set(restart) == {"stopped_base", "generated_config"}
+              and all(len(bytes(value)) == 32 and any(value) for value in restart.values()),
+              "Unexpected restart comparison")
     receipt = completion["receipt"]
     client = receipt["client"]
-    comparison = hashlib.sha256(b"palladium.guard.program.v1" + bytes(client["digest"])
-                                + program.to_bytes(8, "big")).digest()
+    programs = program if isinstance(program, tuple) else (program,)
+    domain = b"palladium.guard.program.v2" if isinstance(program, tuple) else b"palladium.guard.program.v1"
+    comparison = hashlib.sha256(domain + bytes(client["digest"])
+                                + b"".join(item.to_bytes(8, "big") for item in programs)).digest()
     check(type(completion["program"]) is list and bytes(completion["program"]) == comparison,
           "Unexpected recorded guard comparison")
     version = 4 if acquisition is not None else (3 if stop_on_owner_death else 2)
+    if predecessor is not None:
+        version = 5
+        check(bytes(record["predecessor"]).hex() == predecessor, "Unexpected restart predecessor")
     if acquisition is not None:
         check(bytes(record["acquisition"]) == acquisition, "Expected the original acquisition binding")
     if stop_on_owner_death:
@@ -329,12 +372,13 @@ def verify_records(subject, boot, owner, attempt, result, program, *, stop_on_ow
               record["approval"]["persistent"], record["approval"]["live"], record["checksum"]))
           and client["marker"] == [attempt.stat().st_dev, attempt.stat().st_ino]
           and bytes(client["digest"]).hex() == digest(attempt), "Unrelated launch result")
+    scope = f"{record['label']}-" if isinstance(program, tuple) else ""
     for phase in ("client", "create", "created", "start", "started"):
-        path = STAGED / f"{subject}.podman-{phase}"
+        path = STAGED / f"{subject}.podman-{scope}{phase}"
         private(path)
         expected = client if phase in ("client", "create") else receipt
         check(json.loads(path.read_bytes()) == expected, "Unexpected phase record")
-    check(not os.path.lexists(STAGED / f"{subject}.podman-delete"), "Unexpected cleanup")
+    check(not os.path.lexists(STAGED / f"{subject}.podman-{scope}delete"), "Unexpected cleanup")
     return completion
 
 
@@ -372,7 +416,8 @@ def verify_child(subject, parent, receipt, program, *, deadline=None, started_at
           "Incorrect init cgroup or network namespace")
     command = ("bpftool", "-j", "cgroup", "show", str(child), "effective")
     effective = json.loads(run(*command) if deadline is None else run(*command, timeout=min(10, remaining(deadline))))
-    check([entry["id"] for entry in effective if entry["attach_type"] == EGRESS] == [program],
+    attached = sorted(program[:2]) if isinstance(program, tuple) else [program]
+    check(sorted(entry["id"] for entry in effective if entry["attach_type"] == EGRESS) == attached,
           "Unexpected effective egress on the live init")
     check((proc / "cgroup").read_text() == expected
           and receipt["process"] == [pid, proc.stat().st_ino, child.stat().st_ino],
@@ -593,7 +638,7 @@ def launch_evidence(nonce):
     pin_directory = PINS / nonce
     records = [CONFIG, ANCHOR / "store-id", *RESTORE.iterdir(), *STAGED.iterdir()]
     return ({path: (identity(path), digest(path)) for path in records},
-            {path: identity(path) for path in [pin_directory, *pin_directory.iterdir()]})
+            {path: identity(path) for path in [pin_directory, *pin_directory.rglob("*")]})
 
 
 def policy_sample(pid, deadline):
@@ -1070,7 +1115,8 @@ def signal_original_owner(owner_fd, owner_proc, owner_directory, poll, deadline)
 
 
 def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
-               installed_unit=False, egress_evidence=None, acquisition=None):
+               installed_unit=False, egress_evidence=None, acquisition=None, predecessor=None,
+               sibling=None):
     assignment = staged_assignment(subject)
     network = assignment["network"]
     if egress_evidence is None:
@@ -1079,9 +1125,10 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
         check(assignment["rule"] == {"mode": "limit", "sites": [EGRESS_GATEWAY]},
               "Expected the address-rule assignment")
     sibling_address = ("--ip=198.18.138.4",) if egress_evidence is not None else ()
-    sibling = podman("run", "-d", "--pull=never", f"--network={network}", *sibling_address, "--cap-drop=ALL",
-                     "--security-opt=no-new-privileges", "--restart=no", IMAGE, "python", "-c",
-                     bridge_program(["0.0.0.0"], f"serve({EGRESS_PORT})"), timeout=10)
+    if sibling is None:
+        sibling = podman("run", "-d", "--pull=never", f"--network={network}", *sibling_address, "--cap-drop=ALL",
+                         "--security-opt=no-new-privileges", "--restart=no", IMAGE, "python", "-c",
+                         bridge_program(["0.0.0.0"], f"serve({EGRESS_PORT})"), timeout=10)
     check(re.fullmatch("[0-9a-f]{64}", sibling) and sibling != subject, "Expected a distinct full sibling ID")
     peer_deadline = time.monotonic() + 10
     peer = peer_stamp(sibling, network, peer_deadline)
@@ -1103,9 +1150,12 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
             "--property=KillMode=control-group", "--property=KillSignal=SIGTERM", "--property=FinalKillSignal=SIGKILL",
             "--property=SendSIGKILL=yes", "--property=SendSIGHUP=no", "--property=TimeoutStopSec=30s",
             f"--property=ExecStopPost={' '.join(post)}", *start, timeout=min(10, remaining(deadline)))
-    owner = wait_result(unit, result, deadline=deadline, live=True)
+    owner = wait_result(unit, result, deadline=deadline, live=True, predecessor=predecessor)
     completion = verify_records(subject, boot, owner, attempt, result, program,
-                                stop_on_owner_death=True, acquisition=acquisition)
+                                stop_on_owner_death=True, acquisition=acquisition, predecessor=predecessor)
+    # Give the live workload a separate observation window after launch.
+    # Systemd still bounds the stop-post action itself.
+    deadline = time.monotonic() + 70
     receipt = completion["receipt"]
     init = receipt["process"][0]
     peer_pid, _, _, peer_net, peer_cgroup, _ = peer
@@ -1163,6 +1213,7 @@ def owner_loss(subject, boot, nonce, parent, program, unit, attempt, result, *,
               "Owner loss changed the guard, original records or runtime endpoint")
     remaining(deadline)
     print("PASS verified Podman post-stop targeted the original private init and preserved the guard and sibling")
+    return sibling
 
 
 def main():

@@ -69,6 +69,14 @@ enum Engine {
     Podman,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GuardProfile {
+    #[default]
+    Direct,
+    Redundant,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -81,6 +89,8 @@ struct Plan {
     network: String,
     nonce: [u8; 16],
     generation: u64,
+    #[serde(default)]
+    guard_profile: GuardProfile,
     rule: Rule,
 }
 
@@ -93,20 +103,26 @@ fn full_id(text: &str) -> bool {
 
 impl Plan {
     fn guard(&self) -> Result<Guard, Error> {
-        Ok(Guard::new(
-            Binding {
-                engine: match self.engine {
-                    Engine::Docker => palladium_firewall_guard::Engine::Docker,
-                    Engine::Podman => palladium_firewall_guard::Engine::Podman,
-                },
-                owner_uid: 0,
-                target: self.target.clone(),
-                container_id: self.container_id.clone(),
-                nonce: self.nonce,
-                generation: self.generation,
+        let binding = Binding {
+            engine: match self.engine {
+                Engine::Docker => palladium_firewall_guard::Engine::Docker,
+                Engine::Podman => palladium_firewall_guard::Engine::Podman,
             },
-            &self.rule,
-        )?)
+            owner_uid: 0,
+            target: self.target.clone(),
+            container_id: self.container_id.clone(),
+            nonce: self.nonce,
+            generation: self.generation,
+        };
+        Ok(match self.guard_profile {
+            GuardProfile::Direct => Guard::new(binding, &self.rule)?,
+            GuardProfile::Redundant
+                if self.engine == Engine::Podman && self.image_repository.is_some() =>
+            {
+                Guard::new_redundant(binding, &self.rule)?
+            }
+            GuardProfile::Redundant => return Err(Error::ImagePolicy),
+        })
     }
 
     fn slice(&self) -> String {
@@ -202,6 +218,9 @@ fn restore_command(args: &[String], id: &str) -> Option<Result<(), Error>> {
             let request = restore::completion::Request::new(request, after)?;
             Assignment::open(id)?.supervised_start(request)
         })(),
+        [verb, boot, predecessor, _] if verb == "podman-authorize-restart" => {
+            restore::podman::authorize(id, boot, predecessor)
+        }
         [verb, boot, _] => match verb.as_str() {
             "podman-supervised-start" => restore::podman::start(id, boot),
             "podman-managed-start" => restore::podman::start_managed(id, boot),
@@ -289,9 +308,22 @@ fn fixture(engine: Engine) -> Plan {
         network: "bridge1".to_owned(),
         nonce: [1; 16],
         generation: 1,
+        guard_profile: GuardProfile::Direct,
         rule: Rule {
             mode: palladium_firewall::rules::Mode::Block,
             sites: vec![],
         },
     }
+}
+
+#[test]
+fn redundant_guard_requires_a_rootful_podman_repository() {
+    let repository = ImageRepository::try_from("docker.io/example/workload".to_owned()).unwrap();
+    let mut plan = fixture(Engine::Podman);
+    plan.guard_profile = GuardProfile::Redundant;
+    assert!(matches!(plan.guard(), Err(Error::ImagePolicy)));
+    plan.image_repository = Some(repository);
+    assert!(plan.guard().is_ok());
+    plan.engine = Engine::Docker;
+    assert!(matches!(plan.guard(), Err(Error::ImagePolicy)));
 }
