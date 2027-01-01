@@ -8,8 +8,10 @@ use palladium_firewall_inventory::{
     config::{Binding as InventoryBinding, Config, Runtime},
 };
 
-use super::{Checkpoint, Payload, Sources, guard_nonce, intent, sources::Held};
 use crate::linux::Error;
+use crate::linux::managed::podman::{
+    Checkpoint, Payload, Sources, guard_nonce, intent, sources::Held,
+};
 use crate::linux::managed::{PLANS, barrier::Barrier, require};
 
 fn proposed_binding(
@@ -40,7 +42,14 @@ fn proposed_binding(
         container: &record.container_id,
     };
     binding_matches(&binding, instance)?;
-    require(&baseline == proposed)
+    require(
+        baseline.instances.len() == proposed.instances.len()
+            && baseline
+                .instances
+                .iter()
+                .zip(&proposed.instances)
+                .all(|(expected, supplied)| expected.same_configuration(supplied)),
+    )
 }
 
 pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Error> {
@@ -112,6 +121,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier) -> Result<(), Erro
     observed.check()?;
     verify_records()?;
     guard.recheck_pinned_admission(&admission, observed.parent())?;
+    observed.check()?;
     sources.current()
 }
 
@@ -159,6 +169,15 @@ mod tests {
         assert!(check(&config, 1141, &record).is_ok());
         assert!(check(&config, 1142, &record).is_err());
         assert!(check(&parse(&baseline), 1141, &record).is_err());
+
+        for (index, path) in [
+            (0, "/run/user/1141//podman.sock"),
+            (1, "/run/user/1142/./podman.sock"),
+        ] {
+            let mut altered = proposed.clone();
+            altered["instances"][index]["socket"] = json!(path);
+            assert!(check(&parse(&altered), 1141, &record).is_err());
+        }
 
         let mut altered = proposed.clone();
         altered["instances"][1]["socket"] = json!("/run/user/1142/replacement.sock");
