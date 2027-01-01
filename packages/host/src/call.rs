@@ -7,7 +7,7 @@ use palladium_native::applications::Applications;
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
 use palladium_native::desktop::{Discovery, OrphanRules};
-use palladium_native::fragment::{FragmentEdit, Target};
+use palladium_native::fragment::{FragmentEdit, SourceDraft, Target};
 use palladium_native::mode::Switch;
 use palladium_native::sets::{SetProblem, StoredSet};
 use palladium_native::setup::{Check, Setup, Step};
@@ -22,8 +22,8 @@ use crate::picker;
 /// The name that proposals of the built-in assistant carry.
 const ASSISTANT: &str = "Palladium Assistant";
 
-/// Everything the window can ask for. None of them names a command, a policy file by path or raw
-/// policy, and only `Apply` and `Change` change rules, after polkit asked for a password.
+/// Everything the window can ask for. Only `Apply` and `Change` change AppArmor rules after
+/// authorization. Source text is accepted only for an unprivileged preview of typed operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Call {
@@ -39,6 +39,8 @@ pub enum Call {
     Abstraction(String),
     Fragment(Target),
     PreviewFragment(FragmentEdit),
+    FragmentSource(Target),
+    PreviewFragmentSource(SourceDraft),
     Check(Request),
     Authorization(Change),
     Apply {
@@ -135,6 +137,8 @@ impl Call {
             Self::FirewallChange(operation) => crate::firewall::change(operation),
             Self::Fragment(target) => value(&system.fragment(&target)?),
             Self::PreviewFragment(edit) => value(&system.preview_fragment(&edit)?),
+            Self::FragmentSource(target) => value(&system.fragment_source(&target)?),
+            Self::PreviewFragmentSource(draft) => value(&system.preview_fragment_source(&draft)?),
             Self::Abstraction(name) => value(&system.abstraction_source(&name)?),
             Self::Review(rules) => value(&system.preview(&rules).map_err(Error::from)?),
             Self::Check(request) => value(&system.check(&request)?),

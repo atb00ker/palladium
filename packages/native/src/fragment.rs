@@ -42,6 +42,36 @@ pub struct FragmentEdit {
 }
 
 #[derive(Serialize)]
+pub struct SourceDocument {
+    pub revision: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDraft {
+    pub target: Target,
+    pub revision: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEdit {
+    pub target: Target,
+    pub revision: String,
+    pub capabilities: Vec<CapabilityChange>,
+    pub review: String,
+    pub confirmed: bool,
+}
+
+#[derive(Serialize)]
+pub struct SourceReview {
+    pub edit: SourceEdit,
+    pub preview: Preview,
+}
+
+#[derive(Serialize)]
 pub struct Fragment {
     pub revision: String,
     pub rules: Vec<Rule>,
@@ -330,7 +360,130 @@ fn scoped(snapshot: &Snapshot, filename: &str, label: &str) -> Result<(Scoped, P
     Ok((scoped, policy))
 }
 
+fn source_review_id(preview: &Preview) -> Result<String, Error> {
+    let bytes = serde_json::to_vec(preview)
+        .map_err(|_| Error::refused("Cannot review the AppArmor source changes."))?;
+    Ok(digest(&bytes))
+}
+
+fn editable_source<'a>(
+    snapshot: &'a Snapshot,
+    target: &Target,
+    file: &str,
+) -> Result<(&'a [u8], Shared, Vec<Rule>), Error> {
+    let original = snapshot.get(file)?;
+    match target {
+        Target::Profile { filename, label } => {
+            let (scoped, policy) = scoped(snapshot, filename, label)?;
+            let body = &original[scoped.body];
+            Ok((body, Shared::parse_capabilities(body)?, policy.rules))
+        }
+        Target::Shared { .. } => {
+            let shared = Shared::parse(original)?;
+            let rules = shared.rules.clone();
+            Ok((original, shared, rules))
+        }
+    }
+}
+
 impl System {
+    pub fn fragment_source(&self, target: &Target) -> Result<SourceDocument, Error> {
+        let file = target.file()?;
+        administrator_file(self, &file)?;
+        let snapshot = Snapshot::read(self, target, Trust::Any)?;
+        let (original, body, _) = editable_source(&snapshot, target, &file)?;
+        if body.capabilities.is_empty() {
+            return Err(Error::refused(
+                "There are no editable capability statements in this source.",
+            ));
+        }
+        let original = text(original)?;
+        let crlf = original.contains("\r\n");
+        if original.split_inclusive('\n').any(|line| {
+            let code = line.strip_suffix("\r\n").unwrap_or(line);
+            code.contains('\r') || (crlf && code.ends_with('\n'))
+        }) {
+            return Err(Error::refused(
+                "This source uses mixed line endings. Use Your Rules to change it.",
+            ));
+        }
+        Ok(SourceDocument {
+            text: original.to_owned(),
+            revision: snapshot.revision,
+        })
+    }
+
+    pub fn preview_fragment_source(&self, draft: &SourceDraft) -> Result<SourceReview, Error> {
+        let file = draft.target.file()?;
+        administrator_file(self, &file)?;
+        let snapshot = Snapshot::read(self, &draft.target, Trust::Any)?;
+        check_revision(&snapshot.revision, &draft.revision)?;
+        let (_, source, rules) = editable_source(&snapshot, &draft.target, &file)?;
+        let capabilities = source.capability_source_changes(&draft.text)?;
+        let fragment = FragmentEdit {
+            target: draft.target.clone(),
+            revision: draft.revision.clone(),
+            rules,
+            paths: Vec::new(),
+            capabilities: capabilities.clone(),
+            accept_high_impact: false,
+        };
+        let mut preview = self.preview_fragment(&fragment)?;
+        preview.confirmations = preview.confirmations.max(1);
+        let review = source_review_id(&preview)?;
+        Ok(SourceReview {
+            edit: SourceEdit {
+                target: draft.target.clone(),
+                revision: draft.revision.clone(),
+                capabilities,
+                review,
+                confirmed: false,
+            },
+            preview,
+        })
+    }
+
+    pub(crate) fn commit_fragment_source(&self, edit: &SourceEdit) -> Result<(), Error> {
+        if !edit.confirmed || edit.capabilities.is_empty() {
+            return Err(Error::refused(
+                "Review and confirm the AppArmor source changes first.",
+            ));
+        }
+        let file = edit.target.file()?;
+        administrator_file(self, &file)?;
+        let snapshot = Snapshot::read(self, &edit.target, Trust::Administrator)?;
+        check_revision(&snapshot.revision, &edit.revision)?;
+        let (_, _, rules) = editable_source(&snapshot, &edit.target, &file)?;
+        let fragment = FragmentEdit {
+            target: edit.target.clone(),
+            revision: edit.revision.clone(),
+            rules,
+            paths: Vec::new(),
+            capabilities: edit.capabilities.clone(),
+            accept_high_impact: true,
+        };
+        let (plan, mut preview) = self.plan_fragment(&fragment, Trust::Administrator)?;
+        preview.confirmations = preview.confirmations.max(1);
+        if source_review_id(&preview)? != edit.review {
+            return Err(Error::refused(
+                "The source review has changed. Review the current policy.",
+            ));
+        }
+        administrator_file(self, &file)?;
+        let current = Snapshot::read(self, &edit.target, Trust::Administrator)?;
+        check_revision(&current.revision, &edit.revision)?;
+        for consumer in &preview.users {
+            if consumer.mode == Mode::Off {
+                if self.is_loaded(&consumer.label)? {
+                    return Err(Error::refused("A disabled profile is still loaded."));
+                }
+            } else {
+                self.check_loaded(&consumer.label, consumer.mode)?;
+            }
+        }
+        self.run(&plan)
+    }
+
     pub fn fragment(&self, target: &Target) -> Result<Fragment, Error> {
         let file = target.file()?;
         administrator_file(self, &file)?;

@@ -3,7 +3,7 @@ use std::fs;
 use palladium_domain::fragment::{CapabilityChange, PathChange, Permission};
 use palladium_domain::rule::Access;
 use palladium_native::change::Change;
-use palladium_native::fragment::{FragmentEdit, Target};
+use palladium_native::fragment::{FragmentEdit, SourceDraft, Target};
 
 use crate::machine::{Machine, write_script};
 
@@ -311,6 +311,78 @@ fn profile_body_capability_changes_compose_with_private_rules() {
         body.replace("audit deny capability chown,", "")
     );
     assert_eq!(fs::read(local).unwrap(), local_bytes);
+}
+
+#[test]
+fn source_review_only_commits_the_confirmed_typed_changes() {
+    let machine = machine();
+    let system = &machine.system;
+    let parser = crate::machine::PARSER
+        .replace("-N) step=names", "-p) step=preprocess ;; -N) step=names")
+        .replace("  compile)", "  preprocess) cat .input ;;\n  compile)");
+    write_script(&system.parsers[0], &parser);
+    let profile = system.profiles.join("usr.bin.notes");
+    let original = "/usr/bin/notes {\n  audit deny capability chown, # keep\n}\n";
+    fs::write(&profile, original).unwrap();
+    let caps = system.security.join("features/caps");
+    fs::create_dir(&caps).unwrap();
+    fs::write(caps.join("mask"), "chown\n").unwrap();
+    let target = Target::Profile {
+        filename: "usr.bin.notes".into(),
+        label: "/usr/bin/notes".into(),
+    };
+    let source = system.fragment_source(&target).unwrap();
+    assert_eq!(source.text, "  audit deny capability chown, # keep\n");
+    let mut draft = SourceDraft {
+        target,
+        revision: source.revision,
+        text: source.text.replace("audit deny ", ""),
+    };
+    let result = system.preview_fragment_source(&draft).unwrap();
+    let preview = serde_json::to_value(result.preview).unwrap();
+    assert_eq!(preview["confirmations"], 1);
+    assert_eq!(preview["files"][0]["before"], original);
+    assert_eq!(
+        preview["files"][0]["after"],
+        original.replace("audit deny ", "")
+    );
+    assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
+    let mut edit = result.edit;
+    let payload = serde_json::to_value(&edit).unwrap();
+    assert!(payload.get("text").is_none());
+    assert!(
+        machine
+            .send(&Change::Source(edit.clone()))
+            .unwrap_err()
+            .contains("confirm")
+    );
+    edit.confirmed = true;
+    let mut changed = edit.clone();
+    changed.review.push('0');
+    assert!(
+        machine
+            .send(&Change::Source(changed))
+            .unwrap_err()
+            .contains("review has changed")
+    );
+    draft.text.push_str("  #include </outside/policy>\n");
+    assert!(system.preview_fragment_source(&draft).is_err());
+    assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+    machine.send(&Change::Source(edit.clone())).unwrap();
+    assert_eq!(
+        fs::read_to_string(&profile).unwrap(),
+        original.replace("audit deny ", "")
+    );
+    assert!(
+        machine
+            .send(&Change::Source(edit))
+            .unwrap_err()
+            .contains("changed")
+    );
+    assert_eq!(
+        fs::read_dir(system.profiles.join("local")).unwrap().count(),
+        0
+    );
 }
 
 #[test]

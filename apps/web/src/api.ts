@@ -162,8 +162,20 @@ export type FragmentPreview = {
   users: { filename: string; label: string; mode: Mode }[];
 };
 
+export type FragmentSource = { revision: string; text: string };
+export type FragmentSourceDraft = FragmentSource & { target: FragmentTarget };
+type FragmentSourceEdit = {
+  target: FragmentTarget;
+  revision: string;
+  capabilities: CapabilityEdit[];
+  review: string;
+  confirmed: boolean;
+};
+export type FragmentSourceReview = { edit: FragmentSourceEdit; preview: FragmentPreview };
+
 export type Change =
   | { fragment: FragmentEdit }
+  | { source: FragmentSourceEdit }
   | { edit: Request }
   | { add: Addition }
   | { remove: Removal }
@@ -257,6 +269,9 @@ export function isCancelled(error: unknown): boolean {
 export const api = {
   fragment: (target: FragmentTarget) => invoke<Fragment>("fragment", { target }),
   previewFragment: (edit: FragmentEdit) => invoke<FragmentPreview>("preview_fragment", { edit }),
+  fragmentSource: (target: FragmentTarget) => invoke<FragmentSource>("fragment_source", { target }),
+  previewFragmentSource: (draft: FragmentSourceDraft) =>
+    invoke<FragmentSourceReview>("preview_fragment_source", { draft }),
   abstraction: (name: string) => invoke<AbstractionSource>("abstraction", { name }),
   overview: () => invoke<Overview>("overview"),
   activity: () => invoke<Activity>("activity"),

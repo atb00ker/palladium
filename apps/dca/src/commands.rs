@@ -6,7 +6,7 @@ use palladium_domain::rule::Rule;
 use palladium_host::{Call, Failure, FirewallOperation, PathKind};
 use palladium_native::change::{Addition, Change, SavedSet};
 use palladium_native::commit::Request;
-use palladium_native::fragment::{FragmentEdit, Target};
+use palladium_native::fragment::{FragmentEdit, SourceDraft, Target};
 use palladium_native::mode::Switch;
 use serde_json::{Value, json};
 use tauri::async_runtime::spawn_blocking;
@@ -53,6 +53,16 @@ pub async fn fragment(target: Target) -> Answer {
 #[tauri::command]
 pub async fn preview_fragment(edit: FragmentEdit) -> Answer {
     ask(Call::PreviewFragment(edit)).await
+}
+
+#[tauri::command]
+pub async fn fragment_source(target: Target) -> Answer {
+    ask(Call::FragmentSource(target)).await
+}
+
+#[tauri::command]
+pub async fn preview_fragment_source(draft: SourceDraft) -> Answer {
+    ask(Call::PreviewFragmentSource(draft)).await
 }
 
 #[tauri::command]

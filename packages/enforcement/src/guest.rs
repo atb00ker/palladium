@@ -21,7 +21,7 @@ use palladium_domain::rule::{Access, Rule};
 use palladium_native::System;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
 use palladium_native::commit::Request;
-use palladium_native::fragment::{FragmentEdit, Target};
+use palladium_native::fragment::{FragmentEdit, SourceDraft, Target};
 use palladium_native::mode::{Mode, Status, Switch};
 use serde_json::{Value, json};
 
@@ -382,7 +382,7 @@ fn isolation_cases() -> Vec<Case> {
 }
 
 fn main() {
-    // The guest has no package database. Only the test abstraction is administrator-owned.
+    // The guest has no package database. Only the two capability fixtures are administrator-owned.
     let arguments: Vec<_> = std::env::args().collect();
     if arguments
         .first()
@@ -646,8 +646,24 @@ fn check_capability_edits(
     {
         return Err("Unconfirmed capability change must leave policy and kernel unchanged".into());
     }
-    restore.accept_high_impact = true;
-    if let Some(refusal) = send(&Change::Fragment(restore))? {
+    let source = system.fragment_source(&target)?;
+    let mut review = system
+        .preview_fragment_source(&SourceDraft {
+            target,
+            revision: source.revision,
+            text: source
+                .text
+                .replace("audit deny capability chown,", "capability chown,"),
+        })?
+        .edit;
+    if !send(&Change::Source(review.clone()))?.is_some_and(|message| message.contains("confirm"))
+        || fs::read_to_string(path)? != blocked
+        || allowed(edited)?
+    {
+        return Err("Source changes must be confirmed before applying".into());
+    }
+    review.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(review))? {
         return Err(refusal.into());
     }
     if fs::read_to_string(path)? != original || !allowed(edited)? || !allowed(unaffected)? {

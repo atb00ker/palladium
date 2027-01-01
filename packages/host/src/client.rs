@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use palladium_native::change::REQUEST_LIMIT;
 use palladium_native::{FORMAT_VERSION, MATCH_HELPER};
 use serde_json::Value;
 use zbus::blocking::{Connection, Proxy};
@@ -64,8 +65,14 @@ fn is_unknown(error: &fdo::Error) -> bool {
 }
 
 fn send(call: &Call) -> Result<Reply, Unreachable> {
+    let previews_source = matches!(call, Call::PreviewFragmentSource(_));
     let call =
         serde_json::to_string(call).map_err(|error| zbus::Error::Failure(error.to_string()))?;
+    if previews_source && call.len() > REQUEST_LIMIT {
+        return Ok(Reply::Failure(Failure::new(
+            "This source is too large to review from Flatpak. Make the change in Your Rules.",
+        )));
+    }
     let connection = Connection::session()?;
     let reply: String =
         Proxy::new(&connection, NAME, PATH, NAME)?.call("Ask", &(FORMAT_VERSION, call))?;
