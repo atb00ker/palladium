@@ -100,7 +100,7 @@ pub(super) struct Held {
 }
 
 impl Held {
-    fn pin(path: String, limit: u64) -> Result<Self, Error> {
+    pub(super) fn pin(path: String, limit: u64) -> Result<Self, Error> {
         let file = private(&path)?;
         file.try_lock().map_err(|_| Error::Approval)?;
         let meta = file.metadata()?;
@@ -125,6 +125,10 @@ impl Held {
                 && (meta.ctime(), meta.ctime_nsec()) == self.changed
                 && read(&visible, self.bytes.len() as u64)? == self.bytes,
         )
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(super) fn digest(&self) -> [u8; 32] {

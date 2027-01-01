@@ -43,7 +43,16 @@ fn lock_path(uid: u32) -> String {
 }
 
 pub(super) fn reserve_owner(uid: u32) -> Result<File, Error> {
-    let lock = lock_file(&lock_path(uid), true)?;
+    lock_owner(uid, true)
+}
+
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+pub(super) fn hold_owner(uid: u32) -> Result<File, Error> {
+    lock_owner(uid, false)
+}
+
+fn lock_owner(uid: u32, create: bool) -> Result<File, Error> {
+    let lock = lock_file(&lock_path(uid), create)?;
     lock.try_lock().map_err(|_| Error::Approval)?;
     check_reserved(uid, &lock)?;
     Ok(lock)

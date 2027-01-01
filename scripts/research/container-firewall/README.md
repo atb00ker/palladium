@@ -417,6 +417,23 @@ The boot ID changed, the original records stayed byte-identical, and the new
 receipt matched the boot-specific attempt. A second restore request was refused. The
 workload stayed stopped, with zero traffic counters.
 
+#### Check a proposed binding for a stopped workload
+
+While the original version 2 plan and original supervisor are still live,
+a host administrator can check a proposed configuration without installing it.
+Make a root-owned, mode-0600 copy of the complete inventory at
+`/etc/palladium/rootless-managed/<uid>.podman-binding.json`. Add only the
+non-Compose binding for the recorded deployment and full container ID.
+
+Feed the original preflight approval to
+`palladium-rootless research-check-stopped-podman-binding <uid> <instance>`.
+This debug-only command verifies the exact intent, checkpoint, guarded receipt,
+stopped workload and current attachment before returning success. It acquires
+the existing owner lock and keeps the installed inventory unbound. It publishes
+no binding, starts no workload and grants no later launch authority. A missing
+or changed file, expired plan, lost supervisor or changed guard requires a new
+operator decision. This check is scoped to the original boot and version 2.
+
 Before publishing either guarded receipt, the controller rechecks the
 same attached program and verifies the parent is still empty. A changed
 or unverifiable guard, occupied parent or expired approval leaves the
