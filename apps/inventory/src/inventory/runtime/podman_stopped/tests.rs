@@ -108,13 +108,11 @@ impl LocalInspect {
         let [row] = &self.row;
         let state = &row["State"];
         if row["Id"] != binding.container
-            || !row["Image"]
+            || row["Image"]
                 .as_str()
-                .is_some_and(|image| image.strip_prefix("sha256:").unwrap_or(image) == self.image)
+                .is_none_or(|image| image.strip_prefix("sha256:").unwrap_or(image) != self.image)
             || row["HostConfig"]["NetworkMode"] != format!("ns:{}", self.path)
-            || !row["Created"]
-                .as_str()
-                .is_some_and(|created| !created.is_empty())
+            || row["Created"].as_str().is_none_or(str::is_empty)
             || state["Status"] != "created"
             || state["Pid"] != 0
             || state["Running"] != false
