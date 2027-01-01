@@ -9,7 +9,7 @@ license.workspace = true
 
 [features]
 research-podman-stopped-profile = []
-research-podman-create = ["research-podman-stopped-profile"]
+research-podman-create = ["research-podman-stopped-profile", "tokio/io-util", "tokio/process"]
 research-podman-egress = ["research-podman-create"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
