@@ -1,4 +1,4 @@
-mod membership;
+pub(super) mod membership;
 
 use std::fs;
 
@@ -52,7 +52,7 @@ impl Plan {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "research-podman-create", debug_assertions)))]
     pub(super) fn reserved_config(
         &self,
         peer: &Peer,
@@ -181,6 +181,7 @@ impl Plan {
     pub(crate) fn verify_retained_podman_init(
         &self,
         tuple: [u64; 3],
+        reservation: Option<crate::linux::peer::Identity>,
     ) -> Result<rustix::fd::OwnedFd, Error> {
         if self.engine != Engine::Podman {
             return Err(Error::Placement("managed init engine"));
@@ -199,8 +200,15 @@ impl Plan {
             return Err(Error::Placement("managed init process"));
         }
         let netns = identity(&fs::metadata(format!("/proc/{pid}/ns/net"))?);
+        if reservation.is_some_and(|identity| identity != netns) {
+            return Err(Error::Placement("managed retained network namespace"));
+        }
         let userns = identity(&fs::metadata(format!("/proc/{pid}/ns/user"))?);
-        membership::verify(self, pid, netns, userns)?;
+        if reservation.is_some() {
+            membership::verify_reserved(netns, Some(pid))?;
+        } else {
+            membership::verify(self, pid, netns, userns)?;
+        }
         let instant = Timespec {
             tv_sec: 0,
             tv_nsec: 0,

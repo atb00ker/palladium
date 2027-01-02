@@ -55,6 +55,7 @@ pub(super) struct Observation<'a> {
     pub(super) evidence: [u8; 32],
     pub(super) created: &'a str,
     pub(super) manifest: &'a str,
+    pub(super) reservation: Option<(&'a str, [u64; 2])>,
 }
 
 impl Observation<'_> {
@@ -66,7 +67,7 @@ impl Observation<'_> {
     ) -> Result<(), Error> {
         let uid = self.plan.owner_uid;
         let subject = &self.plan.container_id;
-        let approved = start::approval(uid, self.evidence)?;
+        let (approved, _) = start::approval(uid, self.evidence, self.reservation.is_some())?;
         let probe = self.barrier.callback_probe()?;
         let attempt = self.barrier.guarded_start()?;
         let (file, bytes) = attempt.previous()?;
@@ -108,7 +109,7 @@ impl Observation<'_> {
                 permit_init(bytes, subject, approved.digest())?;
                 if self
                     .observed
-                    .verify_fixture_exit(subject, self.created, self.manifest)
+                    .verify_fixture_exit(subject, self.created, self.manifest, self.reservation)
                     .await
                     .is_ok()
                     && self
@@ -130,7 +131,13 @@ impl Observation<'_> {
     async fn verify_never_started(&self, init: [u64; 3]) -> Result<(), Error> {
         let pid = u32::try_from(init[0]).map_err(|_| Error::Approval)?;
         self.observed
-            .verify_fixture_not_started(&self.plan.container_id, self.created, self.manifest, pid)
+            .verify_fixture_not_started(
+                &self.plan.container_id,
+                self.created,
+                self.manifest,
+                pid,
+                self.reservation,
+            )
             .await?;
         Ok(())
     }
@@ -140,7 +147,9 @@ impl Observation<'_> {
         admission: &Admission,
         init: [u64; 3],
     ) -> Result<OwnedFd, Error> {
-        let live = self.plan.verify_retained_podman_init(init)?;
+        let live = self
+            .plan
+            .verify_retained_podman_init(init, self.reservation.map(|(_, identity)| identity))?;
         self.guard
             .recheck_rootless_podman_init(admission, self.observed.parent(), init[2])?;
         self.verify_never_started(init).await?;
@@ -154,7 +163,9 @@ impl Observation<'_> {
         init: [u64; 3],
         live: &OwnedFd,
     ) -> Result<(), Error> {
-        let _ = self.plan.verify_retained_podman_init(init)?;
+        let _ = self
+            .plan
+            .verify_retained_podman_init(init, self.reservation.map(|(_, identity)| identity))?;
         self.guard
             .recheck_rootless_podman_init(admission, self.observed.parent(), init[2])?;
         require(

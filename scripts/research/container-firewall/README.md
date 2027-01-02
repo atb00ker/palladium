@@ -498,8 +498,16 @@ and listener-visible mount intact through the guarded receipt.
 
 Run creation and same-boot stopped recovery with the original supervisor.
 The native inspect must report the exact reserved path and a stopped
-workload before the receipt is published. The retained operation keeps
-the workload inhibited pending a separate supervised transport check.
+workload before the receipt is published. The retained operation stays
+inhibited until the separate `podman-guarded-retained-egress-once` approval
+binds the supervised foreground pasta process, its original supervisor-held
+pidfd and the live TAP descriptor. Use the digest domain
+`palladium.podman.guarded-retained-egress.v1` with the same five input files.
+The debug guest uses the kernel TAP namespace query to verify that the
+transport belongs to the reserved network. A retained launch requires an
+empty namespace before create and the sole guarded init at start. The
+same-boot status and pending-only abort use the original records through
+local inspection even if the helper has exited.
 
 #### Check the managed Podman traffic fixture
 

@@ -11,7 +11,13 @@ use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 
-use crate::linux::managed::podman::{probe, sources::Held};
+use crate::linux::isolation::membership;
+use crate::linux::managed::podman::{
+    launcher::RetainedNamespace,
+    probe,
+    sources::Held,
+    transport::{Transport, TransportApproval},
+};
 use crate::linux::managed::{MANAGED, PLANS, barrier::Barrier, require};
 use crate::linux::peer::Peer;
 use crate::linux::protocol::{Channel, Frame, Reply};
@@ -40,22 +46,37 @@ struct Approval {
     version: u8,
     operation: String,
     evidence_sha256: [u8; 32],
+    transport: Option<TransportApproval>,
 }
 
-fn check_approval(bytes: &[u8], evidence: [u8; 32]) -> Result<(), Error> {
+fn check_approval(
+    bytes: &[u8],
+    evidence: [u8; 32],
+    retained: bool,
+) -> Result<Option<TransportApproval>, Error> {
     require(bytes.first() == Some(&b'{'))?;
+    let shape: Value = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
     let approval: Approval = serde_json::from_slice(bytes).map_err(|_| Error::Approval)?;
-    require(
-        approval.version == 1
-            && approval.operation == START_OPERATION
-            && approval.evidence_sha256 == evidence,
-    )
+    let valid = if retained {
+        PODMAN_EGRESS_FIXTURE
+            && approval.operation == "podman-guarded-retained-egress-once"
+            && shape.get("transport").is_some_and(Value::is_object)
+            && approval.transport.is_some()
+    } else {
+        approval.operation == START_OPERATION && shape.get("transport").is_none()
+    };
+    require(approval.version == 1 && valid && approval.evidence_sha256 == evidence)?;
+    Ok(approval.transport)
 }
 
-pub(super) fn approval(uid: u32, evidence: [u8; 32]) -> Result<Held, Error> {
+pub(super) fn approval(
+    uid: u32,
+    evidence: [u8; 32],
+    retained: bool,
+) -> Result<(Held, Option<TransportApproval>), Error> {
     let file = Held::pin(format!("{PLANS}/{uid}.podman-start.json"), 4096)?;
-    check_approval(file.bytes(), evidence)?;
-    Ok(file)
+    let transport = check_approval(file.bytes(), evidence, retained)?;
+    Ok((file, transport))
 }
 
 pub(super) fn attempt_bytes(uid: u32, subject: &str, approval: [u8; 32]) -> String {
@@ -84,6 +105,8 @@ pub(super) struct Trial<'a> {
     pub(super) observed: &'a PodmanObservation<'a>,
     pub(super) barrier: &'a Barrier,
     pub(super) evidence: [u8; 32],
+    pub(super) network: Option<&'a RetainedNamespace>,
+    pub(super) supervisor: i32,
 }
 
 impl Trial<'_> {
@@ -95,7 +118,40 @@ impl Trial<'_> {
     ) -> Result<(), Error> {
         let uid = self.setup.uid;
         let subject = &self.plan.container_id;
-        let approved = approval(uid, self.evidence)?;
+        let (approved, helper) = approval(uid, self.evidence, self.network.is_some())?;
+        let transport = if let Some((network, helper)) = self.network.zip(helper) {
+            Some(Transport::pin(
+                helper,
+                self.supervisor,
+                self.setup,
+                network,
+                self.observed.listener_namespaces()?,
+            )?)
+        } else {
+            None
+        };
+        let check_transport = || {
+            if let Some(transport) = &transport {
+                transport.check()?;
+            }
+            Ok::<(), Error>(())
+        };
+        let check_transport_live = || {
+            if let Some(transport) = &transport {
+                transport.check_live()?;
+            }
+            Ok::<(), Error>(())
+        };
+        let config = |peer: &Peer, bundle: &str| {
+            if let Some(network) = self.network {
+                use rustix::fs::OFlags;
+                let handle = peer.file(network.path(), OFlags::PATH)?;
+                require(crate::linux::peer::identity(&handle.metadata()?) == network.identity()?)?;
+                self.plan.reserved_config(peer, bundle)
+            } else {
+                self.plan.config(peer, bundle, None)
+            }
+        };
         self.barrier.callback_probe()?.fresh()?;
         let attempt = self.barrier.guarded_start()?;
         let permit = self.barrier.start_permit()?;
@@ -104,6 +160,9 @@ impl Trial<'_> {
         let empty = || {
             self.guard
                 .recheck_pinned_admission(self.admission, self.observed.parent())?;
+            if let Some(network) = self.network {
+                membership::verify_reserved(network.identity()?, None)?;
+            }
             Ok::<(), Error>(())
         };
         let verify = || {
@@ -113,15 +172,21 @@ impl Trial<'_> {
         let bytes = attempt_bytes(uid, subject, approved.digest());
         let listener = probe::Listener::open(start_path(uid))?;
         let record = attempt.persist_checked(bytes.as_bytes(), || {
+            check_transport()?;
             empty()?;
-            verify()
+            verify()?;
+            check_transport_live()?;
+            check_deadline()
         })?;
         let recheck = || {
             attempt.verify(&record, bytes.as_bytes())?;
             verify()
         };
+        check_transport()?;
         empty()?;
         recheck()?;
+        check_transport_live()?;
+        check_deadline()?;
         let mut request = JoinSet::new();
         request.spawn(probe::dispatch(
             stream,
@@ -137,14 +202,14 @@ impl Trial<'_> {
             return Err(Error::Approval);
         };
         require(&id == subject)?;
-        let (document, original) = self
-            .plan
-            .config(&creator, &bundle, None)
+        let (document, original) = config(&creator, &bundle)
             .map_err(|error| error.resource("managed pre-create configuration"))?;
         fixture_command(&document)?;
+        check_transport()?;
         empty()?;
         recheck()?;
         probe::check_origin(&creator, self.setup, self.observed, false)?;
+        check_transport_live()?;
         check_deadline()?;
         reply(&create, Reply::Create)?;
         let Frame::Created { state } = create.receive::<ManagedStart<Frame>>()?.managed_start
@@ -169,13 +234,17 @@ impl Trial<'_> {
                 )? == 0,
             )
         };
-        let (document, digest) = self.plan.config(&creator, &bundle, None)?;
+        let (document, digest) = config(&creator, &bundle)?;
         require(digest == original)?;
         let prepared = self
             .plan
             .prepared(&creator, &state, &document, digest)
             .map_err(|error| error.resource("managed created placement"))?;
         let check_child = || {
+            if let Some(network) = self.network {
+                require(prepared.netns == network.identity()?)?;
+                membership::verify_reserved(prepared.netns, Some(state.pid))?;
+            }
             self.guard.recheck_rootless_podman_init(
                 self.admission,
                 self.observed.parent(),
@@ -183,9 +252,11 @@ impl Trial<'_> {
             )?;
             live()
         };
+        check_transport()?;
         recheck()?;
         probe::check_origin(&creator, self.setup, self.observed, false)?;
         check_child().map_err(|error| error.resource("managed created guard"))?;
+        check_transport_live()?;
         check_deadline()?;
         reply(&create, Reply::Created)?;
         drop(create);
@@ -198,11 +269,13 @@ impl Trial<'_> {
         };
         require(&state.id == subject && state.bundle == bundle)?;
         let verify_start = || {
-            let (document, digest) = self.plan.config(&starter, &bundle, None)?;
+            check_transport()?;
+            let (document, digest) = config(&starter, &bundle)?;
             prepared.verify(&self.plan.prepared(&starter, &state, &document, digest)?)?;
             recheck()?;
             probe::check_origin(&starter, self.setup, self.observed, true)?;
             check_child()?;
+            check_transport_live()?;
             check_deadline()
         };
         let permit_bytes = json!({
@@ -232,6 +305,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_launch_requires_separate_transport_approval() {
+        let evidence = [17u8; 32];
+        let request = json!({
+            "version": 1,
+            "operation": "podman-guarded-retained-egress-once",
+            "evidence_sha256": evidence,
+            "transport": {"pid": 41, "pidfd": 7, "tap_fd": 5},
+        });
+        let parse = |request: &Value, retained| {
+            check_approval(request.to_string().as_bytes(), evidence, retained)
+        };
+        assert_eq!(parse(&request, true).is_ok(), PODMAN_EGRESS_FIXTURE);
+        assert!(parse(&request, false).is_err());
+        for invalid in [
+            json!(null),
+            json!([41, 7, 5]),
+            json!({"pid": 41, "pidfd": 7}),
+        ] {
+            let mut wrong = request.clone();
+            wrong["transport"] = invalid;
+            assert!(parse(&wrong, true).is_err());
+        }
+    }
+
+    #[test]
     fn launch_approval_and_fixture_are_exact() {
         let evidence = [17u8; 32];
         let approval = json!({
@@ -239,10 +337,10 @@ mod tests {
             "operation": START_OPERATION,
             "evidence_sha256": evidence,
         });
-        assert!(check_approval(approval.to_string().as_bytes(), evidence).is_ok());
-        assert!(check_approval(approval.to_string().as_bytes(), [18; 32]).is_err());
+        assert!(check_approval(approval.to_string().as_bytes(), evidence, false).is_ok());
+        assert!(check_approval(approval.to_string().as_bytes(), [18; 32], false).is_err());
         let positional = json!([1, "podman-guarded-start-once", evidence]);
-        assert!(check_approval(positional.to_string().as_bytes(), evidence).is_err());
+        assert!(check_approval(positional.to_string().as_bytes(), evidence, false).is_err());
         assert!(fixture_command(&json!({"process": {"args": PODMAN_FIXTURE_COMMAND}})).is_ok());
         let mut other = approval;
         other["operation"] = if PODMAN_EGRESS_FIXTURE {
@@ -250,7 +348,7 @@ mod tests {
         } else {
             json!("podman-guarded-egress-once")
         };
-        assert!(check_approval(other.to_string().as_bytes(), evidence).is_err());
+        assert!(check_approval(other.to_string().as_bytes(), evidence, false).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/true", "extra"]}})).is_err());
         assert!(fixture_command(&json!({"process": {"args": ["/bin/false"]}})).is_err());
     }

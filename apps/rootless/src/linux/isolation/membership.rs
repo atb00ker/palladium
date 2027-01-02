@@ -40,7 +40,7 @@ pub(super) fn verify(
     };
     membership.scan(Path::new("/proc"))?;
     match &membership.runtime {
-        Init::Podman => Ok(None),
+        Init::Podman | Init::ReservedPodman => Ok(None),
         Init::Docker(leader) => {
             leader.verify(&process)?;
             Ok(Some(identity(&leader.executable.metadata()?)))
@@ -48,8 +48,24 @@ pub(super) fn verify(
     }
 }
 
+#[cfg(all(feature = "research-podman-create", debug_assertions))]
+pub(in crate::linux) fn verify_reserved(netns: Identity, init: Option<u32>) -> Result<(), Error> {
+    Membership {
+        netns,
+        init: init.unwrap_or(0),
+        runtime: Init::ReservedPodman,
+        uid: 0,
+    }
+    .scan(Path::new("/proc"))
+}
+
 enum Init {
     Podman,
+    #[cfg_attr(
+        not(any(test, all(feature = "research-podman-create", debug_assertions))),
+        allow(dead_code)
+    )]
+    ReservedPodman,
     Docker(DockerInit),
 }
 
@@ -136,7 +152,7 @@ impl Membership {
                 Err(error) => return Err(error),
             }
         }
-        if !saw_init {
+        if self.init != 0 && !saw_init {
             return Err(Error::Placement("init task missing"));
         }
         Ok(())
@@ -180,13 +196,20 @@ impl Membership {
                 return Err(Error::Placement("init task network namespace"));
             }
             return match &self.runtime {
-                Init::Podman if tid == pid => Ok(()),
-                Init::Podman => Err(Error::Placement("unexpected init task")),
+                Init::Podman | Init::ReservedPodman if tid == pid => Ok(()),
+                Init::Podman | Init::ReservedPodman => {
+                    Err(Error::Placement("unexpected init task"))
+                }
                 Init::Docker(leader) => leader.verify(task),
             };
         }
         if network != self.netns {
             return Ok(());
+        }
+        if matches!(self.runtime, Init::ReservedPodman) {
+            return Err(Error::Placement(
+                "unexpected reserved network namespace member",
+            ));
         }
         // Only the selected owner's known external forwarding helper may share
         // this namespace. Inspect the matching task as well as its leader.
@@ -305,6 +328,28 @@ mod tests {
         assert!(matches!(
             fixture.scan(),
             Err(Error::Placement("network namespace member owner"))
+        ));
+    }
+
+    #[test]
+    fn reserved_network_requires_empty_or_the_exact_init() {
+        let mut fixture = Fixture::new();
+        let init = fixture.check.init;
+        fixture.check.runtime = Init::ReservedPodman;
+        fixture.scan().unwrap();
+        fixture.check.init = 0;
+        assert!(matches!(
+            fixture.scan(),
+            Err(Error::Placement(
+                "unexpected reserved network namespace member"
+            ))
+        ));
+        fs::remove_dir_all(fixture.root.join(init.to_string())).unwrap();
+        fixture.scan().unwrap();
+        fixture.check.init = init;
+        assert!(matches!(
+            fixture.scan(),
+            Err(Error::Placement("init task missing"))
         ));
     }
 

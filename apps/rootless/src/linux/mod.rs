@@ -9,6 +9,8 @@ mod peer;
 mod protocol;
 mod runtime;
 mod store;
+#[cfg(any(test, all(feature = "research-podman-create", debug_assertions)))]
+mod tapproof;
 
 use std::ffi::OsString;
 
