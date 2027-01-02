@@ -89,7 +89,7 @@ impl Completion {
         })
     }
 
-    fn from_record(bytes: &[u8]) -> Result<Self, Error> {
+    pub(super) fn from_record(bytes: &[u8]) -> Result<Self, Error> {
         let result: Self = decode(bytes).map_err(|_| RECORDS)?;
         if result.version != RESULT_VERSION || !valid_start(&result.started_at) {
             return Err(RECORDS);
@@ -138,20 +138,20 @@ impl Completion {
         Ok(())
     }
 
-    pub(super) fn verify_restart_observation(
+    pub(super) fn verify_restart_observation<'a>(
         &self,
         local: &Value,
-        remote: &Value,
+        remote: &'a Value,
         stopped_base: Option<[u8; 32]>,
-    ) -> Result<(), Error> {
+    ) -> Result<&'a str, Error> {
         let restart = self.restart.as_ref().ok_or(Error::Approval)?;
-        stopped_state(&self.started_at, local, remote)?;
+        let finished = stopped_state(&self.started_at, local, remote)?;
         if stopped_base != Some(restart.stopped_base)
             || generated_config(local, remote)? != restart.generated_config
         {
             return Err(Error::Restore);
         }
-        Ok(())
+        Ok(finished)
     }
 
     pub(super) fn has_restart_comparison(&self) -> bool {

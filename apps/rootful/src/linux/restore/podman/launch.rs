@@ -31,7 +31,7 @@ use crate::linux::restore::podman::launch::proof::{Attempt, Client, binding, enc
 pub(crate) use crate::linux::restore::podman::launch::reconcile::reconcile;
 pub(crate) use crate::linux::restore::podman::launch::recovery::recover;
 use crate::linux::restore::podman::launch::restart::Successor;
-pub(crate) use crate::linux::restore::podman::launch::restart::authorize;
+pub(crate) use crate::linux::restore::podman::launch::restart::{authorize, seal_stopped};
 pub(crate) use crate::linux::restore::podman::launch::status::report;
 use crate::linux::restore::podman::origin::{Controller, Mode, PODMAN, Process};
 use crate::linux::restore::podman::{Source, anchors, compare, metadata, metadata_digest};
@@ -93,6 +93,7 @@ fn local_projection(
 struct StoppedObservation {
     fingerprint: [u8; 32],
     restart_base: Option<[u8; 32]>,
+    finished_at: Option<String>,
 }
 
 fn inspect(
@@ -152,12 +153,16 @@ fn inspect_stopped(
     } else {
         None
     };
-    if let Some(predecessor) = predecessor {
-        predecessor.verify_restart_observation(&projected, &remote, restart_base)?;
-    }
+    let finished_at = predecessor
+        .map(|predecessor| {
+            predecessor.verify_restart_observation(&projected, &remote, restart_base)
+        })
+        .transpose()?
+        .map(ToOwned::to_owned);
     Ok(StoppedObservation {
         fingerprint,
         restart_base,
+        finished_at,
     })
 }
 

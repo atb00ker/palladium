@@ -68,6 +68,7 @@ pub(super) struct HistoricalApproval {
     pub(super) persistent: [u8; 32],
     pub(super) acquisition: Option<[u8; 32]>,
     pub(super) label: String,
+    pub(super) boot: String,
 }
 
 fn persistent(
@@ -234,6 +235,16 @@ impl Client {
         }
         Ok(attempt)
     }
+
+    pub(super) fn check_historical(
+        &self,
+        file: &File,
+        bytes: &[u8],
+        label: &str,
+    ) -> Result<(), Error> {
+        self.match_request(bytes, label, store::identity(file)?)
+            .map(drop)
+    }
 }
 
 impl Attempt {
@@ -388,24 +399,39 @@ impl Attempt {
         Ok(())
     }
 
-    // The label locates phase files. Only the durable digests prove continuity.
     pub(super) fn prior(
         bytes: &[u8],
         plan: &Plan,
         boot: &str,
     ) -> Result<HistoricalApproval, Error> {
+        Self::prior_version(bytes, plan, boot, &[VERSION, ACQUISITION_VERSION])
+    }
+
+    pub(super) fn prior_completed(
+        bytes: &[u8],
+        plan: &Plan,
+        boot: &str,
+    ) -> Result<HistoricalApproval, Error> {
+        Self::prior_version(bytes, plan, boot, &[ACQUISITION_VERSION, SUCCESSOR_VERSION])
+    }
+
+    // Historical recovery reads the durable identities and digests before revalidating the subject.
+    fn prior_version(
+        bytes: &[u8],
+        plan: &Plan,
+        boot: &str,
+        versions: &[u32],
+    ) -> Result<HistoricalApproval, Error> {
         let attempt: Self = decode(bytes)?;
         attempt.validate(plan)?;
-        if !matches!(attempt.version, VERSION | ACQUISITION_VERSION)
-            || boot_id()? != boot
-            || attempt.boot == boot
-        {
+        if !versions.contains(&attempt.version) || boot_id()? != boot || attempt.boot == boot {
             return Err(Error::Pending);
         }
         Ok(HistoricalApproval {
             persistent: attempt.approval.persistent,
             acquisition: attempt.acquisition,
             label: attempt.label,
+            boot: attempt.boot,
         })
     }
 
@@ -579,6 +605,7 @@ pub(super) mod tests {
             persistent: attempt.approval.persistent,
             acquisition: Some([8; 32]),
             label: attempt.label.clone(),
+            boot: attempt.boot.clone(),
         };
         assert_eq!(
             Attempt::prior(&encode(&attempt).unwrap(), &plan, &boot).unwrap(),
@@ -590,6 +617,10 @@ pub(super) mod tests {
         attempt.checksum = attempt.checksum().unwrap();
         attempt.validate(&plan).unwrap();
         assert!(Attempt::prior(&encode(&attempt).unwrap(), &plan, &boot).is_err());
+        assert_eq!(
+            Attempt::prior_completed(&encode(&attempt).unwrap(), &plan, &boot).unwrap(),
+            historical
+        );
         attempt.acquisition = Some([9; 32]);
         assert!(attempt.validate(&plan).is_err());
         attempt.mode = None;
@@ -612,9 +643,11 @@ pub(super) mod tests {
                 persistent: [1; 32],
                 acquisition: None,
                 label: "a".repeat(64),
+                boot: prior.clone(),
             }
         );
         assert!(Attempt::prior(&bytes, &plan, &prior).is_err());
+        assert!(Attempt::prior_completed(&bytes, &plan, &boot).is_err());
         assert!(Attempt::prior(&fixture_record(&plan, &file, &boot), &plan, &boot).is_err());
         assert!(Attempt::prior(&fixture_record(&plan, &file, "malformed"), &plan, &boot).is_err());
         assert!(Attempt::prior(&[7; 32], &plan, &boot).is_err());

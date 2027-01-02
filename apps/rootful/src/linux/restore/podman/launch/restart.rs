@@ -4,16 +4,19 @@ use std::io::{self, Write};
 
 use palladium_firewall_guard::{Admission, Guard};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::linux::engine::Endpoint;
 use crate::linux::restore::completion::token;
 use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
-use crate::linux::restore::podman::launch::inspect_stopped;
-use crate::linux::restore::podman::launch::proof::{Approval, binding, decode, encode};
+use crate::linux::restore::podman::launch::proof::{
+    Approval, HistoricalApproval, binding, decode, encode,
+};
 use crate::linux::restore::podman::launch::reconcile::require_absent;
 use crate::linux::restore::podman::launch::status::{self, Completion};
-use crate::linux::restore::podman::origin::Mode;
+use crate::linux::restore::podman::launch::{StoppedObservation, inspect_stopped};
+use crate::linux::restore::podman::origin::{Identity, Mode};
 use crate::linux::restore::record::boot_id;
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, Assignment};
@@ -92,10 +95,14 @@ impl Predecessor {
     }
 
     fn permission_name(&self, plan: &Plan) -> String {
-        format!("{}.podman-{}-restart", plan.container_id, self.label)
+        restart_name(plan, &self.label)
     }
 
-    fn verify_acquisition(&self, store: &IntentStore, staged: &Assignment) -> Result<(), Error> {
+    fn verify_acquisition(
+        &self,
+        store: &IntentStore,
+        staged: &Assignment,
+    ) -> Result<StoppedEvidence, Error> {
         let current = binding(staged)?;
         if current != self.approval {
             return Err(Error::Approval);
@@ -104,7 +111,7 @@ impl Predecessor {
         if receipt.binding(&store.directory)? != self.acquisition {
             return Err(Error::ImageProvenance);
         }
-        Ok(())
+        Ok(receipt)
     }
 
     fn verify(
@@ -120,7 +127,7 @@ impl Predecessor {
         guard.recheck_admission(admission)?;
         self.marker.recheck(store)?;
         self.result.recheck(store)?;
-        self.verify_acquisition(store, staged)
+        self.verify_acquisition(store, staged).map(drop)
     }
 
     fn stopped(
@@ -130,16 +137,180 @@ impl Predecessor {
         endpoint: &Endpoint,
         guard: &Guard,
         admission: &Admission,
-    ) -> Result<(), Error> {
+        check: impl FnOnce(&Value, &Value) -> Result<(), Error>,
+    ) -> Result<StoppedObservation, Error> {
         self.verify(store, staged, guard, admission)?;
-        inspect_stopped(
-            &staged.plan,
-            endpoint,
-            Some(&self.completion),
-            |_, _| Ok(()),
-        )?;
-        self.verify(store, staged, guard, admission)
+        let observed = inspect_stopped(&staged.plan, endpoint, Some(&self.completion), check)?;
+        self.verify(store, staged, guard, admission)?;
+        Ok(observed)
     }
+}
+
+fn restart_name(plan: &Plan, label: &str) -> String {
+    format!("{}.podman-{label}-restart", plan.container_id)
+}
+
+fn stop_name(plan: &Plan, label: &str) -> String {
+    format!("{}.podman-{label}-stopped", plan.container_id)
+}
+
+fn require_no_restart(store: &IntentStore, plan: &Plan, label: &str) -> Result<(), Error> {
+    let name = restart_name(plan, label);
+    if !store.directory.absent(&name)? || !store.directory.absent(&format!(".{name}.pending"))? {
+        return Err(Error::Pending);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoppedSeal {
+    version: u8,
+    boot: String,
+    marker: Identity,
+    attempt: [u8; 32],
+    result: Identity,
+    completion: [u8; 32],
+    stopped: [u8; 32],
+    finished_at: String,
+}
+
+pub(super) struct SealedStop {
+    seal: PinnedRecord,
+    result: PinnedRecord,
+    record: StoppedSeal,
+    pub(super) completion: Completion,
+}
+
+impl SealedStop {
+    pub(super) fn open(
+        store: &IntentStore,
+        plan: &Plan,
+        approval: &HistoricalApproval,
+        marker: &File,
+        attempt: &[u8],
+    ) -> Result<Self, Error> {
+        if !matches!(plan.guard_profile, GuardProfile::Redundant) {
+            return Err(Error::Restore);
+        }
+        let seal = PinnedRecord::open(store, stop_name(plan, &approval.label))?;
+        let record: StoppedSeal = decode(&seal.bytes)?;
+        let result = PinnedRecord::open(store, format!("{}.podman-result", plan.container_id))?;
+        let completion = Completion::from_record(&result.bytes)?;
+        completion
+            .receipt
+            .require_mode(Some(Mode::StopOnOwnerDeath))?;
+        completion
+            .receipt
+            .client
+            .check_historical(marker, attempt, &approval.label)?;
+        if record.version != 1
+            || record.boot != approval.boot
+            || record.marker != store::identity(marker)?
+            || record.attempt != <[u8; 32]>::from(Sha256::digest(attempt))
+            || record.result != store::identity(&result.file)?
+            || record.completion != <[u8; 32]>::from(Sha256::digest(&result.bytes))
+        {
+            return Err(Error::Restore);
+        }
+        Ok(Self {
+            seal,
+            result,
+            record,
+            completion,
+        })
+    }
+
+    pub(super) fn recheck(
+        &self,
+        store: &IntentStore,
+        plan: &Plan,
+        label: &str,
+    ) -> Result<(), Error> {
+        self.seal.recheck(store)?;
+        self.result.recheck(store)?;
+        require_no_restart(store, plan, label)
+    }
+
+    pub(super) fn compare(&self, observed: &StoppedObservation) -> Result<(), Error> {
+        if observed.fingerprint != self.record.stopped
+            || observed.finished_at.as_deref() != Some(self.record.finished_at.as_str())
+        {
+            return Err(Error::Restore);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn seal_stopped(id: &str, boot: &str, preceding: &str) -> Result<(), Error> {
+    if boot_id()? != boot || !full_id(preceding) {
+        return Err(Error::Approval);
+    }
+    let store = IntentStore::existing(IntentStore::directory()?, id)?;
+    let staged = Assignment::open(id)?;
+    let predecessor = Predecessor::open(&store, &staged)?;
+    if token(&predecessor.result.bytes) != preceding {
+        return Err(Error::Approval);
+    }
+    let plan = &staged.plan;
+    let endpoint = plan.engine.endpoint()?;
+    let guard = plan.guard()?;
+    let admission = guard.admit()?;
+    let repository = plan
+        .image_repository
+        .as_ref()
+        .ok_or(Error::ImageProvenance)?;
+    let evidence = predecessor.verify_acquisition(&store, &staged)?;
+    let snapshot = || {
+        require_no_restart(&store, plan, &predecessor.label)?;
+        let observed = predecessor.stopped(
+            &store,
+            &staged,
+            &endpoint,
+            &guard,
+            &admission,
+            |local, remote| evidence.verify_runtime(&endpoint, local, remote),
+        )?;
+        if evidence.binding(&store.directory)? != predecessor.acquisition {
+            return Err(Error::ImageProvenance);
+        }
+        palladium_firewall_guard::verify_confirmed_image_rule(repository, &plan.rule)
+            .map_err(|_| Error::ImagePolicy)?;
+        require_no_restart(&store, plan, &predecessor.label)?;
+        encode(&StoppedSeal {
+            version: 1,
+            boot: boot.to_owned(),
+            marker: store::identity(&predecessor.marker.file)?,
+            attempt: Sha256::digest(&predecessor.marker.bytes).into(),
+            result: store::identity(&predecessor.result.file)?,
+            completion: predecessor.proof(),
+            stopped: observed.fingerprint,
+            finished_at: observed.finished_at.ok_or(Error::Restore)?,
+        })
+    };
+    let bytes = snapshot()?;
+    let name = stop_name(plan, &predecessor.label);
+    let unchanged = || {
+        if snapshot()? != bytes {
+            return Err(Error::Restore);
+        }
+        Ok(())
+    };
+    if store.directory.absent(&name)? {
+        store.directory.publish(&name, &bytes, unchanged)?;
+    } else {
+        let seal = PinnedRecord::open(&store, name)?;
+        if seal.bytes != bytes {
+            return Err(Error::Restore);
+        }
+        unchanged()?;
+        seal.recheck(&store)?;
+    }
+    writeln!(
+        io::stdout().lock(),
+        "podman_stop_sealed The verified stop was recorded for guard recovery."
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -255,7 +426,14 @@ pub(crate) fn authorize(id: &str, boot: &str, preceding: &str) -> Result<(), Err
     let endpoint = staged.plan.engine.endpoint()?;
     let guard = staged.plan.guard()?;
     let admission = guard.admit()?;
-    predecessor.stopped(&store, &staged, &endpoint, &guard, &admission)?;
+    predecessor.stopped(
+        &store,
+        &staged,
+        &endpoint,
+        &guard,
+        &admission,
+        |_, _| Ok(()),
+    )?;
     let name = predecessor.permission_name(&staged.plan);
     let prior = if store.directory.absent(&name)? {
         None
@@ -291,7 +469,16 @@ pub(crate) fn authorize(id: &str, boot: &str, preceding: &str) -> Result<(), Err
                 if let Some(prior) = &prior {
                     prior.before_replace(&store)?;
                 }
-                predecessor.stopped(&store, &staged, &endpoint, &guard, &admission)
+                predecessor
+                    .stopped(
+                        &store,
+                        &staged,
+                        &endpoint,
+                        &guard,
+                        &admission,
+                        |_, _| Ok(()),
+                    )
+                    .map(drop)
             },
             || store.directory.sync(),
         )?;
