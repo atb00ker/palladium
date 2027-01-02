@@ -2,7 +2,8 @@
 # Registers and removes a temporary service and its WFP filters.
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory)] [string] $Binary
+  [Parameter(Mandatory)] [string] $Binary,
+  [switch] $RequireIpv6
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +79,11 @@ if ((Get-Service -Name $serviceName -ErrorAction Ignore) -or (Test-Path -Literal
   throw 'Palladium is already present. Use a disposable VM with no existing Palladium service or state.'
 }
 
+$hasIpv6 = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue).Count -gt 0
+if ($RequireIpv6 -and -not $hasIpv6) {
+  throw 'Routed IPv6 verification requires a default IPv6 route on this test host.'
+}
+
 $scratch = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "palladium-firewall-$([Guid]::NewGuid())")
 $registered = $false
 try {
@@ -96,7 +102,6 @@ try {
   $otherV4 = @('-4', '--resolve', 'dns.google:443:8.8.8.8', 'https://dns.google/')
   $allowedV6 = @('-6', '--resolve', 'cloudflare-dns.com:443:[2606:4700:4700::1111]', 'https://cloudflare-dns.com/')
   $otherV6 = @('-6', '--resolve', 'dns.google:443:[2001:4860:4860::8888]', 'https://dns.google/')
-  $hasIpv6 = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue).Count -gt 0
   Assert-Connect $blocked $allowedV4 'the block fixture reaches the IPv4 destination before activation'
   Assert-Connect $limited $allowedV4 'the limit fixture reaches its allowed IPv4 destination before activation'
   Assert-Connect $limited $otherV4 'the limit fixture reaches the other IPv4 destination before activation'

@@ -28,3 +28,18 @@ Use **Activity** to see attributed connection attempts and rule changes. You can
 - Activity contains only events Windows can attribute. Recording allowed connections depends on what Windows reports on the device.
 
 Uninstall **Palladium** from **Installed apps**. The uninstaller removes Palladium's Windows Filtering Platform objects and its service. It keeps the saved rules for a later reinstall.
+
+## Verify Routed IPv6
+
+In an elevated PowerShell on a disposable Windows VM with routed IPv6, run the
+[standalone firewall smoke test](../scripts/test-windows-firewall.ps1) against a
+local build of the service.
+
+```powershell
+.\scripts\test-windows-firewall.ps1 -Binary .\target\debug\palladium-firewalld.exe -RequireIpv6
+```
+
+With `-RequireIpv6`, a missing default IPv6 route stops the test before it
+registers the temporary service. The test verifies baseline IPv6 connections,
+enforcement, and restored access after cleanup. The same option is available
+on manual runs of the Windows firewall workflow.
