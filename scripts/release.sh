@@ -42,15 +42,17 @@ verify_draft() {
   [[ "$sha" == "$commit" ]] || fail "The tag $tag now names $sha. The release was built from $commit."
 }
 
-# Name, kind, what is inside and what it needs, in the order of the manifest.
+# The native dependency summaries mirror apps/dca/packaging/deb.sh and palladium.spec.
 files() {
+  local deb_helper="AppArmor 3.0 or later, pkexec, nftables, iproute2, passwd, acl"
+  local rpm_helper="pkexec, nftables, iproute or iproute2, shadow-utils or shadow, acl"
   cat <<EOF
-palladium_${version}_amd64.deb|deb|window, helper, palladiumctl|glibc 2.39, WebKitGTK 4.1, polkit
-palladium-$version-1.x86_64.rpm|rpm|window, helper, palladiumctl|glibc 2.39, WebKitGTK 4.1, polkit
+palladium_${version}_amd64.deb|deb|window, helper, palladiumctl|glibc 2.39 or later, GTK 3, WebKitGTK 4.1, $deb_helper
+palladium-$version-1.x86_64.rpm|rpm|window, helper, palladiumctl|glibc 2.39 or later, GTK 3, WebKitGTK 4.1, $rpm_helper
 palladium-$version-x86_64.AppImage|appimage|window|glibc 2.35, the helper to change rules
 palladium-$version-x86_64.flatpak|flatpak|window|Flatpak, the helper to see and change rules
-palladium-helper_${version}_amd64.deb|deb|helper, palladiumctl|polkit
-palladium-helper-$version-1.x86_64.rpm|rpm|helper, palladiumctl|polkit
+palladium-helper_${version}_amd64.deb|deb|helper, palladiumctl|$deb_helper
+palladium-helper-$version-1.x86_64.rpm|rpm|helper, palladiumctl|$rpm_helper
 EOF
 }
 
