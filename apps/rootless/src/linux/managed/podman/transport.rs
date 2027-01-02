@@ -4,7 +4,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use palladium_firewall_inventory::PodmanSetup;
+use palladium_firewall_inventory::{PodmanObservation, PodmanSetup};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::fs::{Mode, OFlags, openat};
@@ -30,10 +30,12 @@ pub(super) struct Transport<'a> {
     supervisor: i32,
     setup: &'a PodmanSetup,
     network: &'a RetainedNamespace,
-    namespaces: [[u64; 2]; 2],
+    observed: &'a PodmanObservation<'a>,
+    user_namespace: Identity,
     pidfd: OwnedFd,
     executable: File,
     tap: String,
+    alias: String,
 }
 
 impl<'a> Transport<'a> {
@@ -42,7 +44,7 @@ impl<'a> Transport<'a> {
         supervisor: i32,
         setup: &'a PodmanSetup,
         network: &'a RetainedNamespace,
-        namespaces: [[u64; 2]; 2],
+        observed: &'a PodmanObservation<'a>,
     ) -> Result<Self, Error> {
         require(approved.pid > 1 && approved.pidfd >= 3 && approved.tap_fd >= 3)?;
         let supervisor_pid = Pid::from_raw(supervisor).ok_or(Error::Approval)?;
@@ -52,7 +54,6 @@ impl<'a> Transport<'a> {
             .parent()
             .and_then(Path::file_name)
             .and_then(|token| token.to_str())
-            .and_then(|token| token.get(..12))
             .ok_or(Error::Approval)?;
         let pasta = fs::canonicalize("/usr/bin/pasta")?;
         let current = fs::read_link(format!("/proc/{}/exe", approved.pid))?;
@@ -74,10 +75,12 @@ impl<'a> Transport<'a> {
             supervisor,
             setup,
             network,
-            namespaces,
+            observed,
+            user_namespace: observed.listener_namespaces()?[0],
             pidfd,
             executable: peer::open(executable, OFlags::PATH)?,
-            tap: format!("pdt{token}"),
+            tap: format!("pdt{}", &token[..12]),
+            alias: format!("/run/user/{}/palladium-{token}/net", setup.uid),
         };
         transport.check()?;
         Ok(transport)
@@ -98,13 +101,25 @@ impl<'a> Transport<'a> {
         let pinned = fs::read_to_string(format!("/proc/self/fdinfo/{}", self.pidfd.as_raw_fd()))?;
         let supervisor_fdinfo = format!("/proc/{}/fdinfo/{}", self.supervisor, self.approved.pidfd);
         let retained = fs::read_to_string(supervisor_fdinfo)?;
-        let status = fs::read_to_string(format!("/proc/{}/status", self.approved.pid))?;
+        let path = format!("/proc/{}", self.approved.pid);
+        let status = fs::read_to_string(format!("{path}/status"))?;
+        let namespace = |kind: &str| -> Result<Identity, Error> {
+            Ok(identity(&fs::metadata(format!("{path}/ns/{kind}"))?))
+        };
+        // Pasta may place itself in a private mount sandbox after opening the
+        // alias. Verify the launcher view and the actual queue independently.
+        self.observed
+            .reserved_network(Path::new(&self.alias), self.network.identity()?)?;
         let tap_info = fs::read_to_string(format!(
             "/proc/{}/fdinfo/{}",
             self.approved.pid, self.approved.tap_fd
         ))?;
         require(
-            pinned.lines().any(|line| line == expected_pid)
+            namespace("user")? == self.user_namespace
+                && namespace("net")? == identity(&fs::metadata("/proc/self/ns/net")?)
+                && identity(&fs::metadata(format!("{path}/exe"))?)
+                    == identity(&self.executable.metadata()?)
+                && pinned.lines().any(|line| line == expected_pid)
                 && retained.lines().any(|line| line == expected_pid)
                 && fs::read_link(format!(
                     "/proc/{}/fd/{}",
@@ -150,25 +165,13 @@ impl<'a> Transport<'a> {
         }
         require(
             text("cgroup")? == fs::read_to_string(format!("/proc/{}/cgroup", self.supervisor))?
-                && identity(&open_proc("exe", OFlags::PATH)?.metadata()?)
-                    == identity(&self.executable.metadata()?),
-        )?;
-        let namespace = |kind: &str| -> Result<Identity, Error> {
-            Ok(identity(
-                &open_proc(&format!("ns/{kind}"), OFlags::PATH)?.metadata()?,
-            ))
-        };
-        require(
-            namespace("user")? == self.namespaces[0]
-                && namespace("mnt")? == self.namespaces[1]
-                && namespace("net")? == identity(&fs::metadata("/proc/self/ns/net")?)
                 && proc.metadata()?.uid() == self.setup.uid,
         )?;
         let expected = [
             "-f",
             "--netns-only",
             "--netns",
-            self.network.path(),
+            &self.alias,
             "--config-net",
             "-i",
             "pdroute",

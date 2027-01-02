@@ -503,9 +503,12 @@ inhibited until the separate `podman-guarded-retained-egress-once` approval
 binds the supervised foreground pasta process, its original supervisor-held
 pidfd and the live TAP descriptor. Use the digest domain
 `palladium.podman.guarded-retained-egress.v1` with the same five input files.
-The debug guest uses the kernel TAP namespace query to verify that the
-transport belongs to the reserved network. A retained launch requires an
-empty namespace before create and the sole guarded init at start. The
+The supervisor prepares the derived `/run/user/<uid>/palladium-<nonce>/net`
+alias in the helper's mount view for stock AppArmor. The OCI configuration
+uses the protected reservation. The controller verifies the alias and uses
+the kernel TAP namespace query to confirm the live transport before launch.
+A retained launch requires an empty namespace before create and the sole
+guarded init at start. The
 same-boot status and pending-only abort use the original records through
 local inspection even if the helper has exited.
 
