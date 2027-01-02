@@ -10,13 +10,17 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import ssl
 import subprocess
 import tarfile
 import tempfile
+import time
 
 import podman_acquisition_fixture as origin
 import podman_supervised_start as proof
+
+RECOVERY = proof.LAB / "enrolled-recovery.json"
 
 
 def acquire(stack):
@@ -71,7 +75,166 @@ def refuse_enrollment(subject, manifest, receipt, pin):
                 "Refused enrollment must not emit a service or attach a guard")
 
 
-def main(*, redundant_guard=False, restart=False):
+def require_never_started(subject):
+    local, = json.loads(proof.podman("inspect", "--type=container", subject))
+    remote, = json.loads(proof.run(
+        "/usr/bin/podman", "--remote", "--url", f"unix://{proof.SOCKET}",
+        "inspect", "--type=container", subject,
+    ))
+    for record in (local, remote):
+        state = record["State"]
+        proof.check(record["Id"] == subject and state["Status"] == "created"
+                    and state["StartedAt"] == "0001-01-01T00:00:00Z" and state["Pid"] == 0,
+                    "The original Podman workload is no longer never-started")
+
+
+def create_phase(subject, plan, label):
+    suffix = f"{label}-create" if plan.get("guard_profile") == "redundant" else "create"
+    return f"{subject}.podman-{suffix}"
+
+
+def wait_for_stopped_binding(subject, plan):
+    command = [proof.INVENTORY, "--verify-rootful-stopped-binding", "podman",
+               plan["instance"], plan["target"]["id"], subject]
+    deadline = time.monotonic() + 60
+    reason = "inventory readiness deadline expired"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            probe = subprocess.run(command, env=proof.ENV, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=min(15, remaining))
+        except subprocess.TimeoutExpired:
+            reason = "inventory probe timed out"
+        else:
+            if probe.returncode == 0:
+                return
+            reason = probe.stderr.strip() or f"inventory verifier returned {probe.returncode}"
+        time.sleep(0.25)
+    raise RuntimeError(f"The original stopped Podman binding did not become ready: {reason}")
+
+
+def interrupt_for_recovery(subject, unit, boot, nonce, parent, program, acquisition):
+    attempt = proof.RESTORE / f"{subject}.attempt"
+    receipt = proof.RESTORE / f"{subject}.podman-acquisition.json"
+    result = proof.RESTORE / f"{subject}.podman-result"
+    proof.run("systemctl", "start", "--no-block", unit)
+    deadline = time.monotonic() + 75
+    while not attempt.exists():
+        proof.check(time.monotonic() < deadline, "The owner did not publish an attempt")
+        time.sleep(0.005)
+    proof.private(attempt)
+    original = attempt.read_bytes()
+    record = json.loads(original)
+    proof.check(record["version"] == 4 and record["boot"] == boot and record["id"] == subject
+                and bytes(record["acquisition"]) == acquisition,
+                "Expected the original packaged launch attempt")
+    owner = record["controller"]["owner"]
+    proc = Path(f"/proc/{owner['pid']}")
+    with os.fdopen(os.pidfd_open(owner["pid"]), "rb") as descriptor:
+        proof.check(owner["pid"] > 1 and proof.identity(proc) == owner["directory"]
+                    and (proc / "exe").samefile(proof.ADAPTER)
+                    and (proc / "cgroup").read_text().endswith(f"/system.slice/{unit}\n"),
+                    "The original fixture owner changed")
+        signal.pidfd_send_signal(descriptor.fileno(), signal.SIGKILL)
+    while proof.run("systemctl", "show", unit, "-p", "ActiveState", "--value") not in ("failed", "inactive"):
+        proof.check(time.monotonic() < deadline, "The original fixture owner did not stop")
+        time.sleep(0.1)
+    require_never_started(subject)
+    create = create_phase(subject, proof.staged_assignment(subject), record["label"])
+    proof.check(not result.exists() and not (proof.RESTORE / f".{result.name}.pending").exists()
+                and not (proof.STAGED / create).exists() and not (proof.STAGED / f".{create}.pending").exists()
+                and attempt.read_bytes() == original and not any(proof.guard_packet_counts(nonce)),
+                "The interruption allowed a create or changed the attempt")
+    proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject, refused=True)
+    proof.check(proof.pinned(parent, nonce) == program and attempt.read_bytes() == original,
+                "Same-boot refusal changed the original guard or attempt")
+    protected = [proof.CONFIG, proof.ANCHOR / "store-id", attempt, receipt,
+                 proof.RESTORE / f"{subject}.assignment", proof.RESTORE / f"{subject}.podman"]
+    proof.save(RECOVERY, {"subject": subject, "boot": boot, "nonce": nonce,
+                          "files": {str(path): [proof.identity(path), proof.digest(path)] for path in protected}})
+    print("PASS interrupted original packaged Podman attempt before OCI creation")
+
+
+def recover_after_reboot():
+    proof.check(os.getuid() == os.geteuid() == 0 and proof.run("systemd-detect-virt", "--vm") == "qemu"
+                and os.listdir("/sys/class/net") == ["lo"], "Expected the same offline QEMU guest")
+    os.umask(0o077)
+    proof.private(proof.LAB, directory=True)
+    proof.private(RECOVERY)
+    before = json.loads(RECOVERY.read_bytes())
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    subject, nonce = before["subject"], before["nonce"]
+    proof.check(boot != before["boot"] and re.fullmatch("[0-9a-f]{64}", subject)
+                and re.fullmatch("[0-9a-f]{32}", nonce), "Expected the exact subject after a new boot")
+    parent = f"palladium{nonce}.slice"
+    result = proof.RESTORE / f"{subject}.podman-result"
+    receipt = proof.RESTORE / f"{subject}.podman-acquisition.json"
+    attempt = proof.RESTORE / f"{subject}.attempt"
+    for directory in (proof.STAGED, proof.PINS):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        proof.private(directory, directory=True)
+        proof.check(not any(directory.iterdir()), "Expected empty boot-local state")
+    proof.run("systemctl", "start", parent)
+    assignment = proof.RESTORE / f"{subject}.assignment"
+    staged = proof.STAGED / f"{subject}.json"
+    proof.save(staged, assignment.read_bytes())
+    plan = proof.staged_assignment(subject)
+    wait_for_stopped_binding(subject, plan)
+
+    def unchanged():
+        for filename, expected in before["files"].items():
+            path = Path(filename)
+            proof.check([proof.identity(path), proof.digest(path)] == expected,
+                        "Recovery changed protected evidence")
+        proof.check(list(proof.STAGED.iterdir()) == [staged] and staged.read_bytes() == assignment.read_bytes()
+                    and not result.exists() and not (proof.RESTORE / f".{result.name}.pending").exists(),
+                    "Recovery published launch state or changed staging")
+        require_never_started(subject)
+
+    def refuse(boot_id):
+        proof.run(proof.ADAPTER, "podman-recover-guard", boot_id, subject, refused=True)
+        proof.check(not any(proof.PINS.iterdir()), "A refused check installed a guard")
+
+    unchanged()
+    refuse(before["boot"])
+    create = create_phase(subject, plan, json.loads(attempt.read_bytes())["label"])
+    for name in (create, f".{create}.pending"):
+        record = proof.STAGED / name
+        proof.save(record, b"fixture phase must inhibit recovery")
+        try:
+            refuse(boot)
+        finally:
+            record.unlink()
+    pid = proof.daemon_pid()
+    confirmed_rule(pid, plan["image_repository"], {"mode": "block", "sites": []})
+    refuse(boot)
+    confirmed_rule(pid, plan["image_repository"], plan["rule"])
+    preserved = receipt.with_suffix(".original")
+    receipt.rename(preserved)
+    try:
+        proof.save(receipt, preserved.read_bytes())
+        proof.private(receipt)
+        proof.check(proof.identity(receipt) != proof.identity(preserved)
+                    and proof.digest(receipt) == proof.digest(preserved),
+                    "Expected a byte-identical receipt at a different inode")
+        refuse(boot)
+    finally:
+        preserved.replace(receipt)
+    unchanged()
+    output = proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject)
+    proof.check(output.startswith("guard_installed "), "No guard recovery confirmation")
+    program = proof.pinned(parent, nonce)
+    proof.check(not any(proof.guard_packet_counts(nonce))
+                and "populated 0" in (proof.CGROUP / parent / "cgroup.events").read_text(),
+                "The recovered guard must remain empty")
+    unchanged()
+    proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject, refused=True)
+    proof.run(proof.ADAPTER, "podman-install-guard", boot, subject, refused=True)
+    proof.check(proof.pinned(parent, nonce) == program, "A refused command changed the recovered guard")
+    unchanged()
+    print("PASS packaged Podman recovered the empty guard after reboot and retained the start barrier")
+
+
+def main(*, redundant_guard=False, restart=False, recovery=False):
     proof.require_guest()
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -116,6 +279,9 @@ def main(*, redundant_guard=False, restart=False):
         ).digest()
         program = proof.pinned(parent, nonce)
         proof.check(isinstance(program, tuple) == redundant_guard, "Enrollment used the wrong guard profile")
+        if recovery:
+            interrupt_for_recovery(subject, unit, boot, nonce, parent, program, acquisition)
+            return
         network, = networks
         counters = stack.enter_context(proof.bridge_receivers(network, nonce))
         attempt = proof.RESTORE / f"{subject}.attempt"
@@ -200,7 +366,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--redundant-guard", action="store_true")
     parser.add_argument("--restart", action="store_true")
+    recovery_modes = parser.add_mutually_exclusive_group()
+    recovery_modes.add_argument("--interrupt-for-recovery", action="store_true")
+    recovery_modes.add_argument("--recover-after-reboot", action="store_true")
     args = parser.parse_args()
     if args.restart and not args.redundant_guard:
         parser.error("--restart requires --redundant-guard")
-    main(redundant_guard=args.redundant_guard, restart=args.restart)
+    if args.restart and (args.interrupt_for_recovery or args.recover_after_reboot):
+        parser.error("recovery uses a separate guest from the restart trial")
+    if args.recover_after_reboot:
+        recover_after_reboot()
+    else:
+        main(redundant_guard=args.redundant_guard, restart=args.restart, recovery=args.interrupt_for_recovery)

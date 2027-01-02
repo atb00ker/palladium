@@ -63,6 +63,13 @@ pub(super) struct Approval {
     live: [u8; 32],
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HistoricalApproval {
+    pub(super) persistent: [u8; 32],
+    pub(super) acquisition: Option<[u8; 32]>,
+    pub(super) label: String,
+}
+
 fn persistent(
     assignment: [u8; 32],
     baseline: [u8; 32],
@@ -381,15 +388,25 @@ impl Attempt {
         Ok(())
     }
 
-    // Only the reproducible digest crosses boots. Never return an Attempt
-    // or test the historical descriptor, pid or lease lock for recovery.
-    pub(super) fn prior(bytes: &[u8], plan: &Plan, boot: &str) -> Result<[u8; 32], Error> {
+    // The label locates phase files. Only the durable digests prove continuity.
+    pub(super) fn prior(
+        bytes: &[u8],
+        plan: &Plan,
+        boot: &str,
+    ) -> Result<HistoricalApproval, Error> {
         let attempt: Self = decode(bytes)?;
         attempt.validate(plan)?;
-        if attempt.mode.is_some() || boot_id()? != boot || attempt.boot == boot {
+        if !matches!(attempt.version, VERSION | ACQUISITION_VERSION)
+            || boot_id()? != boot
+            || attempt.boot == boot
+        {
             return Err(Error::Pending);
         }
-        Ok(attempt.approval.persistent)
+        Ok(HistoricalApproval {
+            persistent: attempt.approval.persistent,
+            acquisition: attempt.acquisition,
+            label: attempt.label,
+        })
     }
 
     pub(super) fn verify(&self, staged: &Assignment) -> Result<(), Error> {
@@ -554,6 +571,25 @@ pub(super) mod tests {
             .completed(&file, &bytes, &plan, attempt.approval, attempt.mode)
             .unwrap();
         assert!(Attempt::prior(&bytes, &plan, &boot).is_err());
+        attempt
+            .boot
+            .replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
+        attempt.checksum = attempt.checksum().unwrap();
+        let historical = HistoricalApproval {
+            persistent: attempt.approval.persistent,
+            acquisition: Some([8; 32]),
+            label: attempt.label.clone(),
+        };
+        assert_eq!(
+            Attempt::prior(&encode(&attempt).unwrap(), &plan, &boot).unwrap(),
+            historical
+        );
+        attempt.version = SUCCESSOR_VERSION;
+        attempt.predecessor = Some([7; 32]);
+        plan.guard_profile = crate::linux::GuardProfile::Redundant;
+        attempt.checksum = attempt.checksum().unwrap();
+        attempt.validate(&plan).unwrap();
+        assert!(Attempt::prior(&encode(&attempt).unwrap(), &plan, &boot).is_err());
         attempt.acquisition = Some([9; 32]);
         assert!(attempt.validate(&plan).is_err());
         attempt.mode = None;
@@ -562,7 +598,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_a_canonical_v2_of_another_boot_is_eligible() {
+    fn validates_legacy_v2_only_on_a_later_boot() {
         let root = TestDirectory::new();
         let file = File::open(&root.0).unwrap();
         let plan = crate::linux::fixture(Engine::Podman);
@@ -570,7 +606,14 @@ pub(super) mod tests {
         let mut prior = boot.clone();
         prior.replace_range(0..1, if boot.starts_with('0') { "1" } else { "0" });
         let bytes = fixture_record(&plan, &file, &prior);
-        assert_eq!(Attempt::prior(&bytes, &plan, &boot).unwrap(), [1; 32]);
+        assert_eq!(
+            Attempt::prior(&bytes, &plan, &boot).unwrap(),
+            HistoricalApproval {
+                persistent: [1; 32],
+                acquisition: None,
+                label: "a".repeat(64),
+            }
+        );
         assert!(Attempt::prior(&bytes, &plan, &prior).is_err());
         assert!(Attempt::prior(&fixture_record(&plan, &file, &boot), &plan, &boot).is_err());
         assert!(Attempt::prior(&fixture_record(&plan, &file, "malformed"), &plan, &boot).is_err());

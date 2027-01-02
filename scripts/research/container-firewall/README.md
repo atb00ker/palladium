@@ -1596,6 +1596,34 @@ normal v2 first-start fixture and the ordinary unenrolled Podman and Docker
 fixtures separately. Retain only aggregate test observations and discard
 the guest after each case.
 
+### Recover an Interrupted Packaged Podman Enrollment
+
+Use a separate offline guest with the packaged Podman prerequisites and the
+same file system on both boots. Prepare the empty fixture directory
+`/root/pd138-podman-proof`. Run the first phase as root.
+
+```sh
+python3 -Bu podman_release_start.py --redundant-guard --interrupt-for-recovery
+```
+
+The fixture interrupts the exact systemd owner after publication of its
+version 4 attempt, checks that the workload never started, and requires
+same-boot recovery to fail. Reboot after the first PASS line. Reuse the
+persisted local firewall rules, candidate helper and enrollment files.
+Mount bpffs and start `podman.socket`, `palladium-inventory.socket`, and
+`palladium-firewalld.service` before starting the second phase.
+
+```sh
+python3 -Bu podman_release_start.py --recover-after-reboot
+```
+
+Require the second PASS line. The test refuses the old boot ID, an existing
+or pending phase record, a changed firewall rule and a byte-identical
+receipt on a different inode. It then
+verifies the empty guard on the original workload, unchanged enrollment
+records, absent launch state and refusal of a repeated recovery. Discard the
+guest after the trial.
+
 ## Check Supervised Docker Start Outcomes
 
 Use a separate disposable guest with the same prerequisites and isolation as
