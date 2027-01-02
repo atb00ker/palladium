@@ -518,11 +518,13 @@ impl System {
                 self.check_unique_label(filename)?;
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
                 let body = Shared::parse_profile_body(&snapshot.get(filename)?[scoped.body])?;
-                let sources = (!body.capabilities.is_empty() || !body.statements.is_empty())
-                    .then(|| body.sources());
+                let sources = (!body.paths.is_empty()
+                    || !body.capabilities.is_empty()
+                    || !body.statements.is_empty())
+                .then(|| body.sources());
                 (
                     policy.rules,
-                    Vec::new(),
+                    body.paths,
                     body.capabilities,
                     body.statements,
                     sources,
@@ -587,17 +589,16 @@ impl System {
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
-                if !edit.paths.is_empty() {
-                    return Err(Error::refused("Select rules from this profile."));
-                }
-                let edits_body = !edit.capabilities.is_empty() || !edit.statements.is_empty();
+                let edits_body = !edit.paths.is_empty()
+                    || !edit.capabilities.is_empty()
+                    || !edit.statements.is_empty();
                 let needs_local = !edits_body || policy.rules != edit.rules;
                 if edits_body {
                     let original = snapshot.get(filename)?;
                     let body = Shared::parse_profile_body(&original[scoped.body.clone()])?;
                     let updated = body.updated_with_statements(
                         &[],
-                        &[],
+                        &edit.paths,
                         &edit.capabilities,
                         &edit.statements,
                     )?;
@@ -614,6 +615,8 @@ impl System {
                         revised
                     };
                     changes.insert(filename.clone(), next);
+                    confirmations += path_confirmations(&body, &edit.paths);
+                    fixed_rules.source = body.changed_lines(&edit.paths)?;
                     confirmations +=
                         capability_changes(&body, &edit.capabilities, &mut handwritten_rules);
                     confirmations += statement_changes(
@@ -641,12 +644,7 @@ impl System {
                     &edit.capabilities,
                     &edit.statements,
                 )?;
-                for change in &edit.paths {
-                    let path = &shared.paths[change.index];
-                    if path.requires_confirmation(change.access) {
-                        confirmations += 1;
-                    }
-                }
+                confirmations += path_confirmations(&shared, &edit.paths);
                 confirmations +=
                     capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
                 fixed_rules.source = shared.changed_lines(&edit.paths)?;
@@ -723,6 +721,13 @@ impl System {
 }
 
 // The statement indices have already been checked by Shared::updated.
+fn path_confirmations(body: &Shared, changes: &[PathChange]) -> usize {
+    changes
+        .iter()
+        .filter(|change| body.paths[change.index].requires_confirmation(change.access))
+        .count()
+}
+
 fn capability_changes(
     shared: &Shared,
     changes: &[CapabilityChange],

@@ -476,6 +476,83 @@ fn shared_statement_source_changes_apply_through_the_same_kernel_gate() {
 }
 
 #[test]
+fn graphical_and_source_path_edits_preserve_sibling_profiles() {
+    let machine = machine();
+    let system = &machine.system;
+    let parser = crate::machine::PARSER
+        .replace("-N) step=names", "-p) step=preprocess ;; -N) step=names")
+        .replace("  compile)", "  preprocess) cat .input ;;\n  compile)")
+        .replace(
+            r#"then added; else echo /usr/bin/notes; fi ;;"#,
+            r#"then added; else sed -n 's!^\(/[^ ]*\) {.*!\1!p' .input; fi ;;"#,
+        );
+    write_script(&system.parsers[0], &parser);
+    let file = system.profiles.join("usr.bin.notes");
+    let line = "    deny owner /srv/example/** rw, # keep";
+    let original = format!(
+        "/usr/bin/notes {{\n{line}\n}}\n\n/usr/bin/sibling {{\n    capability chown,\n}}\n"
+    );
+    let revised = original.replacen(line, "    allow owner /srv/example/** r, # keep", 1);
+    fs::write(&file, &original).unwrap();
+    let target = Target::Profile {
+        filename: "usr.bin.notes".into(),
+        label: "/usr/bin/notes".into(),
+    };
+    let fragment = system.fragment(&target).unwrap();
+    assert_eq!(fragment.paths.len(), 1);
+    assert_eq!(fragment.sources.unwrap().paths, [format!("{line}\n")]);
+    let sibling = Target::Profile {
+        filename: "usr.bin.notes".into(),
+        label: "/usr/bin/sibling".into(),
+    };
+    assert!(system.fragment(&sibling).unwrap().paths.is_empty());
+
+    let mut graphical = draft(&machine, target.clone());
+    graphical.paths.push(PathChange {
+        index: 0,
+        access: Some(Permission::Read),
+    });
+    let preview = serde_json::to_value(system.preview_fragment(&graphical).unwrap()).unwrap();
+    assert_eq!(preview["confirmations"], 1);
+    assert_eq!(preview["files"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["files"][0]["after"], revised);
+
+    let source = system.fragment_source(&target).unwrap();
+    let mut review = system
+        .preview_fragment_source(&SourceDraft {
+            target,
+            revision: source.revision,
+            text: source
+                .text
+                .replace(line, "    allow owner /srv/example/** r, # keep"),
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&review.preview).unwrap()["files"],
+        preview["files"]
+    );
+    assert!(
+        machine
+            .send(&Change::Source(review.edit.clone()))
+            .unwrap_err()
+            .contains("confirm")
+    );
+    review.edit.confirmed = true;
+    machine.send(&Change::Source(review.edit.clone())).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), revised);
+    assert_eq!(
+        fs::read_dir(system.profiles.join("local")).unwrap().count(),
+        0
+    );
+    assert!(
+        machine
+            .send(&Change::Source(review.edit))
+            .unwrap_err()
+            .contains("changed")
+    );
+}
+
+#[test]
 fn shared_source_path_changes_apply_only_the_reviewed_permission() {
     let machine = machine();
     notes_uses_cursor(&machine);

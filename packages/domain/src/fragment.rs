@@ -352,9 +352,9 @@ impl Shared {
         } else if let Some(statement) = Statement::parse(code) {
             self.statements.push(statement);
             Item::Statement(self.statements.len() - 1)
-        } else if self.profile_body {
-            return None;
-        } else if let Some(rule) = literal(code) {
+        } else if !self.profile_body
+            && let Some(rule) = literal(code)
+        {
             self.add(rule)
         } else {
             self.paths.push(PathEntry::parse(code)?);
@@ -1226,7 +1226,8 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let scoped = Scoped::parse("profiles", text.as_bytes(), "/usr/bin/selected").unwrap();
         let body = Shared::parse_profile_body(&text.as_bytes()[scoped.body.clone()]).unwrap();
         assert_eq!(body.capabilities.len(), 1);
-        assert!(body.rules.is_empty() && body.paths.is_empty());
+        assert!(body.rules.is_empty());
+        assert_eq!(body.paths.len(), 66);
         let next = body
             .updated(
                 &[],
@@ -1503,10 +1504,35 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         ] {
             assert!(shared.source_changes(&rejected).is_err());
         }
+        let profile = Shared::parse_profile_body(text.as_bytes()).unwrap();
+        let profile_edits = profile.source_changes(changed).unwrap();
+        assert_eq!(profile_edits.paths.len(), 2);
+        assert_eq!(profile_edits.paths[0].access, Some(Permission::DenyWrite));
+        assert_eq!(profile_edits.paths[1].access, None);
+        assert_eq!(profile_edits.capabilities[0].access, Some(Access::Block));
+    }
+
+    #[test]
+    fn profile_body_path_draft_preserves_operands_and_comments() {
+        let saved =
+            "  owner \"/home/alice/Some Folder/**\" rw, # personal files\n  capability net_raw,\n";
+        let draft = saved.replace("owner", "allow owner").replace(" rw,", " r,");
+        let body = Shared::parse_profile_body(saved.as_bytes()).unwrap();
+        assert_eq!(body.paths.len(), 1);
+        assert!(body.rules.is_empty());
+        let edits = body.source_changes(&draft).unwrap();
+        assert_eq!(edits.paths.len(), 1);
+        assert_eq!(
+            body.updated_with_statements(&[], &edits.paths, &edits.capabilities, &edits.statements)
+                .unwrap(),
+            draft.as_bytes()
+        );
         assert!(
-            Shared::parse_profile_body(text.as_bytes())
-                .unwrap()
-                .source_changes(changed)
+            body.source_changes(&draft.replace("Some Folder", "Another Folder"))
+                .is_err()
+        );
+        assert!(
+            body.source_changes(&format!("{draft}  /extra/** r,\n"))
                 .is_err()
         );
     }
