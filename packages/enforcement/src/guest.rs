@@ -16,7 +16,7 @@ use std::time::Duration;
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
-use palladium_domain::fragment::{CapabilityChange, StatementChange};
+use palladium_domain::fragment::{CapabilityChange, PathChange, Permission, StatementChange};
 use palladium_domain::rule::{Access, Rule};
 use palladium_native::System;
 use palladium_native::change::{Addition, Change, Removal, SavedSet};
@@ -35,6 +35,7 @@ const PACKAGE_QUERY: &str = "/usr/bin/dpkg-query";
 const PROFILE_NETWORK: &str = "/etc/apparmor.d/palladium-network-body-test";
 const SHARED_NETWORK: &str = "/etc/apparmor.d/abstractions/palladium-network-test";
 const PROFILE_CAPABILITY: &str = "/etc/apparmor.d/palladium-capability-body-test";
+const PROFILE_PATH: &str = "/etc/apparmor.d/palladium-path-body-test";
 const HANDWRITTEN_GRANT: &str = "  capability chown, # handwritten
 ";
 
@@ -395,7 +396,11 @@ fn main() {
             && separator == "--"
             && matches!(
                 path.as_str(),
-                SHARED_CAPABILITY | PROFILE_CAPABILITY | SHARED_NETWORK | PROFILE_NETWORK
+                SHARED_CAPABILITY
+                    | PROFILE_CAPABILITY
+                    | SHARED_NETWORK
+                    | PROFILE_NETWORK
+                    | PROFILE_PATH
             )
         {
             let _ = writeln!(
@@ -520,11 +525,89 @@ fn check() -> Outcome<usize> {
     writeln!(io::stdout(), "ok     handwritten profile capability")?;
     check_handwritten_statements(&system, peer.id())?;
     writeln!(io::stdout(), "ok     handwritten rule statements")?;
+    check_profile_path(&system)?;
+    writeln!(io::stdout(), "ok     handwritten profile path")?;
     stop(&mut peer)?;
     if failures > 0 {
         return Err(format!("{failures} cases").into());
     }
-    Ok(cases.len() + 9)
+    Ok(cases.len() + 10)
+}
+
+fn check_profile_path(system: &System) -> Outcome {
+    const FIRST: &str = "/srv/path-edited";
+    const SIBLING: &str = "/srv/path-sibling";
+    const ALLOW: &str = "  allow owner /srv/photos/one r, # handwritten\n";
+    const DENY: &str = "  deny owner /srv/photos/one r, # handwritten\n";
+    for binary in [FIRST, SIBLING] {
+        fs::copy(PROBE, binary)?;
+    }
+    let original = format!(
+        "abi <abi/4.0>,\n{FIRST} {{\n  {FIRST} mr,\n{ALLOW}}}\n\
+         {SIBLING} {{\n  {SIBLING} mr,\n{ALLOW}}}\n"
+    );
+    fs::write(PROFILE_PATH, &original)?;
+    load(PROFILE_PATH)?;
+    let readable = |program| -> Outcome<bool> {
+        let status = Command::new(program)
+            .args(["read", "/srv/photos/one"])
+            .stderr(Stdio::null())
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err("Profile path probe terminated unexpectedly.".into()),
+        }
+    };
+    if !readable(FIRST)? || !readable(SIBLING)? {
+        return Err("Both original profile path rules must allow reads.".into());
+    }
+    let target = Target::Profile {
+        filename: "palladium-path-body-test".into(),
+        label: FIRST.into(),
+    };
+    let fragment = system.fragment(&target)?;
+    let index = fragment
+        .paths
+        .iter()
+        .position(|path| path.owner && path.path == "/srv/photos/one")
+        .ok_or("The original owner path was not indexed.")?;
+    let edit = FragmentEdit {
+        revision: fragment.revision,
+        target: target.clone(),
+        rules: Vec::new(),
+        paths: vec![PathChange {
+            index,
+            access: Some(Permission::DenyRead),
+        }],
+        capabilities: Vec::new(),
+        statements: Vec::new(),
+        accept_high_impact: false,
+    };
+    system.preview_fragment(&edit)?;
+    if let Some(refusal) = send(&Change::Fragment(edit))? {
+        return Err(refusal.into());
+    }
+    if fs::read_to_string(PROFILE_PATH)? != original.replacen(ALLOW, DENY, 1)
+        || readable(FIRST)?
+        || !readable(SIBLING)?
+    {
+        return Err("The path denial must apply only to the selected profile.".into());
+    }
+    let source = system.fragment_source(&target)?;
+    let mut review = system.preview_fragment_source(&SourceDraft {
+        target,
+        revision: source.revision,
+        text: source.text.replacen(DENY, ALLOW, 1),
+    })?;
+    review.edit.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(review.edit))? {
+        return Err(refusal.into());
+    }
+    if fs::read_to_string(PROFILE_PATH)? != original || !readable(FIRST)? || !readable(SIBLING)? {
+        return Err("The source restoration must reload the original path permission.".into());
+    }
+    Ok(())
 }
 
 fn check_shared_capability(system: &System) -> Outcome {

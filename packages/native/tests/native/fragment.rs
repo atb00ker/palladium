@@ -516,6 +516,15 @@ fn graphical_and_source_path_edits_preserve_sibling_profiles() {
     assert_eq!(preview["confirmations"], 1);
     assert_eq!(preview["files"].as_array().unwrap().len(), 1);
     assert_eq!(preview["files"][0]["after"], revised);
+    assert_eq!(preview["users"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
+    assert!(
+        machine
+            .send(&Change::Fragment(graphical))
+            .unwrap_err()
+            .contains("Confirm the permission changes first")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
 
     let source = system.fragment_source(&target).unwrap();
     let mut review = system
