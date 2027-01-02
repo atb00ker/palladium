@@ -151,6 +151,64 @@ def verify_after_reboot(checkpoint):
     )
 
 
+def verify_image_policy(administrator, reader, confirmed):
+    repository = "registry.test/palladium/fixture"
+    saved = confirmed.get("image_policy", {}).get("image_rules", {})
+    assert repository not in saved and not confirmed.get("containers")
+
+    def cli_backup():
+        output = subprocess.check_output(
+            ["/usr/bin/palladium-firewalld", "api"],
+            input=json.dumps({"version": 2, "op": "export"}) + "\n",
+            text=True,
+            timeout=15,
+        )
+        reply = json.loads(output)
+        assert reply["ok"]
+        return reply["result"]
+
+    def replacement(rules):
+        return {
+            "expected_revision": administrator.call("firewall/status")["rules_revision"],
+            "backup": {**confirmed, "image_policy": {"version": 1, "image_rules": rules}},
+        }
+
+    def begin(fields):
+        preview = administrator.call("firewall/validate-replace", {"op": "validate_replace", **fields})
+        assert preview["can_activate"] and preview["image_policy_effective"] is False
+        applied = administrator.call("firewall/replace", {"op": "replace", **fields})
+        assert applied["pending"]["deadline"]
+        return applied["pending"]["revision"]
+
+    def finish(operation, revision):
+        administrator.call(f"firewall/{operation}", {"op": operation, "pending_revision": revision})
+        assert not administrator.call("firewall/status").get("pending")
+
+    sites = ["10.211.0.2", "2001:db8::42"]
+    rules = {**saved, repository: {"mode": "limit", "sites": sites}}
+    fields = replacement(rules)
+    assert administrator.call("firewall/export") == cli_backup() == confirmed
+    reader.call("firewall/replace", {"op": "replace", **fields}, status=403)
+    trial = begin(fields)
+    assert cli_backup() == confirmed
+    finish("confirm", trial)
+    saved_backup = fields["backup"]
+    assert administrator.call("firewall/export") == cli_backup() == saved_backup
+    rows = administrator.call("firewall/rules")["image_rules"]
+    (row,) = [entry for entry in rows if entry["repository"] == repository]
+    assert row["saved_mode"] == "limit" and row["sites"] == sites
+    assert row["effective_mode"] is None and row["coverage"] == "unsupported"
+    administrator.call("firewall/replace", {"op": "replace", **fields}, status=409)
+
+    edit = replacement({**rules, repository: {"mode": "except", "sites": sites}})
+    finish("rollback", begin(edit))
+    assert administrator.call("firewall/export") == cli_backup() == saved_backup
+
+    finish("confirm", begin(replacement(saved)))
+    assert administrator.call("firewall/export") == cli_backup() == confirmed
+    print("PASS Web image policy confirmation, stale revision refusal, rollback and CLI parity")
+
+
 def verify(database, *, checkpoint=None):
     assert os.geteuid() == 0
     assert no_listener() and not MARKER.exists()
@@ -199,6 +257,8 @@ def verify(database, *, checkpoint=None):
     )
     confirmed = local("export")["result"]
     assert any(rule["app"] == target["id"] for rule in confirmed["policy"]["apps"])
+    if checkpoint is not None:
+        verify_image_policy(administrator, reader, confirmed)
 
     administrator.call("firewall/activity", {"op": "activity"})
     with sqlite3.connect(database) as db:
