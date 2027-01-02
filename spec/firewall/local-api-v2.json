@@ -576,6 +576,22 @@
       "actor": "admin"
     },
     {
+      "name": "open_remote_trial_session",
+      "request": {
+        "version": 2,
+        "op": "open_remote_session",
+        "grants": ["status.read", "policy.read", "policy.manage", "destinations.read"]
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "session": "remote-policy-trial",
+          "remote_trials": true
+        }
+      },
+      "actor": "remote_admin"
+    },
+    {
       "name": "close_management_session",
       "actor": "remote_admin",
       "request": {

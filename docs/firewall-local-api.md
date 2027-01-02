@@ -46,6 +46,22 @@ The service adds a named access entry for the UID to the existing Unix socket. T
 
 A local server can create a restricted session with `open_scoped_session` and a list of distinct `grants` that the server's Unix account already holds. The returned token preserves that narrower scope for capabilities, rules, status, Activity and every write. Send the token on each delegated request, and close it when the remote session ends. The service refuses stale or closed tokens and refuses to open another session through an attached token. A scoped token cannot grant its bearer Unix socket access.
 
+### Require a Remote Trial
+
+A service that requires device-managed rollback first checks that its
+capabilities advertise `open_remote_session`. Send that operation with the
+required grants and use the returned session only when the reply includes
+`"remote_trials": true`. Keep policy controls disabled if enrollment is
+unavailable or denied. The token stays remote-only even when used from the
+device console by an administrator.
+
+Policy writes return a pending revision and the device-owned deadline. Confirm
+or roll back with the same token and pending revision. Expiry and closing the
+session restore the last confirmed policy. Remote trial sessions support
+policy management and read grants. Manage Activity settings and deletion using
+a separately authorized `activity.manage` session. Service lifecycle remains
+a local administrator operation.
+
 ## Workloads and Changes
 
 When configured, the installed Linux daemon reads the inventory worker's
@@ -68,7 +84,7 @@ Before downgrading to a daemon that predates container policy, export the policy
 
 A rule revision identifies the authoritative policy snapshot. For a change, send the revision used to prepare the request and the current incarnation of the affected container. Use a null incarnation only when requesting an operation that can apply to a saved rule for an offline container. The daemon checks the revision, target binding, current incarnation and authorization together before changing any policy. A live incarnation expires when the daemon observes a break in the binding, even if the same runtime state later returns. Heartbeats, renames and unrelated inventory changes preserve a continuously observed binding’s incarnation. A stale reference returns an error and the client reloads before retrying. An older client can edit its application rules without changing container rules. A replacement or restore that would silently discard policy is refused.
 
-Open a logical session with `{"version":2,"op":"open_session"}`. The response contains an opaque `session`. Include it alongside `version` and `op` on each write. The service binds it to the authenticated UID and current grants. Scoped adapters always use remote confirmation. Their session cannot become a console session by supplying request data. Call `close_session` with that token when the client signs out. Closing or revoking the originating session rolls back its trial. Session tokens expire one hour after issuance and never survive a service restart.
+Open a logical session with `{"version":2,"op":"open_session"}`. The response contains an opaque `session`. Include it alongside `version` and `op` on each write. The service binds it to the authenticated UID and current grants. Non-administrator callers use remote confirmation. Use `open_remote_session` to require a trial for a session independently of the caller’s console status. Call `close_session` with that token when the client signs out. Closing or revoking the originating session rolls back its trial. Session tokens expire one hour after issuance and never survive a service restart.
 
 A remote change has one pending revision and a server-owned confirmation deadline of at most 60 seconds. Status distinguishes staged rules from any rules already being tried. Confirm or roll back the exact pending revision through the authorized session. Reject competing writes while a change waits. An unversioned confirmation cannot approve a version 2 change. On expiry, or if a restart cannot recover the pending session safely, restore the last confirmed policy and advance the affected revisions.
 

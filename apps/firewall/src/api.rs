@@ -52,7 +52,7 @@ fn token<'a>(
 
 pub fn serve<E: Enforcer>(
     state: &mut State<E>,
-    caller: Caller<'_>,
+    mut caller: Caller<'_>,
     sessions: &mut Sessions,
     request: v2::Request,
 ) -> v2::Reply<Value> {
@@ -63,13 +63,14 @@ pub fn serve<E: Enforcer>(
         );
     }
 
-    if let Some(session) = &request.session
-        && !sessions.valid_for(session, caller.owner, Instant::now())
-    {
-        return v2::Reply::failure(
-            ErrorCode::PermissionDenied,
-            "The firewall session is unavailable.",
-        );
+    if let Some(session) = &request.session {
+        if !sessions.valid_for(session, caller.owner, Instant::now()) {
+            return v2::Reply::failure(
+                ErrorCode::PermissionDenied,
+                "The firewall session is unavailable.",
+            );
+        }
+        caller.local &= !sessions.remote_only(session);
     }
 
     state.expire();
@@ -98,15 +99,19 @@ fn dispatch<E: Enforcer>(
 
     match operation {
         Operation::Capabilities {} => Ok(capabilities(state, &caller)),
-        Operation::OpenSession {} | Operation::OpenScopedSession { .. } => {
+        Operation::OpenSession {}
+        | Operation::OpenScopedSession { .. }
+        | Operation::OpenRemoteSession { .. } => {
             if session.is_some() {
                 return Err(error(
                     ErrorCode::InvalidRequest,
                     "Open a session without an attached session token.",
                 ));
             }
+            let remote_only = matches!(operation, Operation::OpenRemoteSession { .. });
             let grants = match operation {
-                Operation::OpenScopedSession { grants } => {
+                Operation::OpenScopedSession { grants }
+                | Operation::OpenRemoteSession { grants } => {
                     let requested: BTreeSet<_> = grants.iter().copied().collect();
                     if requested.is_empty() || requested.len() != grants.len() {
                         return Err(error(
@@ -120,14 +125,33 @@ fn dispatch<E: Enforcer>(
                             "The requested session exceeds the caller's grants.",
                         ));
                     }
+                    if remote_only
+                        && (requested.contains(&Grant::ActivityManage)
+                            || requested.contains(&Grant::LifecycleManage))
+                    {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            "Remote trial sessions support policy management and read grants.",
+                        ));
+                    }
                     Some(requested)
                 }
                 _ => None,
             };
-            sessions
-                .open(caller.owner, caller.generation, Instant::now(), grants)
-                .map(|session| json!({"session": session}))
-                .map_err(|message| error(ErrorCode::Unavailable, message))
+            let session = sessions
+                .open(
+                    caller.owner,
+                    caller.generation,
+                    Instant::now(),
+                    grants,
+                    remote_only,
+                )
+                .map_err(|message| error(ErrorCode::Unavailable, message))?;
+            let mut response = json!({"session": session});
+            if remote_only {
+                response["remote_trials"] = json!(true);
+            }
+            Ok(response)
         }
         Operation::CloseSession {} => {
             let session = get_token()?;
@@ -357,6 +381,7 @@ fn capabilities<E: Enforcer>(state: &State<E>, caller: &Caller<'_>) -> Value {
         "capabilities",
         "open_session",
         "open_scoped_session",
+        "open_remote_session",
         "close_session",
     ];
     if caller.scopes.contains(&Grant::StatusRead) {
