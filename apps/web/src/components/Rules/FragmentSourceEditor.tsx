@@ -107,8 +107,8 @@ function SourceDialog({
       details={
         review ? undefined : (
           <>
-            Add named capability rules at the end. Use <code>audit deny</code> to block a
-            capability, or add a path rule with <code>allow</code> or <code>deny</code>.
+            Add supported rules at the end. Use <code>allow</code> or <code>deny</code> for paths
+            and <code>audit deny</code> to block other statements.
           </>
         )
       }

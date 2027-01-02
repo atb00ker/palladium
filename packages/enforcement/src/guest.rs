@@ -1019,6 +1019,49 @@ fn check_handwritten_statements(system: &System, peer: u32) -> Outcome {
         }
         writeln!(io::stdout(), "ok     specific signal in {name}")?;
 
+        let source = system.fragment_source(&target)?;
+        let mut review = system
+            .preview_fragment_source(&SourceDraft {
+                target: target.clone(),
+                revision: source.revision,
+                text: source.text
+                    + "  audit deny signal send set=(cont) peer=\"palladium-peer\",\n",
+            })?
+            .edit;
+        review.confirmed = true;
+        if let Some(refusal) = send(&Change::Source(review))? {
+            return Err(refusal.into());
+        }
+        if signal(name)? || !signal("network-sibling")? {
+            return Err("The appended signal denial must apply only to its consumer.".into());
+        }
+        let fragment = system.fragment(&target)?;
+        let index = fragment
+            .statements
+            .iter()
+            .position(|statement| {
+                statement.access == Access::Block
+                    && statement.title == "Send SIGCONT to palladium-peer"
+            })
+            .ok_or("The appended denial was not indexed as a signal rule.")?;
+        edit.revision = fragment.revision;
+        edit.statements[0] = StatementChange {
+            index,
+            access: None,
+        };
+        if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
+            return Err(refusal.into());
+        }
+        if fs::read_to_string(file)? != original || !signal(name)? {
+            return Err(
+                "Removing the appended denial must restore the original signal policy.".into(),
+            );
+        }
+        writeln!(
+            io::stdout(),
+            "ok     appended signal denial and graphical removal for {name}"
+        )?;
+
         edit.revision = system.fragment(&target)?.revision;
         edit.statements[0] = StatementChange {
             index: 2,
@@ -1103,7 +1146,7 @@ fn check_handwritten_statements(system: &System, peer: u32) -> Outcome {
         }
         edit.revision = system.fragment(&target)?.revision;
         edit.statements[0].access = Some(Access::Allow);
-        if let Some(refusal) = send(&Change::Fragment(edit))? {
+        if let Some(refusal) = send(&Change::Fragment(edit.clone()))? {
             return Err(refusal.into());
         }
         if fs::read_to_string(file)? != original || sockets(name)? != [true; 3] {
