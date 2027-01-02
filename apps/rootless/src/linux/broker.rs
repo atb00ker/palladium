@@ -184,8 +184,13 @@ fn create(
     let prepared = plan
         .prepared(peer, &state, &document, current)
         .map_err(|error| error.resource("created placement"))?;
-    drop(permit);
-    verify_guard(plan.engine, &guard, &prepared)?;
+    match plan.engine {
+        Engine::Docker => {
+            drop(permit);
+            guard.verify_rootless_docker(prepared.process[2])?;
+        }
+        Engine::Podman => guard.recheck_rootless_podman_created(&permit, prepared.process[2])?,
+    }
     ticket.prepared = Some(prepared);
     peer.check()?;
     ticket.check(&assignment, broker)?;

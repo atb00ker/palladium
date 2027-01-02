@@ -49,7 +49,9 @@ and its content digest.
    incarnation. The wrapper consumes it before creating the OCI init.
    The verifier holds the verified parent through create and checks the
    created PID, user namespace, cgroup, network namespace, OCI bundle and
-   runtime identity before issuing its start permit.
+   runtime identity before issuing its start permit. For Podman, the broker
+   keeps the original guard locked and verifies its program on the prepared
+   child before acknowledging creation.
 3. Start consumes the permit before it can return approval. The verifier
    checks the same immutable assignment and bundle and the current guard,
    PID, cgroup and namespace identities. For Podman, both approval steps
