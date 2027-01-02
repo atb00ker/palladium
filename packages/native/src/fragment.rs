@@ -68,6 +68,8 @@ pub struct SourceEdit {
     pub paths: Vec<PathChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<StatementChange>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub appended_paths: String,
     pub review: String,
     pub confirmed: bool,
 }
@@ -401,7 +403,11 @@ impl System {
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, target, Trust::Any)?;
         let (original, body, _) = editable_source(&snapshot, target, &file)?;
-        if body.capabilities.is_empty() && body.paths.is_empty() && body.statements.is_empty() {
+        if body.capabilities.is_empty()
+            && body.paths.is_empty()
+            && body.statements.is_empty()
+            && !body.can_append_paths
+        {
             return Err(Error::refused(
                 "There are no supported statements to edit in this source.",
             ));
@@ -427,8 +433,21 @@ impl System {
         administrator_file(self, &file)?;
         let snapshot = Snapshot::read(self, &draft.target, Trust::Any)?;
         check_revision(&snapshot.revision, &draft.revision)?;
-        let (_, source, rules) = editable_source(&snapshot, &draft.target, &file)?;
-        let changes = source.source_changes(&draft.text)?;
+        let (original, source, rules) = editable_source(&snapshot, &draft.target, &file)?;
+        let mut changes = source.source_changes(&draft.text)?;
+        if matches!(draft.target, Target::Profile { .. })
+            && !changes.appended_paths.is_empty()
+            && !changes.appended_paths.ends_with('\n')
+        {
+            // The editor shows the body without the closing brace, which needs its own line.
+            changes
+                .appended_paths
+                .push_str(if original.ends_with(b"\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                });
+        }
         let fragment = FragmentEdit {
             target: draft.target.clone(),
             revision: draft.revision.clone(),
@@ -438,7 +457,8 @@ impl System {
             capabilities: changes.capabilities.clone(),
             accept_high_impact: false,
         };
-        let mut preview = self.preview_fragment(&fragment)?;
+        let (_, mut preview) =
+            self.plan_fragment(&fragment, Trust::Any, &changes.appended_paths)?;
         preview.confirmations = preview.confirmations.max(1);
         let review = source_review_id(&preview)?;
         Ok(SourceReview {
@@ -448,6 +468,7 @@ impl System {
                 capabilities: changes.capabilities,
                 paths: changes.paths,
                 statements: changes.statements,
+                appended_paths: changes.appended_paths,
                 review,
                 confirmed: false,
             },
@@ -457,7 +478,10 @@ impl System {
 
     pub(crate) fn commit_fragment_source(&self, edit: &SourceEdit) -> Result<(), Error> {
         if !edit.confirmed
-            || (edit.capabilities.is_empty() && edit.paths.is_empty() && edit.statements.is_empty())
+            || (edit.capabilities.is_empty()
+                && edit.paths.is_empty()
+                && edit.statements.is_empty()
+                && edit.appended_paths.is_empty())
         {
             return Err(Error::refused(
                 "Review and confirm the AppArmor source changes first.",
@@ -487,7 +511,8 @@ impl System {
             capabilities: edit.capabilities.clone(),
             accept_high_impact: true,
         };
-        let (plan, mut preview) = self.plan_fragment(&fragment, Trust::Administrator)?;
+        let (plan, mut preview) =
+            self.plan_fragment(&fragment, Trust::Administrator, &edit.appended_paths)?;
         preview.confirmations = preview.confirmations.max(1);
         if source_review_id(&preview)? != edit.review {
             return Err(Error::refused(
@@ -554,12 +579,12 @@ impl System {
     }
 
     pub fn preview_fragment(&self, edit: &FragmentEdit) -> Result<Preview, Error> {
-        self.plan_fragment(edit, Trust::Any)
+        self.plan_fragment(edit, Trust::Any, "")
             .map(|(_, preview)| preview)
     }
 
     pub(crate) fn commit_fragment(&self, edit: &FragmentEdit) -> Result<(), Error> {
-        let (plan, _) = self.plan_fragment(edit, Trust::Administrator)?;
+        let (plan, _) = self.plan_fragment(edit, Trust::Administrator, "")?;
         self.check_targets(&edit.rules)?;
         administrator_file(self, &edit.target.file()?)?;
         let current = Snapshot::read(self, &edit.target, Trust::Administrator)?;
@@ -570,7 +595,12 @@ impl System {
         self.run(&plan)
     }
 
-    fn plan_fragment(&self, edit: &FragmentEdit, trust: Trust) -> Result<(Plan, Preview), Error> {
+    fn plan_fragment(
+        &self,
+        edit: &FragmentEdit,
+        trust: Trust,
+        appended_paths: &str,
+    ) -> Result<(Plan, Preview), Error> {
         let file = edit.target.file()?;
         administrator_file(self, &file)?;
         self.check_folders(trust)?;
@@ -591,16 +621,18 @@ impl System {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
                 let edits_body = !edit.paths.is_empty()
                     || !edit.capabilities.is_empty()
-                    || !edit.statements.is_empty();
+                    || !edit.statements.is_empty()
+                    || !appended_paths.is_empty();
                 let needs_local = !edits_body || policy.rules != edit.rules;
                 if edits_body {
                     let original = snapshot.get(filename)?;
                     let body = Shared::parse_profile_body(&original[scoped.body.clone()])?;
-                    let updated = body.updated_with_statements(
+                    let updated = body.updated_source(
                         &[],
                         &edit.paths,
                         &edit.capabilities,
                         &edit.statements,
+                        appended_paths,
                     )?;
                     let revised = [
                         &original[..scoped.body.start],
@@ -617,6 +649,9 @@ impl System {
                     changes.insert(filename.clone(), next);
                     confirmations += path_confirmations(&body, &edit.paths);
                     fixed_rules.source = body.changed_lines(&edit.paths)?;
+                    fixed_rules
+                        .source
+                        .push_str(&body.appended_path_verification(appended_paths)?);
                     confirmations +=
                         capability_changes(&body, &edit.capabilities, &mut handwritten_rules);
                     confirmations += statement_changes(
@@ -638,16 +673,20 @@ impl System {
             }
             Target::Shared { .. } => {
                 let shared = Shared::parse(snapshot.get(&file)?)?;
-                let updated = shared.updated_with_statements(
+                let updated = shared.updated_source(
                     &edit.rules,
                     &edit.paths,
                     &edit.capabilities,
                     &edit.statements,
+                    appended_paths,
                 )?;
                 confirmations += path_confirmations(&shared, &edit.paths);
                 confirmations +=
                     capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
                 fixed_rules.source = shared.changed_lines(&edit.paths)?;
+                fixed_rules
+                    .source
+                    .push_str(&shared.appended_path_verification(appended_paths)?);
                 confirmations += statement_changes(
                     &shared,
                     &edit.statements,

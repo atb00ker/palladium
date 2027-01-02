@@ -596,7 +596,7 @@ fn check_profile_path(system: &System) -> Outcome {
     }
     let source = system.fragment_source(&target)?;
     let mut review = system.preview_fragment_source(&SourceDraft {
-        target,
+        target: target.clone(),
         revision: source.revision,
         text: source.text.replacen(DENY, ALLOW, 1),
     })?;
@@ -606,6 +606,46 @@ fn check_profile_path(system: &System) -> Outcome {
     }
     if fs::read_to_string(PROFILE_PATH)? != original || !readable(FIRST)? || !readable(SIBLING)? {
         return Err("The source restoration must reload the original path permission.".into());
+    }
+    let source = system.fragment_source(&target)?;
+    let appended = "  deny /srv/photos/one r,";
+    let mut review = system.preview_fragment_source(&SourceDraft {
+        target: target.clone(),
+        revision: source.revision,
+        text: source.text + appended,
+    })?;
+    review.edit.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(review.edit))? {
+        return Err(refusal.into());
+    }
+    let fragment = system.fragment(&target)?;
+    let index = fragment
+        .paths
+        .iter()
+        .position(|path| {
+            path.path == "/srv/photos/one" && !path.owner && path.access == Permission::DenyRead
+        })
+        .ok_or("The appended denial was not indexed as a path rule.")?;
+    if readable(FIRST)? || !readable(SIBLING)? {
+        return Err("The appended denial must apply only to the selected profile.".into());
+    }
+    let remove = FragmentEdit {
+        target,
+        revision: fragment.revision,
+        rules: fragment.rules,
+        paths: vec![PathChange {
+            index,
+            access: None,
+        }],
+        capabilities: Vec::new(),
+        statements: Vec::new(),
+        accept_high_impact: true,
+    };
+    if let Some(refusal) = send(&Change::Fragment(remove))? {
+        return Err(refusal.into());
+    }
+    if fs::read_to_string(PROFILE_PATH)? != original || !readable(FIRST)? || !readable(SIBLING)? {
+        return Err("Removing the appended rule must restore the original policy.".into());
     }
     Ok(())
 }
