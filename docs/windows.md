@@ -20,6 +20,8 @@ Start **Palladium** from the Start menu with your usual Windows account. Close t
 
 Use **Activity** to see attributed connection attempts and rule changes. You can choose how long events are kept and clear the history. Rules exports contain only rules. Importing a rules backup replaces the saved rules after you confirm the replacement.
 
+For Windows restores, use a rules backup exported by Palladium on Windows. The import review identifies backups with container policy or newer destination rules before it offers to replace any saved rules.
+
 ## Windows Limits
 
 - A rule for an executable uses its exact local path. Update the rule if an upgrade moves the executable. A packaged application can use its package family identity.

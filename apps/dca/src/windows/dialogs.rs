@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use palladium_firewall::contract::{MAX_REQUEST, Request, RuleBackup};
+use palladium_firewall::contract::{MAX_REQUEST, Request, RuleBackup, v2::Import};
+use palladium_firewall::policy::PolicyVersion;
 use palladium_firewall::rules::{Mode, Rules, valid_application};
 use palladium_firewall_windows_control::{is_local_volume_drive, validate_rule_options};
 use tauri::WebviewWindow;
@@ -143,9 +144,28 @@ fn read_backup(input: impl Read) -> Result<Rules, Failure> {
         .read_to_end(&mut bytes)
         .map_err(|_| Failure::new("Could not read the firewall rules backup."))?;
     check_size(bytes.len())?;
-    let backup: RuleBackup = serde_json::from_slice(&bytes)
+    let backup: Import = serde_json::from_slice(&bytes)
         .map_err(|_| Failure::new("Choose a valid Palladium firewall rules backup."))?;
-    let rules = backup.restore().map_err(Failure::new)?;
+    let rules = match backup {
+        Import::Legacy(backup) => backup.restore().map_err(Failure::new)?,
+        Import::Versioned(backup)
+            if !backup.containers.is_empty() || backup.image_policy.is_some() =>
+        {
+            return Err(Failure::new(
+                "This backup contains container policy. Restore it on a supported Linux device.",
+            ));
+        }
+        Import::Versioned(backup) if backup.policy.version == PolicyVersion::V2 => {
+            return Err(Failure::new(
+                "This backup uses private and public destination rules that the Windows firewall service cannot restore.",
+            ));
+        }
+        Import::Versioned(_) => {
+            return Err(Failure::new(
+                "This backup uses a newer format. Choose a firewall rules backup exported from Palladium on Windows.",
+            ));
+        }
+    };
     validate_rule_options(&rules).map_err(Failure::new)?;
     Ok(rules)
 }
@@ -212,6 +232,9 @@ fn preview(rules: &Rules) -> String {
     if count > PREVIEW_RULES {
         message.push_str(&format!("\nAnd {} more.", count - PREVIEW_RULES));
     }
+    if count > 0 {
+        message.push_str("\n\nWindows preserves private network access. Sites with a shared IP address can share access.");
+    }
     message
 }
 
@@ -229,6 +252,7 @@ mod tests {
             rules,
             |text| {
                 assert!(text.contains(r"Block everything: C:\Apps\Example.exe"));
+                assert!(text.contains("Windows preserves private network access."));
                 false
             },
             |_| panic!("a cancelled import cannot replace the rules"),
@@ -246,5 +270,26 @@ mod tests {
             assert!(read_backup(invalid).is_err());
         }
         assert!(read_backup(std::io::repeat(b' ')).is_err());
+    }
+
+    #[test]
+    fn import_explains_which_versioned_scope_is_unsupported() {
+        for (backup, expected) in [
+            (
+                br#"{"version":2,"policy":{"version":2,"apps":[]},"containers":[]}"#.as_slice(),
+                "private and public destination rules",
+            ),
+            (
+                br#"{"version":2,"policy":{"apps":[]},"containers":[{"id":"test","rule":{"mode":"block"}}]}"#,
+                "container policy",
+            ),
+            (
+                br#"{"version":2,"policy":{"apps":[]},"containers":[]}"#,
+                "newer format",
+            ),
+        ] {
+            let failure = read_backup(backup).expect_err("Windows accepts legacy backups only");
+            assert!(failure.message.contains(expected), "{failure:?}");
+        }
     }
 }
