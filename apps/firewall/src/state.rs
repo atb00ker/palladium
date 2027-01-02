@@ -619,6 +619,9 @@ impl<E: Enforcer> State<E> {
             "rules_revision": self.rules_revision(),
             "status_revision": self.status_stamp(enforcing),
         });
+        if let Some(damage) = self.damaged {
+            status["damaged"] = json!(damage);
+        }
         if let Some(pending) = &self.pending {
             status["reason"] = json!(if pending.recovering {
                 "policy_recovery_failed"
@@ -2298,8 +2301,14 @@ pub(crate) mod tests {
             let mut state = open(&directory);
             assert_eq!(state.enforcer.loaded, Some(1));
             assert_eq!(status(&mut state).damaged, Some(Damage::Copy));
+            let recovered = state.api_status();
+            assert_eq!(recovered["damaged"], json!(Damage::Copy));
+            assert_eq!(recovered["status_revision"], state.status_revision());
             block(&mut state, "two");
             assert_eq!(status(&mut state).damaged, None);
+            let repaired = state.api_status();
+            assert!(repaired.get("damaged").is_none());
+            assert_ne!(recovered["status_revision"], repaired["status_revision"]);
             assert_eq!(
                 fs::read_to_string(directory.join("firewall.broken")).expect("kept"),
                 damaged
