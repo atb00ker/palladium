@@ -141,6 +141,9 @@ pub enum Operation {
     OpenScopedSession {
         grants: Vec<Grant>,
     },
+    OpenRemoteSession {
+        grants: Vec<Grant>,
+    },
     CloseSession {},
     Status {},
     Workloads {},
@@ -212,6 +215,7 @@ impl Operation {
             Self::Capabilities {}
             | Self::OpenSession {}
             | Self::OpenScopedSession { .. }
+            | Self::OpenRemoteSession { .. }
             | Self::CloseSession {} => &[],
             Self::Status {} => &[StatusRead],
             Self::Workloads {} | Self::Rules {} => &[PolicyRead],

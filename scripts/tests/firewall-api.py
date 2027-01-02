@@ -88,8 +88,10 @@ def run(path, grants_path, rules_path):
             rule={"mode": "block", "sites": []},
         )["result"]["pending"]["revision"]
 
-    def open_session():
-        return api(MANAGER, "open_session")["result"]["session"]
+    def open_remote_session():
+        enrolled = api(MANAGER, "open_remote_session", grants=manager["grants"])
+        assert enrolled["result"]["remote_trials"] is True
+        return enrolled["result"]["session"]
 
     def activated():
         document = json.loads(rules_path.read_text())
@@ -305,8 +307,8 @@ def run(path, grants_path, rules_path):
         )["error"]["code"]
         == "unsupported"
     )
-    first = open_session()
-    other = open_session()
+    first = open_remote_session()
+    other = open_remote_session()
     pending = trial(first)
     assert not activated()
     assert not exchange(path, {"op": "confirm"})["ok"]

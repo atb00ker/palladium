@@ -1595,7 +1595,9 @@ pub(crate) mod tests {
             grant_generation: Some(1),
         };
         let mut sessions = Sessions::default();
-        let token = sessions.open(owner, 1, Instant::now(), None).unwrap();
+        let token = sessions
+            .open(owner, 1, Instant::now(), None, false)
+            .unwrap();
         let snapshot = |state: &State<Kernel>| {
             flush_test_activity(state);
             (
@@ -1693,13 +1695,16 @@ pub(crate) mod tests {
             grant_generation: Some(1),
         };
         let mut sessions = Sessions::default();
-        let admin = sessions.open(owner, 1, Instant::now(), None).unwrap();
+        let admin = sessions
+            .open(owner, 1, Instant::now(), None, false)
+            .unwrap();
         let reader = sessions
             .open(
                 owner,
                 1,
                 Instant::now(),
                 Some([Grant::PolicyRead, Grant::ActivityRead].into()),
+                false,
             )
             .unwrap();
         let grants = [
@@ -2089,6 +2094,127 @@ pub(crate) mod tests {
                 .is_err()
         );
         remove_directory(reopened, directory);
+    }
+
+    #[test]
+    fn remote_only_sessions_require_trials_even_for_a_local_administrator() {
+        use crate::api::{Caller, serve};
+        use crate::sessions::Sessions;
+        use palladium_firewall::contract::v2::Grant;
+
+        let directory = directory("remote-only-session");
+        let mut state = open(&directory);
+        block(&mut state, "one");
+        let owner = Principal {
+            uid: 0,
+            grant_generation: None,
+        };
+        let mut sessions = Sessions::default();
+        let grants: std::collections::BTreeSet<_> = [
+            Grant::StatusRead,
+            Grant::PolicyRead,
+            Grant::PolicyManage,
+            Grant::DestinationsRead,
+            Grant::ActivityManage,
+        ]
+        .into();
+        let mut call = |state: &mut State<Kernel>, session: Option<&str>, mut input: Value| {
+            let scopes = session.map_or_else(
+                || grants.clone(),
+                |token| {
+                    sessions
+                        .effective(token, owner, Instant::now(), &grants)
+                        .unwrap()
+                },
+            );
+            input["version"] = json!(2);
+            if let Some(token) = session {
+                input["session"] = json!(token);
+            }
+            serve(
+                state,
+                Caller {
+                    scopes: &scopes,
+                    generation: 1,
+                    owner,
+                    local: true,
+                    reauthorize: &|| true,
+                },
+                &mut sessions,
+                serde_json::from_value(input).unwrap(),
+            )
+            .into_result()
+        };
+        let open = json!({
+            "op": "open_remote_session",
+            "grants": ["status.read", "policy.read", "destinations.read", "policy.manage"],
+        });
+        let reply = call(&mut state, None, open.clone()).unwrap();
+        assert_eq!(reply["remote_trials"], true);
+        let token = reply["session"].as_str().unwrap();
+        let other = call(&mut state, None, open).unwrap();
+        let other_token = other["session"].as_str().unwrap();
+        assert_eq!(
+            call(
+                &mut state,
+                None,
+                json!({"op": "open_remote_session", "grants": ["activity.manage"]}),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidRequest,
+        );
+        let target = json!({"kind": "application", "id": "one"});
+        let saved = fs::read(&state.options.rules).unwrap();
+        let backup = state.api_export();
+        for mut operation in [
+            json!({"op": "apply", "target": target, "rule": {"mode": "allow", "sites": []}}),
+            json!({"op": "remove", "target": target}),
+            json!({"op": "replace", "backup": backup}),
+            json!({"op": "switch", "on": false}),
+        ] {
+            operation["expected_revision"] = json!(state.rules_revision());
+            let reply = call(&mut state, Some(token), operation.clone()).unwrap();
+            let pending = &reply["pending"];
+            assert!(pending["deadline"].is_string());
+            assert_eq!(fs::read(&state.options.rules).unwrap(), saved);
+            assert_eq!(
+                call(
+                    &mut state,
+                    Some(other_token),
+                    json!({"op": "rollback", "pending_revision": pending["revision"]}),
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::PermissionDenied,
+            );
+            assert_eq!(
+                call(
+                    &mut state,
+                    Some(token),
+                    json!({"op": "confirm", "pending_revision": "stale"}),
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::StaleRevision,
+            );
+            if operation["op"] == "switch" {
+                assert!(!state.on);
+                state.pending.as_mut().unwrap().deadline = Instant::now();
+                let status = call(&mut state, Some(token), json!({"op": "status"})).unwrap();
+                assert!(status.get("pending").is_none());
+                assert!(state.on);
+            } else {
+                call(
+                    &mut state,
+                    Some(token),
+                    json!({"op": "rollback", "pending_revision": pending["revision"]}),
+                )
+                .unwrap();
+            }
+            assert_eq!(fs::read(&state.options.rules).unwrap(), saved);
+        }
+        remove_directory(state, directory);
     }
 
     #[test]

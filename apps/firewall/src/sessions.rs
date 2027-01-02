@@ -18,6 +18,7 @@ struct Session {
     owner: Principal,
     expires: Instant,
     grants: Option<BTreeSet<Grant>>,
+    remote_only: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +37,7 @@ impl Sessions {
         current_generation: u64,
         now: Instant,
         grants: Option<BTreeSet<Grant>>,
+        remote_only: bool,
     ) -> Result<String, String> {
         self.live.retain(|_, session| {
             session.expires > now
@@ -65,6 +67,7 @@ impl Sessions {
                 owner,
                 expires: now + LIFETIME,
                 grants,
+                remote_only,
             },
         );
         Ok(token)
@@ -74,6 +77,12 @@ impl Sessions {
         self.live
             .get(token)
             .is_some_and(|session| session.owner == owner && session.expires > now)
+    }
+
+    pub fn remote_only(&self, token: &str) -> bool {
+        self.live
+            .get(token)
+            .is_some_and(|session| session.remote_only)
     }
 
     pub fn effective(
@@ -121,7 +130,7 @@ mod tests {
             grant_generation: Some(1),
         };
         let mut sessions = Sessions::default();
-        let token = sessions.open(owner, 1, now, None).unwrap();
+        let token = sessions.open(owner, 1, now, None, false).unwrap();
         assert!(sessions.valid_for(&token, owner, now));
         assert!(!sessions.valid_for(&token, Principal { uid: 1202, ..owner }, now));
         assert!(!sessions.valid_for(
