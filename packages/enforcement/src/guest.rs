@@ -843,7 +843,7 @@ fn check_capability_edits(
     let source = system.fragment_source(&target)?;
     let mut review = system
         .preview_fragment_source(&SourceDraft {
-            target,
+            target: target.clone(),
             revision: source.revision,
             text: source
                 .text
@@ -863,6 +863,51 @@ fn check_capability_edits(
     if fs::read_to_string(path)? != original || !allowed(edited)? || !allowed(unaffected)? {
         return Err("Confirmed capability restoration must reload its consumer".into());
     }
+    let source = system.fragment_source(&target)?;
+    let mut review = system
+        .preview_fragment_source(&SourceDraft {
+            target: target.clone(),
+            revision: source.revision,
+            text: source.text + "  audit deny capability chown,\n",
+        })?
+        .edit;
+    review.confirmed = true;
+    if let Some(refusal) = send(&Change::Source(review))? {
+        return Err(refusal.into());
+    }
+    if allowed(edited)? || !allowed(unaffected)? {
+        return Err("The appended capability denial must affect only its consumer.".into());
+    }
+    let fragment = system.fragment(&target)?;
+    let index = fragment
+        .capabilities
+        .iter()
+        .position(|capability| {
+            capability.access == Access::Block && capability.name.word() == "chown"
+        })
+        .ok_or("The appended denial was not indexed as a capability rule.")?;
+    let remove = FragmentEdit {
+        target,
+        revision: fragment.revision,
+        rules: fragment.rules,
+        paths: vec![],
+        statements: vec![],
+        capabilities: vec![CapabilityChange {
+            index,
+            access: None,
+        }],
+        accept_high_impact: true,
+    };
+    if let Some(refusal) = send(&Change::Fragment(remove))? {
+        return Err(refusal.into());
+    }
+    if fs::read_to_string(path)? != original || !allowed(edited)? || !allowed(unaffected)? {
+        return Err("Removing the appended denial must restore the original policy.".into());
+    }
+    writeln!(
+        io::stdout(),
+        "ok     appended capability denial and graphical removal for {edited}"
+    )?;
     Ok(())
 }
 
