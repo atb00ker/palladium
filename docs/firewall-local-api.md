@@ -22,6 +22,13 @@ Any eligible local session can negotiate capabilities. The response includes the
 
 Do not return destination details to callers without the relevant grant. Omit those fields and restrict search to fields the caller can see. Return an explicit authorization error when the entire operation is unavailable. The CLI and authorized clients read the same underlying records. Rules exports contain only policy data.
 
+Linux status readers receive `"damaged": "copy"` when the daemon is using the
+last good rules after a rules-file load failure. A successful save repairs the
+file and clears the field. It shares the
+existing status revision, which changes after repair. The legacy CLI alone
+reports `cgroups`, a live count of cached process matches that can change
+between policy revisions.
+
 ### Scoped Linux Clients
 
 Root and members of the `palladium` group retain administrator access. Give a local adapter a dedicated Linux account outside this group. A root-owned, non-symlink file at `/etc/palladium/firewall-grants.json` can grant this account specific permissions. It must be a regular file writable only by root. Install updates by replacing the file atomically with another root-owned file.

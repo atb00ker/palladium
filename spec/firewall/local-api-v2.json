@@ -103,6 +103,26 @@
       "actor": "admin"
     },
     {
+      "name": "status_using_last_good_rules",
+      "request": {
+        "version": 2,
+        "op": "status"
+      },
+      "response": {
+        "ok": true,
+        "result": {
+          "on": true,
+          "enforcing": true,
+          "policy_version": 2,
+          "saved_policy_version": 2,
+          "rules_revision": "rules-4",
+          "status_revision": "status-8",
+          "damaged": "copy"
+        }
+      },
+      "actor": "viewer"
+    },
+    {
       "name": "rule_without_destination_grant",
       "request": {
         "version": 2,
