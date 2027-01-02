@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use crate::linux::Error;
 use crate::linux::managed::barrier::{Barrier, PermitRecord};
 use crate::linux::managed::podman::start;
+use crate::linux::managed::podman::transport::TransportApproval;
 use crate::linux::managed::require;
 use crate::linux::store::Plan;
 
 pub(super) enum Operation {
-    Inspect,
+    Inspect { transport: bool },
     AbortPending,
 }
 
@@ -64,10 +65,11 @@ impl Observation<'_> {
         operation: Operation,
         verify_sources: impl Fn() -> Result<(), Error>,
         current: impl Fn() -> Result<(), Error>,
+        check_transport: impl FnOnce(TransportApproval) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let uid = self.plan.owner_uid;
         let subject = &self.plan.container_id;
-        let (approved, _) = start::approval(uid, self.evidence, self.reservation.is_some())?;
+        let (approved, helper) = start::approval(uid, self.evidence, self.reservation.is_some())?;
         let probe = self.barrier.callback_probe()?;
         let attempt = self.barrier.guarded_start()?;
         let (file, bytes) = attempt.previous()?;
@@ -123,8 +125,23 @@ impl Observation<'_> {
                 }
             }
         };
+        let transport = if matches!(operation, Operation::Inspect { transport: true }) {
+            Some(match helper.map(check_transport) {
+                Some(Ok(())) => "Observed the original supervised network helper and TAP.",
+                Some(Err(_)) => {
+                    "The original supervised network helper or TAP could not be verified."
+                }
+                None => "The original approval has no retained network transport.",
+            })
+        } else {
+            None
+        };
         recheck()?;
-        writeln!(io::stdout().lock(), "{result}")?;
+        let mut output = io::stdout().lock();
+        writeln!(output, "{result}")?;
+        if let Some(transport) = transport {
+            writeln!(output, "{transport}")?;
+        }
         Ok(())
     }
 

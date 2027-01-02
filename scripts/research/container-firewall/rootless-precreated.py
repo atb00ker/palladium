@@ -356,20 +356,36 @@ def prepare(stack, account, side):
                     network, fields, verify_program(group, nonce))
 
 
-def launch(account, subject, sibling):
+def launch(account, subject, sibling, helpers, previous=None):
     side = subject.side
     before = owners.counters(side), guest.hook_stats(subject.nonce)
     foreign = owners.counters(sibling.side), guest.hook_stats(sibling.nonce)
-    with ExitStack() as stack, guest.admission(subject.fields) as gate:
+    with guest.admission(subject.fields) as gate:
         inspect(account, subject, "created", 0)
         init = create_init(account, subject)
-        helper = pasta(stack, account, subject, init)
+        helper = pasta(helpers, account, subject, init)
         owners.check(
             gate.poll() is None and before[1] == [0] * 8
             and before == (owners.counters(side), guest.hook_stats(subject.nonce)),
             "Unexpected egress before first start",
         )
+        if previous is not None:
+            routes = receiver_routes(subject.mounted)
+            other_routes = receiver_routes(sibling.mounted)
+            owners.check(previous.poll() is None and None not in routes and None not in other_routes
+                         and routes.isdisjoint(other_routes),
+                         "Both siblings must have live and distinct TAP routes before helper loss")
+            stop_pasta(previous)
+            owners.wait_until(lambda: receiver_routes(sibling.mounted) == {None},
+                              "The retired helper's TAP routes must disappear")
+            owners.check(helper.poll() is None and receiver_routes(subject.mounted) == routes
+                         and (owners.counters(side), guest.hook_stats(subject.nonce)) == before
+                         and (owners.counters(sibling.side), guest.hook_stats(sibling.nonce)) == foreign
+                         and verify_program(sibling.group, sibling.nonce) == sibling.installed,
+                         "Helper loss changed sibling transport, guard or counters before start")
         check_init(account, subject, init)
+        owners.check(gate.poll() is None and helper.poll() is None,
+                     "The guard driver or surviving helper exited before start")
         reply = json.loads(owners.podman(account, "start", "-a", subject.container))
         owners.check(gate.poll() is None and helper.poll() is None, "The guard driver or pasta exited during first send")
     owners.run(*guest.driver(subject.fields, "verify"))
@@ -381,7 +397,11 @@ def launch(account, subject, sibling):
     arrived = delta(owners.counters(side), before[0])
     owners.check(min(counted) > 0, "Missing a TCP or UDP permit or refusal for one address family")
     guest.verify_arrivals(side, reply, arrived)
+    if previous is not None:
+        print("PASS one helper exited without changing the other sibling's routes or either guard",
+              flush=True)
     print(f"PASS sibling {side} guard {subject.installed[1]} first send", counted, arrived, flush=True)
+    return helper
 
 
 def main():
@@ -420,8 +440,9 @@ def main():
                      and [guest.hook_stats(subject.nonce) for subject in (left, right)] == before,
                      "Ordinary host traffic did not stay outside both guards")
         print("PASS ordinary owner host traffic stayed outside both guards", flush=True)
-        launch(account, left, right)
-        launch(account, right, left)
+        with ExitStack() as helpers:
+            previous = launch(account, left, right, helpers)
+            launch(account, right, left, helpers, previous)
     print("PASS opposite first-send IPv4 and IPv6 TCP/UDP rules for two supplied namespaces under one owner", flush=True)
 
 
