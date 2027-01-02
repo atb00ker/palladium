@@ -439,14 +439,16 @@ def setup_docker(stack, account, daemon, archive, side):
         "--ip6tables=true",
     )
     sock = runtime_socket(account, "docker")
-    wait_until(
-        lambda: (
-            owned_socket(sock, account.pw_uid)
-            and result(*engine_command(account, "docker"), "info", timeout=5).returncode
-            == 0
-        ),
-        f"Rootless Docker did not become ready for UID {account.pw_uid}",
-    )
+
+    def ready():
+        if not owned_socket(sock, account.pw_uid):
+            return False
+        try:
+            return result(*engine_command(account, "docker"), "info", timeout=5).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    wait_until(ready, f"Rootless Docker did not become ready for UID {account.pw_uid}")
     info = docker_info(account)
     check(
         info["CgroupDriver"] == "systemd"

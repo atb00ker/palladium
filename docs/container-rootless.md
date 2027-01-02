@@ -600,5 +600,6 @@ with a fresh missing-approval diagnostic from the expected broker and no
 counter changes. Unrelated host and container traffic must stay outside the
 guards. The fixture uses independently allocated slices and
 removes its temporary daemons, stores, account and receiver on exit. This
-procedure covers explicit first starts. Helper replacement, reconnect and
+procedure covers explicit first starts. The disposable Debian 13 run passed
+this procedure with Docker 26.1.5. Helper replacement, reconnect and
 automated lifecycle recovery remain open.

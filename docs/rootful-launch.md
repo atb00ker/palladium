@@ -17,8 +17,8 @@ Enrollment is an opt-in first-launch path for an administrator-controlled
 Podman 5.4.2 container on one Netavark bridge. It requires systemd with
 `busctl`, cgroup v2, mounted bpffs, bpftool, crun, conmon, a root-owned Podman
 socket, and a confirmed address or CIDR rule in the local firewall daemon.
-Use this path on an isolated host while restart and guard-loss acceptance
-are pending. The package does not enable a container service or alter the
+Use this path on an isolated host for supervised starts. The package keeps
+the container service disabled for automatic activation and preserves the
 engine's default runtime.
 
 1. Follow [stopped Podman preparation](#compare-a-stopped-podman-store) to
@@ -88,7 +88,9 @@ and the same confirmed rule. Changes or an unavailable daemon leave
 starts inhibited. The callbacks query the firewall daemon without querying
 the engine. Use the supervised entry points for this option. Ordinary OCI
 starts cannot use it. This experiment does not update a running guard
-when policy changes. Native acceptance of the admission check is pending.
+when policy changes. Disposable Debian 13 guests verified supervised first
+egress and a fresh one-use Podman restart, and a supervised Docker successor
+after reboot.
 
 ## Stopped port checks
 
@@ -432,6 +434,6 @@ Run `python3 scripts/tests/rootful-guard.py docker`. Discard the isolated guest 
 
 In the Debian 13 guest, Docker 26 with runc 1.1.15 and Podman 5.4 with crun 1.21 issued separate create and start calls. Podman's default conmon placement occupied the parent before create, so the guard refused it. The verified path used `--cgroups=no-conmon`.
 
-Both engines passed a first start and a second approved start for each of two same-image siblings with opposite address rules. Every run had both allows and drops at cgroup egress on IPv4 and IPv6 with TCP and UDP. The external receiver observed the allowed SYNs and datagrams and zero denied arrivals. All four additional unarmed starts returned an approval error with unchanged hook and receiver counters. Separate manual trials set the deadline to zero or changed the approved generation after arming. Both engines refused each of these starts without increasing the hook counters.
+Both engines passed a first start and a second approved start for each of two same-image siblings in the interlock isolation fixture. The fixture supplied separate approved assignments with opposite address rules. With repository policy enabled, the canonical repository supplies one shared rule for its workloads. Every fixture run had both allows and drops at cgroup egress on IPv4 and IPv6 with TCP and UDP. The external receiver observed the allowed SYNs and datagrams and zero denied arrivals. All four additional unarmed starts returned an approval error with unchanged hook and receiver counters. Separate manual trials set the deadline to zero or changed the approved generation after arming. Both engines refused each of these starts without increasing the hook counters.
 
 The [additional bridge and publication tests](rootful-flows.md) cover host and peer traffic through the same interlock. They measure published replies separately with the guard test driver. The interlock continues to refuse published ports.
