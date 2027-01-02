@@ -125,7 +125,7 @@ impl Trial<'_> {
                 self.supervisor,
                 self.setup,
                 network,
-                self.observed.listener_namespaces()?,
+                self.observed,
             )?)
         } else {
             None
