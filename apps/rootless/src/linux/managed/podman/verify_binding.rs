@@ -72,7 +72,7 @@ pub(super) enum Mode {
     FirstStart,
     Callback,
     Start,
-    Status,
+    Status { transport: bool },
     AbortPending,
 }
 
@@ -122,8 +122,12 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .map_err(|_| io::ErrorKind::PermissionDenied.into())
     };
     let instance = profile.unbound(sources.inventory())?;
-    let reconciliation = matches!(mode, Mode::Status | Mode::AbortPending);
-    let observed = if reconciliation {
+    let status_operation = match mode {
+        Mode::Status { transport } => Some(status::Operation::Inspect { transport }),
+        Mode::AbortPending => Some(status::Operation::AbortPending),
+        _ => None,
+    };
+    let observed = if status_operation.is_some() {
         profile
             .observe_fixture_attempt(&instance, &source, &record.defaults_sha256)
             .await?
@@ -176,11 +180,17 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     } else {
         b"palladium.podman.guarded-start.v1"
     };
-    if reconciliation {
-        let operation = if matches!(mode, Mode::AbortPending) {
-            status::Operation::AbortPending
-        } else {
-            status::Operation::Inspect
+    if let Some(operation) = status_operation {
+        let check_transport = |approval| {
+            let network = network.ok_or(Error::Approval)?;
+            super::transport::Transport::pin(
+                approval,
+                plan.launcher.supervisor(),
+                setup,
+                network,
+                &observed,
+            )
+            .map(drop)
         };
         return status::Observation {
             plan: &workload,
@@ -192,7 +202,12 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             manifest: profile.image_identity().1,
             reservation,
         }
-        .run(operation, verify_sources, || sources.current())
+        .run(
+            operation,
+            verify_sources,
+            || sources.current(),
+            check_transport,
+        )
         .await;
     }
     let admission = guard.admit_pinned(observed.parent())?;

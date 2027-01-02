@@ -65,7 +65,7 @@ pub(in crate::linux) enum Action {
     CheckBinding { first_start: bool },
     ProbeCallback,
     StartOnce,
-    CheckStartStatus,
+    CheckStartStatus { transport: bool },
     AbortPendingStart,
     CheckRestoredBinding { image_continuity: bool },
 }
@@ -87,7 +87,7 @@ impl Action {
                 | Self::CheckRestoredBinding { .. }
                 | Self::ProbeCallback
                 | Self::StartOnce
-                | Self::CheckStartStatus
+                | Self::CheckStartStatus { .. }
                 | Self::AbortPendingStart
         ) {
             incarnation::hold_owner(uid)?
@@ -125,7 +125,7 @@ impl Action {
                         | Self::Create
                         | Self::Recover
                         | Self::StartOnce
-                        | Self::CheckStartStatus
+                        | Self::CheckStartStatus { .. }
                         | Self::AbortPendingStart
                 ),
         )?;
@@ -175,8 +175,13 @@ impl Action {
                     Self::StartOnce => {
                         verify_binding::run(&sources, &barrier, verify_binding::Mode::Start).await
                     }
-                    Self::CheckStartStatus => {
-                        verify_binding::run(&sources, &barrier, verify_binding::Mode::Status).await
+                    Self::CheckStartStatus { transport } => {
+                        verify_binding::run(
+                            &sources,
+                            &barrier,
+                            verify_binding::Mode::Status { transport },
+                        )
+                        .await
                     }
                     Self::AbortPendingStart => {
                         verify_binding::run(&sources, &barrier, verify_binding::Mode::AbortPending)

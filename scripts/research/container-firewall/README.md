@@ -76,9 +76,11 @@ The guard and isolated receiver count opposite first sends for two
 same-owner siblings on IPv4 and IPv6 TCP and UDP. The denied destinations
 must see zero arrivals. Each launch must leave the other sibling's counts
 unchanged, and ordinary host traffic must stay outside both guards.
-Debian 13 with Podman 5.4.2 and stock pasta passed this topology using the
-same guard driver. The experiment establishes the topology and guard
-behavior. Production admission for supplied namespaces requires separate
+Separate launches passed on Debian 13 with Podman 5.4.2 and stock pasta.
+The first sibling's helper now stays live while the second helper opens
+its TAP. The fixture stops the first helper and requires the second sibling
+to keep its routes and start successfully with its own guard and receiver
+counts. Production admission for supplied namespaces requires separate
 identity and lifecycle verification.
 
 ### Verify a stopped rootless Podman reservation
@@ -548,6 +550,11 @@ establish a clean exit only with matching native readback and an empty
 parent. Permit publication alone leaves the outcome unresolved. The
 diagnostic sends read-only API requests and leaves the guard and records
 in place for the operator.
+
+Append `--transport` to check the original supervised helper and its TAP
+alongside the recorded start outcome. The check uses the exact approved
+process and retained namespace. If custody cannot be verified, keep starts
+inhibited and preserve the existing guard and attempt records.
 
 The separate debug command
 `palladium-rootless research-abort-pending-podman-start <uid> <instance>`

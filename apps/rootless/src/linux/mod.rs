@@ -103,10 +103,16 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<(), Error> {
         ["research-start-podman-once", uid, instance] => managed::podman::Action::StartOnce
             .run(uid.parse().map_err(|_| Error::Operation)?, instance),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
-        ["research-check-podman-start-status", uid, instance] => {
-            managed::podman::Action::CheckStartStatus
-                .run(uid.parse().map_err(|_| Error::Operation)?, instance)
+        ["research-check-podman-start-status", uid, instance]
+        | [
+            "research-check-podman-start-status",
+            uid,
+            instance,
+            "--transport",
+        ] => managed::podman::Action::CheckStartStatus {
+            transport: args.len() == 4,
         }
+        .run(uid.parse().map_err(|_| Error::Operation)?, instance),
         #[cfg(all(feature = "research-podman-create", debug_assertions))]
         ["research-abort-pending-podman-start", uid, instance] => {
             managed::podman::Action::AbortPendingStart
