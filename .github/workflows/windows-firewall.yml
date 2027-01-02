@@ -27,6 +27,11 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
   workflow_dispatch:
+    inputs:
+      require_ipv6:
+        description: Require routed IPv6 traffic checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,4 +93,8 @@ jobs:
         run: cargo build --locked -p palladium-firewalld
 
       - name: Exercise firewall rules with real connections
-        run: ./scripts/test-windows-firewall.ps1 -Binary ./target/debug/palladium-firewalld.exe
+        env:
+          PALLADIUM_REQUIRE_IPV6: ${{ inputs.require_ipv6 == true }}
+        run: |
+          ./scripts/test-windows-firewall.ps1 -Binary ./target/debug/palladium-firewalld.exe `
+            -RequireIpv6:($env:PALLADIUM_REQUIRE_IPV6 -eq 'true')
