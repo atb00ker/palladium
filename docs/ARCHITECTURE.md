@@ -1,13 +1,13 @@
 # Architecture
 
-How Palladium is built today, checked against the code on 2026-12-29. What it should be is in the [idea](IDEA.md). Parts marked **planned** do not exist yet, and their issue number says where they are tracked. Engineering choices here are not requests from the owner.
+The [idea](IDEA.md) defines the product. The [feature specification](FEATURE.md) tracks implemented platform coverage, pending requirements and acceptance examples. AppArmor and the firewall are independently available where the host platform supports them.
 
 ## Priorities
 
 1. **The smallest trusted path.** Changes reach every user of the machine, so little code runs as root and it trusts no caller.
 2. **What the screen says is true.** A rule that would not take effect is refused, and unknown state is shown as unknown.
 3. **Usable without AppArmor words.** Titles, effects and lessons are part of the product.
-4. **Nothing leaves the machine unasked.** The assistant is the only network user.
+4. **Access is explicit and device-owned.** The assistant contacts a configured provider. Optional remote clients receive only scoped reads and management authority through the local service.
 
 ## Constraints
 
@@ -23,7 +23,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 | Desktop | Menu entries, package records, the system log, the password store and the file picker |
 | AI provider | HTTPS from the assistant, or a local Ollama |
 | AI apps | MCP over standard input and output, no port |
-| ZTNET (**planned**, [ztnet #131](https://github.com/host39/ztnet/issues/131)) | Another client of the firewall socket. Palladium does not depend on it |
+| Local clients and optional linked device agents | Read or manage the device's live firewall through scoped local access when enabled |
 
 ## Domain Model
 
@@ -68,10 +68,10 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 
 ## Data
 
-- AppArmor policy under `/etc/apparmor.d` is the record. Palladium has no database. Profiles of added apps, local includes, rule sets and the mode links live there.
+- AppArmor policy under `/etc/apparmor.d` is the AppArmor record. Firewall Activity uses a separate device-local SQLite database. Profiles of added apps, local includes, rule sets and the mode links live there.
 - Proposals are private files under `~/.local/share/palladium/proposals`. Assistant settings are in `~/.config/palladium/assistant.json`, and the key is in the desktop's password store, or in memory without one. The conversation is not saved.
 - Concurrent edits are caught by revisions and a lock. A failed load restores the earlier files.
-- Palladium has no backup of its own, and uninstalling keeps the rules in force. [Recovery](verification.md#recover-an-interrupted-change) covers interrupted changes.
+- AppArmor uninstall preserves its policy. Firewall rule exports are device-local policy backups without Activity, and firewall uninstall removes owned enforcement resources. [Recovery](verification.md#recover-an-interrupted-change) covers interrupted changes.
 
 ## Interfaces
 
@@ -79,7 +79,7 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 - The window reaches the machine only through `palladium_host::ask`. It answers in process, or sends the same question to the [host service](flatpak.md#the-host-api) with a format version. The window's own file picker is the exception outside the Flatpak.
 - The helper takes one typed request and the authorization summary. It accepts no command, policy path or raw policy text, and checks everything again.
 - Scripts use [`palladiumctl`](palladiumctl.md), and AI apps use [MCP](mcp.md). The [assistant](assistant.md) gets the same tools.
-- There is no sign-in. The operating system user and polkit are the identity.
+- For AppArmor, operating system identity and polkit authorize local changes. Firewall service and web access have their own scoped authority.
 
 ## Shared Concerns
 
@@ -91,13 +91,13 @@ The rules every change keeps are under [Palladium Rules](../CLAUDE.md#palladium-
 
 ## Deployment
 
-AppArmor packages provide the user window and the privileged helper. The firewall design adds a service that runs while the firewall is on ([#102](https://github.com/atb00ker/palladium/issues/102)). The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
+AppArmor packages provide the user window and the privileged helper. The Linux firewall runs a service that runs while the firewall is on ([#102](https://github.com/atb00ker/palladium/issues/102)). The AppImage and Flatpak use a [separate helper package](../README.md#helper-for-the-appimage-and-the-flatpak). [Releasing](releasing.md) is manual and nothing is published yet. [Tested distributions](distributions.md) lists what was tried.
 
-## Planned Firewall
+## Firewall Services and Adapters
 
 The [firewall decision record](adr/001-firewall.md) defines a native installation with an opt-in firewall on Linux, Android and Windows. Linux also supports AppArmor.
 
-| Part | Planned Design | Issue |
+| Part | Architecture | Original Issue |
 | --- | --- | --- |
 | Decision record | [ADR 001](adr/001-firewall.md) | [#101](https://github.com/atb00ker/palladium/issues/101) |
 | Rule model | Pure rules and verdicts with shared Rust and Go [fixtures](../spec/firewall/README.md). Version 2 uses one decision for private, link-local, VPN and public workload destinations. Version 1 remains the default for unversioned rules | [#102](https://github.com/atb00ker/palladium/issues/102), [#130](https://github.com/atb00ker/palladium/issues/130) |
@@ -117,9 +117,15 @@ Each adapter identifies the workload and captures its traffic before applying sh
 
 The shared preview compares decisions for example flows before and after a policy change. The service owns activation, confirmation, the saved original and recovery. Platform adoption is tracked on [Linux #134](https://github.com/atb00ker/palladium/issues/134), [Android #132](https://github.com/atb00ker/palladium/issues/132) and [Windows #133](https://github.com/atb00ker/palladium/issues/133).
 
-## Decisions
+## Headless Service and Workload Boundaries
 
-Checked against the code and open issues on 2026-12-29. No decision records exist yet, and library versions and support status were not checked online.
+The optional unprivileged firewall web service binds to loopback by default and authenticates a reader or administrator key before minting a short-lived session. It calls the local daemon as a scoped peer. Browser requests do not receive daemon privileges directly. The daemon owns rules, Activity, trials and rollback. Stopping web access ends web sessions while leaving enforcement independent. A reverse proxy can terminate HTTPS when an administrator enables remote access.
+
+Inventory discovery reads approved runtime connections and cannot activate policy. The daemon verifies workload and incarnation identity before accepting eligible actions. Dedicated rootful and rootless admission components check the current external binding and stage approved cgroup policy outside the container. A saved rule without a verified binding remains visibly unavailable for enforcement. Windows WFP uses its own service and named pipe; Android uses an authorized VPN and reports interruption when another VPN takes over. Version 2 coverage and packaged container admission remain adapter-dependent.
+
+Headquarter or ZTNET participation is optional. When an integration is enabled, the device authorizes local reads or changes and remains the source of truth. A disconnected device cannot accept edits. The approved remote design permits temporary configurable caching and keeps durable rules and Activity on the device. Distinguish the already available local interface and web roles from complete end-to-end remote and container coverage.
+
+## Decisions
 
 | # | Choice | Reason | Rejected |
 | --- | --- | --- | --- |
@@ -135,6 +141,6 @@ Checked against the code and open issues on 2026-12-29. No decision records exis
 - AppArmor support differs between kernels, parsers and distributions, and several are untried. The [coverage matrix](coverage.md) says which.
 - A rule limits what AppArmor mediates and no more. The [guide](apparmor.md) explains the limits.
 - Source editing ([#96](https://github.com/atb00ker/palladium/issues/96)) needs its own authorization design, because the helper takes no raw policy today.
-- The planned firewall services run with high privileges for as long as the firewall is on, so what can reach them needs its own care.
+- The firewall services run with high privileges for as long as the firewall is on, so what can reach them needs its own care.
 - Site rules depend on reading names that encrypted DNS and encrypted TLS can hide.
 - Desktop apps, a reboot and a phone need a person to test them ([#110](https://github.com/atb00ker/palladium/issues/110)).
