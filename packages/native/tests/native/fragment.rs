@@ -341,6 +341,25 @@ fn profile_body_capability_changes_compose_with_private_rules() {
         .path();
     let local_bytes = fs::read(&local).unwrap();
 
+    let source = system.fragment_source(&target).unwrap();
+    assert!(!source.text.contains("#include if exists"));
+    let addition = "  deny /srv/private/** r,";
+    let mut review = system
+        .preview_fragment_source(&SourceDraft {
+            target: target.clone(),
+            revision: source.revision,
+            text: source.text + addition,
+        })
+        .unwrap();
+    review.edit.confirmed = true;
+    machine.send(&Change::Source(review.edit)).unwrap();
+    let expanded = fs::read_to_string(&profile).unwrap();
+    assert_eq!(
+        expanded,
+        body.replace("    #include", &format!("{addition}\n    #include"))
+    );
+    assert_eq!(fs::read(&local).unwrap(), local_bytes);
+
     let mut remove = draft(&machine, target);
     remove.capabilities = vec![CapabilityChange {
         index: 0,
@@ -350,7 +369,7 @@ fn profile_body_capability_changes_compose_with_private_rules() {
     machine.send(&Change::Fragment(remove)).unwrap();
     assert_eq!(
         fs::read_to_string(&profile).unwrap(),
-        body.replace("audit deny capability chown,", "")
+        expanded.replace("audit deny capability chown,", "")
     );
     assert_eq!(fs::read(local).unwrap(), local_bytes);
 }
@@ -375,19 +394,18 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     };
     let source = system.fragment_source(&target).unwrap();
     assert_eq!(source.text, "  audit deny capability chown, # keep\n");
+    let replacement = "  capability chown, # keep\n  deny /srv/private/** r,";
+    let revised = format!("/usr/bin/notes {{\n{replacement}\n}}\n");
     let mut draft = SourceDraft {
         target,
         revision: source.revision,
-        text: source.text.replace("audit deny ", ""),
+        text: replacement.into(),
     };
     let result = system.preview_fragment_source(&draft).unwrap();
     let preview = serde_json::to_value(result.preview).unwrap();
     assert_eq!(preview["confirmations"], 1);
     assert_eq!(preview["files"][0]["before"], original);
-    assert_eq!(
-        preview["files"][0]["after"],
-        original.replace("audit deny ", "")
-    );
+    assert_eq!(preview["files"][0]["after"], revised);
     assert_eq!(preview["users"][0]["label"], "/usr/bin/notes");
     let mut edit = result.edit;
     let payload = serde_json::to_value(&edit).unwrap();
@@ -400,7 +418,7 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     );
     edit.confirmed = true;
     let mut changed = edit.clone();
-    changed.review.push('0');
+    changed.appended_paths = "  deny /srv/different/** r,\n".into();
     assert!(
         machine
             .send(&Change::Source(changed))
@@ -411,10 +429,7 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     assert!(system.preview_fragment_source(&draft).is_err());
     assert_eq!(fs::read_to_string(&profile).unwrap(), original);
     machine.send(&Change::Source(edit.clone())).unwrap();
-    assert_eq!(
-        fs::read_to_string(&profile).unwrap(),
-        original.replace("audit deny ", "")
-    );
+    assert_eq!(fs::read_to_string(&profile).unwrap(), revised);
     assert!(
         machine
             .send(&Change::Source(edit))

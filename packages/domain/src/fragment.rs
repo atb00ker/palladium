@@ -65,9 +65,18 @@ impl Scoped {
             }
             let local = local_name(filename, &declaration.label);
             let include = format!("    #include if exists <local/{local}>\n");
-            let (end, installed) = check_block(block, &include)?;
+            let (end, managed) = check_block(block, &include)?;
             if declaration.label == label {
-                selected = Some((local, block, offset, offset + end, include, installed));
+                let body = offset + first_line(block).len()..offset + managed.unwrap_or(end);
+                selected = Some((
+                    local,
+                    block,
+                    offset,
+                    offset + end,
+                    body,
+                    include,
+                    managed.is_some(),
+                ));
             }
             offset += block.len();
             offset += gap(&text[offset..], false).len();
@@ -75,12 +84,12 @@ impl Scoped {
         if offset != bytes.len() {
             return Err(unsupported());
         }
-        let (local, block, start, end, include, installed) = selected.ok_or_else(unsupported)?;
+        let (local, block, start, end, body, include, installed) =
+            selected.ok_or_else(unsupported)?;
         let insert = if installed { "" } else { &include };
         checked_size(bytes.len() + insert.len())?;
         let updated = [&bytes[..end], insert.as_bytes(), &bytes[end..]].concat();
         let original = [preamble.as_bytes(), block.as_bytes()].concat();
-        let body = start + first_line(block).len()..end;
         let portion = &updated[start..start + block.len() + insert.len()];
         let source = Source::parse(&local, [preamble.as_bytes(), portion].concat())?;
         Ok(Self {
@@ -128,29 +137,32 @@ static ABSTRACTION: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn check_block(block: &str, include: &str) -> Result<(usize, bool), Refusal> {
+fn check_block(block: &str, include: &str) -> Result<(usize, Option<usize>), Refusal> {
     let mut lines = block.split_inclusive('\n');
     let header = lines.next().ok_or_else(unsupported)?;
     if !HEADER.is_match(header.trim_ascii()) {
         return Err(unsupported());
     }
     let close = lines.next_back().ok_or_else(unsupported)?;
-    let mut installed = false;
+    let mut managed = None;
+    let mut offset = header.len();
     for raw in lines {
+        let start = offset;
+        offset += raw.len();
         let line = raw.trim_ascii();
         if comment(line) {
             continue;
         }
-        if installed {
+        if managed.is_some() {
             return Err(unsupported());
         }
         if raw == include {
-            installed = true;
+            managed = Some(start);
         } else if !ABSTRACTION.is_match(line) && !plain_rule(line) {
             return Err(unsupported());
         }
     }
-    Ok((block.len() - close.len(), installed))
+    Ok((block.len() - close.len(), managed))
 }
 
 fn plain_rule(line: &str) -> bool {
@@ -172,7 +184,9 @@ pub struct Shared {
     pub paths: Vec<PathEntry>,
     pub capabilities: Vec<Capability>,
     pub statements: Vec<Statement>,
+    pub can_append_paths: bool,
     profile_body: bool,
+    crlf: bool,
     text: String,
     slots: Vec<Slot>,
 }
@@ -190,6 +204,34 @@ pub struct SourceChanges {
     pub capabilities: Vec<CapabilityChange>,
     pub paths: Vec<PathChange>,
     pub statements: Vec<StatementChange>,
+    pub appended_paths: String,
+}
+
+#[derive(Default)]
+struct AppendedPaths {
+    entries: Vec<PathEntry>,
+    verification: String,
+}
+
+impl AppendedPaths {
+    fn parse(text: &str) -> Option<Self> {
+        let mut additions = Self::default();
+        for line in text.lines() {
+            let line = line.trim_matches([' ', '\t']);
+            if line.is_empty() {
+                continue;
+            }
+            if (!line.starts_with("allow ") && !line.starts_with("deny "))
+                || line.chars().any(|c| c.is_control() && c != '\t')
+            {
+                return None;
+            }
+            additions.entries.push(PathEntry::parse(line)?);
+            additions.verification.push_str(line);
+            additions.verification.push('\n');
+        }
+        (text.is_empty() || !additions.entries.is_empty()).then_some(additions)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -259,7 +301,9 @@ impl Shared {
             paths: Vec::new(),
             capabilities: Vec::new(),
             statements: Vec::new(),
+            can_append_paths: false,
             profile_body,
+            crlf: text.contains("\r\n"),
             text: text.to_owned(),
             slots: Vec::new(),
         };
@@ -292,6 +336,7 @@ impl Shared {
                 standalone &= comment(line) || ABSTRACTION.is_match(line) || plain_rule(line);
             }
         }
+        shared.can_append_paths = standalone;
         render(&shared.rules)?;
         Ok(shared)
     }
@@ -369,7 +414,7 @@ impl Shared {
         checked_size(draft.len())?;
         let invalid = || {
             Refusal::new(
-                "Edit or remove an existing, editable statement. Keep its operands and other source unchanged.",
+                "Change or remove an editable statement, or add an explicit allow or deny path rule at the end.",
             )
         };
         if draft == self.text {
@@ -386,11 +431,12 @@ impl Shared {
             }
             limit = (2 * limit).min(self.slots.len());
         };
-        if self.updated_with_statements(
+        if self.updated_source(
             &self.rules,
             &edits.paths,
             &edits.capabilities,
             &edits.statements,
+            &edits.appended_paths,
         )? != draft.as_bytes()
         {
             return Err(invalid());
@@ -456,16 +502,52 @@ impl Shared {
             states = next;
         }
 
-        // A complete draft may match multiple paths. The state for its final offset
-        // keeps the fewest changes, so a deletion can preserve its original neighbor.
-        let Some(state) = draft
-            .strip_suffix(&self.text[offset..])
-            .and_then(|head| states.get(&head.len()))
-        else {
+        // Keep the fewest edits when a deletion could match more than one slot.
+        let mut best: Option<(&SourceState, &str)> = None;
+        let unchanged = &self.text[offset..];
+        for (position, state) in &states {
+            let remaining = &draft[*position..];
+            if remaining.len() < unchanged.len() {
+                continue;
+            }
+            *work += unchanged.len();
+            if *work > 4 * SIZE_LIMIT {
+                return Err(Refusal::new(
+                    "Review these source changes in smaller groups.",
+                ));
+            }
+            let Some(tail) = remaining.strip_prefix(unchanged) else {
+                continue;
+            };
+            if best
+                .is_some_and(|(saved, rest)| (saved.count, rest.len()) <= (state.count, tail.len()))
+            {
+                continue;
+            }
+            if !tail.is_empty() {
+                if !self.can_append_paths {
+                    continue;
+                }
+                *work += tail.len();
+                if *work > 4 * SIZE_LIMIT {
+                    return Err(Refusal::new(
+                        "Review these source changes in smaller groups.",
+                    ));
+                }
+                if self.parse_appended_paths(tail).is_none() {
+                    continue;
+                }
+            }
+            best = Some((state, tail));
+        }
+        let Some((state, appended_paths)) = best else {
             return Ok(None);
         };
         let mut last = state.last;
-        let mut edits = SourceChanges::default();
+        let mut edits = SourceChanges {
+            appended_paths: appended_paths.to_owned(),
+            ..SourceChanges::default()
+        };
         while let Some(index) = last {
             let link = &links[index];
             match &link.operation {
@@ -610,6 +692,40 @@ impl Shared {
         capabilities: &[CapabilityChange],
         statements: &[StatementChange],
     ) -> Result<Vec<u8>, Refusal> {
+        self.updated_source(rules, edits, capabilities, statements, "")
+    }
+
+    pub fn appended_path_verification(&self, appended: &str) -> Result<String, Refusal> {
+        checked_size(appended.len())?;
+        self.parse_appended_paths(appended)
+            .map(|paths| paths.verification)
+            .ok_or_else(|| Refusal::new("Add explicit allow or deny path rules at the end."))
+    }
+
+    fn parse_appended_paths(&self, appended: &str) -> Option<AppendedPaths> {
+        if !appended.is_empty()
+            && (!self.can_append_paths
+                || appended
+                    .split_inclusive('\n')
+                    .any(|line| line.ends_with('\n') && line.ends_with("\r\n") != self.crlf))
+        {
+            return None;
+        }
+        AppendedPaths::parse(appended)
+    }
+
+    pub fn updated_source(
+        &self,
+        rules: &[Rule],
+        edits: &[PathChange],
+        capabilities: &[CapabilityChange],
+        statements: &[StatementChange],
+        appended: &str,
+    ) -> Result<Vec<u8>, Refusal> {
+        checked_size(appended.len())?;
+        let additions = self
+            .parse_appended_paths(appended)
+            .ok_or_else(|| Refusal::new("Cannot add path rules after this source."))?;
         render(rules)?;
         let mut indices = BTreeSet::new();
         let mut kept = self.paths.iter().cloned().map(Some).collect::<Vec<_>>();
@@ -691,6 +807,15 @@ impl Shared {
             text.push_str(&managed(rule)?);
             text.push('\n');
         }
+        if !appended.is_empty()
+            && !text.is_empty()
+            && !text.ends_with('\n')
+            && !appended.starts_with(['\n', '\r'])
+        {
+            return Err(Refusal::new("Start new path rules on a separate line."));
+        }
+        checked_size(text.len() + appended.len())?;
+        text.push_str(appended);
         let result = Self::parse_statements(text.as_bytes(), self.profile_body)?;
         let expected_capabilities =
             self.capabilities
@@ -718,7 +843,11 @@ impl Shared {
                         .map(|access| original.with_access(access))
                 });
         if result.rules != rules
-            || !kept.iter().flatten().eq(&result.paths)
+            || !kept
+                .iter()
+                .flatten()
+                .chain(&additions.entries)
+                .eq(&result.paths)
             || !expected_capabilities.eq(result.capabilities)
             || !expected_statements.eq(result.statements)
         {
@@ -1372,6 +1501,72 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let shared = Shared::parse(saved).unwrap();
         assert_eq!(shared.statements[0].title, "Send SIGTSTP to worker");
         assert_eq!(shared.sources().statements[0].as_bytes(), saved);
+    }
+
+    #[test]
+    fn source_appends_editable_path_rules_with_other_changes() {
+        let saved = b"# Keep this comment\r\n    allow /srv/config r,\r\n";
+        let draft = "# Keep this comment\r\n    allow /srv/config rw,\r\n    deny owner /srv/private/** r,\r\n";
+        for shared in [
+            Shared::parse(saved).unwrap(),
+            Shared::parse_profile_body(saved).unwrap(),
+        ] {
+            let changes = shared.source_changes(draft).unwrap();
+            assert_eq!(changes.paths.len(), 1);
+            assert_eq!(
+                changes.appended_paths,
+                "    deny owner /srv/private/** r,\r\n"
+            );
+            assert_eq!(
+                shared
+                    .appended_path_verification(&changes.appended_paths)
+                    .unwrap(),
+                "deny owner /srv/private/** r,\n"
+            );
+            let updated = shared
+                .updated_source(&[], &changes.paths, &[], &[], &changes.appended_paths)
+                .unwrap();
+            assert_eq!(updated, draft.as_bytes());
+            let parsed = Shared::parse_statements(&updated, shared.profile_body).unwrap();
+            assert_eq!(parsed.paths[1].path, "/srv/private/**");
+            assert!(parsed.paths[1].owner);
+        }
+    }
+
+    #[test]
+    fn source_appends_only_paths_in_a_known_statement_context() {
+        let source = "# local rules";
+        let shared = Shared::parse(source.as_bytes()).unwrap();
+        assert!(
+            shared
+                .source_changes("# local rules\nallow /srv/app r,")
+                .is_ok()
+        );
+        for addition in [
+            " allow /srv/app r,",
+            "\n#include <abstractions/base>",
+            "\naudit deny capability sys_admin,",
+            "\nallow /srv/app r,\n}\n",
+            "\nallow /srv/app r, # comment containing \\",
+            "\nallow /srv/app r,\rallow /srv/other r,",
+        ] {
+            assert!(
+                shared
+                    .source_changes(&format!("{source}{addition}"))
+                    .is_err(),
+                "{addition:?}"
+            );
+        }
+        let ambiguous = "if ${foo} {\n    allow /srv/app r,\n}\n";
+        let shared = Shared::parse(ambiguous.as_bytes()).unwrap();
+        assert!(!shared.can_append_paths);
+        let draft = format!("{ambiguous}deny /srv/private r,\n");
+        assert!(shared.source_changes(&draft).is_err());
+        assert!(
+            shared
+                .updated_source(&[], &[], &[], &[], "deny /srv/private r,\n")
+                .is_err()
+        );
     }
 
     #[test]

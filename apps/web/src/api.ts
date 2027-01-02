@@ -172,6 +172,7 @@ type FragmentSourceEdit = {
   capabilities: CapabilityEdit[];
   paths?: { index: number; access: string | null }[];
   statements?: CapabilityEdit[];
+  appended_paths?: string;
   review: string;
   confirmed: boolean;
 };
