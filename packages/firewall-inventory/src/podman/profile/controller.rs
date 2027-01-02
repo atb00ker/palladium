@@ -20,7 +20,7 @@ use crate::config::{Binding, Config, Instance, full_id, identifier, open};
 use crate::digest;
 use crate::podman::profile::preflight::Approval;
 use crate::podman::profile::{
-    Check, PODMAN_FIXTURE_COMMAND, Session, Subject, fields, require, token,
+    Check, PODMAN_FIXTURE_COMMAND, Session, Setup, Subject, fields, require, token,
 };
 use crate::podman::{Named, host_root};
 
@@ -210,15 +210,18 @@ impl Sent<'_> {
         Ok(stream)
     }
 
-    /// Read the exact fixture's clean exit through the original pinned API.
+    /// Verify the exact fixture exited cleanly through its approved observation path.
     pub async fn verify_fixture_exit(
         &self,
         container: &str,
         created: &str,
         manifest: &str,
+        reservation: Option<(&str, [u64; 2])>,
     ) -> io::Result<()> {
         for _ in 0..10 {
-            let state = self.fixture_state(container, created, manifest).await?;
+            let state = self
+                .fixture_state(container, created, manifest, reservation)
+                .await?;
             // Podman can report a completed process as stopped before cleanup.
             if matches!(state["Status"].as_str(), Some("stopped" | "exited")) {
                 return require(
@@ -244,8 +247,11 @@ impl Sent<'_> {
         created: &str,
         manifest: &str,
         pid: u32,
+        reservation: Option<(&str, [u64; 2])>,
     ) -> io::Result<()> {
-        let state = self.fixture_state(container, created, manifest).await?;
+        let state = self
+            .fixture_state(container, created, manifest, reservation)
+            .await?;
         require(
             matches!(
                 state["Status"].as_str(),
@@ -261,14 +267,33 @@ impl Sent<'_> {
         container: &str,
         created: &str,
         manifest: &str,
+        reservation: Option<(&str, [u64; 2])>,
     ) -> io::Result<serde_json::Value> {
         require(full_id(container) && manifest.strip_prefix("sha256:").is_some_and(full_id))?;
         let session = &self.0.session;
-        let path = format!("/v5.4.2/libpod/containers/{container}/json");
-        let bytes = session.get_with(&path, || session.check_custody()).await?;
+        let bytes = if let Some((path, identity)) = reservation {
+            session.check_custody()?;
+            self.reserved_network(Path::new(path), identity)?;
+            let bytes = inspect_local(session.setup, container).await?;
+            session.check_custody()?;
+            self.reserved_network(Path::new(path), identity)?;
+            bytes
+        } else {
+            let path = format!("/v5.4.2/libpod/containers/{container}/json");
+            session
+                .get_with(&path, || session.check_custody())
+                .await?
+                .to_vec()
+        };
         require(stopped_identity(&bytes, Some(manifest))? == created)?;
         let row: serde_json::Value = serde_json::from_slice(&bytes)?;
-        require(row["Id"] == container && row["RestartCount"] == 0)?;
+        require(
+            row["Id"] == container
+                && row["RestartCount"] == 0
+                && reservation.is_none_or(|(path, _)| {
+                    row["HostConfig"]["NetworkMode"] == format!("ns:{path}")
+                }),
+        )?;
         Ok(row["State"].clone())
     }
 
@@ -303,16 +328,19 @@ impl Sent<'_> {
         deployment: &str,
         name: &str,
         label: &str,
-        path: &str,
-        identity: [u64; 2],
+        reservation: (&str, [u64; 2]),
+        manifest: Option<&str>,
     ) -> io::Result<(String, String)> {
+        require(
+            manifest.is_none_or(|manifest| manifest.strip_prefix("sha256:").is_some_and(full_id)),
+        )?;
         self.observe_subject(
             container,
             deployment,
             name,
             label,
-            None,
-            Some((path, identity)),
+            manifest,
+            Some(reservation),
         )
         .await
     }
@@ -363,7 +391,7 @@ impl Sent<'_> {
             require(session.info(1).await? == self.0.defaults)?;
             let created = if let Some(mode) = &mode {
                 fields::list(&subject, &session.get(super::NATIVE_LIST).await?)?;
-                let bytes = inspect_local(&subject).await?;
+                let bytes = inspect_local(setup, &subject.container).await?;
                 session.check()?;
                 fields::inspect(
                     &subject,
@@ -413,25 +441,25 @@ impl Drop for InspectChild {
 
 // Podman inspect can enter the reserved namespace. Use a short-lived owner
 // process so the pinned API listener cannot keep a task there after inspection.
-async fn inspect_local(subject: &Subject) -> io::Result<Vec<u8>> {
+async fn inspect_local(setup: &Setup, container: &str) -> io::Result<Vec<u8>> {
     const PODMAN: &str = "/usr/bin/podman";
-    require(full_id(&subject.container))?;
+    require(full_id(container))?;
     let meta = open(Path::new(PODMAN), OFlags::PATH)?.metadata()?;
     require(meta.is_file() && meta.uid() == 0 && meta.gid() == 0 && meta.mode() & 0o022 == 0)?;
-    let run = format!("/run/user/{}", subject.uid);
+    let run = format!("/run/user/{}", setup.uid);
     let child = Command::new(PODMAN)
         .env_clear()
-        .env("HOME", &subject.home)
+        .env("HOME", &setup.home)
         .env("PATH", "/usr/bin:/usr/sbin")
         .env(
             "CONTAINERS_CONF",
-            format!("/run/palladium-rootless/{}.podman.conf", subject.uid),
+            format!("/run/palladium-rootless/{}.podman.conf", setup.uid),
         )
         .env("XDG_RUNTIME_DIR", &run)
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={run}/bus"))
         .current_dir("/")
-        .gid(subject.gid)
-        .uid(subject.uid)
+        .gid(setup.gid)
+        .uid(setup.uid)
         .process_group(0)
         .kill_on_drop(true)
         .args([
@@ -440,7 +468,7 @@ async fn inspect_local(subject: &Subject) -> io::Result<Vec<u8>> {
             "--type",
             "container",
             "--",
-            &subject.container,
+            container,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

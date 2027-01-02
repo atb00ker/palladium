@@ -8,6 +8,7 @@ mod restore;
 mod sources;
 mod start;
 mod status;
+mod transport;
 mod verify_binding;
 
 use std::io;
@@ -115,12 +116,17 @@ impl Action {
         } else {
             Sources::pin(owner, uid, instance, deadline)?
         };
-        // The retained trial has no supervised transport authorization yet.
+        // Retained launch uses its own supervised approval and same-boot recovery.
         require(
             sources.network.is_none()
                 || matches!(
                     self,
-                    Self::VerifyAcquisition(_) | Self::Create | Self::Recover
+                    Self::VerifyAcquisition(_)
+                        | Self::Create
+                        | Self::Recover
+                        | Self::StartOnce
+                        | Self::CheckStartStatus
+                        | Self::AbortPendingStart
                 ),
         )?;
         if PODMAN_EGRESS_FIXTURE {
@@ -263,14 +269,7 @@ async fn verify_stopped(
     Ok(match network {
         Some(retained) => {
             observed
-                .verify_reserved_stopped(
-                    container,
-                    deployment,
-                    NAME,
-                    label,
-                    retained.path(),
-                    retained.identity()?,
-                )
+                .verify_reserved_stopped(container, deployment, NAME, label, retained.view()?, None)
                 .await?
         }
         None => {

@@ -46,6 +46,10 @@ impl RetainedNamespace {
         &self.path
     }
 
+    pub(super) fn view(&self) -> Result<(&str, Identity), Error> {
+        Ok((self.path(), self.identity()?))
+    }
+
     pub(super) fn identity(&self) -> Result<Identity, Error> {
         Ok(identity(&self.file.metadata()?))
     }
@@ -60,6 +64,10 @@ fn hex(value: &str, n: usize) -> bool {
 }
 
 impl Launcher {
+    pub(super) fn supervisor(&self) -> i32 {
+        self.parent_pid
+    }
+
     pub(super) fn validate(&self) -> Result<(), Error> {
         require(
             self.unit

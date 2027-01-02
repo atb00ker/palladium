@@ -91,7 +91,9 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
     check_rule()?;
     let nonce = guard_nonce(&setup.slice)?;
     let label = &setup.slice["palladium".len()..setup.slice.len() - ".slice".len()];
-    let payload = Payload::new(setup, label, None)?;
+    let network = sources.network.as_ref();
+    let reservation = network.map(super::RetainedNamespace::view).transpose()?;
+    let payload = Payload::new(setup, label, reservation.map(|(path, _)| path))?;
 
     let (intent_file, intent_bytes) = barrier.previous()?;
     require(intent_bytes == intent(sources, &payload, 2).as_bytes())?;
@@ -150,6 +152,9 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
         observed.configuration(&sources.config)?;
         check_rule()?;
         observed.check_custody()?;
+        if let Some((path, identity)) = reservation {
+            observed.reserved_network(std::path::Path::new(path), identity)?;
+        }
         verify_records()?;
         sources.current()
     };
@@ -164,7 +169,9 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             .finalize()
             .into()
     };
-    let domain: &[u8] = if PODMAN_EGRESS_FIXTURE {
+    let domain: &[u8] = if reservation.is_some() {
+        b"palladium.podman.guarded-retained-egress.v1"
+    } else if PODMAN_EGRESS_FIXTURE {
         b"palladium.podman.guarded-egress.v1"
     } else {
         b"palladium.podman.guarded-start.v1"
@@ -183,21 +190,36 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
             evidence: evidence(domain),
             created: &record.created,
             manifest: profile.image_identity().1,
+            reservation,
         }
         .run(operation, verify_sources, || sources.current())
         .await;
     }
     let admission = guard.admit_pinned(observed.parent())?;
     if first_start {
-        let (target, created) = observed
-            .verify_stopped_origin(
-                &record.container_id,
-                &record.deployment,
-                NAME,
-                label,
-                profile.image_identity().1,
-            )
-            .await?;
+        let manifest = profile.image_identity().1;
+        let (target, created) = if let Some(reservation) = reservation {
+            observed
+                .verify_reserved_stopped(
+                    &record.container_id,
+                    &record.deployment,
+                    NAME,
+                    label,
+                    reservation,
+                    Some(manifest),
+                )
+                .await?
+        } else {
+            observed
+                .verify_stopped_origin(
+                    &record.container_id,
+                    &record.deployment,
+                    NAME,
+                    label,
+                    manifest,
+                )
+                .await?
+        };
         require(target == record.target && created == record.created)?;
     } else {
         record.verify_stopped(&observed, label, None).await?;
@@ -220,6 +242,8 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
                 observed: &observed,
                 barrier,
                 evidence: evidence(domain),
+                network,
+                supervisor: plan.launcher.supervisor(),
             };
             trial
                 .run(stream, verify_sources, || sources.current())
@@ -229,6 +253,7 @@ pub(super) async fn run(sources: &Sources, barrier: &Barrier, mode: Mode) -> Res
                     &record.container_id,
                     &record.created,
                     profile.image_identity().1,
+                    reservation,
                 )
                 .await?;
             verify()?;

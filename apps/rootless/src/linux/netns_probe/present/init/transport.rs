@@ -134,7 +134,15 @@ pub(super) fn observe(
         assert_eq!(file_id(&helper.ns("user")), file_id(views.user));
         assert_eq!(file_id(&helper.ns("net")), file_id(&views.host.ns("net")));
         assert_eq!(tap_descriptor(&helper, &tap), descriptor);
+        crate::linux::tapproof::verify(
+            &helper.pidfd,
+            i32::try_from(descriptor).unwrap(),
+            &tap,
+            file_id(views.network),
+        )
+        .unwrap();
         helper.check();
+        assert_eq!(tap_descriptor(&helper, &tap), descriptor);
     };
     verify();
     retained();
