@@ -68,8 +68,13 @@ pub struct SourceEdit {
     pub paths: Vec<PathChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<StatementChange>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub appended_paths: String,
+    // Keep the existing IPC field name for source review payloads.
+    #[serde(
+        default,
+        rename = "appended_paths",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub appended_rules: String,
     pub review: String,
     pub confirmed: bool,
 }
@@ -406,7 +411,7 @@ impl System {
         if body.capabilities.is_empty()
             && body.paths.is_empty()
             && body.statements.is_empty()
-            && !body.can_append_paths
+            && !body.can_append_rules
         {
             return Err(Error::refused(
                 "There are no supported statements to edit in this source.",
@@ -436,12 +441,12 @@ impl System {
         let (original, source, rules) = editable_source(&snapshot, &draft.target, &file)?;
         let mut changes = source.source_changes(&draft.text)?;
         if matches!(draft.target, Target::Profile { .. })
-            && !changes.appended_paths.is_empty()
-            && !changes.appended_paths.ends_with('\n')
+            && !changes.appended_rules.is_empty()
+            && !changes.appended_rules.ends_with('\n')
         {
             // The editor shows the body without the closing brace, which needs its own line.
             changes
-                .appended_paths
+                .appended_rules
                 .push_str(if original.ends_with(b"\r\n") {
                     "\r\n"
                 } else {
@@ -458,7 +463,7 @@ impl System {
             accept_high_impact: false,
         };
         let (_, mut preview) =
-            self.plan_fragment(&fragment, Trust::Any, &changes.appended_paths)?;
+            self.plan_fragment(&fragment, Trust::Any, &changes.appended_rules)?;
         preview.confirmations = preview.confirmations.max(1);
         let review = source_review_id(&preview)?;
         Ok(SourceReview {
@@ -468,7 +473,7 @@ impl System {
                 capabilities: changes.capabilities,
                 paths: changes.paths,
                 statements: changes.statements,
-                appended_paths: changes.appended_paths,
+                appended_rules: changes.appended_rules,
                 review,
                 confirmed: false,
             },
@@ -481,7 +486,7 @@ impl System {
             || (edit.capabilities.is_empty()
                 && edit.paths.is_empty()
                 && edit.statements.is_empty()
-                && edit.appended_paths.is_empty())
+                && edit.appended_rules.is_empty())
         {
             return Err(Error::refused(
                 "Review and confirm the AppArmor source changes first.",
@@ -512,7 +517,7 @@ impl System {
             accept_high_impact: true,
         };
         let (plan, mut preview) =
-            self.plan_fragment(&fragment, Trust::Administrator, &edit.appended_paths)?;
+            self.plan_fragment(&fragment, Trust::Administrator, &edit.appended_rules)?;
         preview.confirmations = preview.confirmations.max(1);
         if source_review_id(&preview)? != edit.review {
             return Err(Error::refused(
@@ -599,7 +604,7 @@ impl System {
         &self,
         edit: &FragmentEdit,
         trust: Trust,
-        appended_paths: &str,
+        appended_rules: &str,
     ) -> Result<(Plan, Preview), Error> {
         let file = edit.target.file()?;
         administrator_file(self, &file)?;
@@ -616,13 +621,14 @@ impl System {
         let mut confirmations = 0;
         let mut fixed_rules = FixedRules::default();
         let mut handwritten_rules = Vec::new();
+        let mut appended_capabilities = Vec::new();
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
                 let edits_body = !edit.paths.is_empty()
                     || !edit.capabilities.is_empty()
                     || !edit.statements.is_empty()
-                    || !appended_paths.is_empty();
+                    || !appended_rules.is_empty();
                 let needs_local = !edits_body || policy.rules != edit.rules;
                 if edits_body {
                     let original = snapshot.get(filename)?;
@@ -632,7 +638,7 @@ impl System {
                         &edit.paths,
                         &edit.capabilities,
                         &edit.statements,
-                        appended_paths,
+                        appended_rules,
                     )?;
                     let revised = [
                         &original[..scoped.body.start],
@@ -649,9 +655,10 @@ impl System {
                     changes.insert(filename.clone(), next);
                     confirmations += path_confirmations(&body, &edit.paths);
                     fixed_rules.source = body.changed_lines(&edit.paths)?;
-                    fixed_rules
-                        .source
-                        .push_str(&body.appended_path_verification(appended_paths)?);
+                    let (verification, capabilities) =
+                        body.appended_rule_verification(appended_rules)?;
+                    fixed_rules.source.push_str(&verification);
+                    appended_capabilities = capabilities;
                     confirmations +=
                         capability_changes(&body, &edit.capabilities, &mut handwritten_rules);
                     confirmations += statement_changes(
@@ -678,15 +685,16 @@ impl System {
                     &edit.paths,
                     &edit.capabilities,
                     &edit.statements,
-                    appended_paths,
+                    appended_rules,
                 )?;
                 confirmations += path_confirmations(&shared, &edit.paths);
                 confirmations +=
                     capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
                 fixed_rules.source = shared.changed_lines(&edit.paths)?;
-                fixed_rules
-                    .source
-                    .push_str(&shared.appended_path_verification(appended_paths)?);
+                let (verification, capabilities) =
+                    shared.appended_rule_verification(appended_rules)?;
+                fixed_rules.source.push_str(&verification);
+                appended_capabilities = capabilities;
                 confirmations += statement_changes(
                     &shared,
                     &edit.statements,
@@ -703,8 +711,13 @@ impl System {
             }
             self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
         }
-        if fixed_rules.pivot_root {
-            self.features()?.check_pivot_root()?;
+        if fixed_rules.pivot_root || !appended_capabilities.is_empty() {
+            let features = self.features()?;
+            if fixed_rules.pivot_root {
+                features.check_pivot_root()?;
+            }
+            // The loader compiles appended statements together in the selected profile's ABI.
+            features.check(&appended_capabilities)?;
         }
         let new_rules = edit
             .rules

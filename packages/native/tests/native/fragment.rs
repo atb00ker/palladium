@@ -387,14 +387,15 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     fs::write(&profile, original).unwrap();
     let caps = system.security.join("features/caps");
     fs::create_dir(&caps).unwrap();
-    fs::write(caps.join("mask"), "chown\n").unwrap();
+    fs::write(caps.join("mask"), "chown net_raw\n").unwrap();
     let target = Target::Profile {
         filename: "usr.bin.notes".into(),
         label: "/usr/bin/notes".into(),
     };
     let source = system.fragment_source(&target).unwrap();
     assert_eq!(source.text, "  audit deny capability chown, # keep\n");
-    let replacement = "  capability chown, # keep\n  deny /srv/private/** r,";
+    let replacement =
+        "  capability chown, # keep\n  deny /srv/private/** r,\n  audit deny capability net_raw,";
     let revised = format!("/usr/bin/notes {{\n{replacement}\n}}\n");
     let mut draft = SourceDraft {
         target,
@@ -410,6 +411,12 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     let mut edit = result.edit;
     let payload = serde_json::to_value(&edit).unwrap();
     assert!(payload.get("text").is_none());
+    assert_eq!(payload["appended_paths"], edit.appended_rules);
+    let mut unsupported = draft.clone();
+    unsupported
+        .text
+        .push_str("\n  audit deny capability mknod,");
+    assert!(system.preview_fragment_source(&unsupported).is_err());
     assert!(
         machine
             .send(&Change::Source(edit.clone()))
@@ -418,7 +425,7 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     );
     edit.confirmed = true;
     let mut changed = edit.clone();
-    changed.appended_paths = "  deny /srv/different/** r,\n".into();
+    changed.appended_rules = "  deny /srv/different/** r,\n".into();
     assert!(
         machine
             .send(&Change::Source(changed))
@@ -430,6 +437,9 @@ fn source_review_only_commits_the_confirmed_typed_changes() {
     assert_eq!(fs::read_to_string(&profile).unwrap(), original);
     machine.send(&Change::Source(edit.clone())).unwrap();
     assert_eq!(fs::read_to_string(&profile).unwrap(), revised);
+    let fragment = system.fragment(&draft.target).unwrap();
+    assert_eq!(fragment.capabilities.len(), 2);
+    assert_eq!(fragment.capabilities[1].access, Access::Block);
     assert!(
         machine
             .send(&Change::Source(edit))
