@@ -5,6 +5,7 @@ use std::io::{self, Write};
 
 use rustix::fs::OFlags;
 
+use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
 use crate::linux::restore::podman::launch::inspect;
 use crate::linux::restore::podman::launch::phases::Journal;
 use crate::linux::restore::podman::launch::proof::{Approval, Attempt, observe};
@@ -12,13 +13,15 @@ use crate::linux::restore::podman::{ANCHOR, MAX_BASELINE, anchors, snapshot_byte
 use crate::linux::restore::staged::Staged;
 use crate::linux::restore::{IntentStore, lease};
 use crate::linux::store::{self, RestoreDirectory};
-use crate::linux::{Error, Plan};
+use crate::linux::{Error, GuardProfile, Plan};
 
 struct Prior<'a> {
     store: &'a IntentStore,
     marker: File,
     bytes: Vec<u8>,
     persistent: [u8; 32],
+    acquisition: Option<(StoppedEvidence, [u8; 32])>,
+    label: String,
     enrollment: File,
     assignment: Vec<u8>,
     digest: [u8; 32],
@@ -44,7 +47,14 @@ impl<'a> Prior<'a> {
         let enrollment = store.completed(&store.assignment)?;
         let assignment = store::read(&enrollment, store::MAX_ASSIGNMENT)?;
         let (plan, digest) = store::parse_assignment(id, &assignment)?;
-        let persistent = Attempt::prior(&bytes, &plan, boot)?;
+        let approval = Attempt::prior(&bytes, &plan, boot)?;
+        let acquisition = approval
+            .acquisition
+            .map(|digest| {
+                StoppedEvidence::pin(&store.directory, &plan, approval.persistent)
+                    .map(|evidence| (evidence, digest))
+            })
+            .transpose()?;
         let baseline = store.completed(&format!("{id}.podman"))?;
         let approved = store::read(&baseline, MAX_BASELINE)?;
         let anchor = anchors.private(ANCHOR, OFlags::RDONLY)?;
@@ -56,7 +66,9 @@ impl<'a> Prior<'a> {
             store,
             marker,
             bytes,
-            persistent,
+            persistent: approval.persistent,
+            acquisition,
+            label: approval.label,
             enrollment,
             assignment,
             digest,
@@ -105,7 +117,23 @@ impl<'a> Prior<'a> {
                 return Err(Error::Pending);
             }
         }
-        Journal::new(transient, id).require(0)
+        Journal::new(transient, id).require(0)?;
+        if matches!(self.plan.guard_profile, GuardProfile::Redundant) {
+            Journal::for_attempt(transient, &self.plan, &self.label).require(0)?;
+        }
+        if let Some((evidence, digest)) = &self.acquisition {
+            if evidence.binding(directory)? != *digest {
+                return Err(Error::ImageProvenance);
+            }
+            let repository = self
+                .plan
+                .image_repository
+                .as_ref()
+                .ok_or(Error::ImageProvenance)?;
+            palladium_firewall_guard::verify_confirmed_image_rule(repository, &self.plan.rule)
+                .map_err(|_| Error::ImagePolicy)?;
+        }
+        Ok(())
     }
 
     fn install<T>(
@@ -153,7 +181,15 @@ pub(crate) fn recover(id: &str, boot: &str) -> Result<(), Error> {
         &transient,
         boot,
         || observe(&prior.plan, prior.digest),
-        || inspect(&prior.plan, &socket, |_, _| Ok(())).map(|observed| observed.fingerprint),
+        || {
+            inspect(&prior.plan, &socket, |local, remote| {
+                if let Some((evidence, _)) = &prior.acquisition {
+                    evidence.verify_runtime(&socket, local, remote)?;
+                }
+                Ok(())
+            })
+            .map(|observed| observed.fingerprint)
+        },
         || Ok(guard.install()?),
         || {
             let admission = guard.admit()?;
