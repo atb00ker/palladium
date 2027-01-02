@@ -108,7 +108,8 @@ function SourceDialog({
         review ? undefined : (
           <>
             Change or remove existing editable statements. Use <code>audit deny</code> to block a
-            capability or an AppArmor statement. For paths, use <code>allow</code> or <code>deny</code>.
+            capability or an AppArmor statement. For paths, use <code>allow</code> or{" "}
+            <code>deny</code>.
           </>
         )
       }
