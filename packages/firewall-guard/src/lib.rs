@@ -312,12 +312,30 @@ impl Guard {
         self.init_egress(inode, Egress::Required).map(|_| ())
     }
 
+    /// Recheck the broker's original admission as the prepared Podman init populates the parent.
+    pub fn recheck_rootless_podman_created(
+        &self,
+        admission: &Admission,
+        inode: u64,
+    ) -> Result<(), Error> {
+        self.recheck_rootless_podman_init_on(admission, None, inode)
+    }
+
     /// Verify a prepared rootless Podman init under the original pinned admission.
     /// Keep the admission lock held as the parent changes from empty to populated.
     pub fn recheck_rootless_podman_init(
         &self,
         admission: &Admission,
         parent: &fs::File,
+        inode: u64,
+    ) -> Result<(), Error> {
+        self.recheck_rootless_podman_init_on(admission, Some(parent), inode)
+    }
+
+    fn recheck_rootless_podman_init_on(
+        &self,
+        admission: &Admission,
+        parent: Option<&fs::File>,
         inode: u64,
     ) -> Result<(), Error> {
         if self.redundant
@@ -330,19 +348,18 @@ impl Guard {
         let expected = admission.program;
         let group = &admission.group;
         group.check_binding(&self.binding)?;
-        group.check_parent(parent)?;
-        let child = group.init(&self.binding, inode)?;
         let pins = self.pins(group.inode);
-        if self.verify_attachment(group, &pins)? != expected {
-            return Err(Error::Mismatch);
+        for _ in 0..2 {
+            if let Some(parent) = parent {
+                group.check_parent(parent)?;
+            }
+            let child = group.init(&self.binding, inode)?;
+            if self.verify_attachment(group, &pins)? != expected {
+                return Err(Error::Mismatch);
+            }
+            kernel::verify_effective(&child, expected.attached(), Egress::Required)?;
         }
-        kernel::verify_effective(&child, expected.attached(), Egress::Required)?;
-        group.check_parent(parent)?;
-        let child = group.init(&self.binding, inode)?;
-        if self.verify_attachment(group, &pins)? != expected {
-            return Err(Error::Mismatch);
-        }
-        kernel::verify_effective(&child, expected.attached(), Egress::Required)
+        Ok(())
     }
 
     fn init_egress(&self, inode: u64, mode: Egress) -> Result<ProgramIdentity, Error> {
