@@ -621,7 +621,7 @@ impl System {
         let mut confirmations = 0;
         let mut fixed_rules = FixedRules::default();
         let mut handwritten_rules = Vec::new();
-        let mut appended_capabilities = Vec::new();
+        let mut appended_feature_rules = Vec::new();
         let current = match &edit.target {
             Target::Profile { filename, label } => {
                 let (scoped, policy) = scoped(&snapshot, filename, label)?;
@@ -655,10 +655,10 @@ impl System {
                     changes.insert(filename.clone(), next);
                     confirmations += path_confirmations(&body, &edit.paths);
                     fixed_rules.source = body.changed_lines(&edit.paths)?;
-                    let (verification, capabilities) =
-                        body.appended_rule_verification(appended_rules)?;
-                    fixed_rules.source.push_str(&verification);
-                    appended_capabilities = capabilities;
+                    let appended = body.appended_rule_verification(appended_rules)?;
+                    fixed_rules.source.push_str(&appended.source);
+                    fixed_rules.pivot_root = appended.pivot_root;
+                    appended_feature_rules = appended.typed_rules;
                     confirmations +=
                         capability_changes(&body, &edit.capabilities, &mut handwritten_rules);
                     confirmations += statement_changes(
@@ -691,10 +691,10 @@ impl System {
                 confirmations +=
                     capability_changes(&shared, &edit.capabilities, &mut handwritten_rules);
                 fixed_rules.source = shared.changed_lines(&edit.paths)?;
-                let (verification, capabilities) =
-                    shared.appended_rule_verification(appended_rules)?;
-                fixed_rules.source.push_str(&verification);
-                appended_capabilities = capabilities;
+                let appended = shared.appended_rule_verification(appended_rules)?;
+                fixed_rules.source.push_str(&appended.source);
+                fixed_rules.pivot_root = appended.pivot_root;
+                appended_feature_rules = appended.typed_rules;
                 confirmations += statement_changes(
                     &shared,
                     &edit.statements,
@@ -711,13 +711,13 @@ impl System {
             }
             self.check_impact(&current, &edit.rules, edit.accept_high_impact)?;
         }
-        if fixed_rules.pivot_root || !appended_capabilities.is_empty() {
+        if fixed_rules.pivot_root || !appended_feature_rules.is_empty() {
             let features = self.features()?;
             if fixed_rules.pivot_root {
                 features.check_pivot_root()?;
             }
             // The loader compiles appended statements together in the selected profile's ABI.
-            features.check(&appended_capabilities)?;
+            features.check(&appended_feature_rules)?;
         }
         let new_rules = edit
             .rules

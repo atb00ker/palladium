@@ -477,9 +477,23 @@ fn shared_statement_source_changes_apply_through_the_same_kernel_gate() {
             .contains("does not enforce changes to the root filesystem")
     );
 
+    let mut appended = draft.clone();
+    appended.text = original.to_owned() + "  audit deny pivot_root,\n";
+    assert!(
+        system
+            .preview_fragment_source(&appended)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("does not enforce changes to the root filesystem")
+    );
+
     let mount = system.security.join("features/mount");
     fs::create_dir(&mount).unwrap();
     fs::write(mount.join("mask"), "mount umount pivot_root").unwrap();
+    let addition = system.preview_fragment_source(&appended).unwrap();
+    assert!(addition.edit.statements.is_empty());
+    assert_eq!(addition.edit.appended_rules, "  audit deny pivot_root,\n");
     let mut reviewed = system.preview_fragment_source(&draft).unwrap().edit;
     let [statement] = reviewed.statements.as_slice() else {
         panic!("expected one reviewed statement");

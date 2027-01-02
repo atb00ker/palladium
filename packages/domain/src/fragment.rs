@@ -211,7 +211,14 @@ pub struct SourceChanges {
 struct AppendedRules {
     paths: Vec<PathEntry>,
     capabilities: Vec<Capability>,
-    verification: String,
+    statements: Vec<Statement>,
+    source: String,
+}
+
+pub struct AppendedVerification {
+    pub source: String,
+    pub typed_rules: Vec<Rule>,
+    pub pivot_root: bool,
 }
 
 impl AppendedRules {
@@ -227,17 +234,18 @@ impl AppendedRules {
             }
             if let Some(capability) = capability(line) {
                 additions.capabilities.push(capability);
+            } else if let Some(statement) = Statement::parse(line) {
+                additions.statements.push(statement);
             } else {
                 if !line.starts_with("allow ") && !line.starts_with("deny ") {
                     return None;
                 }
                 additions.paths.push(PathEntry::parse(line)?);
             }
-            additions.verification.push_str(line);
-            additions.verification.push('\n');
+            additions.source.push_str(line);
+            additions.source.push('\n');
         }
-        (text.is_empty() || !additions.paths.is_empty() || !additions.capabilities.is_empty())
-            .then_some(additions)
+        (text.is_empty() || !additions.source.is_empty()).then_some(additions)
     }
 }
 
@@ -419,24 +427,32 @@ impl Shared {
     /// Unchanged spans are compared as bytes, including whitespace, comments and includes.
     pub fn source_changes(&self, draft: &str) -> Result<SourceChanges, Refusal> {
         checked_size(draft.len())?;
-        let invalid = || {
-            Refusal::new(
-                "Edit a supported statement or add a path or named capability rule at the end.",
-            )
-        };
+        let invalid =
+            || Refusal::new("Edit a supported statement or add a supported rule at the end.");
         if draft == self.text {
             return Err(invalid());
         }
-        let mut limit = 1;
-        let mut work = 0;
-        let edits = loop {
-            if let Some(edits) = self.find_source_changes(draft, limit, &mut work)? {
-                break edits;
+        let edits = if let Some(tail) = draft.strip_prefix(&self.text)
+            && self.parse_appended_rules(tail).is_some()
+        {
+            SourceChanges {
+                appended_rules: tail.to_owned(),
+                ..SourceChanges::default()
             }
-            if limit >= self.slots.len() {
-                return Err(invalid());
+        } else {
+            let mut limit = 1;
+            let mut work = 0;
+            loop {
+                if let Some((edits, count)) = self.find_source_changes(draft, limit, &mut work)?
+                    && (count <= limit || limit >= self.slots.len())
+                {
+                    break edits;
+                }
+                if limit >= self.slots.len() {
+                    return Err(invalid());
+                }
+                limit = (2 * limit).min(self.slots.len());
             }
-            limit = (2 * limit).min(self.slots.len());
         };
         if self.updated_source(
             &self.rules,
@@ -456,7 +472,7 @@ impl Shared {
         draft: &str,
         limit: usize,
         work: &mut usize,
-    ) -> Result<Option<SourceChanges>, Refusal> {
+    ) -> Result<Option<(SourceChanges, usize)>, Refusal> {
         let mut offset = 0;
         let mut states = BTreeMap::from([(0, SourceState::default())]);
         let mut links = Vec::new();
@@ -509,8 +525,9 @@ impl Shared {
             states = next;
         }
 
-        // Keep the fewest edits when a deletion could match more than one slot.
-        let mut best: Option<(&SourceState, &str)> = None;
+        // A newly appended rule counts as an edit. When the cost is equal, keep the
+        // existing slots instead of expressing an access change as a deletion and append.
+        let mut best: Option<(&SourceState, &str, usize)> = None;
         let unchanged = &self.text[offset..];
         for (position, state) in &states {
             let remaining = &draft[*position..];
@@ -526,11 +543,11 @@ impl Shared {
             let Some(tail) = remaining.strip_prefix(unchanged) else {
                 continue;
             };
-            if best
-                .is_some_and(|(saved, rest)| (saved.count, rest.len()) <= (state.count, tail.len()))
+            if best.is_some_and(|(_, rest, count)| (count, rest.len()) <= (state.count, tail.len()))
             {
                 continue;
             }
+            let mut count = state.count;
             if !tail.is_empty() {
                 if !self.can_append_rules {
                     continue;
@@ -541,13 +558,18 @@ impl Shared {
                         "Review these source changes in smaller groups.",
                     ));
                 }
-                if self.parse_appended_rules(tail).is_none() {
+                let Some(additions) = self.parse_appended_rules(tail) else {
                     continue;
-                }
+                };
+                count += additions.paths.len()
+                    + additions.capabilities.len()
+                    + additions.statements.len();
             }
-            best = Some((state, tail));
+            if best.is_none_or(|(_, rest, saved)| (count, tail.len()) < (saved, rest.len())) {
+                best = Some((state, tail, count));
+            }
         }
-        let Some((state, appended_rules)) = best else {
+        let Some((state, appended_rules, count)) = best else {
             return Ok(None);
         };
         let mut last = state.last;
@@ -567,7 +589,7 @@ impl Shared {
         edits.capabilities.reverse();
         edits.paths.reverse();
         edits.statements.reverse();
-        Ok(Some(edits))
+        Ok(Some((edits, count)))
     }
 
     fn source_alternatives(&self, slot: &Slot) -> Option<Vec<(String, SourceOperation)>> {
@@ -705,16 +727,28 @@ impl Shared {
     pub fn appended_rule_verification(
         &self,
         appended: &str,
-    ) -> Result<(String, Vec<Rule>), Refusal> {
-        let additions = self.parse_appended_rules(appended).ok_or_else(|| {
-            Refusal::new("Add explicit path rules or named capability rules at the end.")
-        })?;
-        let rules = additions
+    ) -> Result<AppendedVerification, Refusal> {
+        let additions = self
+            .parse_appended_rules(appended)
+            .ok_or_else(|| Refusal::new("Add supported rules at the end of the source."))?;
+        let mut typed_rules: Vec<_> = additions
             .capabilities
             .into_iter()
             .map(Rule::Capability)
             .collect();
-        Ok((additions.verification, rules))
+        let mut pivot_root = false;
+        for statement in additions.statements {
+            match statement.verification(statement.access) {
+                StatementVerification::Typed(rule) => typed_rules.push(rule),
+                StatementVerification::PivotRoot => pivot_root = true,
+                StatementVerification::AllSockets => {}
+            }
+        }
+        Ok(AppendedVerification {
+            source: additions.source,
+            typed_rules,
+            pivot_root,
+        })
     }
 
     fn parse_appended_rules(&self, appended: &str) -> Option<AppendedRules> {
@@ -867,7 +901,9 @@ impl Shared {
             || !expected_capabilities
                 .chain(additions.capabilities)
                 .eq(result.capabilities)
-            || !expected_statements.eq(result.statements)
+            || !expected_statements
+                .chain(additions.statements)
+                .eq(result.statements)
         {
             return Err(Refusal::new(
                 "Cannot preserve the other shared rules in this file.",
@@ -1539,7 +1575,7 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
                 shared
                     .appended_rule_verification(&changes.appended_rules)
                     .unwrap()
-                    .0,
+                    .source,
                 "deny owner /srv/private/** r,\n"
             );
             let updated = shared
@@ -1564,13 +1600,13 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         ] {
             let changes = shared.source_changes(&draft).unwrap();
             assert_eq!(changes.appended_rules, appended);
-            let (verification, rules) = shared.appended_rule_verification(appended).unwrap();
+            let verification = shared.appended_rule_verification(appended).unwrap();
             assert_eq!(
-                verification,
+                verification.source,
                 "audit deny capability net_raw,\nallow /srv/app r,\ncapability mknod,\n",
             );
             assert_eq!(
-                rules,
+                verification.typed_rules,
                 ["audit deny capability net_raw,", "capability mknod,"]
                     .map(|line| Rule::Capability(capability(line).unwrap())),
             );
@@ -1580,6 +1616,39 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
             assert_eq!(parsed.capabilities.len(), 3);
             assert_eq!(parsed.capabilities[1].access, Access::Block);
             assert_eq!(parsed.capabilities[2].access, Access::Allow);
+        }
+    }
+
+    #[test]
+    fn source_appends_supported_statements_and_verifies_their_features() {
+        let saved = b"    network, # preserve\n";
+        let appended = concat!(
+            "    audit deny network,\n",
+            "    audit deny signal send set=(cont) peer=\"worker\",\n",
+            "    audit deny pivot_root,",
+        );
+        let draft = format!("{}{appended}", std::str::from_utf8(saved).unwrap());
+        for shared in [
+            Shared::parse(saved).unwrap(),
+            Shared::parse_profile_body(saved).unwrap(),
+        ] {
+            let changes = shared.source_changes(&draft).unwrap();
+            assert_eq!(changes.appended_rules, appended);
+            let verification = shared.appended_rule_verification(appended).unwrap();
+            assert!(verification.pivot_root);
+            assert!(
+                matches!(verification.typed_rules.as_slice(), [Rule::Signal(rule)] if rule.access == Access::Block)
+            );
+            assert!(verification.source.starts_with("audit deny network,\n"));
+            let updated = shared.updated_source(&[], &[], &[], &[], appended).unwrap();
+            assert_eq!(updated, draft.as_bytes());
+            let parsed = Shared::parse_statements(&updated, shared.profile_body).unwrap();
+            assert_eq!(parsed.statements.len(), 4);
+            assert!(
+                parsed.statements[1..]
+                    .iter()
+                    .all(|rule| rule.access == Access::Block)
+            );
         }
     }
 
@@ -1699,6 +1768,21 @@ profile claude-versions /home/example/.local/share/claude/versions/* {
         let flipped_both = source.source_changes(&format!("{block}{allow}")).unwrap();
         assert_eq!(
             flipped_both
+                .statements
+                .iter()
+                .map(|edit| (edit.index, edit.access))
+                .collect::<Vec<_>>(),
+            [(0, Some(Access::Block)), (1, Some(Access::Allow))]
+        );
+
+        let additions =
+            "  allow /srv/shared r,\n  audit deny capability chown,\n  audit deny network,\n";
+        let mixed = source
+            .source_changes(&format!("{block}{allow}{additions}"))
+            .unwrap();
+        assert_eq!(mixed.appended_rules, additions);
+        assert_eq!(
+            mixed
                 .statements
                 .iter()
                 .map(|edit| (edit.index, edit.access))
