@@ -1624,6 +1624,22 @@ verifies the empty guard on the original workload, unchanged enrollment
 records, absent launch state and refusal of a repeated recovery. Discard the
 guest after the trial.
 
+### Recover a Reconciled Packaged Podman Stop
+
+Use a fresh offline guest. Complete the packaged launch, reconcile its stop,
+and seal the stop with the existing redundant guard still attached.
+
+```sh
+python3 -Bu podman_release_start.py --redundant-guard --seal-stopped
+```
+
+For the separate successor case, add `--restart`. Reboot the same guest and
+run the `--recover-after-reboot` phase above. The fixture checks the exact
+original finish time, refuses missing or pending seals, checks an altered
+finish time, and verifies empty guard recovery with the existing attempt
+and result. A same-boot restart request using the historical completion
+must be refused after reboot.
+
 ## Check Supervised Docker Start Outcomes
 
 Use a separate disposable guest with the same prerequisites and isolation as

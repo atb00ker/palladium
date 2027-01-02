@@ -75,17 +75,29 @@ def refuse_enrollment(subject, manifest, receipt, pin):
                 "Refused enrollment must not emit a service or attach a guard")
 
 
-def require_never_started(subject):
+def stopped_states(subject):
     local, = json.loads(proof.podman("inspect", "--type=container", subject))
     remote, = json.loads(proof.run(
         "/usr/bin/podman", "--remote", "--url", f"unix://{proof.SOCKET}",
         "inspect", "--type=container", subject,
     ))
     for record in (local, remote):
-        state = record["State"]
-        proof.check(record["Id"] == subject and state["Status"] == "created"
-                    and state["StartedAt"] == "0001-01-01T00:00:00Z" and state["Pid"] == 0,
-                    "The original Podman workload is no longer never-started")
+        proof.check(record["Id"] == subject and record["State"]["Pid"] == 0,
+                    "The original Podman workload is not stopped")
+    return local["State"], remote["State"]
+
+
+def require_never_started(subject):
+    proof.check(all(state["Status"] == "created" and state["StartedAt"] == "0001-01-01T00:00:00Z"
+                    for state in stopped_states(subject)),
+                "The original Podman workload is no longer never-started")
+
+
+def require_reconciled(subject, completion, seal):
+    proof.check(all(state["Status"] in ("exited", "stopped")
+                    and state["StartedAt"] == completion["started_at"]
+                    and state["FinishedAt"] == seal["finished_at"]
+                    for state in stopped_states(subject)), "The original stop has changed")
 
 
 def create_phase(subject, plan, label):
@@ -147,11 +159,45 @@ def interrupt_for_recovery(subject, unit, boot, nonce, parent, program, acquisit
     proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject, refused=True)
     proof.check(proof.pinned(parent, nonce) == program and attempt.read_bytes() == original,
                 "Same-boot refusal changed the original guard or attempt")
-    protected = [proof.CONFIG, proof.ANCHOR / "store-id", attempt, receipt,
-                 proof.RESTORE / f"{subject}.assignment", proof.RESTORE / f"{subject}.podman"]
-    proof.save(RECOVERY, {"subject": subject, "boot": boot, "nonce": nonce,
-                          "files": {str(path): [proof.identity(path), proof.digest(path)] for path in protected}})
+    save_checkpoint(subject, boot, nonce, extra=())
     print("PASS interrupted original packaged Podman attempt before OCI creation")
+
+
+def save_checkpoint(subject, boot, nonce, *, extra):
+    protected = [proof.CONFIG, proof.ANCHOR / "store-id", proof.RESTORE / f"{subject}.attempt",
+                 proof.RESTORE / f"{subject}.podman-acquisition.json",
+                 proof.RESTORE / f"{subject}.assignment", proof.RESTORE / f"{subject}.podman",
+                 *extra]
+    proof.save(RECOVERY, {"subject": subject, "boot": boot, "nonce": nonce, "sealed": bool(extra),
+                          "files": {str(path): [proof.identity(path), proof.digest(path)] for path in protected}})
+
+
+def seal_for_recovery(subject, boot, nonce, parent, program, *, restarted):
+    attempt = proof.RESTORE / f"{subject}.attempt"
+    result = proof.RESTORE / f"{subject}.podman-result"
+    record = json.loads(attempt.read_bytes())
+    proof.check(record["version"] == (5 if restarted else 4), "Unexpected completed attempt version")
+    seal = proof.RESTORE / f"{subject}.podman-{record['label']}-stopped"
+    original = proof.launch_evidence(nonce)
+    predecessor = proof.digest(result)
+    command = [proof.ADAPTER, "podman-seal-stopped", boot]
+    proof.run(*command, "0" * 64, subject, refused=True)
+    proof.check(proof.launch_evidence(nonce) == original, "A wrong predecessor changed the records")
+    proof.check(proof.run(*command, predecessor, subject).startswith("podman_stop_sealed "),
+                "Expected a seal for the reconciled stop")
+    proof.private(seal)
+    sealed = proof.launch_evidence(nonce)
+    proof.run(*command, predecessor, subject)
+    proof.check(proof.launch_evidence(nonce) == sealed
+                and set(sealed[0]) - set(original[0]) == {seal}
+                and all(sealed[0].get(path) == stamp for path, stamp in original[0].items())
+                and sealed[1] == original[1], "Sealing changed the original evidence or guard")
+    require_reconciled(subject, json.loads(result.read_bytes()), json.loads(seal.read_bytes()))
+    proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject, refused=True)
+    proof.check(proof.launch_evidence(nonce) == sealed
+                and proof.pinned(parent, nonce) == program, "Same-boot rejection changed the sealed stop")
+    save_checkpoint(subject, boot, nonce, extra=(result, seal))
+    print(f"PASS sealed the exact reconciled version {record['version']} Podman stop")
 
 
 def recover_after_reboot():
@@ -169,6 +215,11 @@ def recover_after_reboot():
     result = proof.RESTORE / f"{subject}.podman-result"
     receipt = proof.RESTORE / f"{subject}.podman-acquisition.json"
     attempt = proof.RESTORE / f"{subject}.attempt"
+    record = json.loads(attempt.read_bytes())
+    seal = proof.RESTORE / f"{subject}.podman-{record['label']}-stopped"
+    restart = proof.RESTORE / f"{subject}.podman-{record['label']}-restart"
+    completion = json.loads(result.read_bytes()) if before["sealed"] else None
+    stop = json.loads(seal.read_bytes()) if before["sealed"] else None
     for directory in (proof.STAGED, proof.PINS):
         directory.mkdir(mode=0o700, exist_ok=True)
         proof.private(directory, directory=True)
@@ -186,9 +237,15 @@ def recover_after_reboot():
             proof.check([proof.identity(path), proof.digest(path)] == expected,
                         "Recovery changed protected evidence")
         proof.check(list(proof.STAGED.iterdir()) == [staged] and staged.read_bytes() == assignment.read_bytes()
-                    and not result.exists() and not (proof.RESTORE / f".{result.name}.pending").exists(),
+                    and result.exists() == before["sealed"]
+                    and not (proof.RESTORE / f".{result.name}.pending").exists()
+                    and not os.path.lexists(restart)
+                    and not os.path.lexists(proof.RESTORE / f".{restart.name}.pending"),
                     "Recovery published launch state or changed staging")
-        require_never_started(subject)
+        if before["sealed"]:
+            require_reconciled(subject, completion, stop)
+        else:
+            require_never_started(subject)
 
     def refuse(boot_id):
         proof.run(proof.ADAPTER, "podman-recover-guard", boot_id, subject, refused=True)
@@ -196,14 +253,29 @@ def recover_after_reboot():
 
     unchanged()
     refuse(before["boot"])
-    create = create_phase(subject, plan, json.loads(attempt.read_bytes())["label"])
+    create = create_phase(subject, plan, record["label"])
     for name in (create, f".{create}.pending"):
-        record = proof.STAGED / name
-        proof.save(record, b"fixture phase must inhibit recovery")
+        phase_file = proof.STAGED / name
+        proof.save(phase_file, b"fixture phase must inhibit recovery")
         try:
             refuse(boot)
         finally:
-            record.unlink()
+            phase_file.unlink()
+    if before["sealed"]:
+        held = seal.with_suffix(".original")
+        seal.rename(held)
+        try:
+            refuse(boot)
+            proof.save(seal, json.dumps({**stop, "finished_at": "changed"}, separators=(",", ":")).encode())
+            refuse(boot)
+        finally:
+            held.replace(seal)
+        pending = proof.RESTORE / f".{seal.name}.pending"
+        proof.save(pending, b"fixture pending seal")
+        try:
+            refuse(boot)
+        finally:
+            pending.unlink()
     pid = proof.daemon_pid()
     confirmed_rule(pid, plan["image_repository"], {"mode": "block", "sites": []})
     refuse(boot)
@@ -229,12 +301,14 @@ def recover_after_reboot():
     unchanged()
     proof.run(proof.ADAPTER, "podman-recover-guard", boot, subject, refused=True)
     proof.run(proof.ADAPTER, "podman-install-guard", boot, subject, refused=True)
+    if before["sealed"]:
+        proof.run(proof.ADAPTER, "podman-authorize-restart", boot, proof.digest(result), subject, refused=True)
     proof.check(proof.pinned(parent, nonce) == program, "A refused command changed the recovered guard")
     unchanged()
     print("PASS packaged Podman recovered the empty guard after reboot and retained the start barrier")
 
 
-def main(*, redundant_guard=False, restart=False, recovery=False):
+def main(*, redundant_guard=False, restart=False, recovery=False, seal=False):
     proof.require_guest()
     os.umask(0o077)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -360,6 +434,8 @@ def main(*, redundant_guard=False, restart=False, recovery=False):
             proof.check(refused.returncode != 0 and not refused.stdout and attempt.read_bytes() == second,
                         "The consumed predecessor authorized another start")
             print("PASS a fresh one-use Podman restart preserved first-packet enforcement and the original journal")
+        if seal:
+            seal_for_recovery(subject, boot, nonce, parent, program, restarted=restart)
 
 
 if __name__ == "__main__":
@@ -369,12 +445,16 @@ if __name__ == "__main__":
     recovery_modes = parser.add_mutually_exclusive_group()
     recovery_modes.add_argument("--interrupt-for-recovery", action="store_true")
     recovery_modes.add_argument("--recover-after-reboot", action="store_true")
+    recovery_modes.add_argument("--seal-stopped", action="store_true")
     args = parser.parse_args()
     if args.restart and not args.redundant_guard:
         parser.error("--restart requires --redundant-guard")
+    if args.seal_stopped and not args.redundant_guard:
+        parser.error("--seal-stopped requires --redundant-guard")
     if args.restart and (args.interrupt_for_recovery or args.recover_after_reboot):
         parser.error("recovery uses a separate guest from the restart trial")
     if args.recover_after_reboot:
         recover_after_reboot()
     else:
-        main(redundant_guard=args.redundant_guard, restart=args.restart, recovery=args.interrupt_for_recovery)
+        main(redundant_guard=args.redundant_guard, restart=args.restart,
+             recovery=args.interrupt_for_recovery, seal=args.seal_stopped)

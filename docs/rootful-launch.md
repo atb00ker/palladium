@@ -384,9 +384,11 @@ The observation samples current state. It cannot prove uninterrupted protection,
 
 ## Recover an Empty Podman Guard After Reboot
 
-Use `palladium-rootful podman-recover-guard <current-boot-id> <full-id>` only for an unresolved, interrupted first start in a disposable guest. The command can install one empty guard. The original attempt stays in place and all starts remain inhibited. Reconciliation, cancellation, launch retries and guard retirement are outside this command.
+Use `palladium-rootful podman-recover-guard <current-boot-id> <full-id>`
+in an isolated guest. Recovery installs the empty guard and preserves the
+launch record. Starting the workload requires separate authority.
 
-Recovery accepts an interrupted version 2 attempt or an interrupted first
+For an unresolved launch, recovery accepts an interrupted version 2 attempt or an interrupted first
 launch written by packaged image enrollment in version 4. The persistent
 approval digest covers the enrollment, approved Podman snapshot, storage
 anchor and inventory configuration. A separate live digest binds file
@@ -397,12 +399,11 @@ The protected host store and administrator establish provenance.
 For version 4, keep the original acquisition receipt on the same device
 and inode. Recovery compares the receipt, the repository and the local and
 socket image evidence, along with the confirmed firewall policy. A copied
-receipt or a changed policy requires a separate operator review. Completed
-attempts and successor attempts remain ineligible.
+receipt or a changed policy requires a separate operator review.
 
 Keep one reviewed binary set throughout each trial. Stop and reconcile old controllers before an upgrade. Version 1 lacks a separately verifiable persistent digest. The adapter leaves earlier, malformed, incomplete and unknown versions blocked. Never convert or rewrite a marker to qualify it for recovery.
 
-1. Inhibit other lifecycle operations and independently verify a real reboot, unchanged deployment, exact stopped subject and absence of a completed or pending supervisor result. Require the original canonical v2 or v4 attempt from a different boot. Even an expired current-boot attempt blocks recovery.
+1. For an interrupted launch, inhibit other lifecycle operations and independently verify a real reboot, unchanged deployment, exact stopped subject and absence of a completed or pending supervisor result. Require the original canonical v2 or v4 attempt from a different boot. Even an expired current-boot attempt blocks recovery.
 2. Recreate the approved empty slice and prepare bpffs and the local Podman socket. Create a fresh root-only staging directory and exclusively stage the original assignment bytes with mode `0600` as in the [fresh guard installation](#install-a-fresh-empty-podman-guard). Do not restore boot-local phase records. Supply the **current** kernel boot ID and full Podman ID.
 3. The adapter locks the existing restore lock followed by the staged assignment. It reads the original marker without taking its lease lock. It requires fresh local and socket observations under the same [never-started profile](#supervise-a-first-podman-start), including the exact approved snapshot, stopped inventory binding, `created` state and zero start time. It compares the persistent digest and checks the new boot's live identities for drift across installation. Historical process and socket identities grant no authority.
 4. Require `guard_installed`, an unchanged attempt, an empty parent with the expected egress policy and a stopped subject. Repeated installation must fail. On any failure keep starts inhibited and retain the marker and any pins, including partially installed guards.
@@ -414,6 +415,23 @@ workload started. Same-boot recovery refused. After an actual reboot,
 guard-only recovery installed the expected guard on the empty parent and
 preserved the original unresolved attempt. The workload stayed stopped,
 with no launch result or new start authority.
+
+### Seal a Reconciled Stop Before Reboot
+
+For a completed version 4 first launch or version 5 restart with a redundant
+guard, reconcile the original stopped workload on the launch boot. Use the
+predecessor reference from reconciliation with
+`palladium-rootful podman-seal-stopped <boot-id> <predecessor> <full-id>`.
+The command checks the confirmed rule, original acquisition, exact stop and
+empty guard. It writes a root-only stop receipt tied to the attempt, result
+and Podman metadata. Repeating the command verifies the existing receipt.
+Seal the stop before issuing any successor approval for that attempt.
+
+After reboot, prepare the current boot's staging and empty slice as above.
+Preserve the attempt, result and stop receipt. Recovery compares the local
+and socket observations with the sealed finish time and stopped metadata
+before and after guard installation. Check that the original workload
+is still stopped and the original records remain intact.
 
 ## Reproduce in a disposable guest
 

@@ -17,7 +17,7 @@ use crate::linux::engine::Endpoint;
 pub(crate) use crate::linux::restore::podman::installation::install;
 pub(crate) use crate::linux::restore::podman::launch::enroll_acquisition;
 pub(crate) use crate::linux::restore::podman::launch::{
-    authorize, callback, labelled, reconcile, recover, report, start, start_managed,
+    authorize, callback, labelled, reconcile, recover, report, seal_stopped, start, start_managed,
     start_with_stop, stop_post,
 };
 #[cfg(debug_assertions)]

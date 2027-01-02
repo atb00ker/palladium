@@ -6,9 +6,10 @@ use std::io::{self, Write};
 use rustix::fs::OFlags;
 
 use crate::linux::restore::podman::launch::acquisition::StoppedEvidence;
-use crate::linux::restore::podman::launch::inspect;
 use crate::linux::restore::podman::launch::phases::Journal;
 use crate::linux::restore::podman::launch::proof::{Approval, Attempt, observe};
+use crate::linux::restore::podman::launch::restart::SealedStop;
+use crate::linux::restore::podman::launch::{StoppedObservation, inspect_stopped};
 use crate::linux::restore::podman::{ANCHOR, MAX_BASELINE, anchors, snapshot_bytes};
 use crate::linux::restore::staged::Staged;
 use crate::linux::restore::{IntentStore, lease};
@@ -21,6 +22,7 @@ struct Prior<'a> {
     bytes: Vec<u8>,
     persistent: [u8; 32],
     acquisition: Option<(StoppedEvidence, [u8; 32])>,
+    stopped: Option<SealedStop>,
     label: String,
     enrollment: File,
     assignment: Vec<u8>,
@@ -47,7 +49,14 @@ impl<'a> Prior<'a> {
         let enrollment = store.completed(&store.assignment)?;
         let assignment = store::read(&enrollment, store::MAX_ASSIGNMENT)?;
         let (plan, digest) = store::parse_assignment(id, &assignment)?;
-        let approval = Attempt::prior(&bytes, &plan, boot)?;
+        let completed = !store.directory.absent(&format!("{id}.podman-result"))?;
+        let (approval, stopped) = if completed {
+            let approval = Attempt::prior_completed(&bytes, &plan, boot)?;
+            let stopped = SealedStop::open(store, &plan, &approval, &marker, &bytes)?;
+            (approval, Some(stopped))
+        } else {
+            (Attempt::prior(&bytes, &plan, boot)?, None)
+        };
         let acquisition = approval
             .acquisition
             .map(|digest| {
@@ -68,6 +77,7 @@ impl<'a> Prior<'a> {
             bytes,
             persistent: approval.persistent,
             acquisition,
+            stopped,
             label: approval.label,
             enrollment,
             assignment,
@@ -105,12 +115,17 @@ impl<'a> Prior<'a> {
             return Err(Error::Restore);
         }
         let directory = &self.store.directory;
-        for suffix in ["podman-result", "json"] {
-            if !directory.absent(&format!("{id}.{suffix}"))?
-                || !directory.absent(&format!(".{id}.{suffix}.pending"))?
-            {
-                return Err(Error::Pending);
-            }
+        if !directory.absent(&format!("{id}.json"))?
+            || !directory.absent(&format!(".{id}.json.pending"))?
+        {
+            return Err(Error::Pending);
+        }
+        if let Some(stopped) = &self.stopped {
+            stopped.recheck(self.store, &self.plan, &self.label)?;
+        } else if !directory.absent(&format!("{id}.podman-result"))?
+            || !directory.absent(&format!(".{id}.podman-result.pending"))?
+        {
+            return Err(Error::Pending);
         }
         for phase in ["armed", "created", "started"] {
             if !transient.absent(&format!(".{id}.{phase}.pending"))? {
@@ -141,7 +156,7 @@ impl<'a> Prior<'a> {
         transient: &RestoreDirectory,
         boot: &str,
         binding: impl Fn() -> Result<Approval, Error>,
-        inspect: impl Fn() -> Result<[u8; 32], Error>,
+        inspect: impl Fn() -> Result<StoppedObservation, Error>,
         attach: impl FnOnce() -> Result<(), Error>,
         admit: impl FnOnce() -> Result<T, Error>,
     ) -> Result<(), Error> {
@@ -159,7 +174,12 @@ impl<'a> Prior<'a> {
                 self.recheck(transient)
             },
             || {
-                if snapshot_bytes(self.digest, &self.token, inspect()?)? != self.approved {
+                let observed = inspect()?;
+                if let Some(stopped) = &self.stopped {
+                    return stopped.compare(&observed);
+                }
+                if snapshot_bytes(self.digest, &self.token, observed.fingerprint)? != self.approved
+                {
                     return Err(Error::Restore);
                 }
                 Ok(())
@@ -182,13 +202,17 @@ pub(crate) fn recover(id: &str, boot: &str) -> Result<(), Error> {
         boot,
         || observe(&prior.plan, prior.digest),
         || {
-            inspect(&prior.plan, &socket, |local, remote| {
-                if let Some((evidence, _)) = &prior.acquisition {
-                    evidence.verify_runtime(&socket, local, remote)?;
-                }
-                Ok(())
-            })
-            .map(|observed| observed.fingerprint)
+            inspect_stopped(
+                &prior.plan,
+                &socket,
+                prior.stopped.as_ref().map(|stopped| &stopped.completion),
+                |local, remote| {
+                    if let Some((evidence, _)) = &prior.acquisition {
+                        evidence.verify_runtime(&socket, local, remote)?;
+                    }
+                    Ok(())
+                },
+            )
         },
         || Ok(guard.install()?),
         || {
@@ -197,10 +221,12 @@ pub(crate) fn recover(id: &str, boot: &str) -> Result<(), Error> {
             Ok(admission)
         },
     )?;
-    writeln!(
-        io::stdout().lock(),
+    let message = if prior.stopped.is_some() {
+        "guard_installed The reconciled Podman workload remains stopped. Starts remain inhibited."
+    } else {
         "guard_installed The Podman attempt remains unresolved. Starts remain inhibited."
-    )?;
+    };
+    writeln!(io::stdout().lock(), "{message}")?;
     Ok(())
 }
 
@@ -233,6 +259,14 @@ mod tests {
             serde_json::from_value(json!({"persistent":vec![original;32],"live":vec![live;32]}))
                 .unwrap(),
         )
+    }
+
+    fn observation(byte: u8) -> StoppedObservation {
+        StoppedObservation {
+            fingerprint: [byte; 32],
+            restart_base: None,
+            finished_at: None,
+        }
     }
 
     impl Setup {
@@ -283,7 +317,7 @@ mod tests {
                 &self.transient.protected(),
                 &self.boot,
                 || approval(1, 9),
-                || Ok([3; 32]),
+                || Ok(observation(3)),
                 || panic!("unexpected attachment"),
                 || -> Result<(), Error> { panic!("unexpected admission") },
             )
@@ -313,7 +347,7 @@ mod tests {
                 || approval(1, 9),
                 || {
                     samples.set(samples.get() + 1);
-                    Ok([3; 32])
+                    Ok(observation(3))
                 },
                 || {
                     assert_eq!(samples.get(), 1);
@@ -429,9 +463,9 @@ mod tests {
                 },
                 || {
                     Ok(if changed == "metadata" && attached.get() {
-                        [4; 32]
+                        observation(4)
                     } else {
-                        [3; 32]
+                        observation(3)
                     })
                 },
                 || {
